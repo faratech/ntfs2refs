@@ -18,12 +18,13 @@
 //! gate; [`PlainCopyStore::remove`] deletes the store when the run is
 //! finalized, cancelled or rolled back. A store that is dropped is left on
 //! the disk, so a run cut short keeps its working files for the way back.
+use crate::shadow_native::report_memory::{ReportMemoryAccountant, ReportMemoryLease};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN |
@@ -58,6 +59,8 @@ pub struct PlainCopyPin {
 }
 
 const PAYLOAD_FILE: &str = "payloads.plain";
+const COPY_BUFFER_BYTES: usize = 1 << 20;
+const SHA256_HEX_BYTES: usize = 64;
 
 /// The run's plain copies, in a directory of their own.
 pub struct PlainCopyStore {
@@ -65,6 +68,8 @@ pub struct PlainCopyStore {
     payload: Mutex<File>,
     bytes: u64,
     copies: Vec<PlainCopyPin>,
+    memory: Option<Arc<dyn ReportMemoryAccountant>>,
+    _pins_memory: Option<Box<dyn ReportMemoryLease>>,
 }
 
 struct PlainCopyReader<'a> {
@@ -143,7 +148,22 @@ impl PlainCopyStore {
             payload: Mutex::new(payload),
             bytes: 0,
             copies: Vec::new(),
+            memory: None,
+            _pins_memory: None,
         })
+    }
+
+    fn reserve_copy_buffer(
+        memory: Option<&dyn ReportMemoryAccountant>,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        memory
+            .map(|memory| {
+                let bytes = (COPY_BUFFER_BYTES as u64)
+                    .checked_add(memory.lease_heap_bytes())
+                    .ok_or_else(|| invalid("plain copy workspace RAM overflow".into()))?;
+                memory.reserve(bytes)
+            })
+            .transpose()
     }
 
     pub fn directory(&self) -> &Path {
@@ -165,6 +185,18 @@ impl PlainCopyStore {
         key: PlainCopyKey,
         source: &mut impl Read,
         expected: u64,
+    ) -> io::Result<&PlainCopyPin> {
+        let _memory = Self::reserve_copy_buffer(self.memory.as_deref())?;
+        let mut buffer = vec![0; COPY_BUFFER_BYTES];
+        self.copy_with_buffer(key, source, expected, &mut buffer)
+    }
+
+    fn copy_with_buffer(
+        &mut self,
+        key: PlainCopyKey,
+        source: &mut impl Read,
+        expected: u64,
+        buffer: &mut [u8],
     ) -> io::Result<&PlainCopyPin> {
         let index = match self.search(&key) {
             Ok(_) => {
@@ -190,12 +222,11 @@ impl PlainCopyStore {
         }
         let written = (|| {
             file.seek(SeekFrom::Start(offset))?;
-            let mut buffer = vec![0u8; 1 << 20];
             let mut hash = Sha256::new();
             let mut content = crate::content_digest::Hasher::new();
             let mut bytes = 0u64;
             loop {
-                let count = source.read(&mut buffer)?;
+                let count = source.read(buffer)?;
                 if count == 0 {
                     break;
                 }
@@ -222,7 +253,7 @@ impl PlainCopyStore {
             let sha256 = hex::encode(hash.finalize());
             // Read back once, through the handle it was written with.
             file.seek(SeekFrom::Start(offset))?;
-            let (read, read_sha256) = digest(&mut Read::by_ref(file).take(expected), &mut buffer)?;
+            let (read, read_sha256) = digest(&mut Read::by_ref(file).take(expected), buffer)?;
             if read != bytes || read_sha256 != sha256 {
                 return Err(invalid(format!(
                     "the plain copy of MFT record {} did not read back as it was written",
@@ -328,7 +359,8 @@ impl PlainCopyStore {
     /// Reads every copy again and holds it to what was written: the verify
     /// gate before the first write to the source.
     pub fn reverify(&self) -> io::Result<()> {
-        let mut buffer = vec![0u8; 1 << 20];
+        let _memory = Self::reserve_copy_buffer(self.memory.as_deref())?;
+        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         let mut file = self
             .payload
             .lock()
@@ -415,6 +447,8 @@ enum Lifecycle {
     Armed {
         directory: PathBuf,
         requests: Vec<PlainCopyRequest>,
+        memory: Option<Arc<dyn ReportMemoryAccountant>>,
+        _requests_memory: Option<Box<dyn ReportMemoryLease>>,
     },
     /// The copies, held, until the run is finalized, cancelled or rolled back.
     Taken(PlainCopyStore),
@@ -430,7 +464,36 @@ fn lifecycle() -> std::sync::MutexGuard<'static, Lifecycle> {
 
 /// Names the streams this run copies at its read-only observation of the
 /// frozen source, into `directory` (made then; it must not exist).
-pub fn arm(directory: &Path, mut requests: Vec<PlainCopyRequest>) -> io::Result<()> {
+pub fn arm(directory: &Path, requests: Vec<PlainCopyRequest>) -> io::Result<()> {
+    arm_with_memory(directory, requests, None)
+}
+
+fn copy_list_bytes(
+    requests: &[PlainCopyRequest],
+    capacity: usize,
+    item_bytes: usize,
+    lease_bytes: u64,
+) -> io::Result<u64> {
+    let overflow = || invalid("plain copy list RAM overflow".into());
+    let mut bytes = (capacity as u64)
+        .checked_mul(item_bytes as u64)
+        .and_then(|bytes| bytes.checked_add(lease_bytes))
+        .ok_or_else(overflow)?;
+    for request in requests {
+        let name = (request.key.stream_name_utf16.capacity() as u64)
+            .checked_mul(std::mem::size_of::<u16>() as u64)
+            .ok_or_else(overflow)?;
+        bytes = bytes.checked_add(name).ok_or_else(overflow)?;
+    }
+    Ok(bytes)
+}
+
+/// Attach the run's memory accountant to the copy and verification workspaces.
+pub fn arm_with_memory(
+    directory: &Path,
+    mut requests: Vec<PlainCopyRequest>,
+    memory: Option<Arc<dyn ReportMemoryAccountant>>,
+) -> io::Result<()> {
     let mut state = lifecycle();
     if !matches!(*state, Lifecycle::Idle) {
         return Err(invalid(
@@ -438,12 +501,25 @@ pub fn arm(directory: &Path, mut requests: Vec<PlainCopyRequest>) -> io::Result<
         ));
     }
     if !requests.is_empty() {
+        let requests_memory = memory
+            .as_ref()
+            .map(|accountant| {
+                accountant.reserve(copy_list_bytes(
+                    &requests,
+                    requests.capacity(),
+                    std::mem::size_of::<PlainCopyRequest>(),
+                    accountant.lease_heap_bytes(),
+                )?)
+            })
+            .transpose()?;
         // Copying in key order appends to the sorted store without shifting
         // existing pins or retaining a second per-stream lookup index.
         requests.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         *state = Lifecycle::Armed {
             directory: directory.to_owned(),
             requests,
+            memory,
+            _requests_memory: requests_memory,
         };
     }
     Ok(())
@@ -456,17 +532,53 @@ pub fn arm(directory: &Path, mut requests: Vec<PlainCopyRequest>) -> io::Result<
 pub fn take_armed_with<R: Read>(
     mut open: impl FnMut(&PlainCopyKey) -> io::Result<R>,
 ) -> io::Result<()> {
+    take_armed_requests(|request| open(&request.key))
+}
+
+fn take_armed_requests<R: Read>(
+    mut open: impl FnMut(&PlainCopyRequest) -> io::Result<R>,
+) -> io::Result<()> {
     let mut state = lifecycle();
     let Lifecycle::Armed {
         directory,
         requests,
+        memory,
+        ..
     } = &*state
     else {
         return Ok(());
     };
+    let _memory = PlainCopyStore::reserve_copy_buffer(memory.as_deref())?;
+    // The requests and pins coexist while copying. Reserve both until the
+    // store takes over, then release the request lease with the request list.
+    let pins_memory = memory
+        .as_ref()
+        .map(|accountant| {
+            accountant.reserve(copy_list_bytes(
+                requests,
+                requests.len(),
+                std::mem::size_of::<PlainCopyPin>()
+                    + SHA256_HEX_BYTES
+                    + crate::content_digest::HEX_LEN,
+                accountant.lease_heap_bytes(),
+            )?)
+        })
+        .transpose()?;
+    let mut pins = Vec::new();
+    pins.try_reserve_exact(requests.len())
+        .map_err(io::Error::other)?;
+    if pins_memory.is_some() && pins.capacity() != requests.len() {
+        return Err(invalid(
+            "plain copy pin allocation exceeded its reservation".into(),
+        ));
+    }
     let mut store = PlainCopyStore::create(directory)?;
+    store.memory = memory.clone();
+    store.copies = pins;
+    store._pins_memory = pins_memory;
+    let mut buffer = vec![0; COPY_BUFFER_BYTES];
     for request in requests {
-        let mut source = open(&request.key).map_err(|error| {
+        let mut source = open(request).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -475,7 +587,7 @@ pub fn take_armed_with<R: Read>(
                 ),
             )
         })?;
-        store.copy(request.key.clone(), &mut source, request.bytes)?;
+        store.copy_with_buffer(request.key.clone(), &mut source, request.bytes, &mut buffer)?;
     }
     *state = Lifecycle::Taken(store);
     Ok(())
@@ -491,19 +603,13 @@ pub fn take_armed(volume: &str) -> io::Result<()> {
         return Ok(());
     }
     let volume = open_volume(volume.trim_end_matches('\\'))?;
-    let throughs: std::collections::BTreeMap<(u64, u16), PlainRead> = match &*lifecycle() {
-        Lifecycle::Armed { requests, .. } => requests
-            .iter()
-            .map(|r| ((r.key.record_number, r.key.sequence_number), r.through))
-            .collect(),
-        _ => Default::default(),
-    };
-    take_armed_with(|key| {
+    take_armed_requests(|request| {
+        let key = &request.key;
         if !key.stream_name_utf16.is_empty() {
             return Err(invalid("a named stream is not copied plain".into()));
         }
-        match throughs.get(&(key.record_number, key.sequence_number)) {
-            Some(PlainRead::Decrypted) => open_by_id_with(
+        match request.through {
+            PlainRead::Decrypted => open_by_id_with(
                 &volume,
                 key.record_number,
                 key.sequence_number,
@@ -519,11 +625,11 @@ pub fn take_armed(volume: &str) -> io::Result<()> {
                     error
                 }
             }),
-            Some(PlainRead::CommonStore {
+            PlainRead::CommonStore {
                 record_number,
                 sequence_number,
-            }) => open_plain_by_id(&volume, *record_number, *sequence_number),
-            _ => open_plain_by_id(&volume, key.record_number, key.sequence_number),
+            } => open_plain_by_id(&volume, record_number, sequence_number),
+            PlainRead::Filter => open_plain_by_id(&volume, key.record_number, key.sequence_number),
         }
     })
 }
@@ -806,15 +912,20 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let directory = parent.path().join("plain-copies");
         let mut store = PlainCopyStore::create(&directory).unwrap();
+        let mut buffer = [0; 4];
         let error = store
-            .copy(key(70, ""), &mut &b"abc"[..], 4)
+            .copy_with_buffer(key(70, ""), &mut &b"abc"[..], 4, &mut buffer)
             .unwrap_err()
             .to_string();
         assert!(
             error.contains("gave 3 bytes, and the stream has 4"),
             "{error}"
         );
-        assert!(store.copy(key(70, ""), &mut &b"abcde"[..], 4).is_err());
+        assert!(
+            store
+                .copy_with_buffer(key(70, ""), &mut &b"abcde"[..], 4, &mut buffer)
+                .is_err()
+        );
         assert_eq!(store.pins().count(), 0);
         assert_eq!(
             std::fs::metadata(directory.join(PAYLOAD_FILE))
@@ -822,6 +933,16 @@ mod tests {
                 .len(),
             0
         );
+        store
+            .copy_with_buffer(key(70, ""), &mut &b"yz"[..], 2, &mut buffer)
+            .unwrap();
+        let mut restored = Vec::new();
+        store
+            .reader(&key(70, ""))
+            .unwrap()
+            .read_to_end(&mut restored)
+            .unwrap();
+        assert_eq!(restored, b"yz");
         store.remove().unwrap();
     }
 
@@ -843,33 +964,76 @@ mod tests {
         let run = tempfile::tempdir().unwrap();
         let directory = run.path().join(DIRECTORY);
         let data: Vec<u8> = (0..70_000u32).map(|i| (i % 7) as u8).collect();
+        let efs = PlainCopyRequest {
+            key: key(41, ""),
+            bytes: data.len() as u64,
+            through: PlainRead::Decrypted,
+        };
+        let sis = PlainCopyRequest {
+            key: key(43, ""),
+            bytes: 3,
+            through: PlainRead::CommonStore {
+                record_number: 59,
+                sequence_number: 7,
+            },
+        };
         // Nothing armed: nothing taken, nothing held, nothing to remove.
         take_armed_with(|_| Ok(&b""[..])).unwrap();
         assert_eq!(reverify_taken().unwrap(), 0);
         assert!(!remove(run.path()).unwrap());
-        arm(
-            &directory,
-            vec![PlainCopyRequest {
-                key: key(41, ""),
-                bytes: data.len() as u64,
-                through: PlainRead::Filter,
-            }],
-        )
-        .unwrap();
+        let requests = vec![sis.clone(), efs.clone()];
+        // Both requests have unnamed streams. Each lease's adapter adds 32 bytes.
+        let request_bytes =
+            (requests.capacity() * std::mem::size_of::<PlainCopyRequest>()) as u64 + 32;
+        let pin_bytes =
+            (requests.len() * (std::mem::size_of::<PlainCopyPin>() + 64 + 32)) as u64 + 32;
+        let copy_workspace = COPY_BUFFER_BYTES as u64 + 32;
+        let limit = request_bytes + pin_bytes + copy_workspace;
+        let memory =
+            Arc::new(crate::shadow_native::report_memory::test_payer::Counted::with_limit(limit));
+        arm_with_memory(&directory, requests, Some(memory.clone())).unwrap();
+        assert_eq!(memory.held(), request_bytes);
         assert!(require_taken().is_err());
         assert!(reverify_taken().is_err());
         assert!(arm(&directory, Vec::new()).is_err());
-        take_armed_with(|_| Ok(data.as_slice())).unwrap();
+        let blocker = memory.reserve(1).unwrap();
+        let err = take_armed_with(|_| Ok(data.as_slice())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(!directory.exists());
+        drop(blocker);
+        take_armed_requests(|request| {
+            if request == &efs {
+                Ok(data.as_slice())
+            } else {
+                assert_eq!(request, &sis);
+                Ok(&b"sis"[..])
+            }
+        })
+        .unwrap();
+        assert_eq!(memory.held(), pin_bytes);
+        assert_eq!(memory.peak(), limit);
         require_taken().unwrap();
         let pin = taken_pin(&key(41, "")).unwrap();
         assert_eq!(pin.content_digest, crate::content_digest::of(&data));
         assert!(taken_pin(&key(42, "")).is_none());
+        assert_eq!(
+            taken_pin(&key(43, "")).unwrap().content_digest,
+            crate::content_digest::of(b"sis")
+        );
         let mut middle = [0u8; 100];
         read_taken(&key(41, ""), 1000, &mut middle).unwrap();
         assert_eq!(&middle[..], &data[1000..1100]);
         assert!(read_taken(&key(41, ""), data.len() as u64 - 50, &mut middle).is_err());
-        assert_eq!(reverify_taken().unwrap(), 1);
+        let blocker = memory.reserve(request_bytes + 1).unwrap();
+        assert_eq!(
+            reverify_taken().unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        drop(blocker);
+        assert_eq!(reverify_taken().unwrap(), 2);
+        assert_eq!(memory.held(), pin_bytes);
         assert!(remove(run.path()).unwrap());
+        assert_eq!(memory.held(), 0);
         assert!(!directory.exists());
         assert!(taken_pin(&key(41, "")).is_none());
 

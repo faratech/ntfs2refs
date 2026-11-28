@@ -85,7 +85,21 @@ fn state(scope: &source_scope::ConstructionSourceState) -> io::Result<u64> {
     let s = match scope {
         source_scope::ConstructionSourceState::Dedicated(state) => state,
         source_scope::ConstructionSourceState::Partition(state) => {
-            return Ok(state.retained_memory_ceiling_bytes);
+            // The native witness owns its separate ceiling reservation. This
+            // snapshot keeps only the binding, target row and digest strings.
+            let binding = &state.binding.storage;
+            return [
+                &binding.volume_guid,
+                &binding.identity.disk_guid,
+                &binding.identity.partition_guid,
+                &state.original_gpt_entries_sha256,
+                &state.native_metadata_file_sha256,
+                &state.preparation_intent_sha256,
+            ]
+            .into_iter()
+            .try_fold(vec_bytes(&state.native_partition_info)?, |bytes, value| {
+                add(bytes, value.capacity() as u64)
+            });
         }
     };
     let mut n = 0;

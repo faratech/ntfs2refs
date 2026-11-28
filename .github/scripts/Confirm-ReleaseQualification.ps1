@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/SeededSoakPlan.ps1"
 . "$PSScriptRoot/../../lab/GateRoundCases.ps1"
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
+. "$PSScriptRoot/../../lab/QualificationInterruption.ps1"
 function Read-Json([string]$Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable }
 $identity = Read-Json (Join-Path $Candidate 'candidate.json')
 $files = 'ntfs2refs.exe', 'ntfs2refs-recovery.exe', 'lab-volume-manifest.exe'
@@ -139,6 +140,10 @@ $requiredLab = @{
     'integrity-converted-idle' = 'converted'; 'integrity-converted-loaded' = 'converted'; 'integrity-lived-in' = 'converted'
     'integrity-event-131' = 'converted'
 }
+$verifiedRestarts = @(Get-VerifiedRestartCases)
+foreach ($case in $verifiedRestarts) {
+    $requiredLab[$case.case_id] = if ($case.recovery -eq 'resume') { 'resumed' } else { 'rolled-back' }
+}
 foreach ($case in $requiredLab.Keys) {
     if (-not $indexed.ContainsKey($case)) { throw "Missing required Hyper-V case $case" }
     $row = $indexed[$case]
@@ -161,6 +166,10 @@ foreach ($case in $requiredLab.Keys) {
             @(Get-RefsIntegrityFailures $row.integrity_events @($scope.aliases) @($scope.other_aliases)).Count) {
             throw "Incomplete integrity evidence for Hyper-V case $case"
         }
+        $detachFailures = @(Get-IntegrityDetachFailures $scope $row.integrity_events)
+        if ($detachFailures.Count) {
+            throw "Invalid detach evidence for Hyper-V case ${case}: $($detachFailures -join ', ')"
+        }
     }
     if ($case -eq 'integrity-event-131') { Assert-Integrity131Case $row }
     if ($case -in 'integrity-native-loaded', 'integrity-converted-loaded', 'integrity-lived-in') {
@@ -174,6 +183,126 @@ foreach ($case in $gateCases.Keys) {
     if ($row.outcome -cne $gateCases[$case] -or $row.route -cne (Get-GateRoundCaseRoute $case)) {
         throw "Wrong outcome or route for Hyper-V gate case $case"
     }
+    if ($case -cin 'dedup', 'dedup-report-resume', 'dedup-report-rollback') {
+        if ($row.manifest -cne 'identical' -or $row.cleanup_ok -ne $true) {
+            throw "Incomplete deduplication listing evidence for Hyper-V case $case"
+        }
+        # SHA-256 of the 40,000 repeats in the fixture's original seed bytes.
+        $seedDigest = 'd4f5692efdc42340ef64c943981abd53f2f7da8feaecb872fad07af658aa4e6c'
+        foreach ($phase in 'optimized_source', 'returned_volume') {
+            $files = @($row.dedup_content.$phase)
+            if ($files.Count -ne 4) { throw "Incomplete deduplication content evidence for Hyper-V case $case" }
+            foreach ($i in 1..4) {
+                $seedRows = @($files | Where-Object path -CEQ "\feature-dedup\dedup-$i.bin")
+                if ($seedRows.Count -ne 1 -or $seedRows[0].sha256 -cne $seedDigest) {
+                    throw "Incomplete deduplication content evidence for Hyper-V case $case"
+                }
+            }
+        }
+    }
+    if ($case -cin 'wof-plain', 'wof-report-resume', 'wof-report-rollback') {
+        $wof = $row.wof_content
+        $algorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3 }
+        if ($row.manifest -cne 'identical' -or $row.cleanup_ok -ne $true -or
+            @($wof.source).Count -ne $algorithms.Count -or @($wof.returned_volume).Count -ne $algorithms.Count) {
+            throw "Incomplete WOF algorithm or content evidence for Hyper-V case $case"
+        }
+        foreach ($algorithm in $algorithms.Keys) {
+            $path = "\feature-wof\wof-$algorithm.bin"
+            $source = @($wof.source | Where-Object path -CEQ $path)
+            $returned = @($wof.returned_volume | Where-Object path -CEQ $path)
+            $expectedBacking = if ($row.outcome -ceq 'rolled-back') { $algorithms[$algorithm] }
+            if ($source.Count -ne 1 -or $returned.Count -ne 1 -or
+                ($source[0].wof_algorithm -isnot [int] -and $source[0].wof_algorithm -isnot [long]) -or
+                $source[0].wof_algorithm -ne $algorithms[$algorithm] -or $returned[0].wof_algorithm -ne $expectedBacking -or
+                $source[0].bytes -le 0 -or $source[0].bytes -ne $returned[0].bytes -or
+                $source[0].sha256 -cnotmatch '^[0-9a-f]{64}$' -or $source[0].sha256 -cne $returned[0].sha256) {
+                throw "Incomplete WOF algorithm or content evidence for Hyper-V case $case"
+            }
+        }
+    }
+    if ($transformationRecoveryCases.Contains($case)) {
+        $action = if ($gateCases[$case] -eq 'rolled-back') { 'rollback' } else { 'resume' }
+        $report = $row.plain_report_fault
+        $baseline = if ($case -cmatch '^(cloud|projfs)-report-') { 'manifest-before-downloaded.jsonl' } else { 'manifest-before.jsonl' }
+        if ($row.hold -cne 'apply-mid-ranges' -or $row.reached_hold -ne $true -or
+            $row.interruption -cne 'process-termination' -or $row.recovery -cne $action -or
+            $row.cleanup_ok -ne $true -or $row.manifest -cne 'identical' -or ($action -eq 'rollback' -and $row.exact_manifest -ne $true) -or
+            $row.manifest_baseline -cne $baseline -or
+            $report.original_sha256 -notmatch '^[a-f0-9]{64}$' -or $report.damaged_sha256 -notmatch '^[a-f0-9]{64}$' -or
+            $report.original_sha256 -eq $report.damaged_sha256 -or $report.worker_sha256 -cne $row.converter_sha256) {
+            throw "Incomplete transformation recovery evidence for Hyper-V case $case"
+        }
+        if ($requiredRecoveryOmissions.ContainsKey($case)) {
+            $actualOmissions = @($row.recovery_omissions | Sort-Object -CaseSensitive)
+            $expectedOmissions = @($requiredRecoveryOmissions[$case] | Sort-Object -CaseSensitive)
+            if ($actualOmissions.Count -ne $expectedOmissions.Count -or
+                ($actualOmissions -join "`n") -cne ($expectedOmissions -join "`n")) {
+                throw "Unexpected provider omissions after Hyper-V recovery $case"
+            }
+        }
+        if ($case -clike 'efs-report-*') {
+            $scratch = $row.protected_plain_scratch
+            foreach ($field in 'protected', 'permissive_parent_verified', 'copy_directory_checked', 'shadow_checked') {
+                if ($scratch.$field -isnot [bool] -or !$scratch.$field) {
+                    throw "Incomplete EFS scratch protection evidence for Hyper-V case $case"
+                }
+            }
+            if ($scratch.copies -le 0 -or $scratch.copy_bytes -le 0 -or
+                $row.preflight_working_directories_left -ne 0 -or
+                $row.scratch_dacl_restored -isnot [bool] -or !$row.scratch_dacl_restored) {
+                throw "Incomplete EFS scratch protection evidence for Hyper-V case $case"
+            }
+        }
+        if ($case -ceq 'svi-report-resume') {
+            $facts = $row.transformation_facts_fault
+            if ($facts.refused -isnot [bool] -or !$facts.refused -or
+                ($facts.native_exit -isnot [int] -and $facts.native_exit -isnot [long]) -or $facts.native_exit -eq 0 -or
+                $facts.original_sha256 -notmatch '^[a-f0-9]{64}$' -or $facts.damaged_sha256 -notmatch '^[a-f0-9]{64}$' -or
+                $facts.original_sha256 -eq $facts.damaged_sha256 -or $facts.restored_sha256 -cne $facts.original_sha256 -or
+                $facts.worker_sha256 -cne $row.converter_sha256) {
+                throw "Incomplete authoritative transformation fault evidence for Hyper-V case $case"
+            }
+        }
+    }
+}
+$runningRefsCases = @('c-convert', 'c-cut-apply-mid', 'c-cut-verify')
+foreach ($case in @('c-diagnose', 'c-cut-preparation') + $runningRefsCases) {
+    $row = $indexed[$case]
+    $filesystem = if ($case -in $runningRefsCases) { 'ReFS' } else { 'NTFS' }
+    $bootTime = [datetimeoffset]::MinValue
+    if ($row.boot.filesystem -cne $filesystem -or $row.boot.health -cne 'Healthy' -or
+        -not [datetimeoffset]::TryParse([string]$row.boot.boot_utc, [ref]$bootTime)) {
+        throw "Incomplete running-Windows boot evidence for $case"
+    }
+    if ($case -in $runningRefsCases -and ($row.windows -ne 26300 -or $row.windows_edition -ne 48 -or
+        "$($row.windows_revision)" -notmatch '^\d+$' -or $row.refs -cne '3.14' -or
+        $row.observed_target_format -notin 'dev-drive', 'standard' -or $row.observed_target_sectors -ne 512 -or
+        $row.observed_target_clusters -ne 4096 -or $row.boot.cluster_bytes -ne 4096)) {
+        throw "Incomplete observed running-Windows profile for $case"
+    }
+}
+$runningUse = $indexed['c-convert'].running_use
+if ($runningUse.passed -isnot [bool] -or -not $runningUse.passed -or @($runningUse.restarts).Count -ne 2 -or
+    $runningUse.restarts[0] -cne 'start 1: ReFS Healthy' -or $runningUse.restarts[1] -cne 'start 2: ReFS Healthy') {
+    throw 'Incomplete running-Windows servicing or reboot evidence for c-convert'
+}
+foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature', 'ReFS events') {
+    $stepResults = @($runningUse.steps | Where-Object step -CEQ $step)
+    if ($stepResults.Count -ne 1 -or $stepResults[0].ok -isnot [bool] -or -not $stepResults[0].ok) {
+        throw "Incomplete running-Windows servicing step for c-convert: $step"
+    }
+}
+foreach ($case in 'c-cut-apply-mid', 'c-cut-verify') {
+    $row = $indexed[$case]
+    $hold = if ($case -eq 'c-cut-apply-mid') { 'apply-mid-ranges' } else { 'verify-source-readonly' }
+    if ($row.interruption -cne 'vm-turned-off' -or $row.hold -cne $hold -or $row.reached_hold -ne $true -or $row.recovery -cne 'resume') {
+        throw "Incomplete running-Windows recovery evidence for $case"
+    }
+}
+$preparation = $indexed['c-cut-preparation']
+if ($preparation.interruption -cne 'vm-turned-off' -or $preparation.recovery -cnotin 'cancel', 'rollback' -or $preparation.hold) {
+    throw 'Incomplete running-Windows recovery evidence for c-cut-preparation'
 }
 $requiredRecovery = @{
     'apply-mid-resume' = @('fast', 'apply-mid-ranges', 'process-termination', 'resume')
@@ -190,17 +319,87 @@ $requiredRecovery = @{
     'restart-w11-postflush-resume' = @('fast', 'winpe-postflush-before-discovery', 'vm-turned-off', 'resume')
     'restart-w11-postflush-rollback' = @('fast', 'winpe-postflush-before-discovery', 'vm-turned-off', 'rollback')
 }
-foreach ($case in 'restart-postflush-resume', 'restart-postflush-rollback', 'restart-w11-postflush-resume', 'restart-w11-postflush-rollback') {
+foreach ($case in $verifiedRestarts) {
+    $requiredRecovery[$case.case_id] = @($case.verify, $case.hold, 'vm-turned-off', $case.recovery)
+    $row = $indexed[$case.case_id]
+    $proof = $row.verified_handoff
+    if ($case.hold -ceq 'winpe-after-verified-handoff') {
+        if (!(Test-RestartSourceIdentity $row.verified_source $proof.source) -or
+            !(Test-RestartSourceIdentity $row.verified_source $row.verified_returned_source) -or
+            !(Test-RestartReceiptCount $row.durable_rollback_probe_exit) -or $row.durable_rollback_probe_exit -ne 1 -or
+            !(Test-DurableRestartRollbackRefusal $proof $row.durable_rollback_refusals) -or
+            !(Test-DurableRestartTerminal $proof $row.verified_terminal_results $case.verify)) {
+            throw "Incomplete recovery evidence after durable WinPE handoff for $($case.case_id)"
+        }
+        continue
+    }
+    if ($case.hold -ceq 'winpe-torn-verified-handoff') {
+        $settlement = $row.torn_handoff_settlement
+        if (!(Test-RestartSourceIdentity $row.verified_source $settlement.source) -or
+            !(Test-RestartSourceIdentity $row.verified_source $row.verified_returned_source) -or
+            !(Test-TornRestartTerminal $proof $settlement $row.verified_terminal_results $case.verify)) {
+            throw "Incomplete recovery evidence for torn WinPE handoff in $($case.case_id)"
+        }
+        continue
+    }
+    if ($case.hold -ceq 'winpe-fail-final-verification') {
+        if (!(Test-RestartSourceIdentity $row.verified_source $proof.source) -or
+            !(Test-RestartSourceIdentity $row.verified_source $row.verified_returned_source) -or
+            $row.exact_manifest -isnot [bool] -or !$row.exact_manifest -or
+            !(Test-FailedVerificationRollback $proof $row.verified_terminal_results $case.verify)) {
+            throw "Incomplete rollback evidence after failed WinPE verification for $($case.case_id)"
+        }
+        continue
+    }
+    if ($row.route -cne 'restart' -or $row.working_filesystem -cne 'NTFS' -or !$row.boot.boot_utc -or
+        $row.windows -ne 26300 -or !$row.windows_edition -or $null -eq $row.windows_revision -or
+        $proof.kind -cne 'offline-prepared-readonly-verification-stop-v1' -or
+        $proof.partition_offset -le 0 -or $proof.partition_bytes -ne 2GB -or
+        $proof.selected_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $proof.expected_restored_selected_sha256 -cnotmatch '^[0-9a-f]{64}$' -or $proof.native_objects_verified -le 0 -or
+        $proof.read_only_verification_completed -isnot [bool] -or !$proof.read_only_verification_completed -or
+        $proof.handoff_write_started -isnot [bool] -or $proof.handoff_write_started) {
+        throw "Incomplete durable WinPE read-only verification evidence for $($case.case_id)"
+    }
+    if (!(Test-VerifiedRestartTerminal $proof $row.verified_terminal_results $case.recovery $case.verify)) {
+        throw "Incomplete terminal WinPE recovery evidence for $($case.case_id)"
+    }
+    if ($proof.source.partition_offset -ne $proof.partition_offset -or $proof.source.partition_bytes -ne $proof.partition_bytes -or
+        !(Test-RestartSourceIdentity $row.verified_source $proof.source) -or
+        !(Test-RestartSourceIdentity $row.verified_source $row.verified_returned_source)) {
+        throw "Mismatched GPT source identity for $($case.case_id)"
+    }
+    if ($case.recovery -ceq 'rollback' -and ($row.exact_manifest -isnot [bool] -or !$row.exact_manifest)) {
+        throw "Missing exact NTFS rollback comparison for $($case.case_id)"
+    }
+}
+$postflushRestarts = @('restart-postflush-resume', 'restart-postflush-rollback', 'restart-w11-postflush-resume', 'restart-w11-postflush-rollback')
+foreach ($case in $postflushRestarts + @($verifiedRestarts.case_id)) {
+    $row = $indexed[$case]
+    $power = $row.restart_power_cut
+    if (!(Test-RestartPowerCut $power.cut_utc $power.observed_vm_off $power.previous_boot_utc $row.boot.boot_utc)) {
+        throw "Incomplete VM power cut or new Windows boot evidence for $case"
+    }
+    $fixture = $row.restart_fixture
+    if ($case -like 'restart-w11-*' -and ($row.windows -ne 26300 -or -not $row.windows_edition -or
+        "$($row.windows_revision)" -notmatch '^\d+$' -or $row.boot.windows_build -ne $row.windows -or
+        $row.boot.windows_edition -ne $row.windows_edition -or $row.boot.windows_revision -ne $row.windows_revision -or
+        $fixture.windows_build -ne $row.windows -or $fixture.windows_edition -ne $row.windows_edition -or
+        $fixture.windows_revision -ne $row.windows_revision)) {
+        throw "Incomplete Windows 11 fixture profile for $case"
+    }
+}
+foreach ($case in $postflushRestarts) {
     $row = $indexed[$case]; $proof = $row.postflush
+    if ($case -clike '*-rollback' -and ($row.exact_manifest -isnot [bool] -or !$row.exact_manifest)) {
+        throw "Missing exact NTFS rollback comparison for $case"
+    }
     if ($row.route -cne 'restart' -or $row.working_filesystem -cne 'NTFS' -or -not $row.boot.boot_utc -or
         $proof.native_bytes_written -le 0 -or $proof.delayed_discovery_bytes -ne 4096 -or
         $proof.flush_and_pending_readback_succeeded -ne $true -or $proof.native_writer_revalidation_succeeded -ne $true -or
         $proof.discovery_write_not_requested -ne $true -or $proof.released -ne $false -or
         ($case -eq 'restart-postflush-resume' -and $row.prompt_wait_seconds -lt 185)) {
         throw "Incomplete durable WinPE write evidence for $case"
-    }
-    if ($case -like 'restart-w11-*' -and ($row.windows -ne 26300 -or -not $row.windows_edition -or $null -eq $row.windows_revision)) {
-        throw "Incomplete Windows 11 fixture profile for $case"
     }
 }
 foreach ($case in $requiredRecovery.Keys) {
@@ -235,7 +434,9 @@ foreach ($file in $bootComponents.Keys) {
     $bootFiles[$bootComponents[$file]] = $items[0].sha256
 }
 if ($boot.route -cne 'boot' -or [string]$boot.windows -cne [string]$boot.boot.build -or
-    $boot.windows_edition -ne $boot.boot.windows_edition -or $boot.refs -cne $boot.boot.refs_version -or
+    $boot.windows_edition -ne $boot.boot.windows_edition -or "$($boot.windows_revision)" -notmatch '^\d+$' -or
+    $boot.windows_revision -ne $boot.boot.windows_revision -or $boot.refs -cne $boot.boot.refs_version -or
+    $boot.observed_target_sectors -ne 512 -or $boot.observed_target_sectors -ne $boot.boot.sector_bytes -or
     $boot.observed_target_clusters -ne $boot.boot.cluster_bytes -or $boot.observed_target_format -cne 'dev-drive') {
     throw 'Full Windows boot platform differs from the observed boot'
 }
@@ -249,6 +450,10 @@ $recoveryCases = @(foreach ($row in $lab.cases | Where-Object { $_.interruption 
         manifest = $row.manifest; exact_manifest = $row.exact_manifest
         boot = $row.boot; cleanup_ok = $row.cleanup_ok; cleanup_outcome = $row.cleanup_outcome
         postflush = $row.postflush; prompt_wait_seconds = $row.prompt_wait_seconds; torn_marker_settled = $row.torn_marker_settled
+        restart_power_cut = $row.restart_power_cut
+        verified_handoff = $row.verified_handoff; verified_terminal_results = $row.verified_terminal_results
+        torn_handoff_settlement = $row.torn_handoff_settlement
+        durable_rollback_probe_exit = $row.durable_rollback_probe_exit; durable_rollback_refusals = $row.durable_rollback_refusals
     }
 })
 foreach ($suite in 'deterministic', 'soak') {
@@ -266,8 +471,9 @@ foreach ($suite in 'deterministic', 'soak') {
     })
 }
 $profiles = @(foreach ($row in $lab.cases | Sort-Object { $_.case_id }) {
-    if ($row.route -notin 'data', 'boot', 'restart', 'running' -or $row.outcome -notin 'converted', 'resumed', 'BOOTED-ON-REFS' -or
-        $row.manifest -cne 'identical' -or "$($row.windows)" -notmatch '^\d+$' -or -not $row.windows_edition -or
+    $runningQualified = $row.route -eq 'running' -and $row.case_id -in $runningRefsCases
+    $comparedConversion = $row.route -in 'data', 'boot', 'restart' -and $row.outcome -in 'converted', 'resumed', 'BOOTED-ON-REFS' -and $row.manifest -ceq 'identical'
+    if ((-not $runningQualified -and -not $comparedConversion) -or "$($row.windows)" -notmatch '^\d+$' -or -not $row.windows_edition -or
         $row.refs -notmatch '^\d+\.\d+$' -or $row.observed_target_format -notin 'standard', 'dev-drive' -or
         $row.observed_target_clusters -notin 4096, 65536) { continue }
     $profile = @{
@@ -275,26 +481,60 @@ $profiles = @(foreach ($row in $lab.cases | Sort-Object { $_.case_id }) {
         windows_edition = [uint32]$row.windows_edition; refs_version = $row.refs
         target_format = $row.observed_target_format; target_cluster_bytes = [uint32]$row.observed_target_clusters
     }
+    if ("$($row.windows_revision)" -match '^\d+$') { $profile.windows_revision = [uint32]$row.windows_revision }
+    if ($row.observed_target_sectors -in 512, 4096) { $profile.target_sector_bytes = [uint32]$row.observed_target_sectors }
+    if ($row.source_fixture_geometry) { $profile.source_fixture_geometry = $row.source_fixture_geometry }
     if ($row.case_id -ceq 'full-system') { $profile.boot_files = $bootFiles }
     $profile
 })
-foreach ($case in 'full-system', 'restart-w11-postflush-resume') {
-    if ($case -cnotin $profiles.case_id) { throw "Missing observed platform profile for $case" }
+$requiredBootProfiles = @('full-system', 'restart-convert', 'restart-postflush-resume', 'restart-w11-postflush-resume') +
+    @($verifiedRestarts | Where-Object recovery -CEQ 'resume' | ForEach-Object case_id)
+foreach ($case in $requiredBootProfiles) {
+    $profile = $profiles | Where-Object case_id -CEQ $case
+    if (-not $profile) { throw "Missing observed platform profile for $case" }
+    if ($null -eq $profile.windows_revision -or $profile.target_sector_bytes -notin 512, 4096) {
+        throw "Incomplete observed Windows revision or ReFS sector size for $case"
+    }
 }
 $requiredDataProfiles = [ordered]@{
-    'lived-in' = @(26300, 48, 'dev-drive', 4096)
-    'lived-in-64k' = @(26300, 48, 'dev-drive', 65536)
-    'std-4k' = @(26100, 79, 'standard', 4096)
-    'std-64k' = @(26100, 79, 'standard', 65536)
-    'devdrive' = @(26100, 79, 'dev-drive', 4096)
+    # Windows build, SKU, target format, target clusters, source clusters, logical sectors, large NTFS records.
+    'lived-in' = @(26300, 48, 'dev-drive', 4096, 4096, 512)
+    'lived-in-64k' = @(26300, 48, 'dev-drive', 65536, 4096, 512)
+    '512-to-4k' = @(26300, 48, 'dev-drive', 4096, 512, 512)
+    '512-to-64k' = @(26300, 48, 'dev-drive', 65536, 512, 512)
+    '4kn-4k' = @(26300, 48, 'dev-drive', 4096, 4096, 4096)
+    '4kn-64k-to-64k' = @(26300, 48, 'dev-drive', 65536, 65536, 4096)
+    'large-records-to-4k' = @(26300, 48, 'dev-drive', 4096, 4096, 512, $true)
+    'large-records-to-64k' = @(26300, 48, 'dev-drive', 65536, 4096, 512, $true)
+    'std-4k' = @(26100, 79, 'standard', 4096, 4096, 512)
+    'std-64k' = @(26100, 79, 'standard', 65536, 4096, 512)
+    'std-512-to-4k' = @(26100, 79, 'standard', 4096, 512, 512)
+    'std-512-to-64k' = @(26100, 79, 'standard', 65536, 512, 512)
+    'std-4kn-4k' = @(26100, 79, 'standard', 4096, 4096, 4096)
+    'std-4kn-64k-to-64k' = @(26100, 79, 'standard', 65536, 65536, 4096)
+    'devdrive' = @(26100, 79, 'dev-drive', 4096, 4096, 512)
 }
 foreach ($case in $requiredDataProfiles.Keys) {
     $observed = $profiles | Where-Object case_id -CEQ $case
     if (-not $observed) { throw "Missing observed platform profile for $case" }
-    $build, $edition, $format, $cluster = $requiredDataProfiles[$case]
+    $build, $edition, $format, $cluster, $sourceCluster, $sector, $largeRecords = $requiredDataProfiles[$case]
+    $recordBytes = if ($largeRecords) { 4096 } else { 1024 }
     if ($observed.route -cne 'data' -or $observed.windows_build -ne $build -or $observed.windows_edition -ne $edition -or
         $observed.refs_version -cne '3.14' -or $observed.target_format -cne $format -or $observed.target_cluster_bytes -ne $cluster) {
         throw "Observed platform profile differs for $case"
+    }
+    $source = $observed.source_fixture_geometry
+    if ($null -eq $observed.windows_revision -or $observed.target_sector_bytes -notin 512, 4096 -or
+        $source.ntfs_version -notmatch '^\d+\.\d+$' -or
+        $source.bytes_per_sector -notin 512, 4096 -or $source.disk_logical_sector -ne $source.bytes_per_sector -or
+        $observed.target_sector_bytes -ne $source.disk_logical_sector -or
+        $source.bytes_per_physical_sector -notin 512, 4096 -or $source.bytes_per_physical_sector -lt $source.bytes_per_sector -or
+        $source.bytes_per_cluster -lt $source.bytes_per_sector -or $source.bytes_per_file_record -le 0) {
+        throw "Incomplete observed Windows revision or filesystem geometry for $case"
+    }
+    if ($source.ntfs_version -cne '3.1' -or $source.bytes_per_cluster -ne $sourceCluster -or
+        $source.bytes_per_sector -ne $sector -or $source.bytes_per_file_record -ne $recordBytes) {
+        throw "Observed source geometry differs for $case"
     }
 }
 $record = @{ schema = 1; candidate = $identity; deterministic = $native; soak = $soak; hyper_v = $lab.cases; recovery = $recoveryCases; profiles = $profiles }
@@ -308,16 +548,17 @@ $lines = @(
     'The matched ReFS controls passed. The 4,000-entry lived-in case with a preflight check passed with host CPU activity observed during fill and deletion and during remount. The cause of the original ReFS event 131 in [#253](https://github.com/faratech/ntfs2refs/issues/253) remains unresolved.', '',
     'Physical disks and actual storage-power loss are unqualified.', '',
     '### Exercised platform profiles', '',
-    'Windows edition is reported as its operating-system SKU. Restart cases identify the Windows installation that receives the converted partition after WinPE returns. Candidate coverage is limited to the observed combinations listed below.', '',
-    '| Case | Route | Windows build | Windows SKU | Format | ReFS version | Bytes per cluster |',
-    '|---|---|---|---|---|---|---|'
+    'Windows edition is reported as its operating-system SKU. Restart cases identify the Windows installation that receives the converted partition after WinPE returns. The JSON record includes the measured geometry of each data fixture when first mounted. A dash indicates a field the runner did not measure.', '',
+    '| Case | Route | Windows build | Windows SKU | Format | ReFS version | ReFS cluster bytes | Windows revision | ReFS sector bytes | Fixture NTFS version | NTFS cluster bytes | NTFS file record bytes | Disk physical sector bytes |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|'
 )
 foreach ($row in $profiles) {
-    $lines += "| $($row.case_id) | $($row.route) | $($row.windows_build) | $($row.windows_edition) | $($row.target_format) | $($row.refs_version) | $($row.target_cluster_bytes) |"
+    $source = $row.source_fixture_geometry
+    $lines += "| $($row.case_id) | $($row.route) | $($row.windows_build) | $($row.windows_edition) | $($row.target_format) | $($row.refs_version) | $($row.target_cluster_bytes) | $($row.windows_revision ?? '-') | $($row.target_sector_bytes ?? '-') | $($source.ntfs_version ?? '-') | $($source.bytes_per_cluster ?? '-') | $($source.bytes_per_file_record ?? '-') | $($source.bytes_per_physical_sector ?? '-') |"
 }
 $lines += @(
     '', '### Recovery cases', '',
-    'The WinPE post-flush cases cut VM power after data writes were flushed and read back, before the discovery write. Combinations without a row are unqualified. A dash means the runner did not record that field or it did not apply.', '',
+    'The WinPE post-flush cases cut VM power after data writes were flushed and read back, before the discovery write. The verified-handoff cases cut power before handoff, after a simulated partial marker write, or after durable handoff while the partition was still read-only. The lab also injects a failure during final read-only verification and requires exact NTFS rollback. The post-handoff cases require refusal of explicit rollback and a restart without payload replay. The JSON report retains the stop, settlement, refusal and terminal receipts. A dash indicates missing or inapplicable evidence.', '',
     '| Suite | Case | Route | Verification | Requested hold | Reached hold | Interruption | Recovery | Outcome | Manifest | Boot | Cleanup |',
     '|---|---|---|---|---|---|---|---|---|---|---|---|'
 )

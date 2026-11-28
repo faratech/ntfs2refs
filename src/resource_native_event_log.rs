@@ -4,11 +4,11 @@
 //! batch is flushed, synced and its exact EOF verified. References may point to
 //! an earlier literal in the same batch, so partial batches must not commit.
 use n2r_win32::NativeEvent;
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeTuple};
 use sha2::{Digest, Sha256};
-use std::io;
+use std::{fmt, io};
 
-pub(super) const ENCODING: &str = "lossless-native-events-v1";
+pub(super) const ENCODING: &str = "lossless-native-events-v2";
 const INLINE_BYTES: usize = 64;
 const CACHE_ENTRIES: usize = 128;
 
@@ -46,28 +46,40 @@ struct Literal<'a> {
     id: u64,
     byte_length: u64,
     sha256: String,
-    bytes: &'a [u8],
+    bytes: HexBytes<'a>,
 }
 
-#[derive(Serialize)]
-struct Reference {
-    id: u64,
-    byte_length: u64,
-    sha256: String,
+struct HexBytes<'a>(&'a [u8]);
+
+impl fmt::Display for HexBytes<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut output = [0; 512];
+        for chunk in self.0.chunks(output.len() / 2) {
+            let encoded = &mut output[..chunk.len() * 2];
+            hex::encode_to_slice(chunk, encoded).map_err(|_| fmt::Error)?;
+            formatter.write_str(std::str::from_utf8(encoded).map_err(|_| fmt::Error)?)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for HexBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // serde_json writes collect_str directly without a buffer-sized String.
+        serializer.collect_str(self)
+    }
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum EncodedBytes<'a> {
-    Raw(&'a [u8]),
+    Raw(HexBytes<'a>),
     Literal { literal: Literal<'a> },
-    Reference { r#ref: Reference },
+    Reference { r#ref: u64 },
 }
 
-/// Operation, status and event order remain unchanged. Short byte vectors keep
-/// their original array representation; every long vector has a reconstructible
-/// literal or a digest-and-length-checked reference to an earlier literal ID.
-#[derive(Serialize)]
+/// The six fields are serialized in order as a tuple. A buffer is hex, a
+/// digest-checked literal, or a reference to an earlier literal's ID.
 pub(super) struct EncodedNativeEvent<'a> {
     operation: &'a str,
     control_code: u32,
@@ -75,6 +87,19 @@ pub(super) struct EncodedNativeEvent<'a> {
     succeeded: bool,
     native_error: Option<i32>,
     output: EncodedBytes<'a>,
+}
+
+impl Serialize for EncodedNativeEvent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(6)?;
+        tuple.serialize_element(self.operation)?;
+        tuple.serialize_element(&self.control_code)?;
+        tuple.serialize_element(&self.input)?;
+        tuple.serialize_element(&self.succeeded)?;
+        tuple.serialize_element(&self.native_error)?;
+        tuple.serialize_element(&self.output)?;
+        tuple.end()
+    }
 }
 
 impl NativeEventEncoder {
@@ -104,7 +129,7 @@ impl NativeEventEncoder {
 
     fn bytes<'events>(&mut self, bytes: &'events [u8]) -> io::Result<EncodedBytes<'events>> {
         if bytes.len() <= INLINE_BYTES {
-            return Ok(EncodedBytes::Raw(bytes));
+            return Ok(EncodedBytes::Raw(HexBytes(bytes)));
         }
         let byte_length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
         let digest: [u8; 32] = Sha256::digest(bytes).into();
@@ -114,13 +139,7 @@ impl NativeEventEncoder {
             .flatten()
             .find(|entry| entry.byte_length == byte_length && entry.digest == digest)
         {
-            return Ok(EncodedBytes::Reference {
-                r#ref: Reference {
-                    id: entry.id,
-                    byte_length,
-                    sha256: hex::encode(digest),
-                },
-            });
+            return Ok(EncodedBytes::Reference { r#ref: entry.id });
         }
         let id = self
             .last_literal_id
@@ -138,7 +157,7 @@ impl NativeEventEncoder {
                 id,
                 byte_length,
                 sha256: hex::encode(digest),
-                bytes,
+                bytes: HexBytes(bytes),
             },
         })
     }

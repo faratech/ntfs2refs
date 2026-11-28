@@ -915,13 +915,120 @@ impl Seek for OfflineJournalReadView<'_> {
         self.checked(result)
     }
 }
-pub struct OfflineClosedJournalObservation {
+struct OfflineJournalBinding {
     owner: OfflineSourceOwnerToken,
     binding: PartitionSourceBinding,
     boot: OfflineBootIdentity,
     pins: OwnedPartitionJournalPins,
     index_sha256: [u8; 32],
+}
+
+impl OfflineJournalBinding {
+    fn capture(
+        core: &Core,
+        policy: &HeldPagedWritePolicy,
+        pins: &PagedRecoveryPins<'_>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            owner: core.token.clone(),
+            binding: core.env.source.clone(),
+            boot: core.env.facts.boot.clone(),
+            pins: OwnedPartitionJournalPins::capture(pins),
+            index_sha256: policy.facts()?.index_sha256,
+        })
+    }
+
+    fn require_owner(&self, owner: &OfflineSourceOwnerToken) -> io::Result<()> {
+        require(
+            self.owner.same_owner(owner),
+            "offline journal belongs to another actual source",
+        )
+    }
+
+    fn revalidate(
+        &self,
+        core: &mut Core,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        phase: PartitionJournalPhase,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<()> {
+        self.require_owner(&core.token)?;
+        self.pins.require(pins)?;
+        require(
+            self.binding == core.env.source
+                && self.boot == core.env.facts.boot
+                && self.index_sha256 == policy.facts()?.index_sha256,
+            "offline journal source, boot session or index changed",
+        )?;
+        authenticate(core, policy, journal, pins, phase, events).map(|_| ())
+    }
+}
+
+pub struct OfflineClosedJournalObservation {
+    journal: OfflineJournalBinding,
     kind: OfflineTerminalKind,
+}
+
+pub(super) struct OfflineAppliedJournalObservation(OfflineJournalBinding);
+
+impl OfflineAppliedJournalObservation {
+    pub(super) fn authenticate(
+        core: &mut Core,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<Self> {
+        let binding = OfflineJournalBinding::capture(core, policy, pins)?;
+        binding.revalidate(
+            core,
+            policy,
+            journal,
+            pins,
+            PartitionJournalPhase::New,
+            events,
+        )?;
+        Ok(Self(binding))
+    }
+
+    pub(super) fn revalidate(
+        &self,
+        core: &mut Core,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<()> {
+        self.0.revalidate(
+            core,
+            policy,
+            journal,
+            pins,
+            PartitionJournalPhase::New,
+            events,
+        )
+    }
+
+    pub(super) fn close_verified_handoff(
+        self,
+        core: &mut Core,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        torn_receipt: Option<&Path>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflineClosedJournalObservation> {
+        self.revalidate(core, policy, journal, pins, events)?;
+        paged_recovery::publish_verified_partition_handoff(journal, pins, torn_receipt, events)?;
+        let closed = OfflineClosedJournalObservation {
+            journal: self.0,
+            kind: OfflineTerminalKind::Handoff,
+        };
+        closed.revalidate(core, policy, journal, pins, events)?;
+        Ok(closed)
+    }
 }
 pub(super) fn closed(
     core: &mut Core,
@@ -943,11 +1050,7 @@ pub(super) fn closed(
         events,
     )?;
     Ok(OfflineClosedJournalObservation {
-        owner: core.token.clone(),
-        binding: core.env.source.clone(),
-        boot: core.env.facts.boot.clone(),
-        pins: OwnedPartitionJournalPins::capture(pins),
-        index_sha256: policy.facts()?.index_sha256,
+        journal: OfflineJournalBinding::capture(core, policy, pins)?,
         kind,
     })
 }
@@ -956,10 +1059,7 @@ impl OfflineClosedJournalObservation {
         self.kind
     }
     pub fn require_owner(&self, owner: &OfflineSourceOwnerToken) -> io::Result<()> {
-        require(
-            self.owner.same_owner(owner),
-            "offline closed-J observation belongs to another actual source",
-        )
+        self.journal.require_owner(owner)
     }
     pub(super) fn revalidate(
         &self,
@@ -969,15 +1069,7 @@ impl OfflineClosedJournalObservation {
         pins: &PagedRecoveryPins<'_>,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<()> {
-        self.require_owner(&core.token)?;
-        self.pins.require(pins)?;
-        require(
-            self.binding == core.env.source
-                && self.boot == core.env.facts.boot
-                && self.index_sha256 == policy.facts()?.index_sha256,
-            "offline closed-J source/epoch/index changed",
-        )?;
-        authenticate(
+        self.journal.revalidate(
             core,
             policy,
             journal,
@@ -988,7 +1080,6 @@ impl OfflineClosedJournalObservation {
             },
             events,
         )
-        .map(|_| ())
     }
     pub fn revalidate_frozen(
         &self,

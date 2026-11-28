@@ -1472,7 +1472,14 @@ pub(crate) fn collect_file_metadata_with_routes(
         return Err(invalid("native allocation evidence budget exhausted"));
     }
     let namespace = if let Some(sink) = sink.as_deref_mut() {
-        let row_limit = usize::try_from(sink.maximum_row_bytes()).map_err(io::Error::other)?;
+        let row_limit = sink
+            .maximum_row_bytes()
+            .min(if sink.supports_paged_namespace() {
+                crate::observation_pages::memory::WINDOW_ROW_BYTES
+            } else {
+                u64::MAX
+            });
+        let row_limit = usize::try_from(row_limit).map_err(io::Error::other)?;
         // The helpers that observed the objects list the directories
         // ahead the same way, where their workspaces are still held.
         crate::namespace_native::collect_rows_domain_with_helpers(
@@ -1484,7 +1491,18 @@ pub(crate) fn collect_file_metadata_with_routes(
             row_payer,
             helper_workspaces,
             crate::verify_policy::checks_once().then_some(needs_namespace_open.as_slice()),
-            |row| sink.namespace(&row),
+            |row, used, remaining| {
+                if sink.supports_paged_namespace()
+                    && crate::namespace_native::needs_paged_directory(&row)
+                {
+                    let identity = row.identity.clone();
+                    drop(row);
+                    sink.paged_namespace(&volume, identity, remaining)
+                } else {
+                    sink.namespace(&row)?;
+                    Ok(used)
+                }
+            },
         )?;
         NamespaceData { files: Vec::new() }
     } else {

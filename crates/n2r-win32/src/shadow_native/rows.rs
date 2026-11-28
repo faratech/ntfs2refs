@@ -13,12 +13,12 @@
 //! ([`crate::evict::register_last_resort`]). A run that has the memory
 //! makes no file and is not slowed. Where the payer has no working storage the
 //! rows are one vector, as before.
-use super::ObjectReport;
 use super::report_memory::{
     ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource, row_bytes,
 };
+use super::{ObjectReport, directory_pages};
 use crate::layout::invalid;
-use serde::ser::SerializeSeq;
+use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 use std::cell::RefCell;
 use std::fmt;
@@ -40,6 +40,7 @@ const STORE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Rows {
     store: Store,
+    directories: Option<Mutex<OwnerOnly<directory_pages::Listing>>>,
 }
 enum Store {
     Held(Vec<ObjectReport>),
@@ -472,6 +473,7 @@ impl Rows {
     pub(super) fn new() -> Self {
         Self {
             store: Store::Held(Vec::new()),
+            directories: None,
         }
     }
 
@@ -481,6 +483,7 @@ impl Rows {
         rows.try_reserve_exact(count).map_err(io::Error::other)?;
         Ok(Self {
             store: Store::Held(rows),
+            directories: None,
         })
     }
 
@@ -489,6 +492,7 @@ impl Rows {
     pub(super) fn from_observed(rows: Vec<ObjectReport>) -> Self {
         Self {
             store: Store::Held(rows),
+            directories: None,
         }
     }
 
@@ -530,7 +534,44 @@ impl Rows {
         });
         Ok(Self {
             store: Store::Paged(paged),
+            directories: None,
         })
+    }
+
+    pub(super) fn set_directory_pages(&mut self, directories: Option<directory_pages::Listing>) {
+        self.directories = directories.map(|listing| Mutex::new(OwnerOnly::new(listing)));
+    }
+
+    pub fn visit_directory(
+        &self,
+        index: usize,
+        visit: impl FnMut(&crate::namespace_layout::Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.with(index, |row| self.visit_directory_row(index, row, visit))
+    }
+
+    pub(super) fn visit_directory_row(
+        &self,
+        index: usize,
+        row: &ObjectReport,
+        mut visit: impl FnMut(&crate::namespace_layout::Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(span) = &row.namespace_span {
+            if !row.namespace.is_empty() {
+                return Err(invalid("mixed inline and paged shadow directory"));
+            }
+            self.directories
+                .as_ref()
+                .ok_or_else(|| invalid("paged shadow directory is missing its store"))?
+                .try_lock()
+                .map_err(|error| {
+                    io::Error::other(format!("reading paged shadow directory: {error}"))
+                })?
+                .get()?
+                .visit(index, span, visit)
+        } else {
+            row.namespace.iter().try_for_each(visit)
+        }
     }
 
     /// Whether the rows are kept in blocks, each row added with its
@@ -863,9 +904,13 @@ impl Serialize for Rows {
             Store::Paged(_) => {
                 let mut sequence = serializer.serialize_seq(Some(self.len()))?;
                 let mut inner = None;
-                let walked = self.for_each(|_, row| {
+                let walked = self.for_each(|index, row| {
                     if inner.is_none()
-                        && let Err(error) = sequence.serialize_element(row)
+                        && let Err(error) = sequence.serialize_element(&ReportRow {
+                            rows: self,
+                            index,
+                            row,
+                        })
                     {
                         inner = Some(error);
                     }
@@ -878,6 +923,100 @@ impl Serialize for Rows {
                 sequence.end()
             }
         }
+    }
+}
+
+struct ReportRow<'a> {
+    rows: &'a Rows,
+    index: usize,
+    row: &'a ObjectReport,
+}
+impl Serialize for ReportRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.row
+            .serialize_with_namespace(serializer, &DirectoryEntries(self), false)
+    }
+}
+struct DirectoryEntries<'a>(&'a ReportRow<'a>);
+impl Serialize for DirectoryEntries<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ReportRow { rows, index, row } = self.0;
+        let Some(span) = &row.namespace_span else {
+            return row.namespace.serialize(serializer);
+        };
+        let count = usize::try_from(span.entries).map_err(serde::ser::Error::custom)?;
+        let mut sequence = serializer.serialize_seq(Some(count))?;
+        let mut output_error = None;
+        let read = rows.visit_directory_row(*index, row, |entry| {
+            sequence.serialize_element(entry).map_err(|error| {
+                output_error = Some(error);
+                io::Error::other("serializing shadow directory entry")
+            })
+        });
+        if let Some(error) = output_error {
+            return Err(error);
+        }
+        read.map_err(serde::ser::Error::custom)?;
+        sequence.end()
+    }
+}
+
+impl Serialize for ObjectReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_with_namespace(serializer, &self.namespace, true)
+    }
+}
+impl ObjectReport {
+    // Blocks encode private spans. The complete public report streams the
+    // same namespace array that an inline-only report would have emitted.
+    fn serialize_with_namespace<S: Serializer>(
+        &self,
+        serializer: S,
+        namespace: &impl Serialize,
+        include_span: bool,
+    ) -> Result<S::Ok, S::Error> {
+        let span = self.namespace_span.as_ref().filter(|_| include_span);
+        let mut row = serializer.serialize_struct(
+            "ObjectReport",
+            13 + usize::from(!self.additional_names.is_empty())
+                + usize::from(!self.named_streams.is_empty())
+                + usize::from(self.sparse.is_some())
+                + usize::from(self.cached_validity_pages.is_some())
+                + usize::from(self.storage_validity_pages.is_some())
+                + usize::from(span.is_some()),
+        )?;
+        row.serialize_field("components", &self.components)?;
+        if !self.additional_names.is_empty() {
+            row.serialize_field("additional_names", &self.additional_names)?;
+        }
+        if !self.named_streams.is_empty() {
+            row.serialize_field("named_streams", &self.named_streams)?;
+        }
+        if self.sparse.is_some() {
+            row.serialize_field("sparse", &self.sparse)?;
+        }
+        row.serialize_field("before", &self.before)?;
+        row.serialize_field("after", &self.after)?;
+        row.serialize_field("logical_sha256", &self.logical_sha256)?;
+        row.serialize_field("retrieval", &self.retrieval)?;
+        row.serialize_field("retrieval_page_proof", &self.retrieval_page_proof)?;
+        row.serialize_field("resident_data", &self.resident_data)?;
+        row.serialize_field("cached_validity", &self.cached_validity)?;
+        row.serialize_field("storage_validity", &self.storage_validity)?;
+        if self.cached_validity_pages.is_some() {
+            row.serialize_field("cached_validity_pages", &self.cached_validity_pages)?;
+        }
+        if self.storage_validity_pages.is_some() {
+            row.serialize_field("storage_validity_pages", &self.storage_validity_pages)?;
+        }
+        row.serialize_field("integrity", &self.integrity)?;
+        row.serialize_field("namespace", namespace)?;
+        if let Some(span) = span {
+            row.serialize_field("namespace_span", span)?;
+        }
+        row.serialize_field("source_candidate", &self.source_candidate)?;
+        row.serialize_field("streams", &self.streams)?;
+        row.end()
     }
 }
 
@@ -917,6 +1056,7 @@ mod tests {
             storage_validity_pages: None,
             integrity: vec![],
             namespace: vec![],
+            namespace_span: None,
             source_candidate: None,
             streams: vec![],
         }
@@ -1088,6 +1228,58 @@ mod tests {
         // What the rows' own reservations come to.
         paid: u64,
         _directory: tempfile::TempDir,
+    }
+    #[test]
+    fn paged_directory_preserves_exact_names_and_report_serialization() {
+        use crate::namespace_layout::Entry;
+
+        let walk = Walk::new();
+        let payer = &walk.payer;
+        let mut rows = walk.rows;
+        let entries: Vec<_> = (0..129u16)
+            .map(|i| Entry {
+                file_id: (u128::from(i) + 1).to_le_bytes(),
+                name_utf16: vec![0xd800, 0x0061, i],
+                attributes: u32::from(i),
+            })
+            .collect();
+        let mut capture = directory_pages::Capture::new(Box::new(Source {
+            path: payer.directory.join("directories.pages"),
+            closed: Arc::new(AtomicBool::new(false)),
+        }));
+        let span = capture
+            .write(payer, 0, |write| {
+                entries.iter().cloned().try_for_each(write)
+            })
+            .unwrap();
+        let listing = capture.finish().unwrap();
+        let mut object = row("wide");
+        object.namespace_span = Some(span);
+        let mut listing = listing.unwrap();
+        assert!(
+            listing
+                .visit(1, object.namespace_span.as_ref().unwrap(), |_| Ok(()))
+                .is_err()
+        );
+        let lease = payer.reserve(row_bytes(&object).unwrap()).unwrap();
+        rows.push_paid(payer, object, lease).unwrap();
+        payer.spare.store(false, Ordering::SeqCst);
+        rows.finish(Some(payer)).unwrap();
+        assert!(payer.directory.join("rows.pages").exists());
+        rows.set_directory_pages(Some(listing));
+        let mut actual = Vec::new();
+        rows.visit_directory(0, |entry| {
+            actual.push(entry.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(actual, entries);
+        let output = serde_json::to_value(&rows).unwrap();
+        assert!(output[0].get("namespace_span").is_none());
+        assert_eq!(
+            output[0]["namespace"],
+            serde_json::to_value(entries).unwrap()
+        );
     }
     impl Walk {
         fn new() -> Self {

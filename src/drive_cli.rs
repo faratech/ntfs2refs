@@ -1891,16 +1891,26 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         windows: [u32; 3],
         target_format: &str,
         target_cluster: u64,
+        target_sector: u32,
     ) {
         let qualification = crate::capability_evidence::release_qualification().ok();
         let edition = n2r_win32::run_environment::windows_edition(windows).ok();
+        let revision = n2r_win32::run_environment::windows_revision().ok();
         let evidence = qualification
             .as_ref()
             .map(|record| record.profiles.as_slice())
             .zip(edition);
         println!(
             "{}",
-            target_qualification_line(evidence, route, windows[2], target_format, target_cluster)
+            target_qualification_line(
+                evidence,
+                route,
+                windows[2],
+                revision,
+                target_format,
+                target_cluster,
+                target_sector,
+            )
         );
     }
 
@@ -1908,8 +1918,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         evidence: Option<(&[crate::capability_evidence::ReleaseProfile], u32)>,
         route: &str,
         build: u32,
+        revision: Option<u32>,
         target_format: &str,
         target_cluster: u64,
+        target_sector: u32,
     ) -> String {
         let Some((profiles, edition)) = evidence else {
             return "Release qualification evidence is unavailable for this executable.".into();
@@ -1920,8 +1932,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 row.route == route
                     && row.windows_build == build
                     && row.windows_edition == edition
+                    && row
+                        .windows_revision
+                        .is_none_or(|observed| Some(observed) == revision)
                     && row.target_format == target_format
                     && u64::from(row.target_cluster_bytes) == target_cluster
+                    && row
+                        .target_sector_bytes
+                        .is_none_or(|observed| observed == target_sector)
             })
             .map(|row| (clean(&row.refs_version), clean(&row.case_id)))
             .unzip();
@@ -1934,7 +1952,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         cases.sort_unstable();
         cases.dedup();
         format!(
-            "Release qualification exercised this Windows and target profile with ReFS {}. See adjacent QUALIFICATION.json for case IDs {}.",
+            "Release qualification recorded matching Windows and target cases with ReFS {}. See adjacent QUALIFICATION.json for case IDs {} and their observed geometry.",
             versions.join(", "),
             cases.join(", ")
         )
@@ -2113,7 +2131,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             target_cluster / 1024
         );
-        print_target_qualification("data", windows, &target_format.to_string(), target_cluster);
+        print_target_qualification(
+            "data",
+            windows,
+            &target_format.to_string(),
+            target_cluster,
+            before.binding.identity.logical_sector_bytes,
+        );
         if let super::boot::GeometryDecision::Shrink {
             target_bytes,
             shrink_bytes,
@@ -2680,15 +2704,22 @@ mod tests {
             route: "data".into(),
             windows_build: 26300,
             windows_edition: 48,
+            windows_revision: None,
             refs_version: "3.14".into(),
             target_format: "dev-drive".into(),
             target_cluster_bytes: 4096,
+            target_sector_bytes: None,
+            source_fixture_geometry: None,
             boot_files: None,
         };
         let profiles = [
             data("lived-in"),
             data("lived-in"),
-            data("converted-idle"),
+            ReleaseProfile {
+                windows_revision: Some(9457),
+                target_sector_bytes: Some(512),
+                ..data("converted-idle")
+            },
             ReleaseProfile {
                 route: "boot".into(),
                 ..data("full-system")
@@ -2707,21 +2738,39 @@ mod tests {
                 Some((&profiles, 48)),
                 "data",
                 26300,
+                Some(9457),
                 "dev-drive",
-                4096
+                4096,
+                512,
             ),
-            "Release qualification exercised this Windows and target profile with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs converted-idle, lived-in."
+            "Release qualification recorded matching Windows and target cases with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs converted-idle, lived-in and their observed geometry."
         );
         assert_eq!(
             windows::target_qualification_line(
                 Some((&profiles, 79)),
                 "data",
                 26300,
+                Some(9457),
                 "dev-drive",
-                4096
+                4096,
+                512,
             ),
             "This Windows and target profile was not exercised by the release qualification."
         );
+        for (revision, sectors) in [(Some(9458), 512), (Some(9457), 4096), (None, 512)] {
+            assert_eq!(
+                windows::target_qualification_line(
+                    Some((&profiles[2..3], 48)),
+                    "data",
+                    26300,
+                    revision,
+                    "dev-drive",
+                    4096,
+                    sectors,
+                ),
+                "This Windows and target profile was not exercised by the release qualification."
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -2734,9 +2783,12 @@ mod tests {
             route: "restart".into(),
             windows_build: 26300,
             windows_edition: 48,
+            windows_revision: Some(9457),
             refs_version: "3.14".into(),
             target_format: format.into(),
             target_cluster_bytes: 4096,
+            target_sector_bytes: None,
+            source_fixture_geometry: None,
             boot_files: None,
         };
         let profiles = [
@@ -2756,17 +2808,19 @@ mod tests {
                 Some((&profiles, edition)),
                 "restart",
                 build,
+                Some(9457),
                 target,
                 4096,
+                512,
             )
         };
         assert_eq!(
             line(26300, 48, "dev-drive"),
-            "Release qualification exercised this Windows and target profile with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-w11-postflush-resume."
+            "Release qualification recorded matching Windows and target cases with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-w11-postflush-resume and their observed geometry."
         );
         assert_eq!(
             line(26300, 48, "standard"),
-            "Release qualification exercised this Windows and target profile with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-standard."
+            "Release qualification recorded matching Windows and target cases with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-standard and their observed geometry."
         );
         for mismatch in [line(26100, 48, "dev-drive"), line(26300, 79, "standard")] {
             assert_eq!(
@@ -2775,7 +2829,15 @@ mod tests {
             );
         }
         assert_eq!(
-            windows::target_qualification_line(None, "restart", 26300, "dev-drive", 4096),
+            windows::target_qualification_line(
+                None,
+                "restart",
+                26300,
+                None,
+                "dev-drive",
+                4096,
+                512
+            ),
             "Release qualification evidence is unavailable for this executable."
         );
     }

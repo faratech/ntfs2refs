@@ -41,11 +41,30 @@ pub struct ReleaseProfile {
     pub route: String,
     pub windows_build: u32,
     pub windows_edition: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_revision: Option<u32>,
     pub refs_version: String,
     pub target_format: String,
     pub target_cluster_bytes: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_sector_bytes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_fixture_geometry: Option<ReleaseFixtureGeometry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub boot_files: Option<ReleaseBootFiles>,
+}
+
+/// Geometry observed when the lab first mounted the fixture.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReleaseFixtureGeometry {
+    pub ntfs_version: Option<String>,
+    pub bytes_per_sector: Option<u32>,
+    pub bytes_per_physical_sector: Option<u32>,
+    pub bytes_per_cluster: Option<u32>,
+    pub bytes_per_file_record: Option<u32>,
+    pub disk_logical_sector: Option<u32>,
+    pub partition_bytes: Option<u64>,
+    pub partition_offset: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -60,6 +79,9 @@ impl ReleaseProfile {
         self.route == "boot"
             && self.target_format == profile.target_format
             && self.target_cluster_bytes == profile.cluster_bytes
+            && self
+                .target_sector_bytes
+                .is_none_or(|bytes| bytes == profile.logical_sector_bytes)
             && self.refs_version
                 == format!(
                     "{}.{}",
@@ -856,10 +878,22 @@ mod tests {
                 "commit": "a".repeat(40),
                 "hashes": { "ntfs2refs.exe": hex::encode(Sha256::digest(contents)) },
             },
-            "profiles": [],
+            "profiles": [{
+                "case_id": "lived-in", "route": "data", "windows_build": 26300,
+                "windows_edition": 48, "windows_revision": 9457, "refs_version": "3.14",
+                "target_format": "dev-drive", "target_cluster_bytes": 4096, "target_sector_bytes": 512,
+                "source_fixture_geometry": {"ntfs_version": "3.1", "bytes_per_file_record": 1024},
+            }],
         });
         std::fs::write(&report, evidence.to_string()).unwrap();
-        assert!(read_release_qualification(&exe, "0.0.5").is_ok());
+        let qualified = read_release_qualification(&exe, "0.0.5").unwrap();
+        let reported = serde_json::to_value(&qualified.profiles[0]).unwrap();
+        assert_eq!(reported["windows_revision"], 9457);
+        assert_eq!(reported["target_sector_bytes"], 512);
+        assert_eq!(
+            reported["source_fixture_geometry"]["bytes_per_file_record"],
+            1024
+        );
         assert!(read_release_qualification(&exe, "0.0.4").is_err());
         std::fs::write(&exe, b"replaced executable").unwrap();
         assert!(read_release_qualification(&exe, "0.0.5").is_err());

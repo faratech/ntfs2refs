@@ -2,7 +2,7 @@
 name = "n2r-win32"
 version = "0.0.5"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 publish = false
 description = "Windows disk, volume and virtual-disk access for ntfs2refs"
 

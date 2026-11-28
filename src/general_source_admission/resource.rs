@@ -1285,9 +1285,16 @@ impl ResourceSourceContext {
                     let run = crate::plain_consent::run_directory().context(
                         "files WOF keeps compressed are made plain only by a run that keeps a directory of its own",
                     )?;
-                    n2r_win32::plain_copy::arm(
+                    let copy_memory = groups.as_ref().map(|(arena, _, _)| {
+                        Arc::new(SourceNativeMemory(arena.clone()))
+                            as Arc<
+                                dyn n2r_win32::shadow_native::report_memory::ReportMemoryAccountant,
+                            >
+                    });
+                    n2r_win32::plain_copy::arm_with_memory(
                         &run.join(n2r_win32::plain_copy::DIRECTORY),
                         census.copies,
+                        copy_memory,
                     )?;
                 }
                 let ledger = n2r_win32::plain_ledger::PlainLedger {

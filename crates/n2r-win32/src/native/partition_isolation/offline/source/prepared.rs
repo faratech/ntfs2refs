@@ -136,6 +136,7 @@ impl Seek for PreparedReader<'_> {
         self.0.seek(p)
     }
 }
+
 impl OfflinePreparedSource {
     /// Actual BASICRO/fullGPT must equal independently pinned Windows-prepared
     /// state before any source FSD/data open. Pin alone is NOT writer authority.
@@ -332,6 +333,7 @@ impl OfflinePreparedSource {
             boot: self.core.env.facts.boot.clone(),
             budget: self.core.env.budget,
             basis: state.actual,
+            online_partition_verification: false,
         })
     }
     pub fn preparation_pin(&self) -> &OfflineSourceIntentPin {

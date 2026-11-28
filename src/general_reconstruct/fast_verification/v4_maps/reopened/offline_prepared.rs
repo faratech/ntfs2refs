@@ -273,6 +273,7 @@ impl<'a> PreparedView<'a> {
 pub(crate) struct OfflinePreparedVerification {
     metadata: ReopenedVerificationMetadata,
     owner: n2r_win32::offline_environment::OfflineSourceOwnerToken,
+    policy: crate::verification_policy::VerificationPolicy,
 }
 impl OfflinePreparedVerification {
     pub(crate) fn open(
@@ -285,7 +286,11 @@ impl OfflinePreparedVerification {
         Ok(Self {
             metadata,
             owner: owner.clone(),
+            policy: recovery.verification_policy(),
         })
+    }
+    pub(crate) fn policy(&self) -> crate::verification_policy::VerificationPolicy {
+        self.policy
     }
     pub(crate) fn expected(&self) -> &PagedExpectedTree {
         self.metadata.expected()

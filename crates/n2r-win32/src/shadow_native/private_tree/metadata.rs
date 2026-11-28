@@ -422,32 +422,36 @@ fn complete_domain_body(
     let mut guards = BTreeMap::new();
     {
         let total = tree.files.len() as u64;
-        let mut files = tree.files.iter().enumerate().peekable();
-        let mut batch: Vec<(&StreamKey, &File)> = Vec::with_capacity(handle_batch);
+        let mut files = std::mem::take(&mut tree.files)
+            .into_iter()
+            .enumerate()
+            .peekable();
+        let mut batch = Vec::with_capacity(handle_batch);
         while let Some(&(ordinal, _)) = files.peek() {
             stream_progress(1, ordinal as u64, total);
-            batch.clear();
-            batch.extend(
-                files
-                    .by_ref()
-                    .take(handle_batch)
-                    .map(|(_, (key, file))| (key, file.metadata_handle())),
-            );
-            let guarded = super::super::each_at_once(
-                helper_payer.as_deref(),
-                &batch,
-                |_| Some(HANDLE_WORKSPACE),
-                |(_, file)| -> io::Result<(Vec<u8>, File)> {
-                    // Exclusive placeholders cannot be reopened for metadata
-                    // rights while their read/write handle lives. First hold
-                    // a zero-access identity guard, which blocks delete and
-                    // rename continuously across the transfer.
-                    let guard = reopen(file, 0)?;
-                    Ok((info(file, 18, 24)?, guard))
-                },
-            );
-            for ((key, _), guarded) in batch.iter().zip(guarded) {
-                guards.insert((*key).clone(), guarded?);
+            batch.extend(files.by_ref().take(handle_batch).map(|(_, file)| file));
+            let guarded = {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(_, file)| file.metadata_handle())
+                    .collect();
+                super::super::each_at_once(
+                    helper_payer.as_deref(),
+                    &handles,
+                    |_| Some(HANDLE_WORKSPACE),
+                    |file| -> io::Result<(Vec<u8>, File)> {
+                        // The zero-access handle excludes delete and rename
+                        // while the original still holds the exact identity.
+                        let guard = reopen(file, 0)?;
+                        Ok((info(file, 18, 24)?, guard))
+                    },
+                )
+            };
+            for ((key, original), guarded) in batch.drain(..).zip(guarded) {
+                guards.insert(key, guarded?);
+                // This stream stays protected by its guard as the original
+                // write handle closes. Only this batch needs both handles.
+                drop(original);
             }
         }
         stream_progress(1, total, total);
@@ -460,7 +464,6 @@ fn complete_domain_body(
         drop(file);
     }
     stream_progress(2, sparse_count, sparse_count);
-    tree.files.clear();
     let mut named_guards = BTreeMap::new();
     let guard_count = guards.len() as u64;
     {

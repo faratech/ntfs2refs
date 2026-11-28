@@ -141,12 +141,19 @@ fn run_prepared_offline_mode(
     request.observation_budget.validate()?;
     if let Some(point) = &request.lab_fail_at {
         // Carried here by the hidden switch of the converter and by nothing
-        // else. Only the one point that lies in this environment is taken.
+        // else. Only points of this recovery environment can be armed.
         ensure!(
-            point == n2r_win32::lab_fail::WINPE_BEFORE_APPLY,
+            matches!(
+                point.as_str(),
+                n2r_win32::lab_fail::WINPE_BEFORE_APPLY
+                    | n2r_win32::lab_fail::WINPE_BEFORE_VERIFIED_HANDOFF
+                    | n2r_win32::lab_fail::WINPE_AFTER_VERIFIED_HANDOFF
+                    | n2r_win32::lab_fail::WINPE_TORN_VERIFIED_HANDOFF
+                    | n2r_win32::lab_fail::WINPE_FAIL_FINAL_VERIFICATION
+            ),
             "the boot request carries the laboratory failure point {point:?}, which is not one of the recovery environment"
         );
-        if n2r_win32::lab_fail::armed() != Some(n2r_win32::lab_fail::WINPE_BEFORE_APPLY) {
+        if n2r_win32::lab_fail::armed() != Some(point.as_str()) {
             n2r_win32::lab_fail::arm(point)?;
         }
     }
@@ -374,6 +381,8 @@ fn run_prepared_offline_mode(
     } else {
         None
     };
+    // Reacquire whole-disk exclusion before replay, including an interruption
+    // when the read-only selected partition was mounted for verification.
     let excluded = OfflinePreparedSource::exclude(
         environment,
         gpt,
@@ -388,7 +397,7 @@ fn run_prepared_offline_mode(
         Box::new(observer.clone()),
         &mut events,
     );
-    let source = match excluded {
+    let mut source = match excluded {
         Ok(source) => source,
         Err(error) => {
             // Retain the actual failed inventory/lock controls before returning
@@ -417,18 +426,28 @@ fn run_prepared_offline_mode(
     // repair writes nothing to the journal and refuses such a journal as
     // before.
     if !closed_only_boot_repair {
-        let (native, _) = journal.split_for_observation()?;
         let ticket = &bundle.core().ticket;
         let path = &bundle.core().journal_path;
-        let found = crate::selected_journal::find_interrupted_marker(native, ticket).with_context(
-            || {
-                format!(
-                    "looking for a partly written lifecycle marker in the recovery journal {}",
-                    path.display()
-                )
-            },
-        )?;
+        let found = {
+            let (native, _) = journal.split_for_observation()?;
+            crate::selected_journal::find_interrupted_marker(native, ticket)
+        }
+        .with_context(|| {
+            format!(
+                "looking for a partly written lifecycle marker in the recovery journal {}",
+                path.display()
+            )
+        })?;
         if let Some(found) = found {
+            let verified_handoff = bundle.core().verify_before_handoff()
+                && found.marker == crate::interrupted_marker::Marker::Handoff;
+            if verified_handoff {
+                crate::selected_journal::resource_domain::reopen::BoundJournalObservation::prove_prepared_interrupted_handoff(
+                    &mut journal, ticket, &group, &scratch, &output.join("arena/interrupted-handoff.index"), budget.scratch_bytes, &mut source, &mut events,
+                )?;
+                observer.checkpoint("cold-prepared-interrupted-handoff-all-new", &mut events)?;
+            }
+            let (native, _) = journal.split_for_observation()?;
             let settled = crate::selected_journal::settle_interrupted_marker(native, ticket)
                 .with_context(|| {
                     format!(
@@ -442,6 +461,21 @@ fn run_prepared_offline_mode(
             observer.lock()?.record(&serde_json::json!({
                 "kind":"interrupted-journal-marker-settled","settled":settled,
             }))?;
+            if verified_handoff
+                && n2r_win32::lab_fail::is_armed(n2r_win32::lab_fail::WINPE_TORN_VERIFIED_HANDOFF)
+            {
+                save(
+                    &output.join("torn-handoff-settled.json"),
+                    &serde_json::json!({
+                        "kind": "offline-prepared-torn-handoff-settled-v1",
+                        "source": &bundle.core().source.identity,
+                        "selected_sha256": hex::encode(ticket.new_selected_sha256),
+                        "selected_new_bytes_verified": true,
+                        "settled": settled,
+                    }),
+                    request.maximum_evidence_bytes,
+                )?;
+            }
         }
     }
     let lifecycle = {
@@ -521,9 +555,27 @@ fn run_prepared_offline_mode(
                 |events| Ok(observer.checkpoint("cold-prepared-restart-recovery", events)?),
             )
         }
-        (SelectedLifecycle::Handoff, PreparedOfflineAction::Rollback) => anyhow::bail!(
-            "handoff permanently closed NTFS rollback; no raw replay or metadata change was attempted"
-        ),
+        (SelectedLifecycle::Handoff, PreparedOfflineAction::Rollback) => {
+            if n2r_win32::lab_fail::is_armed(n2r_win32::lab_fail::WINPE_AFTER_VERIFIED_HANDOFF) {
+                observer.checkpoint("cold-prepared-rollback-refused-after-handoff", &mut events)?;
+                save(
+                    &output.join("durable-handoff-rollback-refused.json"),
+                    &serde_json::json!({
+                        "kind": "offline-prepared-durable-handoff-rollback-refused-v1",
+                        "source": &bundle.core().source.identity,
+                        "selected_sha256": hex::encode(bundle.core().ticket.new_selected_sha256),
+                        "handoff_durable": true,
+                        "payload_writer_issued": false,
+                    }),
+                    request.maximum_evidence_bytes,
+                )?;
+                println!("LAB-ROLLBACK-REFUSED-DURABLE-HANDOFF");
+                io::stdout().flush()?;
+            }
+            anyhow::bail!(
+                "handoff permanently closed NTFS rollback; no raw replay or metadata change was attempted"
+            )
+        }
         (SelectedLifecycle::Handoff, PreparedOfflineAction::AutoResume)
         | (SelectedLifecycle::Aborted, _) => {
             resource_prepared_offline_apply::finalize_prepared_closed(
@@ -545,11 +597,33 @@ fn run_prepared_offline_mode(
     };
     match operation {
         Ok(terminal) => {
-            observer.lock()?.record(
-                &serde_json::json!({"kind":"cold-prepared-closed-HND-before-native-finalization",
+            let pending = terminal.source.verification_pending();
+            *seen = Some(if pending {
+                SelectedLifecycle::ApplyIntent
+            } else {
+                match terminal.source.terminal_kind() {
+                    n2r_win32::offline_environment::OfflineTerminalKind::Handoff => {
+                        SelectedLifecycle::Handoff
+                    }
+                    n2r_win32::offline_environment::OfflineTerminalKind::Aborted => {
+                        SelectedLifecycle::Aborted
+                    }
+                }
+            });
+            let terminal_record = match *seen {
+                Some(SelectedLifecycle::ApplyIntent) => {
+                    "cold-prepared-applied-before-native-verification"
+                }
+                Some(SelectedLifecycle::Aborted) => {
+                    "cold-prepared-closed-ABT-before-native-finalization"
+                }
+                _ => "cold-prepared-closed-HND-before-native-finalization",
+            };
+            observer
+                .lock()?
+                .record(&serde_json::json!({"kind":terminal_record,
                 "selected":terminal.selected,"native_bytes_written":terminal.native_bytes_written,
-                "normal_boot_restored":false,"native_finalization_complete":false}),
-            )?;
+                "normal_boot_restored":false,"native_finalization_complete":false}))?;
             let mut restoration = observer.clone();
             let result = crate::resource_prepared_terminal::finalize_prepared_offline(
                 terminal,
@@ -559,7 +633,14 @@ fn run_prepared_offline_mode(
                 &mut restoration,
                 &mut events,
             );
-            let drained = observer.checkpoint("cold-prepared-native-terminal-closed", &mut events);
+            let drained = observer.checkpoint(
+                if result.is_ok() {
+                    "cold-prepared-native-terminal-closed"
+                } else {
+                    "cold-prepared-native-terminal-interrupted"
+                },
+                &mut events,
+            );
             let receipt = match (result, drained) {
                 (Ok(v), Ok(())) => v,
                 (Err(e), Err(close)) => {

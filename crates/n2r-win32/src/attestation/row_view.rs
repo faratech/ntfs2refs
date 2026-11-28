@@ -8,6 +8,8 @@ pub struct NativeObservationRow<'a> {
     logical: Option<Cow<'a, LogicalFile>>,
     namespace: Option<Cow<'a, NamespaceFile>>,
     #[cfg(windows)]
+    directory_queries: Option<crate::observation_pages::DirectoryQueries<'a>>,
+    #[cfg(windows)]
     memory: Option<Box<dyn crate::shadow_native::report_memory::ReportMemoryLease>>,
 }
 /// A row's observation: lent by a domain that holds it, or decoded for the
@@ -35,6 +37,8 @@ impl<'a> NativeObservationRow<'a> {
             logical,
             namespace,
             #[cfg(windows)]
+            directory_queries: None,
+            #[cfg(windows)]
             memory: None,
         }
     }
@@ -45,6 +49,56 @@ impl<'a> NativeObservationRow<'a> {
     ) -> Self {
         self.memory = memory;
         self
+    }
+    #[cfg(windows)]
+    pub(crate) fn with_directory_queries(
+        mut self,
+        queries: Option<crate::observation_pages::DirectoryQueries<'a>>,
+    ) -> Self {
+        self.directory_queries = queries;
+        self
+    }
+    #[cfg(windows)]
+    pub fn has_paged_directory(&self) -> bool {
+        self.directory_queries.is_some()
+    }
+    #[cfg(windows)]
+    pub fn visit_directory_pass(
+        &self,
+        after: bool,
+        visit: impl FnMut(crate::namespace_layout::Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(queries) = &self.directory_queries {
+            return queries.visit(after, visit);
+        }
+        let namespace = self.namespace()?;
+        let pass = if after {
+            &namespace.after
+        } else {
+            &namespace.before
+        };
+        let pass = pass
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing native directory pass"))?;
+        if let Some(refusal) = &pass.refusal {
+            return Err(io::Error::other(format!(
+                "native directory enumeration refused: {refusal}"
+            )));
+        }
+        crate::namespace_layout::visit_admitted_pass(&pass.calls, visit)
+    }
+    pub(crate) fn add_paged_namespace_resources(
+        &self,
+        audit: &mut ResourceAudit,
+    ) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(queries) = &self.directory_queries {
+            audit.namespace_evidence_bytes = audit
+                .namespace_evidence_bytes
+                .checked_add(queries.evidence_bytes)
+                .ok_or_else(|| io::Error::other("native evidence accounting overflow"))?;
+        }
+        Ok(())
     }
     pub fn request(&self) -> &NativeRequestRow {
         self.request.as_ref()

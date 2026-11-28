@@ -1048,8 +1048,11 @@ pub(crate) fn set_attributes(
         0,
         events,
     )?;
-    if attributes(file, events)? != value {
-        return Err(invalid("disk attribute transition did not take effect"));
+    let observed = attributes(file, events)?;
+    if observed != value {
+        return Err(invalid(&format!(
+            "disk attribute transition did not take effect: expected {value:#x}, observed {observed:#x}",
+        )));
     }
     // Persist=1 lands in the SYSTEM hive (the disk's Partmgr "Attributes"
     // value, observed equal to these bits), which Windows writes lazily: a hard

@@ -28,6 +28,11 @@ const ROW_BYTES: u64 = 32;
 const FOOTER_BYTES: u64 = 64;
 const INDEX_MAGIC: &[u8; 8] = b"N2RRIX01";
 const INDEX_END: &[u8; 8] = b"N2RRIEND";
+
+enum ObservedMarkerState {
+    ExactLifecycle,
+    TornPreparedHandoff,
+}
 /// What a pass over every byte of the journal asks the file for at once:
 /// what a conversion hashes the same body with (`bulk_digest::hash_next`).
 const SCAN_WINDOW: usize = 4 * BUFFER;
@@ -332,13 +337,40 @@ impl<'a> BoundJournalObservation<'a> {
         path: &Path,
         max_index_bytes: u64,
     ) -> Result<Self> {
+        Self::open_with_marker_state(
+            owner,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            ObservedMarkerState::ExactLifecycle,
+        )
+    }
+
+    fn open_with_marker_state(
+        owner: &'a mut BoundNativeRecoveryJournal,
+        ticket: &'a SelectedTicket,
+        group: &ArtifactGroupPermit,
+        scratch: &SourceScratch,
+        path: &Path,
+        max_index_bytes: u64,
+        marker_state: ObservedMarkerState,
+    ) -> Result<Self> {
         let (journal, facts) = owner.split_for_observation()?;
         ensure!(
             facts.journal_length == ticket.journal_length,
             "held native journal and diagnostic ticket lengths differ"
         );
-        let observation =
-            JournalObservation::open(journal, ticket, group, scratch, path, max_index_bytes)?;
+        let observation = JournalObservation::open_with_marker_state(
+            journal,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            marker_state,
+        )?;
         Ok(Self { observation, facts })
     }
 
@@ -569,6 +601,26 @@ impl<'a> JournalObservation<'a> {
         scratch: &SourceScratch,
         path: &Path,
         max_index_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_with_marker_state(
+            journal,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            ObservedMarkerState::ExactLifecycle,
+        )
+    }
+
+    fn open_with_marker_state(
+        journal: &'a mut NativeSelectedJournal,
+        ticket: &'a SelectedTicket,
+        group: &ArtifactGroupPermit,
+        scratch: &SourceScratch,
+        path: &Path,
+        max_index_bytes: u64,
+        marker_state: ObservedMarkerState,
     ) -> Result<Self> {
         let _timed = n2r_win32::perf::scope(n2r_win32::perf::Point::JournalScan);
         ensure!(
@@ -907,9 +959,22 @@ impl<'a> JournalObservation<'a> {
         if copy_seen && !descriptors_only {
             result.validate_resolved_new(group)?;
         }
-        // Enforce all ordinary lifecycle and torn-marker refusals, but do not
-        // expose replay authority or mutate any marker.
-        let _ = sj::classify(result.journal, result.ticket)?;
+        // Ordinary opens require an exact lifecycle. The WinRE proof-only
+        // path authenticates the same journal body and admits precisely the
+        // recognized torn HND beside exact AP, with neither replay nor writes.
+        match marker_state {
+            ObservedMarkerState::ExactLifecycle => {
+                let _ = sj::classify(result.journal, result.ticket)?;
+            }
+            ObservedMarkerState::TornPreparedHandoff => {
+                ensure!(
+                    sj::find_interrupted_marker(result.journal, result.ticket)?.is_some_and(
+                        |found| found.marker == crate::interrupted_marker::Marker::Handoff
+                    ),
+                    "prepared recovery proof requires the recognized torn handoff marker"
+                );
+            }
+        }
         Ok(result)
     }
 

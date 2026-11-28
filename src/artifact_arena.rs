@@ -3324,10 +3324,17 @@ impl SpareMemory {
         let beside = self.largest_beside.max(self.largest_since);
         self.largest_since = 0;
         let non_cache = held.saturating_sub(caches);
-        let granted = held.checked_add(bytes).is_some_and(|total| total <= budget)
-            && spare_fits(budget, non_cache, bytes, beside);
+        let within_budget = held.checked_add(bytes).is_some_and(|total| total <= budget);
+        let granted = within_budget && spare_fits(budget, non_cache, bytes, beside);
         if granted {
             self.held = self.held.saturating_add(bytes);
+        } else {
+            use n2r_win32::perf::{Point, add_call};
+            add_call(if within_budget {
+                Point::SpareHeadroomRefusal
+            } else {
+                Point::SpareBudgetRefusal
+            });
         }
         granted
     }

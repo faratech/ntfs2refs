@@ -1470,7 +1470,7 @@ impl NativeSelectedJournal {
     pub(crate) fn into_offline_prepared_terminal(
         &mut self,
         source: n2r_win32::offline_environment::OfflinePreparedSource,
-        closed: n2r_win32::offline_environment::OfflineClosedJournalObservation,
+        closed: Option<n2r_win32::offline_environment::OfflineClosedJournalObservation>,
         policy: &n2r_win32::HeldPagedWritePolicy,
         pins: &n2r_win32::PagedRecoveryPins<'_>,
         boot: &mut n2r_win32::recovery_boot::RecoveryBootGuard,
@@ -1479,8 +1479,17 @@ impl NativeSelectedJournal {
         events: &mut Vec<n2r_win32::NativeEvent>,
     ) -> Result<n2r_win32::offline_environment::OfflinePreparedTerminalSource> {
         self.require_prepared_body_seal()?;
-        match &mut self.storage {
-            Storage::Buffered(file) => Ok(source.into_terminal_metadata(
+        match (&mut self.storage, closed) {
+            (Storage::Buffered(file), None) => Ok(source.into_applied_terminal_metadata(
+                policy,
+                file,
+                pins,
+                boot,
+                outer,
+                qualification,
+                events,
+            )?),
+            (Storage::Buffered(file), Some(closed)) => Ok(source.into_terminal_metadata(
                 closed,
                 policy,
                 file,
@@ -1503,6 +1512,9 @@ impl NativeSelectedJournal {
     ) -> Result<n2r_win32::offline_environment::OfflinePreparedAvailableSource> {
         self.require_prepared_body_seal()?;
         match &mut self.storage {
+            Storage::Buffered(file) if source.verification_pending() => {
+                Ok(source.make_available_for_verification(policy, file, pins, boot, events)?)
+            }
             Storage::Buffered(file) => {
                 Ok(source.make_available_for_boot_restoration(policy, file, pins, boot, events)?)
             }
@@ -1687,7 +1699,7 @@ impl NativeSelectedJournal {
     pub(crate) fn into_offline_prepared_replay_terminal(
         &mut self,
         source: n2r_win32::offline_environment::OfflinePreparedSource,
-        closed: n2r_win32::offline_environment::OfflineClosedJournalObservation,
+        closed: Option<n2r_win32::offline_environment::OfflineClosedJournalObservation>,
         policy: &n2r_win32::HeldPagedWritePolicy,
         pins: &n2r_win32::PagedRecoveryPins<'_>,
         boot: &mut n2r_win32::recovery_boot::RecoveryBootGuard,
@@ -1696,17 +1708,28 @@ impl NativeSelectedJournal {
         events: &mut Vec<n2r_win32::NativeEvent>,
     ) -> Result<n2r_win32::offline_environment::OfflinePreparedTerminalSource> {
         self.require_prepared_body_seal()?;
-        match &mut self.storage {
-            Storage::Buffered(file) => Ok(source.into_terminal_metadata_after_replay(
-                closed,
-                policy,
-                file,
-                pins,
-                boot,
-                outer,
-                qualification,
-                events,
-            )?),
+        match (&mut self.storage, closed) {
+            (Storage::Buffered(file), None) => Ok(source
+                .into_applied_terminal_metadata_after_replay(
+                    policy,
+                    file,
+                    pins,
+                    boot,
+                    outer,
+                    qualification,
+                    events,
+                )?),
+            (Storage::Buffered(file), Some(closed)) => Ok(source
+                .into_terminal_metadata_after_replay(
+                    closed,
+                    policy,
+                    file,
+                    pins,
+                    boot,
+                    outer,
+                    qualification,
+                    events,
+                )?),
             _ => anyhow::bail!("same sealed prepared replay J absent"),
         }
     }

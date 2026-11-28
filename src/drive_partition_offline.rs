@@ -245,6 +245,7 @@ pub(super) fn convert(
         windows_version,
         &format.to_string(),
         n2r_win32::target_cluster::DEFAULT_BYTES,
+        before.binding.identity.logical_sector_bytes,
     );
     if !windows::confirm("Convert this NTFS data partition to ReFS and restart this PC? [y/N]")? {
         println!("Cancelled. No conversion started.");

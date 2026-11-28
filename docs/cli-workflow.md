@@ -123,7 +123,7 @@ What a conversion would take:
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
   Working storage: at least 4102 MiB (4 GiB and what is copied, twice); 117.1 GiB are free there.
   Memory: at least 95 MiB free; 15.3 GiB are free now.
-  Time: roughly 2 min to 4 min, from the lab's runs on virtual disks; a slower disk takes longer.
+  Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```
 
 | Exit code | Meaning |
@@ -324,7 +324,7 @@ Not carried over, and said so by the run:
 
 | What | Why | What happens |
 |---|---|---|
-| Object IDs of files and directories | Windows gives one to the target of a shortcut; ReFS has none | Each is matched with the volume's object-ID index and kept in the run's records (`internal-indexes\object-ids-not-carried-over`); the run prints their number. A shortcut still finds its target by path |
+| Object IDs of files and directories | The converter records and drops the NTFS object IDs | Each is matched with the volume's object-ID index and kept in the run's records (`internal-indexes\object-ids-not-carried-over`); the run prints their number. A shortcut still finds its target by path |
 | NTFS compression | ReFS stores the data uncompressed | The data is the same; the volume needs room for it |
 | The change journal | It describes the NTFS volume | The converted volume starts a new one |
 | Disk quotas: quota management, limits and the entries for users | ReFS has no NTFS quotas | Both quota indexes are read in full and every entry, with its limits and usage, is kept in the run's records (`internal-indexes\quotas-not-carried-over.jsonl`); `--check` and the lines before the question say so. The converted volume has no limits. (A volume that holds a Windows still needs quota management off, with no entries) |
@@ -339,7 +339,7 @@ provider in a note. Software that keeps track of which parts of a volume
 changed since its last backup will not recognise the converted volume: make
 a full backup afterwards.
 
-Refused before anything is written, each with what was found and what to do:
+Refusal before journal application gives the finding and the next step:
 
 | Found | Do |
 |---|---|
@@ -349,7 +349,8 @@ Refused before anything is written, each with what was found and what to do:
 | A shadow-copy provider of backup software (any but Windows' own, Hyper-V's and Windows Server's for remote file shares) that holds a shadow copy on the machine, or does not answer when Windows asks it | The provider is named, and the shadow copy. Delete its shadow copies or let the backup that made them finish; a provider that does not answer has to be repaired or removed |
 | EFS-encrypted files this account cannot decrypt (each named), or encrypted with named streams, or compressed or sparse | Run as the user who encrypted them, import that user's EFS key, or run as the data recovery agent; or `cipher /d` |
 | An OFFLINE file with a reparse point (a storage manager's) that could not be recalled before the freeze, unless you agreed to leave it out; a folder with a storage manager's tag; any on a Windows boot volume | Start the storage manager, or recall the file by opening it; or agree to leave it out (`--leave-out-cloud`) |
-| Data Deduplication, and a `compact /exe` file on a Windows boot volume or backed by a WIM image | The kind is named, with the record number to find the file by; a `compact /exe` file with `compact /u /exe <file>` |
+| Data Deduplication on a boot volume, with an unsupported stream layout, or with the Data Deduplication filter unavailable | Rehydrate the files on Windows Server with `Start-DedupJob -Type Unoptimization -Volume <drive>:`. An admitted data volume can convert the files to plain data with the filter and explicit consent |
+| A `compact /exe` file on a Windows boot volume or backed by a WIM image | The run reports the record number. Use `compact /u /exe <file>` to expand it before conversion |
 | Cloud placeholders (OneDrive and other Cloud Files API providers) not wholly on this device that could not be downloaded before the freeze (each is named; a provider serves only the account that runs it), or a folder its provider has not listed in full, that you did not agree to leave out; one the Cloud Files API cannot report on; any on a Windows boot volume | Each is named. Start the provider, or make the files always available on this device; or agree to leave them out (`--leave-out-cloud`) |
 | A named data stream on the root directory or on a reparse-point directory, or one on a directory that is encrypted, compressed or sparse | Remove the stream. A plain named stream on any other directory is carried over as the same directory's named stream on ReFS (shown in the lab by `ds3-dirstream-minimal` and `ds3-dirstream-lived-in`: identical listings, acceptance passed) |
 | Two names in one directory that differ only by case (both are given) | Rename one of them, then `fsutil file setCaseSensitiveInfo <directory> disable` |
@@ -387,10 +388,10 @@ plain silently. This version converts:
   the frozen volume into a copy in the run's directory and the new file is
   made from it, plain; a directory has only its encrypted mark taken off.
   Anyone the file's permissions allow can then read it. Working storage
-  contains plaintext, which may remain after an interruption so recovery can
-  finish. Ordinary cleanup deletes those files. A file with named streams,
-  or compressed or sparse
-  and encrypted, is still refused;
+  contains plaintext in the run's private directory, which may remain after
+  an interruption so recovery can finish. Ordinary cleanup deletes those
+  files. EFS files with named streams, compression or sparse allocation are
+  refused;
 - a cloud provider's placeholder (`cloud_placeholder_plain`): OneDrive Files
   On-Demand and any other provider of the Cloud Files API. `--check`, and
   the check before a conversion's question, ask the Cloud Files API what of
@@ -540,21 +541,17 @@ small files. One historical 500,000-file conversion took 1,815 seconds.
 Disk activity, memory and workload shape affect timing. See the
 [recorded performance measurements](performance.md).
 
-**Memory is what limits the number of files today.** A run keeps a ledger of
-the memory it may use, two thirds of what is free when it starts. What it
-holds there for every file and directory until the conversion is complete
-sets the limit: 400 MiB of free memory and about 15 KiB for every file
-(1.8 GiB for 100,000 files, 7.5 GiB for 500,000). `--check`, and the reading a run makes
-before it asks, give that figure.
+**Object count still affects memory and handle use.** The native walks spill
+their rows to working storage. Constructor handles, identity tables and
+some validation indexes still grow with the number and shape of objects.
+Use `--check` for the estimate on this source and consult the
+[recorded resource measurements](performance.md) for tested workloads.
 
-**A run fits itself to the memory there is.** With less free than the figure,
-it goes ahead and says that it will be slower: what it cannot do without and
-cannot hold in its share of the free memory comes from the page file. The
-same happens when other programs take memory while it runs. It does not stop
-for that; it stops for memory only where Windows has no more to give, memory
-and page file together, and then with the volume unchanged or with the
-recovery command it printed. Closing other programs before a run makes it
-faster.
+**A run adapts within its admitted memory and working storage.** When memory
+is tight, it can release caches and use smaller observation batches. Admission
+can refuse a run whose required RAM or working storage is unavailable. A page
+file can support Windows paging, and the converter still checks available
+physical memory for admission. `--check` reports the current estimates.
 
 What a run holds only to go faster follows the machine while it runs. A few
 times a second it looks at the memory Windows has available: where more has
@@ -904,15 +901,14 @@ differences it accepts.
 | `--recover <dir> --recovery-sha256 <sum>` `[--rollback]` | Finishes, or undoes, an interrupted run |
 | `--review` | Stops before the conversion is committed, with the volume mounted read-only as ReFS; see below |
 | `--yes` `--volume-serial XXXX-XXXX` | Runs without asking; see below |
-| `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. Both commit only after the converted volume passes read-only verification |
+| `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. See the route's handoff policy below |
 | `--recheck-everything` | Repeats the full re-reads at every checkpoint |
 | `--minimize-scratch` | Experimental: less working storage; see below |
 
 ### Without the prompt
 
-A script passes `--yes`, which answers every question of the run. Because the
-question it answers is the one that shows which volume is about to be
-converted, a conversion or a diagnose run then also needs
+A script passes `--yes` to answer the conversion confirmation. A conversion
+or diagnose run then also needs
 `--volume-serial XXXX-XXXX`, the volume's serial number as `--list` and `vol`
 print it. A run whose drive letter leads to another volume is refused before
 anything is opened. A recovery needs only `--yes`: its checksum already binds
@@ -1010,10 +1006,16 @@ plain").
   every checkpoint instead of once at the gate. With `--verify fast` it also
   makes every check a fast run leaves out. Much slower.
 
-A partition on the disk of the running Windows, a conversion with
-`--restart-media`, and the existing interrupted-preparation continuation
-commit before final native verification. Rollback closes at their handoff.
-A resumed preparation says so before it writes to the volume.
+New Windows-prepared restart bundles (version 2) verify the ReFS partition
+read-only in WinRE before recording handoff. Recovery before handoff offers
+resume or rollback from the protected WinRE prompt. After a durable handoff,
+the next WinRE boot finishes restoration.
+
+Version 1 restart bundles and existing interrupted-preparation continuations
+use their apply-time handoff. Rollback closes at the recorded handoff in
+each route. A resumed preparation reports its policy before it applies
+changes. The public route for a data partition sharing the running Windows
+disk uses WinRE and requires `--restart-media`.
 
 **If read-only verification fails before handoff**, the run ends with an
 error describing the failure and leaves the conversion sealed for retry or

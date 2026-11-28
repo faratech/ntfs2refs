@@ -824,6 +824,31 @@ impl RecoveryBootGuard {
             "actual persistent installed BCD bytes changed",
         )
     }
+    pub(crate) fn accept_readonly_verification_source(
+        &mut self,
+        source: &mut crate::offline_environment::OfflinePreparedAvailableSource,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<()> {
+        let owner = source.owner_token();
+        self.require_owner(&owner)?;
+        need(
+            source.verification_pending()
+                && source.binding() == &self.intent.source
+                && pins.journal_binding == &self.intent.journal,
+            "boot metadata verification requires the actual pending source and journal",
+        )?;
+        source.revalidate_for_verification(policy, journal, pins, events)?;
+        let state = source.state(events)?;
+        self.protected_metadata
+            .as_mut()
+            .ok_or_else(|| bad("protected boot metadata mode already retired"))?
+            .accept_online_partition_verification(&owner, &state.actual)?;
+        self.require_current_boot(&owner, events)
+    }
+
     // Only the actual closed-J source owner returned after authenticated SET0
     // can end protected metadata mode. An attribute sample/report is insufficient.
     pub(crate) fn accept_closed_available_source(

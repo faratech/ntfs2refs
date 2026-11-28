@@ -156,8 +156,8 @@ impl<'j, 'p> OfflinePreparedTerminalGuard<'j, 'p> {
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<Self> {
         budget.validate()?;
-        checkpoint_terminal(observer, "offline-terminal-closed-opening", events)?;
-        source.revalidate_closed(policy, journal, &pins, events)?;
+        checkpoint_terminal(observer, "offline-terminal-verification-opening", events)?;
+        source.revalidate_for_verification(policy, journal, &pins, events)?;
         boot.require_current_boot(&source.owner_token(), events)?;
         let basis = source.state(events)?;
         let token = source.owner_token();
@@ -438,17 +438,78 @@ impl<'j, 'p> OfflinePreparedTerminalGuard<'j, 'p> {
         })
     }
     pub fn finish_handoff(
-        self,
+        mut self,
         proof: crate::shadow_native::OfflineReadonlyFidelity,
         output: &Path,
+        torn_receipt: Option<&Path>,
         observer: &mut impl PartitionRestorationObserver,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<OfflinePreparedTerminalReceipt> {
         require(
             self.kind == OfflineTerminalKind::Handoff,
-            "actual HND required",
+            "actual prepared ReFS verification owner required",
         )?;
         proof.require_owner(&self.token, &self.mounted_binding)?;
+        self.require_readonly(events)?;
+        if self
+            .source
+            .get_mut()
+            .as_ref()
+            .is_some_and(OfflinePreparedAvailableSource::verification_pending)
+        {
+            let source = self
+                .source
+                .get_mut()
+                .take()
+                .ok_or_else(|| invalid("terminal source consumed"))?;
+            let boot = self
+                .boot
+                .get_mut()
+                .as_mut()
+                .ok_or_else(|| invalid("terminal boot consumed"))?;
+            checkpoint_terminal(observer, "offline-terminal-before-verified-handoff", events)?;
+            let mut source = source.close_verified_handoff(
+                boot,
+                self.policy,
+                self.journal.get_mut(),
+                &self.pins,
+                torn_receipt,
+                events,
+            )?;
+            let after = source.state(events)?;
+            let mut expected = self.basis.actual.clone();
+            expected.disk_attributes = 0;
+            require(
+                after.actual == expected,
+                "offline verified handoff changed the readonly source baseline",
+            )?;
+            self.basis = after;
+            *self.source.get_mut() = Some(source);
+            checkpoint_terminal(
+                observer,
+                "offline-terminal-verified-handoff-durable",
+                events,
+            )?;
+            if crate::lab_fail::is_armed(crate::lab_fail::WINPE_AFTER_VERIFIED_HANDOFF) {
+                self.require_readonly(events)?;
+                let mut receipt =
+                    File::create_new(output.with_file_name("durable-handoff-stop.json"))?;
+                serde_json::to_writer(
+                    &mut receipt,
+                    &serde_json::json!({
+                        "kind": "offline-prepared-durable-handoff-stop-v1",
+                        "source": &self.binding.storage.identity,
+                        "selected_sha256": hex::encode(self.pins.new_selected_sha256),
+                        "handoff_durable": true,
+                        "native_read_only": true,
+                        "normal_boot_restoration_started": false,
+                    }),
+                )
+                .map_err(io::Error::other)?;
+                receipt.sync_all()?;
+                crate::lab_fail::reached(crate::lab_fail::WINPE_AFTER_VERIFIED_HANDOFF)?;
+            }
+        }
         drop(proof);
         self.finish(output, observer, events)
     }

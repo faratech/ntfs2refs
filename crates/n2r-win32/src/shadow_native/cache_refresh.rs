@@ -48,6 +48,170 @@ fn identity_of(identities: &BTreeMap<usize, Vec<u8>>, index: usize) -> io::Resul
     })
 }
 
+enum OwnedName {
+    Object {
+        index: usize,
+        directory: bool,
+        reparse: bool,
+        observed: u8,
+    },
+    Alias {
+        observed: u8,
+    },
+}
+
+// The per-name visitation mark occupies the existing namespace value's
+// padding. It replaces a second set of names collected during validation.
+const _: () = assert!(mem::size_of::<OwnedName>() <= mem::size_of::<(usize, bool, bool)>());
+
+#[derive(Default)]
+struct OwnedNamespace {
+    directories: BTreeMap<Vec<String>, BTreeMap<String, OwnedName>>,
+    has_root: bool,
+}
+
+enum DirectoryListing<'a> {
+    Buffered(Vec<namespace_layout::Entry>),
+    Live(&'a File, usize),
+}
+
+impl OwnedNamespace {
+    fn insert(&mut self, path: &[String], name: OwnedName) -> io::Result<()> {
+        let duplicate = match name {
+            OwnedName::Object { .. } => "duplicate owned metadata namespace path",
+            OwnedName::Alias { .. } => "derived alias collides with a canonical source name",
+        };
+        let Some((child, parent)) = path.split_last() else {
+            return if matches!(name, OwnedName::Object { .. })
+                && !std::mem::replace(&mut self.has_root, true)
+            {
+                Ok(())
+            } else {
+                Err(invalid(duplicate))
+            };
+        };
+        // Keep the parent's path once and the actual component per child.
+        // Most insertions reuse an existing parent map by reference.
+        if let Some(children) = self.directories.get_mut(parent) {
+            if children.insert(child.clone(), name).is_some() {
+                return Err(invalid(duplicate));
+            }
+        } else {
+            self.directories
+                .insert(parent.to_vec(), BTreeMap::from([(child.clone(), name)]));
+        }
+        Ok(())
+    }
+
+    fn child_count(&self, components: &[String]) -> usize {
+        self.directories.get(components).map_or(0, BTreeMap::len)
+    }
+
+    fn compare(
+        &mut self,
+        components: &[String],
+        listing: DirectoryListing<'_>,
+        identities: &BTreeMap<usize, Vec<u8>>,
+        aliases: Option<&super::windows_aliases::StagedWindowsAliases>,
+        points_installed: bool,
+        recovering: bool,
+    ) -> io::Result<()> {
+        let mut children = self.directories.get_mut(components);
+        let expected = children.as_deref().map_or(0, BTreeMap::len);
+        // The metadata pass before reparse points and the cleanup readback
+        // each visit a directory once. Marks from the first pass can remain.
+        let pass = if points_installed { 7 } else { 1 };
+        let mut matched = 0;
+        let mut alias_path: Option<Vec<String>> = None;
+        let mut visit = |entry: namespace_layout::Entry| -> io::Result<()> {
+            if entry.name_utf16 == [46] || entry.name_utf16 == [46, 46] {
+                return Ok(());
+            }
+            let child = String::from_utf16(&entry.name_utf16)
+                .map_err(|_| invalid("owned metadata namespace UTF-16 differs"))?;
+            let name = children
+                .as_deref_mut()
+                .and_then(|children| children.get_mut(&child))
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "unexpected owned metadata namespace entry {child:?}"
+                    ))
+                })?;
+            let is_directory = entry.attributes & 16 != 0;
+            let is_reparse = entry.attributes & 0x400 != 0;
+            let (observed, differs, kind) = match name {
+                OwnedName::Object {
+                    index,
+                    directory,
+                    reparse,
+                    observed,
+                } => (
+                    observed,
+                    is_directory != *directory
+                        || (if recovering && !points_installed {
+                            is_reparse && !*reparse
+                        } else {
+                            is_reparse != (points_installed && *reparse)
+                        })
+                        || entry.file_id.as_slice() != &identity_of(identities, *index)?[8..24],
+                    "owned metadata",
+                ),
+                OwnedName::Alias { observed } => {
+                    let path = alias_path.get_or_insert_with(|| {
+                        let mut path = Vec::with_capacity(components.len() + 1);
+                        path.extend_from_slice(components);
+                        path.push(String::new());
+                        path
+                    });
+                    path.last_mut().unwrap().clone_from(&child);
+                    let alias = aliases
+                        .and_then(|aliases| aliases.entry(path))
+                        .ok_or_else(|| invalid("derived alias observation is absent"))?;
+                    (
+                        observed,
+                        is_directory != alias.directory
+                            || (!(recovering && !points_installed)
+                                && is_reparse != points_installed)
+                            || entry.file_id.as_slice() != &alias.file_id_info[8..24],
+                        "derived alias",
+                    )
+                }
+            };
+            if *observed == pass {
+                return Err(invalid(&format!(
+                    "duplicate {kind} namespace entry {child:?}"
+                )));
+            }
+            if differs {
+                return Err(invalid(&format!(
+                    "{kind} namespace identity or type differs at {child:?}"
+                )));
+            }
+            *observed = pass;
+            matched += 1;
+            Ok(())
+        };
+        match listing {
+            DirectoryListing::Buffered(entries) => entries.into_iter().try_for_each(visit)?,
+            DirectoryListing::Live(file, evidence) => {
+                let _timing = crate::perf::scope(crate::perf::Point::OwnedDirectoryStream);
+                let maximum_calls = evidence / mem::size_of::<crate::attestation::Query>();
+                namespace_layout::visit_live_pass(
+                    directory_queries(file, maximum_calls),
+                    Some(evidence),
+                    &mut visit,
+                )?;
+            }
+        }
+        if matched != expected {
+            return Err(invalid(&format!(
+                "missing owned metadata namespace entry: saw {matched} of {expected}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Both sides of a descriptor comparison, so a mismatch can be diagnosed from
 /// the message alone.
 pub(super) fn security_difference(item: &Input<'_>, actual: &Snapshot) -> String {
@@ -662,8 +826,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     let mut paths = BTreeSet::new();
     // Only namespace scalars remain resident. Looking up a child must not
     // decode every paged object for every native directory entry.
-    let mut namespace_index = BTreeMap::new();
-    let mut expected_children: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+    let mut owned_namespace = OwnedNamespace::default();
     const DIRECTORY: u8 = 1;
     const EXTENDED_ATTRIBUTES: u8 = 2;
     const REPARSE: u8 = 4;
@@ -828,21 +991,15 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     }
                 }
                 for path in super::hard_links::paths(item) {
-                    if namespace_index
-                        .insert(
-                            path.to_vec(),
-                            (index, item.directory, item.reparse.is_some()),
-                        )
-                        .is_some()
-                    {
-                        return Err(invalid("duplicate owned metadata namespace path"));
-                    }
-                    if let Some((name, parent)) = path.split_last() {
-                        expected_children
-                            .entry(parent.to_vec())
-                            .or_default()
-                            .insert(name.clone());
-                    }
+                    owned_namespace.insert(
+                        path,
+                        OwnedName::Object {
+                            index,
+                            directory: item.directory,
+                            reparse: item.reparse.is_some(),
+                            observed: 0,
+                        },
+                    )?;
                 }
                 let (id, mapping) = shape?;
                 if !unique.insert(id.clone()) {
@@ -866,104 +1023,32 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     metadata_progress(0, input.len() as u64);
     if let Some(aliases) = aliases.as_deref() {
         for path in aliases.paths() {
-            if namespace_index.contains_key(path) {
-                return Err(invalid(
-                    "derived alias collides with a canonical source name",
-                ));
-            }
-            if let Some((name, parent)) = path.split_last() {
-                expected_children
-                    .entry(parent.to_vec())
-                    .or_default()
-                    .insert(name.clone());
-            }
+            owned_namespace.insert(path, OwnedName::Alias { observed: 0 })?;
         }
     }
-    // One directory's listing held to what is expected of it: every entry
-    // names an object, or a derived alias, of the right kind and identity,
-    // none is there twice and none is missing. Made on this thread, for one
-    // directory after another in the objects' order.
-    // The memory of the paths seen in one listing, reserved before the
-    // listing is compared: a path seen is the directory's components and
-    // the name, each a String, in a Vec in a node of the set.
-    let reserve_seen = |components: &[String],
-                        entries: &[namespace_layout::Entry]|
-     -> io::Result<Option<Box<dyn report_memory::ReportMemoryLease>>> {
-        enumeration_payer
-            .map(|payer| {
-                let parent = components
-                    .iter()
-                    .fold(64 * (components.len() as u64 + 3), |n, part| {
-                        n + part.len() as u64
-                    });
-                payer.reserve(entries.iter().fold(65536, |n: u64, entry| {
-                    n.saturating_add(parent)
-                        .saturating_add(3 * entry.name_utf16.len() as u64)
-                }))
-            })
-            .transpose()
-    };
-    let compare_listing = |components: &[String],
-                           entries: Vec<namespace_layout::Entry>,
-                           points_installed: bool,
-                           aliases: Option<&super::windows_aliases::StagedWindowsAliases>,
-                           _seen_memory: Option<Box<dyn report_memory::ReportMemoryLease>>|
-     -> io::Result<()> {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut path = Vec::with_capacity(components.len() + 1);
-        path.extend_from_slice(components);
-        path.push(String::new());
-        for entry in entries {
-            if entry.name_utf16 == [46] || entry.name_utf16 == [46, 46] {
-                continue;
-            }
-            let name = String::from_utf16(&entry.name_utf16)
-                .map_err(|_| invalid("owned metadata namespace UTF-16 differs"))?;
-            *path.last_mut().unwrap() = name;
-            if let Some(alias) = aliases.and_then(|aliases| aliases.entry(&path)) {
-                let inserted_name = std::mem::take(path.last_mut().unwrap());
-                if !seen.insert(inserted_name)
-                    || (entry.attributes & 16 != 0) != alias.directory
-                    || (!(recovering && !points_installed)
-                        && (entry.attributes & 0x400 != 0) != points_installed)
-                    || entry.file_id.as_slice() != &alias.file_id_info[8..24]
-                {
-                    return Err(invalid("derived alias namespace identity/type differs"));
-                }
-                continue;
-            }
-            let &(child_index, child_directory, child_reparse) = namespace_index
-                .get(&path)
-                .ok_or_else(|| invalid("unexpected owned metadata namespace entry"))?;
-            let inserted_name = std::mem::take(path.last_mut().unwrap());
-            if !seen.insert(inserted_name)
-                || (entry.attributes & 16 != 0) != child_directory
-                || (if recovering && !points_installed {
-                    (entry.attributes & 0x400 != 0) && !child_reparse
-                } else {
-                    (entry.attributes & 0x400 != 0) != (points_installed && child_reparse)
-                })
-                || entry.file_id.as_slice() != &identity_of(&identities, child_index)?[8..24]
-            {
-                return Err(invalid("owned metadata namespace identity or type differs"));
-            }
-        }
-        let complete = match expected_children.get(components) {
-            Some(expected) => expected == &seen,
-            None => seen.is_empty(),
-        };
-        if !complete {
-            return Err(invalid("missing owned metadata namespace entry"));
-        }
-        Ok(())
-    };
-    let namespace = |points_installed: bool,
-                     aliases: Option<&super::windows_aliases::StagedWindowsAliases>|
+    let mut namespace = |points_installed: bool,
+                         aliases: Option<&super::windows_aliases::StagedWindowsAliases>|
      -> io::Result<()> {
         let pass = if points_installed { 7 } else { 1 };
+        let compare = |namespace: &mut OwnedNamespace, index, components: &[String], listing| {
+            namespace
+                .compare(
+                    components,
+                    listing,
+                    &identities,
+                    aliases,
+                    points_installed,
+                    recovering,
+                )
+                .map_err(|error| at_object(input, "metadata directory listing", index, error))
+        };
+        let extent = |namespace: &OwnedNamespace, components: &[String]| {
+            namespace_layout::listing_memory(namespace.child_count(components))
+                .ok_or_else(|| invalid("owned resource directory enumeration overflow"))
+        };
         let Some(payer) = change_payer else {
-            // One directory after another: a recovery, and a domain that
-            // holds no payer.
+            // Recovery consumes each accounted response immediately. Legacy
+            // unaccounted runs use their existing bounds.
             for index in 0..input.len() {
                 metadata_progress(pass, index as u64);
                 let owned = input.object(index)?;
@@ -978,31 +1063,18 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     continue;
                 }
                 let handle = held(handles, index)?;
-                // A listing is paid for by what it is
-                // (`namespace_layout::listing_memory`); the paths seen are
-                // paid once the names are known.
-                let (enumeration_budget, _enumeration_memory) = if let Some(payer) =
-                    enumeration_payer
-                {
-                    let count = expected_children
-                        .get(directory.components)
-                        .map_or(0, BTreeSet::len);
-                    let (evidence, memory) = namespace_layout::listing_memory(count)
-                        .ok_or_else(|| invalid("owned resource directory enumeration overflow"))?;
-                    let memory = payer.reserve(memory)?;
-                    (Some(evidence), Some(memory))
+                let _memory;
+                let listing = if let Some(payer) = enumeration_payer {
+                    let (evidence, _) = extent(&owned_namespace, directory.components)?;
+                    _memory = payer.reserve(namespace_layout::LIVE_WORKSPACE_BYTES)?;
+                    DirectoryListing::Live(handle, evidence)
                 } else {
-                    (None, None)
+                    let entries = enumerate(handle).map_err(|error| {
+                        at_object(input, "metadata directory listing", index, error)
+                    })?;
+                    DirectoryListing::Buffered(entries)
                 };
-                let entries = enumerate_with_resource_budget(handle, enumeration_budget)?;
-                let seen = reserve_seen(directory.components, &entries)?;
-                compare_listing(
-                    directory.components,
-                    entries,
-                    points_installed,
-                    aliases,
-                    seen,
-                )?;
+                compare(&mut owned_namespace, index, directory.components, listing)?;
             }
             metadata_progress(pass, input.len() as u64);
             return Ok(());
@@ -1014,14 +1086,10 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         // and the listings are compared on this thread in the objects'
         // order, so the same difference is reported first.
         //
-        // A listing is paid for before it is made, by what it is, as
-        // before: the first of a batch as a listing made by itself is, the
-        // others from spare memory. Where the ledger has no spare memory
-        // for one more, or anything else fails for an object behind
-        // listings already paid for (decoding it reserves a workspace of
-        // its own), the batch ends before that object. It is taken again as
-        // the first of the next batch, with this batch's listings returned,
-        // and what it fails with then is the pass's error.
+        // Small listings are paid before each batch. The first needs only
+        // mandatory memory, and the rest use spare memory. A wide listing
+        // ends the batch and streams on this thread after the earlier
+        // listings have been checked, preserving error order.
         let mut next = 0usize;
         while next < input.len() {
             metadata_progress(pass, next as u64);
@@ -1035,21 +1103,31 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                         return Ok(None);
                     }
                     let handle = held(handles, next)?;
-                    let count = expected_children
-                        .get(directory.components)
-                        .map_or(0, BTreeSet::len);
-                    let (evidence, memory) = namespace_layout::listing_memory(count)
-                        .ok_or_else(|| invalid("owned resource directory enumeration overflow"))?;
-                    let memory = if first {
-                        payer.reserve(memory)?
+                    let (evidence, memory) = extent(&owned_namespace, directory.components)?;
+                    let memory = if memory > super::directory_pages::INLINE_BYTES as u64 {
+                        None
+                    } else if first {
+                        Some(payer.reserve(memory)?)
                     } else {
-                        payer.reserve_spare(memory)?
+                        Some(payer.reserve_spare(memory)?)
                     };
                     drop(directory);
                     Ok(Some((owned, handle, evidence, memory, next)))
                 })();
                 match gathered {
-                    Ok(Some(listing)) => batch.push(listing),
+                    Ok(Some((owned, handle, evidence, None, index))) if first => {
+                        let _memory = payer.reserve(namespace_layout::LIVE_WORKSPACE_BYTES)?;
+                        compare(
+                            &mut owned_namespace,
+                            index,
+                            owned.input().components,
+                            DirectoryListing::Live(handle, evidence),
+                        )?;
+                    }
+                    Ok(Some((_, _, _, None, _))) => break,
+                    Ok(Some((owned, handle, evidence, Some(memory), index))) => {
+                        batch.push((owned, handle, evidence, memory, index));
+                    }
                     Ok(None) => {}
                     Err(_) if !first => break,
                     Err(error) => return Err(error),
@@ -1069,40 +1147,16 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                 |(handle, evidence)| enumerate_with_resource_budget(handle, Some(*evidence)),
             );
             drop(asked);
-            // A listing's memory is returned once the listing was compared.
-            //
-            // The paths seen in a listing are needed memory, reserved when
-            // the listing is compared. One directory at a time, nothing but
-            // that directory's listing is held then. Here the later
-            // listings of the batch are held beside it, as spare memory,
-            // and must not be what the reservation is refused for: on a
-            // refusal they are returned, the reservation is made again as
-            // it would be for one directory by itself (its refusal then is
-            // the pass's error, as before), and the directories whose
-            // listings were returned are listed again in the next batch.
-            let mut rest = batch.into_iter().zip(listed);
-            while let Some(((owned, _, _, _memory, ordinal), entries)) = rest.next() {
-                let entries = entries?;
-                let mut resume = None;
-                let seen = match reserve_seen(owned.input().components, &entries) {
-                    Ok(seen) => seen,
-                    Err(refused) if rest.len() == 0 => return Err(refused),
-                    Err(_) => {
-                        resume = Some(ordinal + 1);
-                        rest.by_ref().for_each(drop);
-                        reserve_seen(owned.input().components, &entries)?
-                    }
-                };
-                compare_listing(
+            for ((owned, _, _, _memory, index), entries) in batch.into_iter().zip(listed) {
+                let entries = entries.map_err(|error| {
+                    at_object(input, "metadata directory listing", index, error)
+                })?;
+                compare(
+                    &mut owned_namespace,
+                    index,
                     owned.input().components,
-                    entries,
-                    points_installed,
-                    aliases,
-                    seen,
+                    DirectoryListing::Buffered(entries),
                 )?;
-                if let Some(resume) = resume {
-                    next = resume;
-                }
             }
         }
         metadata_progress(pass, input.len() as u64);
@@ -1769,7 +1823,9 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         let read: Vec<io::Result<(Snapshot, io::Result<()>)>> = super::each_at_once(
             enumeration_payer,
             &items,
-            |(_, item)| read_back_limit.and_then(|limit| report_memory::row_peak(item, limit).ok()),
+            |(_, item)| {
+                read_back_limit.and_then(|limit| report_memory::row_peak(item, limit, false).ok())
+            },
             &read_one,
         );
         for ((index, item), read) in items.iter().zip(read) {
@@ -2199,6 +2255,85 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_directory_checks_exact_names_in_each_pass() {
+        fn expected() -> OwnedNamespace {
+            let mut namespace = OwnedNamespace::default();
+            // The two names share one valid native hard-link identity.
+            for name in ["file", "link"] {
+                namespace
+                    .insert(
+                        &[name.to_owned()],
+                        OwnedName::Object {
+                            index: 1,
+                            directory: false,
+                            reparse: false,
+                            observed: 0,
+                        },
+                    )
+                    .unwrap();
+            }
+            namespace
+        }
+        let entry = |name: &str| namespace_layout::Entry {
+            name_utf16: name.encode_utf16().collect(),
+            attributes: 0,
+            file_id: [42; 16],
+        };
+        let identities = BTreeMap::from([(1, vec![42; 24])]);
+        let compare = |namespace: &mut OwnedNamespace, entries, after| {
+            namespace.compare(
+                &[],
+                DirectoryListing::Buffered(entries),
+                &identities,
+                None,
+                after,
+                false,
+            )
+        };
+        let mut namespace = expected();
+        compare(&mut namespace, vec![entry("file"), entry("link")], false).unwrap();
+        compare(&mut namespace, vec![entry("link"), entry("file")], true).unwrap();
+        let other_parent = expected().compare(
+            &["other".to_owned()],
+            DirectoryListing::Buffered(vec![entry("file")]),
+            &identities,
+            None,
+            false,
+            false,
+        );
+        assert!(other_parent.unwrap_err().to_string().contains("unexpected"));
+
+        for (entries, error) in [
+            (vec![entry("file")], "missing"),
+            (vec![entry("file"), entry("file")], "duplicate"),
+            (vec![entry("file"), entry("Link")], "unexpected"),
+            (
+                vec![
+                    entry("file"),
+                    namespace_layout::Entry {
+                        file_id: [7; 16],
+                        ..entry("link")
+                    },
+                ],
+                "identity or type",
+            ),
+            (
+                vec![
+                    entry("file"),
+                    namespace_layout::Entry {
+                        attributes: 16,
+                        ..entry("link")
+                    },
+                ],
+                "identity or type",
+            ),
+        ] {
+            let refusal = compare(&mut expected(), entries, false).unwrap_err();
+            assert!(refusal.to_string().contains(error), "{refusal}");
+        }
+    }
 
     /// A self-relative descriptor from its SDDL text.
     fn sddl(text: &str) -> Vec<u8> {

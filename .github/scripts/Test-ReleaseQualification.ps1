@@ -183,7 +183,10 @@ try {
             reboot_use = $true; cleanup_ok = $true; integrity_events = @(); guest_bugchecks = 0
             integrity_event_scope = @{ completed = $true; started_utc = '2026-11-24T12:00:00Z'; ended_utc = '2026-11-24T12:01:00Z'
                 partition = '87480000-1234-1234-1234-000000000001'; aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000002}\')
-                other_aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000003}\') } }
+                other_aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000003}\')
+                detach = @{ schema = 1; verified_detached = $true; partition = '87480000-1234-1234-1234-000000000001'
+                    disk_number = 5; other_disk_numbers = @(0, 1)
+                    started_utc = '2026-11-24T12:00:55Z'; finished_utc = '2026-11-24T12:00:58Z' } } }
     })
     $holds = @{'apply-mid-resume'='apply-mid-ranges'; 'apply-mid-rollback'='apply-mid-ranges'; 'seal-recorded-resume'='apply-seal-recorded';
         'handoff-sealed-resume'='handoff-sealed'; 'verify-readonly-rollback'='verify-source-readonly'; 'torn-handoff-resume'='verify-passed'; 'vm-verify-passed-rollback'='verify-passed';
@@ -209,8 +212,10 @@ try {
         $cases += @{
             case_id = "restart-postflush-$mode"; route = 'restart'; verify = 'fast'; passed = $true
             outcome = $outcome; expected = $outcome; manifest = 'identical'; working_filesystem = 'NTFS'
+            exact_manifest = $mode -ceq 'rollback'
             hold = 'winpe-postflush-before-discovery'; reached_hold = $true; interruption = 'vm-turned-off'; recovery = $mode
             boot = @{ filesystem = 'NTFS'; boot_utc = '2026-11-24T12:00:00Z' }
+            restart_power_cut = @{ cut_utc = '2026-11-24T11:57:00Z'; observed_vm_off = $true; previous_boot_utc = '2026-11-24T11:00:00Z' }
             cleanup_outcome = 'working storage retained by harness'
             prompt_wait_seconds = if ($mode -eq 'resume') { 186 } else { 1 }
             postflush = @{ native_bytes_written = 4096; delayed_discovery_bytes = 4096; released = $false
@@ -221,10 +226,10 @@ try {
     $torn.simulated_torn_marker = $true; $torn.torn_marker_settled = $true
     $boot = $cases | Where-Object { $_.case_id -eq 'full-system' }
     $boot.outcome = 'BOOTED-ON-REFS'; $boot.expected = $boot.outcome; $boot.manifest = 'identical'; $boot.refs = '3.14'
-    $boot.route = 'boot'; $boot.windows = '26300'; $boot.windows_edition = 48
-    $boot.observed_target_format = 'dev-drive'; $boot.observed_target_clusters = 4096
+    $boot.route = 'boot'; $boot.windows = '26300'; $boot.windows_edition = 48; $boot.windows_revision = 9457
+    $boot.observed_target_format = 'dev-drive'; $boot.observed_target_clusters = 4096; $boot.observed_target_sectors = 512
     $boot.boot = @{ filesystem = 'ReFS'; disk = 0; disks = @(@{ Number = 0 }); partition = 3; cluster_bytes = 4096; secure_boot = $true
-        build = '26300'; windows_edition = 48; refs_version = '3.14'
+        build = '26300'; windows_edition = 48; windows_revision = 9457; refs_version = '3.14'; sector_bytes = 512
         signatures = @(
             @{ file = 'System32\winload.efi'; status = 'Valid'; signer = 'CN=Microsoft Windows, O=Microsoft Corporation'; sha256 = '1' * 64 },
             @{ file = 'System32\drivers\refs.sys'; status = 'Valid'; signer = 'CN=Microsoft Windows, O=Microsoft Corporation'; sha256 = '2' * 64 }
@@ -243,19 +248,89 @@ try {
         boot = @{ filesystem = 'ReFS'; cluster_bytes = 4096 }
     }
     $restartProfile = $cases | Where-Object case_id -EQ 'restart-convert'
-    $restartProfile.route = 'restart'; $restartProfile.windows = 26100; $restartProfile.windows_edition = 7
+    $restartProfile.route = 'restart'; $restartProfile.windows = 26100; $restartProfile.windows_edition = 7; $restartProfile.windows_revision = 2886
     $restartProfile.refs = '3.14'; $restartProfile.observed_target_format = 'dev-drive'; $restartProfile.observed_target_clusters = 4096
+    $restartProfile.observed_target_sectors = 512
     $resumedProfile = $cases | Where-Object case_id -EQ 'restart-postflush-resume'
-    $resumedProfile.windows = 26100; $resumedProfile.windows_edition = 7
+    $resumedProfile.windows = 26100; $resumedProfile.windows_edition = 7; $resumedProfile.windows_revision = 2886
     $resumedProfile.refs = '3.14'; $resumedProfile.observed_target_format = 'dev-drive'; $resumedProfile.observed_target_clusters = 4096
+    $resumedProfile.observed_target_sectors = 512
     foreach ($mode in 'resume', 'rollback') {
         $source = $cases | Where-Object case_id -EQ "restart-postflush-$mode"
         $client = $source.Clone()
         $client.postflush = $source.postflush.Clone()
+        $client.boot = $source.boot.Clone()
         $client.case_id = "restart-w11-postflush-$mode"
         $client.windows = 26300; $client.windows_edition = 48; $client.windows_revision = 9457
+        $client.boot.windows_build = 26300; $client.boot.windows_edition = 48; $client.boot.windows_revision = 9457
+        $client.restart_fixture = @{ windows_build = 26300; windows_edition = 48; windows_revision = 9457 }
         $client.prompt_wait_seconds = 1
         $cases += $client
+    }
+    foreach ($case in Get-VerifiedRestartCases) {
+        $source = $cases | Where-Object case_id -EQ "restart-w11-postflush-$($case.recovery)"
+        $verified = $source.Clone()
+        $verified.Remove('postflush')
+        $verified.case_id = $case.case_id
+        $verified.verify = $case.verify
+        $verified.hold = $case.hold
+        $verified.exact_manifest = $case.recovery -ceq 'rollback'
+        $verified.verified_source = @{ disk_guid = '52ab4bae-0fd4-40cc-9d06-6819cd8df7a3'; partition_guid = '71c07f5c-8a3f-4e36-9e40-5f59673dcf02'
+            partition_offset = 32GB; partition_bytes = 2GB }
+        $verified.verified_returned_source = $verified.verified_source.Clone()
+        $verified.verified_handoff = @{
+            kind = 'offline-prepared-readonly-verification-stop-v1'
+            source = $verified.verified_source.Clone()
+            partition_offset = 32GB; partition_bytes = 2GB; selected_sha256 = 'b' * 64
+            expected_restored_selected_sha256 = 'a' * 64
+            native_objects_verified = 241; retained_map_bindings = 21
+            verification_policy = if ($case.verify -eq 'thorough') { 'full_content' } else { 'extent_identity_v1' }
+            streams_hashed = if ($case.verify -eq 'thorough') { 140 } else { 120 }
+            streams_without_content_baseline = if ($case.verify -eq 'thorough') { 0 } else { 20 }
+            read_only_verification_completed = $true; handoff_write_started = $false
+        }
+        $verified.verified_terminal_results = @(@{
+            kind = if ($case.recovery -eq 'resume') { 'actual-cold-verified-before-handoff-v2' } else { 'actual-cold-ABT-native-before-writable-v1' }
+            source = $verified.verified_source.Clone()
+            replay_closed = $true; actual_native_and_maps_before_writable = $true
+            selected_sha256 = if ($case.recovery -eq 'resume') { 'b' * 64 } else { 'a' * 64 }
+            readonly_native_metadata_objects = 241; retained_map_bindings = 21
+            verification_policy = if ($case.recovery -eq 'resume') { $verified.verified_handoff.verification_policy }
+            readonly_streams_hashed = if ($case.recovery -eq 'resume') { $verified.verified_handoff.streams_hashed } else { 0 }
+            readonly_streams_without_content_baseline = if ($case.recovery -eq 'resume') { $verified.verified_handoff.streams_without_content_baseline } else { 0 }
+            partition_attributes_restored = $true; original_boot_selection_verified = $true; unrelated_boot_entries_preserved = $true
+        })
+        if ($case.hold -ceq 'winpe-after-verified-handoff') {
+            $verified.verified_handoff = @{
+                kind = 'offline-prepared-durable-handoff-stop-v1'; source = $verified.verified_source.Clone()
+                selected_sha256 = 'b' * 64; handoff_durable = $true; native_read_only = $true; normal_boot_restoration_started = $false
+            }
+            $verified.verified_terminal_results[0].kind = 'actual-cold-HND-native-before-writable-v1'
+            $verified.verified_terminal_results[0].native_bytes_written = 0
+            $verified.durable_rollback_probe_exit = 1
+            $verified.durable_rollback_refusals = @(@{
+                kind = 'offline-prepared-durable-handoff-rollback-refused-v1'; source = $verified.verified_source.Clone()
+                selected_sha256 = 'b' * 64; handoff_durable = $true; payload_writer_issued = $false
+            })
+        }
+        if ($case.hold -ceq 'winpe-torn-verified-handoff') {
+            $verified.verified_handoff = @{
+                kind = 'offline-prepared-torn-handoff-injected-v1'; journal_offset = 0; prefix_bytes = 512
+                marker_sha256 = 'c' * 64; selected_sha256 = 'b' * 64
+            }
+            $verified.torn_handoff_settlement = @{
+                kind = 'offline-prepared-torn-handoff-settled-v1'; source = $verified.verified_source.Clone()
+                selected_new_bytes_verified = $true; selected_sha256 = 'b' * 64
+                settled = @{ marker = 'handoff'; settled_as = 'not written'; journal_offset = 0; found_sha256 = 'c' * 64 }
+            }
+            $verified.verified_terminal_results[0].native_bytes_written = 0
+        }
+        if ($case.hold -ceq 'winpe-fail-final-verification') {
+            $verified.verified_handoff.kind = 'offline-prepared-final-verification-failure-v1'
+            $verified.verified_handoff.observed_native_objects = 241
+            $verified.verified_handoff.read_only_verification_completed = $false
+        }
+        $cases += $verified
     }
     $eventFixture = $cases | Where-Object case_id -eq 'integrity-event-131'
     $eventFixture.route = 'integrity'; $eventFixture.windows = 26300; $eventFixture.windows_edition = 48
@@ -291,11 +366,95 @@ try {
         $server.observed_target_format = if ($server.case_id -eq 'devdrive') { 'dev-drive' } else { 'standard' }
         $server.observed_target_clusters = if ($server.case_id -eq 'std-64k') { 65536 } else { 4096 }
     }
+    foreach ($profile in $cases | Where-Object case_id -in @('lived-in', 'lived-in-64k', 'std-4k', 'std-64k', 'devdrive')) {
+        $profile.windows_revision = if ($profile.windows -eq '26300') { 9457 } else { 2886 }
+        $profile.observed_target_sectors = 512
+        $profile.source_fixture_geometry = @{ ntfs_version = '3.1'; bytes_per_sector = 512; disk_logical_sector = 512; bytes_per_physical_sector = 4096
+            bytes_per_cluster = 4096; bytes_per_file_record = 1024 }
+    }
     . "$PSScriptRoot/../../lab/GateRoundCases.ps1"
     $gateCases = Get-GateRoundExpectations @('fixtures', 'data', 'full', 'server', 'running')
     foreach ($case in $gateCases.Keys | Where-Object { $_ -notin $cases.case_id }) {
         $cases += @{ case_id = $case; route = Get-GateRoundCaseRoute $case; passed = $true; expected = $gateCases[$case]
             outcome = $gateCases[$case]; manifest = 'identical'; cleanup_ok = $true }
+    }
+    foreach ($row in $cases | Where-Object route -CEQ 'running') {
+        $row.manifest = $null
+        $converted = $row.case_id -in 'c-convert', 'c-cut-apply-mid', 'c-cut-verify'
+        $row.boot = @{ filesystem = if ($converted) { 'ReFS' } else { 'NTFS' }; health = 'Healthy'; cluster_bytes = 4096
+            boot_utc = '2026-11-24T14:00:00Z' }
+        if ($converted) {
+            $row.windows = 26300; $row.windows_edition = 48; $row.windows_revision = 9457
+            $row.refs = '3.14'; $row.observed_target_format = 'dev-drive'
+            $row.observed_target_clusters = 4096; $row.observed_target_sectors = 512
+        }
+    }
+    $runningConvert = $cases | Where-Object case_id -CEQ 'c-convert'
+    $runningConvert.running_use = @{
+        passed = $true; restarts = @('start 1: ReFS Healthy', 'start 2: ReFS Healthy')
+        steps = @(foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature', 'ReFS events') { @{ step = $step; ok = $true } })
+    }
+    $runningPreparation = $cases | Where-Object case_id -CEQ 'c-cut-preparation'
+    $runningPreparation.interruption = 'vm-turned-off'; $runningPreparation.recovery = 'rollback'
+    $runningVerify = $cases | Where-Object case_id -CEQ 'c-cut-verify'
+    $runningVerify.hold = 'verify-source-readonly'; $runningVerify.reached_hold = $true
+    $runningVerify.interruption = 'vm-turned-off'; $runningVerify.recovery = 'resume'
+    $unusualGeometryCases = @('512-to-4k', '512-to-64k', '4kn-4k', '4kn-64k-to-64k')
+    $unusualGeometryCases += @($unusualGeometryCases | ForEach-Object { "std-$_" })
+    $unusualGeometryCases += @('large-records-to-4k', 'large-records-to-64k')
+    foreach ($profile in $cases | Where-Object case_id -in $unusualGeometryCases) {
+        $server = $profile.case_id.StartsWith('std-')
+        $native4k = $profile.case_id -match '4kn'
+        $largeRecords = $profile.case_id -like 'large-records-*'
+        $profile.windows = if ($server) { 26100 } else { 26300 }
+        $profile.windows_edition = if ($server) { 79 } else { 48 }
+        $profile.windows_revision = if ($server) { 2886 } else { 9457 }
+        $profile.refs = '3.14'
+        $profile.observed_target_format = if ($server) { 'standard' } else { 'dev-drive' }
+        $profile.observed_target_clusters = if ($profile.case_id.EndsWith('-64k')) { 65536 } else { 4096 }
+        $sector = if ($native4k) { 4096 } else { 512 }
+        $cluster = if ($native4k) { $profile.observed_target_clusters } elseif ($largeRecords) { 4096 } else { 512 }
+        $profile.observed_target_sectors = $sector
+        $profile.source_fixture_geometry = @{ ntfs_version = '3.1'; bytes_per_sector = $sector; disk_logical_sector = $sector
+            bytes_per_physical_sector = $sector; bytes_per_cluster = $cluster; bytes_per_file_record = if ($largeRecords) { 4096 } else { 1024 } }
+    }
+    foreach ($row in $cases | Where-Object { $transformationRecoveryCases.Contains($_.case_id) }) {
+        $row.hold = 'apply-mid-ranges'; $row.reached_hold = $true; $row.interruption = 'process-termination'
+        $row.recovery = if ($row.outcome -eq 'rolled-back') { 'rollback' } else { 'resume' }
+        $row.exact_manifest = $row.recovery -eq 'rollback'
+        $row.plain_report_fault = @{ original_sha256 = '2' * 64; damaged_sha256 = '3' * 64; worker_sha256 = $hashes['ntfs2refs.exe'] }
+        $row.manifest_baseline = if ($row.case_id -cmatch '^(cloud|projfs)-report-') { 'manifest-before-downloaded.jsonl' } else { 'manifest-before.jsonl' }
+        if ($requiredRecoveryOmissions.ContainsKey($row.case_id)) { $row.recovery_omissions = @($requiredRecoveryOmissions[$row.case_id]) }
+        if ($row.case_id -clike 'efs-report-*') {
+            $row.protected_plain_scratch = @{ protected = $true; permissive_parent_verified = $true; copies = 1
+                copy_bytes = 5000; copy_directory_checked = $true; shadow_checked = $true }
+            $row.scratch_dacl_restored = $true
+            $row.preflight_working_directories_left = 0
+        }
+    }
+    $sviResume = $cases | Where-Object case_id -CEQ 'svi-report-resume'
+    $sviResume.transformation_facts_fault = @{ original_sha256 = '5' * 64; damaged_sha256 = '6' * 64
+        restored_sha256 = '5' * 64; worker_sha256 = $hashes['ntfs2refs.exe']; native_exit = 1; refused = $true }
+    $seedDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+        [Text.Encoding]::ASCII.GetBytes('deduplicated text, the same in every file ' * 40000))).ToLowerInvariant()
+    foreach ($row in $cases | Where-Object case_id -in 'dedup', 'dedup-report-resume', 'dedup-report-rollback') {
+        $row.dedup_content = @{}
+        foreach ($phase in 'optimized_source', 'returned_volume') {
+            $row.dedup_content[$phase] = @(foreach ($i in 1..4) { @{ path = "\feature-dedup\dedup-$i.bin"; sha256 = $seedDigest } })
+        }
+    }
+    $wofAlgorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3 }
+    foreach ($row in $cases | Where-Object case_id -in 'wof-plain', 'wof-report-resume', 'wof-report-rollback') {
+        $row.wof_content = @{
+            source = @(foreach ($name in $wofAlgorithms.Keys) {
+                @{ path = "\feature-wof\wof-$name.bin"; wof_algorithm = $wofAlgorithms[$name]; bytes = 721234; sha256 = '9' * 64 }
+            })
+        }
+        $row.wof_content.returned_volume = @(foreach ($file in $row.wof_content.source) {
+            $returned = $file.Clone()
+            if ($row.outcome -cne 'rolled-back') { $returned.wof_algorithm = $null }
+            $returned
+        })
     }
     foreach ($row in $cases) {
         $row.converter_sha256 = $hashes['ntfs2refs.exe']
@@ -311,6 +470,44 @@ try {
     $withoutProviderCase.cases = @($cases | Where-Object case_id -ne 'projfs-plain')
     Save-Json $withoutProviderCase $labPath
     Invoke-Gate 'missing-required-provider-case' 'Missing required Hyper-V gate case projfs-plain'
+    $reportRollback = $cases | Where-Object case_id -eq 'cloud-report-rollback'
+    $damage = $reportRollback.plain_report_fault.damaged_sha256
+    $reportRollback.plain_report_fault.damaged_sha256 = $reportRollback.plain_report_fault.original_sha256
+    Save-Json $lab $labPath
+    Invoke-Gate 'unchanged-optional-transform-report' 'Incomplete transformation recovery evidence for Hyper-V case cloud-report-rollback'
+    $reportRollback.plain_report_fault.damaged_sha256 = $damage
+    $reportRollback.plain_report_fault.worker_sha256 = '4' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'wrong-transform-recovery-worker' 'Incomplete transformation recovery evidence for Hyper-V case cloud-report-rollback'
+    $reportRollback.plain_report_fault.worker_sha256 = $hashes['ntfs2refs.exe']
+    $reportRollback.manifest_baseline = 'manifest-before.jsonl'
+    Save-Json $lab $labPath
+    Invoke-Gate 'cloud-rollback-compared-to-before-hydration' 'Incomplete transformation recovery evidence for Hyper-V case cloud-report-rollback'
+    $reportRollback.manifest_baseline = 'manifest-before-downloaded.jsonl'
+    $sviResume.transformation_facts_fault.restored_sha256 = '7' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'restored-transform-facts-differ' 'Incomplete authoritative transformation fault evidence for Hyper-V case svi-report-resume'
+    $sviResume.transformation_facts_fault.restored_sha256 = $sviResume.transformation_facts_fault.original_sha256
+    $omission = $cases | Where-Object case_id -CEQ 'projfs-omit-report-resume'
+    $omission.recovery_omissions = @("projfs_left_out`t\feature-projfs-down\projected\present.bin")
+    Save-Json $lab $labPath
+    Invoke-Gate 'projfs-recovery-omits-a-different-file' 'Unexpected provider omissions after Hyper-V recovery projfs-omit-report-resume'
+    $omission.recovery_omissions = @($requiredRecoveryOmissions[$omission.case_id])
+    $dedupResume = $cases | Where-Object case_id -CEQ 'dedup-report-resume'
+    $dedupResume.dedup_content.returned_volume[0].sha256 = '8' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'dedup-resume-changed-seed-data' 'Incomplete deduplication content evidence for Hyper-V case dedup-report-resume'
+    $dedupResume.dedup_content.returned_volume[0].sha256 = $seedDigest
+    $efsResume = $cases | Where-Object case_id -CEQ 'efs-report-resume'
+    $efsResume.scratch_dacl_restored = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'efs-scratch-acl-not-restored' 'Incomplete EFS scratch protection evidence for Hyper-V case efs-report-resume'
+    $efsResume.scratch_dacl_restored = $true
+    $wofRollback = $cases | Where-Object case_id -CEQ 'wof-report-rollback'
+    $wofRollback.wof_content.returned_volume[0].wof_algorithm = 2
+    Save-Json $lab $labPath
+    Invoke-Gate 'wof-rollback-returned-a-different-algorithm' 'Incomplete WOF algorithm or content evidence for Hyper-V case wof-report-rollback'
+    $wofRollback.wof_content.returned_volume[0].wof_algorithm = 0
     Save-Json $lab $labPath
     foreach ($test in @(
         @('resume', 'hold_at', '', 'Invalid interruption evidence'),
@@ -469,6 +666,33 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'native-idle-misattributed-event' 'Incomplete integrity evidence for Hyper-V case integrity-native-idle'
     $idleControl.integrity_events = @()
+    $detach = $idleControl.integrity_event_scope.detach
+    $idleControl.integrity_event_scope.detach = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-missing-detach' 'Invalid detach evidence for Hyper-V case integrity-native-idle'
+    $idleControl.integrity_event_scope.detach = $detach
+    $idleControl.integrity_event_scope.ended_utc = '2026-11-24T12:00:56Z'
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-observation-ended-before-detach' 'Invalid detach evidence for Hyper-V case integrity-native-idle'
+    $idleControl.integrity_event_scope.ended_utc = '2026-11-24T12:01:00Z'
+    $diskEvent = @{ provider = 'disk'; id = 51; time_utc = '2026-11-24T12:00:59Z'; storage_device = '\Device\Harddisk5\DR7' }
+    $idleControl.integrity_events = @($diskEvent)
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-target-detach-event' ([regex]::Escape('Disk event 51 on \Device\Harddisk5\DR7 during fixture detach'))
+    $diskEvent.storage_device = '\Device\Harddisk1\DR1'
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-other-disk-detach-event'
+    $diskEvent.storage_device = '\Device\Harddisk9\DR2'
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-unknown-disk-detach-event' 'Disk event 51 on unverified device'
+    $diskEvent.storage_device = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-unattributed-detach-event' 'Disk event 51 during fixture detach has no attributable device'
+    $diskEvent.storage_device = '\Device\Harddisk5\DR7'
+    $diskEvent.time_utc = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'native-idle-detach-event-missing-time' 'Disk event 51 has no valid time'
+    $idleControl.integrity_events = @()
     Save-Json $lab $labPath
     $record = Get-Content -LiteralPath (Join-Path $root 'all-valid/QUALIFICATION.json') -Raw | ConvertFrom-Json
     $bootProfile = $record.profiles | Where-Object case_id -CEQ 'full-system'
@@ -491,6 +715,106 @@ try {
         throw 'Restart recovery matrix dropped the write, boot or cleanup evidence'
     }
     $postflushResume = $cases | Where-Object case_id -EQ 'restart-postflush-resume'
+    if ($restart.restart_power_cut.observed_vm_off -ne $true) { throw 'Recovery matrix dropped the observed VM off state' }
+    $postflushResume.restart_power_cut.observed_vm_off = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'restart-cut-off-state-missing' 'Incomplete VM power cut or new Windows boot evidence for restart-postflush-resume'
+    $postflushResume.restart_power_cut.observed_vm_off = $true
+    $savedBoot = $postflushResume.boot.boot_utc
+    $postflushResume.boot.boot_utc = $postflushResume.restart_power_cut.previous_boot_utc
+    Save-Json $lab $labPath
+    Invoke-Gate 'restart-cut-old-guest-boot' 'Incomplete VM power cut or new Windows boot evidence for restart-postflush-resume'
+    $postflushResume.boot.boot_utc = ([datetimeoffset]$postflushResume.restart_power_cut.cut_utc).AddSeconds(-1).ToString('o')
+    Save-Json $lab $labPath
+    Invoke-Gate 'restart-cut-after-reported-new-boot' 'Incomplete VM power cut or new Windows boot evidence for restart-postflush-resume'
+    $postflushResume.boot.boot_utc = $savedBoot
+    $postflushRollback = $cases | Where-Object case_id -CEQ 'restart-postflush-rollback'
+    $postflushRollback.exact_manifest = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'postflush-rollback-allows-manifest-changes' 'Missing exact NTFS rollback comparison for restart-postflush-rollback'
+    $postflushRollback.exact_manifest = $true
+    $verifiedResume = $cases | Where-Object case_id -EQ 'restart-w11-fast-resume'
+    $failedVerification = $cases | Where-Object case_id -CEQ 'restart-w11-fast-verification-failure-rollback'
+    $failedVerification.verified_handoff.handoff_write_started = $true
+    Save-Json $lab $labPath
+    Invoke-Gate 'failed-verification-started-handoff' 'Incomplete rollback evidence after failed WinPE verification for restart-w11-fast-verification-failure-rollback'
+    $failedVerification.verified_handoff.handoff_write_started = $false
+    $failedVerification.verified_terminal_results[0].selected_sha256 = 'b' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'failed-verification-restored-wrong-bytes' 'Incomplete rollback evidence after failed WinPE verification for restart-w11-fast-verification-failure-rollback'
+    $failedVerification.verified_terminal_results[0].selected_sha256 = 'a' * 64
+    $tornResume = $cases | Where-Object case_id -CEQ 'restart-w11-fast-torn-handoff-resume'
+    $tornResume.torn_handoff_settlement.settled.found_sha256 = 'd' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'torn-handoff-settles-a-different-marker' 'Incomplete recovery evidence for torn WinPE handoff in restart-w11-fast-torn-handoff-resume'
+    $tornResume.torn_handoff_settlement.settled.found_sha256 = 'c' * 64
+    $tornResume.torn_handoff_settlement.selected_new_bytes_verified = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'torn-handoff-settled-without-verifying-source' 'Incomplete recovery evidence for torn WinPE handoff in restart-w11-fast-torn-handoff-resume'
+    $tornResume.torn_handoff_settlement.selected_new_bytes_verified = $true
+    $tornResume.verified_handoff.journal_offset = '0'
+    Save-Json $lab $labPath
+    Invoke-Gate 'torn-handoff-offset-is-string' 'Incomplete recovery evidence for torn WinPE handoff in restart-w11-fast-torn-handoff-resume'
+    $tornResume.verified_handoff.journal_offset = 0
+    $durableResume = $cases | Where-Object case_id -CEQ 'restart-w11-fast-after-handoff-resume'
+    $durableResume.verified_terminal_results[0].native_bytes_written = 512
+    Save-Json $lab $labPath
+    Invoke-Gate 'durable-handoff-resume-wrote-source-bytes' 'Incomplete recovery evidence after durable WinPE handoff for restart-w11-fast-after-handoff-resume'
+    $durableResume.verified_terminal_results[0].native_bytes_written = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'durable-handoff-write-count-is-boolean' 'Incomplete recovery evidence after durable WinPE handoff for restart-w11-fast-after-handoff-resume'
+    $durableResume.verified_terminal_results[0].native_bytes_written = 0
+    $durableResume.durable_rollback_probe_exit = 0
+    Save-Json $lab $labPath
+    Invoke-Gate 'durable-handoff-rollback-returned-success' 'Incomplete recovery evidence after durable WinPE handoff for restart-w11-fast-after-handoff-resume'
+    $durableResume.durable_rollback_probe_exit = $true
+    Save-Json $lab $labPath
+    Invoke-Gate 'durable-handoff-rollback-exit-is-boolean' 'Incomplete recovery evidence after durable WinPE handoff for restart-w11-fast-after-handoff-resume'
+    $durableResume.durable_rollback_probe_exit = 1
+    $durableResume.durable_rollback_refusals[0].payload_writer_issued = $true
+    Save-Json $lab $labPath
+    Invoke-Gate 'durable-handoff-rollback-issued-writer' 'Incomplete recovery evidence after durable WinPE handoff for restart-w11-fast-after-handoff-resume'
+    $durableResume.durable_rollback_refusals[0].payload_writer_issued = $false
+    $verifiedResume.verified_handoff.handoff_write_started = $true
+    Save-Json $lab $labPath
+    Invoke-Gate 'verification-interruption-after-marker-start' 'Incomplete durable WinPE read-only verification evidence for restart-w11-fast-resume'
+    $verifiedResume.verified_handoff.handoff_write_started = $false
+    $verifiedResume.verified_terminal_results[0].selected_sha256 = 'c' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'verification-recovery-with-different-target' 'Incomplete terminal WinPE recovery evidence for restart-w11-fast-resume'
+    $verifiedResume.verified_terminal_results[0].selected_sha256 = 'b' * 64
+    $thoroughRestart = $cases | Where-Object case_id -CEQ 'restart-w11-thorough-resume'
+    $thoroughRestart.verified_handoff.verification_policy = 'extent_identity_v1'
+    Save-Json $lab $labPath
+    Invoke-Gate 'thorough-restart-with-fast-verification' 'Incomplete terminal WinPE recovery evidence for restart-w11-thorough-resume'
+    $thoroughRestart.verified_handoff.verification_policy = 'full_content'
+    $thoroughRestart.verified_handoff.streams_without_content_baseline = 1
+    Save-Json $lab $labPath
+    Invoke-Gate 'thorough-restart-with-an-unhashed-stream' 'Incomplete terminal WinPE recovery evidence for restart-w11-thorough-resume'
+    $thoroughRestart.verified_handoff.streams_without_content_baseline = 0
+    $verifiedRollback = $cases | Where-Object case_id -EQ 'restart-w11-fast-rollback'
+    $rollbackProof = $record.recovery | Where-Object case_id -CEQ 'restart-w11-fast-rollback'
+    if ($rollbackProof.verified_handoff.expected_restored_selected_sha256 -cne ('a' * 64) -or
+        $rollbackProof.verified_terminal_results[0].selected_sha256 -cne ('a' * 64)) {
+        throw 'Restart rollback matrix dropped the selected-range receipts'
+    }
+    $verifiedRollback.verified_terminal_results[0].selected_sha256 = 'b' * 64
+    Save-Json $lab $labPath
+    Invoke-Gate 'verification-rollback-with-new-target-digest' 'Incomplete terminal WinPE recovery evidence for restart-w11-fast-rollback'
+    $verifiedRollback.verified_terminal_results[0].selected_sha256 = 'a' * 64
+    $verifiedRollback.verified_terminal_results[0].unrelated_boot_entries_preserved = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'verification-rollback-with-changed-boot-entries' 'Incomplete terminal WinPE recovery evidence for restart-w11-fast-rollback'
+    $verifiedRollback.verified_terminal_results[0].unrelated_boot_entries_preserved = $true
+    $verifiedRollback.exact_manifest = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'verification-rollback-with-allowances' 'Missing exact NTFS rollback comparison for restart-w11-fast-rollback'
+    $verifiedRollback.exact_manifest = $true
+    $partition = $verifiedRollback.verified_returned_source.partition_guid
+    $verifiedRollback.verified_returned_source.partition_guid = 'fa32feca-3197-4f49-93a9-a0b2c3d4e5f6'
+    Save-Json $lab $labPath
+    Invoke-Gate 'verification-rollback-with-replaced-partition' 'Mismatched GPT source identity for restart-w11-fast-rollback'
+    $verifiedRollback.verified_returned_source.partition_guid = $partition
     $postflushResume.postflush.released = $true
     Save-Json $lab $labPath
     Invoke-Gate 'pause-released-before-cut' 'Incomplete durable WinPE write evidence for restart-postflush-resume'
@@ -515,21 +839,43 @@ try {
         throw 'Recovery matrix dropped the running-Windows cut or claimed unobserved results'
     }
     $bootProfile = $record.profiles | Where-Object case_id -CEQ 'full-system'
-    if (@($record.profiles).Count -ne 9 -or
+    if (@($record.profiles).Count -ne 28 -or
         $bootProfile.windows_build -ne 26300 -or $bootProfile.windows_edition -ne 48 -or
         $report -notmatch 'full-system \| boot \| 26300 \| 48 \| dev-drive \| 3.14 \| 4096' -or
         $report -notmatch 'std-64k \| data \| 26100 \| 79 \| standard \| 3\.14 \| 65536' -or
+        $report -notmatch 'std-4kn-64k-to-64k \| data \| 26100 \| 79 \| standard \| 3\.14 \| 65536 \| 2886 \| 4096 \| 3\.1 \| 65536 \| 1024 \| 4096' -or
+        $report -notmatch '512-to-64k \| data \| 26300 \| 48 \| dev-drive \| 3\.14 \| 65536 \| 9457 \| 512 \| 3\.1 \| 512 \| 1024 \| 512' -or
+        $report -notmatch 'large-records-to-64k \| data \| 26300 \| 48 \| dev-drive \| 3\.14 \| 65536 \| 9457 \| 512 \| 3\.1 \| 4096 \| 4096 \| 512' -or
+        $report -notmatch 'c-convert \| running \| 26300 \| 48 \| dev-drive \| 3\.14 \| 4096 \| 9457 \| 512' -or
         $report -notmatch 'lived-in-64k \| data \| 26300 \| 48 \| dev-drive \| 3\.14 \| 65536' -or
         $report -notmatch 'restart-convert \| restart \| 26100 \| 7 \| dev-drive \| 3.14 \| 4096' -or
         $report -notmatch 'restart-postflush-resume \| restart \| 26100 \| 7 \| dev-drive \| 3.14 \| 4096' -or
-        $report -notmatch 'restart-w11-postflush-resume \| restart \| 26300 \| 48 \| dev-drive \| 3.14 \| 4096') {
+        $report -notmatch 'restart-w11-postflush-resume \| restart \| 26300 \| 48 \| dev-drive \| 3.14 \| 4096 \| 9457 \| 512' -or
+        $report -notmatch 'restart-w11-fast-resume \| restart \| 26300 \| 48 \| dev-drive \| 3.14 \| 4096 \| 9457 \| 512' -or
+        $report -notmatch 'restart-w11-thorough-resume \| restart \| 26300 \| 48 \| dev-drive \| 3.14 \| 4096 \| 9457 \| 512') {
         throw 'Platform matrix did not preserve the observed profile or included incomplete evidence'
     }
+    $runningConvert.running_use.restarts = @('start 1: ReFS Healthy')
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-running-windows-reboot' 'Incomplete running-Windows servicing or reboot evidence for c-convert'
+    $runningConvert.running_use.restarts = @('start 1: ReFS Healthy', 'start 2: ReFS Healthy')
+    $runningVerify.reached_hold = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-running-windows-verify-hold' 'Incomplete running-Windows recovery evidence for c-cut-verify'
+    $runningVerify.reached_hold = $true
     $windowsResume = $cases | Where-Object case_id -EQ 'restart-w11-postflush-resume'
     $windowsResume.windows_revision = $null
     Save-Json $lab $labPath
     Invoke-Gate 'missing-windows11-fixture-profile' 'Incomplete Windows 11 fixture profile for restart-w11-postflush-resume'
     $windowsResume.windows_revision = 9457
+    $windowsResume.restart_fixture.windows_revision = 9458
+    Save-Json $lab $labPath
+    Invoke-Gate 'wrong-restarted-windows11-revision' 'Incomplete Windows 11 fixture profile for restart-w11-postflush-resume'
+    $windowsResume.restart_fixture.windows_revision = 9457
+    $windowsResume.observed_target_sectors = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-restarted-refs-sector-size' 'Incomplete observed Windows revision or ReFS sector size for restart-w11-postflush-resume'
+    $windowsResume.observed_target_sectors = 512
     $windowsResume.observed_target_format = $null
     Save-Json $lab $labPath
     Invoke-Gate 'missing-windows11-refs-profile' 'Missing observed platform profile for restart-w11-postflush-resume'
@@ -551,6 +897,30 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'wrong-server-edition' 'Observed platform profile differs for std-64k'
     $serverWide.windows_edition = 79
+    $serverWide.source_fixture_geometry.bytes_per_physical_sector = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-observed-server-geometry' 'Incomplete observed Windows revision or filesystem geometry for std-64k'
+    $serverWide.source_fixture_geometry.bytes_per_physical_sector = 4096
+    $server4kn = $cases | Where-Object case_id -CEQ 'std-4kn-64k-to-64k'
+    $server4kn.observed_target_sectors = 512
+    $server4kn.source_fixture_geometry.bytes_per_sector = 512
+    $server4kn.source_fixture_geometry.disk_logical_sector = 512
+    Save-Json $lab $labPath
+    Invoke-Gate 'wrong-observed-4kn-geometry' 'Observed source geometry differs for std-4kn-64k-to-64k'
+    $server4kn.observed_target_sectors = 4096
+    $server4kn.source_fixture_geometry.bytes_per_sector = 4096
+    $server4kn.source_fixture_geometry.disk_logical_sector = 4096
+
+    $client512 = $cases | Where-Object case_id -CEQ '512-to-4k'
+    $client512.source_fixture_geometry.bytes_per_cluster = 4096
+    Save-Json $lab $labPath
+    Invoke-Gate 'wrong-observed-512-byte-cluster' 'Observed source geometry differs for 512-to-4k'
+    $client512.source_fixture_geometry.bytes_per_cluster = 512
+    $largeRecordProfile = $cases | Where-Object case_id -CEQ 'large-records-to-64k'
+    $largeRecordProfile.source_fixture_geometry.bytes_per_file_record = 1024
+    Save-Json $lab $labPath
+    Invoke-Gate 'wrong-observed-ntfs-record-width' 'Observed source geometry differs for large-records-to-64k'
+    $largeRecordProfile.source_fixture_geometry.bytes_per_file_record = 4096
 
     foreach ($test in @(
         @('many-16k-to-64k', 'ntfs_cluster', 4096, 'Wrong source geometry or verification mode'),
@@ -707,7 +1077,142 @@ try {
             $crashes[0].bugcheck -ne '0x139' -or ([datetimeoffset]$crashes[0].time_utc).UtcDateTime -ne $started.AddSeconds(1) -or
             $crashes[0].xml -notmatch $vm.ToString()) { throw 'Host crash evidence did not isolate the expected VM event' }
     }
-    'Release archive, qualification gate, integrity evidence, and platform reporting checks passed.'
+    & {
+        . "$PSScriptRoot\..\..\lab\IntegrityEvidence.ps1"
+        $started = [datetime]'2026-11-24T12:00:00Z'
+        $partition = '87480000-1234-1234-1234-000000000001'
+        $volume = '\\?\Volume{87480000-1234-1234-1234-000000000002}\'
+        $detach = @{ schema = 1; verified_detached = $true; partition = $partition; disk_number = 5; other_disk_numbers = @(0, 1)
+            started_utc = '2026-11-24T12:00:55Z'; finished_utc = '2026-11-24T12:00:58Z' }
+        function Invoke-Command($Session, $ArgumentList, $ScriptBlock) {
+            if ($ArgumentList[0] -ne $started -or $ArgumentList[1] -cne 'S:\datalab\records\detach-test') {
+                throw 'The event query lost the attempt start or guest records path'
+            }
+            [pscustomobject]@{
+                windows = '26300'; ended_utc = '2026-11-24T12:01:00Z'
+                events = @(@{ provider = 'disk'; id = 51; record = 1722
+                    time = '2026-11-24T12:00:59Z'; time_utc = '2026-11-24T12:00:59Z'
+                    xml = '<Event><EventData><Data>\Device\Harddisk5\DR7</Data><Binary>ABCD</Binary></EventData></Event>' })
+            }
+        }
+        $mounted = @{ volume = @{Path=$volume}; partition = @{Guid="{$partition}"}; refs = '3.14'; other_volumes = @() }
+        $before = @{ target=$volume; partition=$partition; other=@() }
+        $observation = Save-IntegrityEvents -Session $null -Started $started -GuestRoot 'S:\datalab\records\detach-test' -Output $root -Acceptance $null -BeforeVolumes $before -Mounted $mounted -Detach $detach
+        if (!$observation.event_scope.completed -or $observation.events.Count -ne 1 -or
+            $observation.events[0].phase -cne 'fixture-detach' -or $observation.events[0].storage_device -cne '\Device\Harddisk5\DR7' -or
+            @(Get-IntegrityDetachFailures $observation.event_scope $observation.events).Count -ne 1) {
+            throw 'Raw detach event did not survive attribution and qualification'
+        }
+        $raw = Get-Content -LiteralPath (Join-Path $root 'storage-events.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($raw.events[0].xml -notmatch '<Binary>ABCD</Binary>' -or $raw.detach.partition -ne $partition) {
+            throw 'Private detach evidence lost its raw XML or bound partition'
+        }
+    }
+    & {
+        . "$PSScriptRoot\..\..\lab\ScaleHostStorage.ps1"
+        $worker = 'S:\datalab\records\scale-test'
+        $backing = 'C:\lab\scratch.vhdx'
+        $sample = {
+            param($length, $allocated, $free)
+            @{ sampled_utc = '2026-11-24T12:00:00Z'; worker_directory = $worker
+                volumes = @(@{ path = 'host-volume'; capacity_bytes = 1000L; free_bytes = $free })
+                backing_files = @(@{ path = $backing; file_length_bytes = $length; allocated_bytes = $allocated }) }
+        }
+        $fixture = @{ before = (& $sample 200L 100L 900L); after = (& $sample 400L 300L 700L) }
+        $trace = Join-Path $root 'backing-samples.jsonl'
+        @((& $sample 600L 350L 600L), (& $sample 500L 450L 550L), (& $sample 400L 200L 800L)) |
+            ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 4 } |
+            Set-Content -LiteralPath $trace -Encoding utf8
+        $proof = Read-ScaleHostStorageEvidence $trace $fixture @($worker)
+        $usage = $proof.backing_files[$backing]
+        if (!$proof.complete -or $proof.volumes['host-volume'].minimum_free_bytes -ne 550 -or
+            $usage.initial_allocated_bytes -ne 100 -or $usage.peak_allocated_bytes -ne 450 -or
+            $usage.peak_file_length_bytes -ne 600) { throw 'Scale storage evidence lost the initial or peak backing allocation' }
+        $fixture.before.worker_directory = 'S:\datalab\records\different-attempt'
+        $wrongFixture = Read-ScaleHostStorageEvidence $trace $fixture @($worker)
+        if ($wrongFixture.complete -or $wrongFixture.error -notlike '*different attempt directory*') {
+            throw 'Scale storage evidence accepted a fixture snapshot from a different attempt'
+        }
+    }
+    & {
+        # Exercise the real matrix planner and reader without starting a VM
+        # or handing its worker script to the job scheduler.
+        . "$PSScriptRoot\..\..\lab\ScaleHostStorage.ps1"
+        function Get-VM($Id) { [pscustomobject]@{ Name = 'scale selection test'; State = 'Running' } }
+        function Start-Job($ScriptBlock, $ArgumentList) {
+            $case = ConvertFrom-Json -AsHashtable -InputObject $ArgumentList[4]
+            $interrupted = $case.Name.EndsWith('-default-resume')
+            if ($case.FileCount -ne 2000000 -or $case.Contains('ConverterArgs') -or
+                ($interrupted -and ($case.InterruptAt -ne 'apply-mid-ranges' -or $case.RecoverMode -ne 'resume')) -or
+                (!$interrupted -and $case.Contains('InterruptAt'))) {
+                throw 'Unexpected scale baseline case arguments'
+            }
+            $directory = Join-Path $case.RecordsDirectory $case.Name
+            $null = New-Item -ItemType Directory -Path $directory
+            $guest = "S:\datalab\records\$($case.Name)"
+            $recovery = if ($interrupted) { "$guest\recover\ntfs2refs.exe" }
+            $trace = Join-Path $directory 'worker-resources.jsonl'
+            $samples = @(@{ executable = "$guest\ntfs2refs.exe"; process_id = 100; started_utc = '2026-11-24T12:00:00Z'
+                    handles = 513; working_set_bytes = 1024; private_bytes = 2048 })
+            if ($interrupted) {
+                $samples += @{ executable = $recovery; process_id = 101; started_utc = '2026-11-24T12:01:00Z'
+                    handles = 64; working_set_bytes = 512; private_bytes = 1024 }
+            }
+            $samples | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress } | Set-Content -LiteralPath $trace -Encoding utf8
+            $workers = Read-ScaleWorkerSamples $trace "$guest\ntfs2refs.exe" $recovery
+            if (!$interrupted) { $workers.recovery = @() }
+            $workers.separate_recovery_observed = $interrupted
+            $workers.trace_sha256 = (Get-FileHash -LiteralPath $trace).Hash.ToLowerInvariant()
+            $hostSamples = @($samples | ForEach-Object {
+                @{ sampled_utc = $_.started_utc; worker_directory = [IO.Path]::GetDirectoryName($_.executable)
+                    volumes = @(@{ path = 'test-host-volume'; free_bytes = 5000; capacity_bytes = 10000 })
+                    backing_files = @(@{ path = 'test-backing-file'; file_length_bytes = 500; allocated_bytes = 400 }) }
+            })
+            $hostSamples | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 4 } |
+                Set-Content -LiteralPath (Join-Path $directory 'host-storage.jsonl') -Encoding utf8
+            $outcome = if ($interrupted) { 'resumed' } else { 'converted' }
+            $verdict = @{ outcome = $outcome; cleanup_ok = $true; manifest = @{result = 'identical'; differences = 0}
+                converter_sha256 = (Get-FileHash -LiteralPath $case.Binary).Hash.ToLowerInvariant()
+                listing_tool_sha256 = (Get-FileHash -LiteralPath $case.ManifestBinary).Hash.ToLowerInvariant()
+                resources = @{ ledger_complete = !$interrupted }; recovery_resources = @{ ledger_complete = $interrupted }
+                interrupted_at = $case['InterruptAt']; recover_mode = $case['RecoverMode']; guest_records_directory = $guest
+                windows_build = '26300'; windows_revision = 9457; windows_edition = 'Professional'
+                volume_after = @{ health = 'Healthy'; mounted = $true; disk_offline = $false; disk_read_only = $false
+                    filesystem = 'ReFS'; observed_format = 'dev-drive'; refs_bytes_per_cluster = 4096; refs_bytes_per_sector = 512 }
+                source = @{ fixture_layout = 'grouped'; requested_fixture_files = 2000000
+                    features = @{ manyfiles = '2000000 files in 2000 directories, test fixture' }
+                    listing_before = @{ objects = 2000006; logical_bytes = 1048576; unreadable_objects = 0 }
+                    observed = @{ bytes_per_sector = 512; bytes_per_cluster = 4096 } }
+                sampled_workers = $workers; fixture_host_storage = @{ before = $hostSamples[0]; after = $hostSamples[0] } }
+            Save-Json $verdict (Join-Path $directory 'verdict.json')
+            [pscustomobject]@{ State = 'Completed'; Result = [pscustomobject]@{
+                name = $case.Name; vm = $ArgumentList[3]; outcome = $outcome; seconds = 1; detail = 'synthetic'
+            } }
+        }
+        function Receive-Job($Job, $ErrorAction) { $Job.Result }
+        function Remove-Job($Job, [switch]$Force) {}
+        $scaleRecords = Join-Path $root 'scale selection records'
+        $null = New-Item -ItemType Directory -Path $scaleRecords
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" -Prefix 'scope' -VmId 'test-vm' -ScaleFileCounts 2000000 `
+            -ScaleModes default,default-resume -ScaleTimeoutMinutes 60 -ScaleTargetFormat dev-drive -ScaleGuestRecordsOnScratch `
+            -Binary (Join-Path $bin 'ntfs2refs.exe') -ManifestBinary (Join-Path $bin 'lab-volume-manifest.exe') `
+            -RecordsDirectory $scaleRecords -LogDirectory $scaleRecords 6>$null | Out-Null
+        $report = Get-Content -LiteralPath (Join-Path $scaleRecords 'scope-scale.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($report.complete -or !$report.requested_cases_complete -or $report.cases.Count -ne 2 -or
+            ($report.requested_modes -join ',') -ne 'default,default-resume') {
+            $details = $report.cases | Select-Object mode, outcome, complete, candidate_matches, layout_matches, worker_measurement_complete,
+                process_trace_error, hold_matches, target_matches | ConvertTo-Json -Compress
+            throw "Selected baseline scope or completion differs ($($report.requested_modes -join ', ')): $details"
+        }
+        $v = Get-Content -LiteralPath $report.cases[1].verdict -Raw | ConvertFrom-Json -AsHashtable
+        $v.sampled_workers.conversion[0].peak_handles++
+        $trace = Join-Path (Split-Path -Parent $report.cases[1].verdict) 'worker-resources.jsonl'
+        $tampered = Read-ScaleWorkerEvidence $trace $v.sampled_workers $v.guest_records_directory $true
+        if ($tampered.complete -or $tampered.error -notlike '*peak_handles*') {
+            throw 'A modified worker summary passed against an unchanged raw trace'
+        }
+    }
+    'Release archive, qualification gate, integrity evidence, scale storage, and platform reporting checks passed.'
 } finally {
     $resolved = (Resolve-Path -LiteralPath $root).Path
     if ($resolved -ceq $root -and $resolved.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) {

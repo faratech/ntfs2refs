@@ -198,3 +198,31 @@ fn an_unreadable_listing_is_a_tool_failure_not_a_difference() {
     let absent = compare(&before, &directory.path().join("absent.jsonl"), &report);
     assert_eq!(absent.status.code(), Some(1));
 }
+
+#[test]
+fn an_alias_found_after_the_first_match_rewinds_both_listings() {
+    let directory = tempfile::tempdir().unwrap();
+    let before = directory.path().join("before.jsonl");
+    let after = directory.path().join("after.jsonl");
+    let report = directory.path().join("report.json");
+    let first = record(r"\a", false, Some("first"));
+    let mut long = record(r"\long name", false, Some("second"));
+    long.short_name = Some("LONGNA~1".to_owned());
+    save(&before, &[first.clone(), long.clone()]);
+    let mut alias = record(r"\LONGNA~1", false, None);
+    alias.reparse_tag = Some(n2r_win32::volume_manifest::SYMLINK_TAG);
+    alias.relative_link_target = Some("long name".to_owned());
+    long.short_name = None;
+    save(&after, &[alias, first, long]);
+    let output = compare(&before, &after, &report);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(written["before_objects"], 2);
+    assert_eq!(written["after_objects"], 3);
+    assert_eq!(written["short_names_as_links"], 1);
+}

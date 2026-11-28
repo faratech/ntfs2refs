@@ -356,11 +356,33 @@ stack samples in that step were Windows file opens. This step accounted for
 177.4 s of the 225.7 s added by the limit. Protected volume observation took
 206.7 s of the recovery.
 
+The default closing walk observed 100,106 objects in 392 batches. The
+limited walk made 100,106 individual observations. Its source walk and
+final read-only verification still used helper threads. The retained trace
+shows where batching stopped. A repeat also needs to count whether spare
+reservations hit the total budget or the headroom kept for mandatory work.
+
 The default run set aside 4,228 MiB at startup and its adaptive reservations
 peaked at 5,380 MiB. The limited conversion and recovery reserved at most
 1,234 and 1,165 MiB respectively. The recorder captures whole-process I/O and
 working-file lengths. The next size series will measure larger conversions
 and recoveries for [#111](https://github.com/faratech/ntfs2refs/issues/111).
+
+### Checking the displayed planning range
+
+Among 79 retained, uninterrupted data conversions with an observed
+preflight range, a matching independent listing and successful cleanup,
+25 finished within the printed range and 54 finished sooner. This set
+contains different builds and workloads. The 500,511-object Windows 11
+case `completion-scale-client-500k-042355` printed 26 to 52 minutes and
+finished in 1,809.6 seconds.
+
+The 100,106-object Server pair did not run preflight. Applying the current
+formula to its 236,418,908 logical bytes gives a displayed range of 6 to 11
+minutes. Its default and limited conversions took 769.1 and 994.8 seconds.
+The time estimate needs matched measurements across verification modes and
+memory limits before recalibration. The data harness records the displayed
+range alongside a completed conversion's duration under `time_estimate`.
 
 ## The cycle: checks and gates
 

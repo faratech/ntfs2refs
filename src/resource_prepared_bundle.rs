@@ -71,6 +71,12 @@ pub(crate) struct PreparedCore {
     pub sealed_bundle_grants_writer_permission: bool,
     pub requires_new_pe_bootguard_and_actual_apply_gate: bool,
 }
+impl PreparedCore {
+    pub(crate) fn verify_before_handoff(&self) -> bool {
+        self.schema_version == 2
+            && self.kind == n2r_win32::journal_file::PREPARED_VERIFY_FIRST_CORE_KIND
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bundle {
@@ -293,11 +299,15 @@ impl HeldWindowsPreparedBundle {
             "actual held outer/held J-volume/full native storage observations differ"
         );
         outer.require_volume(&c.journal_binding)?;
+        let legacy = bundle.schema_version == 1
+            && bundle.kind == "windows-prepared-offline-apply-bundle-v1"
+            && c.schema_version == 1
+            && c.kind == "windows-native-prepared-offline-apply-core-v1";
+        let verify_before_handoff = bundle.schema_version == 2
+            && bundle.kind == n2r_win32::journal_file::PREPARED_VERIFY_FIRST_BUNDLE_KIND
+            && c.verify_before_handoff();
         ensure!(
-            bundle.schema_version == 1
-                && bundle.kind == "windows-prepared-offline-apply-bundle-v1"
-                && c.schema_version == 1
-                && c.kind == "windows-native-prepared-offline-apply-core-v1"
+            (legacy || verify_before_handoff)
                 && bundle.producer_handles_closed
                 && bundle.postclose_readonly19
                 && !bundle.source_write_or_replay_authority

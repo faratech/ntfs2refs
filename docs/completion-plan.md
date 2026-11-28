@@ -14,20 +14,34 @@ The plumbing change passed the workflow and private-coordinator checks, the exis
 
 The hosted-verdict change shares its pass policy across the runner and consumers. The archive checks the four-hour campaign receipt and all 111 ordinary Hyper-V gate cases. In disposable Server run `hosted-verdict-005012`, the clean signed-binary round matched its listing and passed with a completed event query. The deliberate event-query failure exited 1 after an identical listing, with before/after manifests and verified private failure material retained by the runner. The public release evidence tests exercise event and cleanup failures, missing gate cases, and incomplete or modified soak logs. Both standing fixtures in `hrv0100` matched their listings using the shared case inventory and signed executables from `45929856792-1`.
 
+The unsigned [scheduled soak](https://github.com/faratech/ntfs2refs/actions/runs/46000668891)
+on `e3a3207b9db0035fc2c9ecd96386d96ffa9fe97d` completed all five
+four-hour profiles. The audit checked the binary hashes, campaign receipts,
+seed order and round verdicts. It verified 776 rounds and 522 interruptions.
+The next signed candidate requires its own soak evidence.
+
 ## Work and evidence
 
-| Package | Depends on | Remaining acceptance |
+| Package | Evidence reviewed | Remaining acceptance |
 | --- | --- | --- |
-| Baseline and scope | | Reconcile current main, native evidence, route contracts, and open owner choices. Update this tracker before claiming a package complete. |
-| Release plumbing | Baseline | Full action pins, one argument for the CLI JSON field list, exact request matching, preserved private failure diagnostics, and a reserved idle lab. |
-| Test verdicts and retention | Baseline | Soak, native and release consumers agree on integrity, observation, cleanup and retention, with complete exact-build evidence. |
-| Transformation recovery facts | Baseline | Authenticated immutable dispositions, journal-proven rollback despite damaged optional reports, legacy compatibility and separate-process interruption cases. |
-| Transformation acceptance | Verdicts, recovery facts | Exact content, consent, resource failure and recovery for each claimed provider and feature. Synthetic fixtures establish only their tested properties. |
-| Lifecycle completion | Verdicts, recovery compatibility | Versioned partition late handoff with read-only verification, durable interruption proof, and preserved sibling and boot restoration. |
-| Integrity controls | Verdicts | Valid matched controls, retained failures, and confirmed workload overlap. Keep native crash [#324](https://github.com/faratech/ntfs2refs/issues/324) distinct from historical event 131 [#253](https://github.com/faratech/ntfs2refs/issues/253). |
-| Bounded resources | Stable baseline, measured workloads | Matched 100k, 500k and 2m results, including separate-process recovery, at a stated finite floor. Bound required memory and handles while preserving identity, exclusion and complete validation. |
-| Platform and physical storage | Applicable feature, lifecycle, integrity and resource gates | Candidate-bound profile evidence, larger workloads, and controlled tests on owner-designated disposable physical devices. |
-| Product and release | All applicable prerequisite packages | Accurate user contract, generated candidate-specific matrices, complete signed gates, and a verified unpublished package. |
+| Baseline and scope | [Main CI](https://github.com/faratech/ntfs2refs/actions/runs/46011065393) passed 17 jobs at `cff8dcc8`. Review notes below retain earlier conversion and release identities. | Reconcile any newer main or lab data before a promotion decision. |
+| Release plumbing | Action pins and private request matching are repaired. The package pipeline verifies archive hashes and provenance. | Run the full unpublished signed rehearsal with a reserved idle lab. The earlier 0.0.5 package job was skipped. |
+| Test verdicts and retention | The runner and verifier share integrity and cleanup checks. The audited unsigned soak covered 776 rounds from its own build. | Verify the latest signed candidate's hosted and private records together. |
+| Transformation recovery facts | Main pins immutable dispositions. Separate-process development attempts covered damaged optional reports, damaged authoritative facts, legacy ordinary resume, and legacy SVI rollback. | Complete exact-candidate native recovery across each claimed transformation. |
+| Transformation acceptance | The combined draft carries extra recovery checks for WOF, EFS, Cloud Files, ProjFS, SVI and Deduplication. [PR #338](https://github.com/faratech/ntfs2refs/pull/338) is still a draft. | Run the combined gate on fresh fixtures, including genuine provider and legacy environments where required. |
+| Lifecycle completion | Native Windows 11 development runs covered pre-handoff resume and rollback, torn handoff, durable-handoff recovery, and rollback after forced verification failure in both modes. The current WinRE runner completed a v1 conversion and resumed or rolled back interrupted v1 applies. The public shared-disk route requires WinRE. Direct live apply is refused before source writes. | Complete the exact-candidate native matrix, including an automated fast durable-handoff rerun. Complete late handoff and native tests before exposing direct live apply. |
+| Integrity controls | The retained loaded native and converted controls each proved two load windows and reported zero scoped serious events. | Complete the candidate's matched controls and retain any crash dumps. The cause of [event 131](https://github.com/faratech/ntfs2refs/issues/253) and the [native remount crashes](https://github.com/faratech/ntfs2refs/issues/324) remains open. |
+| Bounded resources | There are matched 100k development samples, a completed 500,511-object conversion, and a retained 2m preflight refusal. The draft measures separate workers and host and guest storage. | Run matched conversions and recovery through 2m, then address the measured count-dependent indexes and handles and verify a finite resource floor. |
+| Platform and physical storage | The combined verifier checks the observed Windows revision, allocation units, sectors and file records for required profiles. The 100 GiB and 500 GiB virtual payload cases are prepared. | Run the profiles and payload cases on exact candidate bytes. Qualify a designated disposable physical disk after it is supplied. |
+| Product and release | Local guide changes describe preparation effects, consent, the verified handoff and resource admission. | Generate candidate-specific matrices from native verdicts and verify an unpublished signed archive. |
+
+The local release-mode build receipt is under
+`.lab/builds/completion-boundaries-1127-120629/`. Its source patch SHA-256 is
+`7cd2bd012080540d2e8942c8f4c8b2528e30b52243a8dc7ecb48a62262c50185`.
+The workspace test receipt in `workspace-tests-121704/` identifies its own
+source patch. Its log records 1,220 passes, zero failures and 15 ignored tests.
+Both receipts identify local development work. Native and signed-candidate
+qualification are assessed separately.
 
 ### Transformation recovery evidence
 
@@ -48,6 +62,37 @@ Windows 11 attempts `rfacts-wof-015451-resume` and
 `rfacts-wof-015451-rollback` used the same build. They passed strict
 listing comparison with a malformed optional report. The resume verified
 all four WOF compression algorithms, and rollback restored exact NTFS.
+
+On Windows 11 build 26300.9457, the build from main commit `c3e97b2f`
+passed exact Cloud Files rollback and SVI resume in round `features-062914`.
+Both recovery workers started after the apply hold with a malformed
+optional report. The SVI worker verified three recorded omissions. The
+converter SHA-256 was
+`1233e986aac990aedc34a33328c1e0eaf5c0b80be55148cfdff69cdffcae0d00`.
+The Cloud Files verdict used the listing taken after hydration. The prior
+harness exported the before-hydration listing with the final listing, so
+those two exported files alone cannot reproduce its exact comparison.
+The release gate now requires the recorded after-hydration baseline, and
+the harness exports it alongside the original listing.
+That Windows 11 control OS refused to enable Client-ProjFS with DISM error
+775. Those cases stopped during fixture creation. The historical Server
+ProjFS verdicts retain their original platform and build identities.
+
+The frozen development manifest tool with SHA-256
+`853506bf4304228aa7663d18be3e8fbf23da2b37c838398848de132d5a492b27`
+rechecked six retained manifest pairs. EFS and WOF resume and rollback,
+SVI resume, and Server ProjFS provider-down omission showed zero differences.
+The Cloud Files rollback pair exported by the old harness showed 15
+differences when compared with the before-hydration listing. The original
+verdict reported an exact match against the later listing. The recheck
+records identify and hash each input pair and retain the historical
+converter hash. New native runs with the frozen converter are still due.
+
+The candidate gate includes separate-process provider recovery and exact
+provider-down omission paths. The Windows Server deduplication fixtures
+cover conversion, resume and rollback. They check the four fixture files'
+hashes through the native filter after optimization and again on the
+returned volume. These cases still need native runs on a signed candidate.
 
 Windows 11 attempts `completion-efs-v4-042626-resume` and
 `completion-efs-v4-042626-rollback` used converter SHA-256
@@ -89,6 +134,25 @@ Both runs recorded completed storage observations and cleanup. The
 converter SHA-256 was
 `68c28a9eab5e7ae3da27c1cd14e91dd95a88bcf83a181dbc1892603ab3e70d27`.
 
+The private gate now records the mounted partition before verifying
+detach of that partition's guest VHDX. Event collection closes after
+detach and the raw XML is saved before the backing file is deleted.
+Missing detach evidence, a target Disk event 51 during detach, or a
+Disk event 51 in that phase with unresolved device identity fails
+qualification. The release validator checks that evidence independently.
+The synthetic regressions cover the raw event parser, incomplete
+windows, and target, unrelated and unresolved disk identities.
+
+The native 2 GiB control `detach-evidence-1128-060559-native` and the
+50 GiB converted case `detach-evidence-1128-060559-converted` passed
+post-reboot reads and writes, verified detach and cleanup. Both event
+windows included detach and had zero Disk event 51 warnings in that
+phase. The converted case matched all 25,006 listed objects at the
+1,240 MiB converter limit using SHA-256
+`46516d742e3fde7d7aa5f23f4abb33fcb0264d8ff7c21740be424fa69f734b29`.
+Detach took under two seconds in both rebooted attempts. These samples
+leave the earlier delayed detach and warnings under investigation.
+
 ## Scale fixture and Server availability
 
 Server attempt `completion-scale-015637-2m-preflight` built 2,000,000 files
@@ -107,7 +171,183 @@ It estimated 19,804 MiB of memory and 99,582 MiB of working storage, with
 The sampled preflight worker used up to 3,209 MiB of private memory and
 338 handles. Conversion and recovery at this count remain unmeasured.
 
+Readiness attempt `scale-split-ready-1128-000427` used a 104 GiB dynamic
+scratch VHDX on C: and retained its records and baseline on D:. The guest
+mounted ReFS scratch with 104,453 MiB free. With the host reserve applied,
+the VM received 18 GiB and the guest reported 15,874 MiB available. This
+sample had enough working-volume space for the previous 2m estimate and
+3,930 MiB less available guest RAM than that estimate required.
+
+The scale report validates host storage observations from fixture creation
+and each separate worker. It records the lowest observed free space on each
+host volume. The worker summary records the digest of the trace it measured.
+Checks with live host observations and a retained 100k trace rejected missing
+recovery samples, a failed volume query, and missing or changed trace bytes.
+
+`-GuestRecordsOnScratch` puts the guest's worker files and both
+independent manifests under `S:\datalab\records`. The host verdicts
+and copied manifests stay in the normal attempts directory. The scale
+matrix can select this with `-ScaleGuestRecordsOnScratch`. Its storage
+receipt also reports the initial and peak allocation of each backing
+file. On the retained 500k trace, the scratch VHDX peaked at 21,828 MiB
+of host allocation and the control OS differencing disk at 5,668 MiB.
+
+The current 12 GiB control guest reported 10,583 MiB of free physical
+memory and 11,668 MiB of available Windows commit before the next scale
+probe. The historical two-million-file default check sized its budget at
+19,804 MiB. Available commit still falls short of that size even when
+the default run can use the page file.
+
+Attempt `scratch-records-resume-1128-062455` verified the scratch
+records path with 25,000 files in one directory. It reached the
+`apply-seal-recorded` hold and resumed in a separate process at
+1,240 MiB. The independent comparison matched all 25,006 listed objects
+and cleanup passed. Both worker paths and guest manifests were on S:.
+An earlier probe had stopped before conversion when the host treated
+the guest's S: path as a local drive. The harness now joins guest paths
+without looking for that drive on the host.
+
 ### Payload and resource evidence
+
+The independent manifest verifier now compares ordered, unique paths
+directly. Unordered or duplicate paths use the existing map lookup.
+It also borrows names for hard-link groups. The ordered scan preserves
+the exact and declared comparison rules, including short names, missing
+or new objects, and hard-link sets. Both decoded listings still live in
+memory during comparison.
+
+Three runs per mode used the retained 500,511-object listings from
+`scratch-records-grouped-1128-062455`. The ordinary comparison used
+the before and after listings. The exact comparison used the before
+listing on both sides. The original and revised binaries produced
+byte-identical reports in each mode. The median working-set peak went
+from 700.8 MiB to 670.5 MiB in both modes. Median sampled private
+memory went from 716.3 to 694.2 MiB for the ordinary comparison and
+from 722.3 to 694.2 MiB for the exact comparison. The workspace suite
+passed 1,227 tests with 15 ignored. The reports and binary hashes are
+in `.lab/builds/manifest-ordered-scan-1128-0751/`.
+
+The verifier now counts every difference and retains only the first
+500 details in the original report order. The plain-conversion verdict
+also checks failed paths outside the displayed details before counting
+successful ledger rows. The workspace suite passed 1,229 tests with
+15 ignored, including stable tie order and an undisplayed ledger failure.
+
+A synthetic mismatch probe compared the retained 500,511-object source
+listing with an empty listing. The ordinary and exact modes retained the
+same totals of 500,509 and 500,511 differences, respectively. Three
+runs per mode produced byte-identical reports before and after the
+change. Each retained 500 details. The median peak working set went
+from 433.3 MiB to 337.7 MiB in both modes. The clean archived comparison
+reports also matched byte for byte. Raw samples and binary hashes are
+in `.lab/builds/manifest-bounded-differences-1128-0804/`.
+
+The manifest CLI streams ordered, unique listings through the same
+ordinary and exact record checks. It retains hard-link membership
+where present. Declared short-name aliases, unordered or duplicate
+paths, and plain-ledger inputs use the full comparison. The workspace
+suite passed 1,230 tests with 15 ignored, including rewind after a
+short-name alias and matching the hard-link verdict.
+
+On the retained 500,511-object data, three runs per mode produced
+byte-identical reports. Median peak working set fell from 670.5 to
+4.6 MiB for the ordinary clean pair and from 670.6 to 4.7 MiB for the
+exact comparison. The synthetic mismatch against an empty listing
+retained the original counts and reports. Its corresponding working
+set fell from 337.7 to 4.8 MiB in both modes.
+
+A separate exact comparison of two million synthetic records produced
+identical reports before and after the change. In one run per build,
+peak working set fell from 2,176.1 to 4.7 MiB. This is evidence for the
+independent comparer at that count. The native conversion and recovery
+baseline is still pending. Reports and binary hashes are in
+`.lab/builds/manifest-stream-1128-0817/`. The generated 652 MB input
+is in the comparison's temporary directory on C:.
+
+The manifest CLI also emits capture records in path order from bounded
+batches. Its worker buffers are reused throughout the capture. For
+output on a separate volume, it stages the listing until capture
+succeeds. An existing destination receives the completed bytes through
+that file, preserving its permissions. Output on the volume being
+observed uses the complete-capture path. The path enumeration still
+scales with file count.
+
+The workspace suite passed 1,232 tests with 15 ignored, covering
+ordered emission, batch size, worker panic, writer failure, and
+preservation of an existing listing on capture failure. The release
+tool `3af5e5c58bacbb6da1e5245030f276452ce9814456ce31537f8d5eeb890abfc6`
+captured 25,006 objects before and after the read-only check in
+`ordered-capture-check-1128-084408` on the 8 GiB Windows guest. A staging
+file on S: was observed while capture ran. The exact comparison
+reported zero differences and cleanup passed. The VM's 12 GiB startup
+setting was restored. Tool and test receipts are in
+`.lab/builds/manifest-ordered-capture-1128-0835/`.
+
+Attempt `scratch-records-grouped-1128-062455` completed the grouped
+500,000-file conversion with the current Rust 1.100.1 development
+converter, SHA-256
+`46516d742e3fde7d7aa5f23f4abb33fcb0264d8ff7c21740be424fa69f734b29`.
+The 12 GiB Windows 11 control guest used the default memory policy.
+The 4 KiB Dev Drive returned healthy and writable, the independent
+listing matched all 500,511 objects, and cleanup removed the test disk.
+Both manifests stayed on the guest scratch VHDX.
+
+The converter took 1,112.1 seconds. Its 497 verified process samples
+peaked at 501,893 handles, 4,690 MiB of private memory, and 4,015 MiB of
+working set. It reported 2,620 MiB of required reservations and a
+sampled 18,711 MiB of logical working files. The earlier completed
+grouped case sampled 987,113 handles. The host conditions, guest sizing
+and records placement differed between those runs.
+
+In the 498 verified host samples, the scratch VHDX grew from 22,244 to
+24,356 MiB of host allocation. The control OS differencing disk grew
+from 7,694 to 8,110 MiB. The host samples of fixture creation and the
+worker observed minimum free space of 32.90 GiB on C: and 3.99 GiB on D:.
+The native evidence for this build now includes a complete default-memory
+conversion at 500,000 files.
+
+The matching default-memory attempt `scale-grouped-resume-1128-065801`
+reached `apply-seal-recorded` and stopped the first process. The new
+process recognized the sealed state, verified the volume before handoff
+and returned healthy writable ReFS 3.14. All 500,511 listed objects
+matched and cleanup passed. The recovery took 348.4 seconds and peaked
+at 216 handles and 3,012 MiB of sampled private memory. It reported
+1,379 MiB of required reservations. This is a default-memory sample.
+Capped recovery at this count, constrained conversion, and the full
+two-million-file series remain open.
+
+After host resources improved, the dedicated scratch VHDX was expanded
+from 104 to 128 GiB. Its physical file was still 24,804 MiB immediately
+after expansion. The verified GPT scratch partition then grew to
+131,008 MiB and reported 127,881 MiB free. With a 22 GiB startup
+allocation, the guest reported 20,676 MiB of available physical
+memory and 22,323 MiB of available commit. These readings exceed the
+old two-million-file check's budget. A fresh run still needs to confirm
+its own admission and physical backing space during execution.
+
+Matrix probe `scale-readiness-capped-1128-072858-resume` used the
+expanded scratch volume and kept its host records on C: through
+`-RecordsDirectory`. Default-memory conversion of 25,000 wide files
+reached `apply-seal-recorded`. The separate recovery process received
+`--memory-limit=2048` through `-RecoveryMemoryLimitMiB` and matched
+all 25,006 listed objects. Cleanup removed the fixture and the usual
+12 GiB VM startup setting was restored. This verifies the alternate
+records path and the recovery-only ceiling on a small fixture.
+
+The scale matrix supports `-ScaleFileCounts 2000000 -ScaleModes
+default,default-resume` for an isolated default-memory baseline. Its
+`requested_cases_complete` result covers the selected cases. Its
+`complete` result still requires the full planned series. The matrix
+checks each process identity and resource peak against the raw trace
+and binds the host storage snapshots to the attempt directory.
+
+The dispatch regression exercised the two selected cases with mocked
+workers. A modified peak was rejected despite an unchanged trace
+digest. The updated readers also verified the retained 500,000-file
+conversion and resume traces and the capped 25,000-file probe.
+The new host readiness check found 16,994 MiB of free memory. The
+22 GiB guest profile requires that allocation plus the lab's 8 GiB
+host reserve, so the new two-million-file run remains pending.
 
 Windows 11 build 26300 converted all 500,511 objects in
 `completion-scale-client-500k-042355` to a 4 KiB Dev Drive with an identical
@@ -118,6 +358,267 @@ Conversion took 1,809.6 seconds. Its samples reached 986,651 handles,
 working files. The host ran other engineering work during the experiment.
 The result confirms native correctness for this sample and records its
 resource use. Matched timing and explicit-ceiling recovery are still due.
+
+Windows 11 attempt `metadata-handles-500k-064053` matched the earlier
+500,511-object source corpus and reached target capture after transferring
+metadata handles. The development converter SHA-256 was
+`a2d3ee593fe47d93f2bf250bb4d1aa5a0dd9b62f0fa7e491c067d99bfae47448`.
+Across 607 samples, the worker reached 501,872 handles and 4,028 MiB of
+private memory. The earlier completed attempt sampled 986,651 handles and
+4,024 MiB. The host volume ran low on space. Hyper-V Worker records 25344
+and 25345 show the fixture was paused and then powered off. PowerShell
+Direct broke before the attempt could record a final listing. These samples cover
+the interrupted run through metadata transfer. Completion, cleanup, and
+the remaining full-volume gates still require a repeat.
+
+The saved handle-transfer patch was recovered and applies to the integrated
+checkout. It keeps each stream's deletion-excluding identity handle before
+closing the original handle, one batch at a time. The pinned compiler is now
+Rust 1.100.1. Frozen development measurements retain the compiler and binary
+identities from their own builds.
+
+The Windows x64 development build with Rust 1.100.1 is frozen in
+`.lab/builds/completion-rust-1.100.1-1128-005902/`. Formatting, the locked
+workspace all-targets check, and the locked release build passed. The
+converter SHA-256 is
+`46bcce85f1eb0c8f0fd8b3ac870612f086510dc2cab52ea28e78d97392ce81e6`.
+The recovered handle-transfer patch is in this build. Its native
+measurements are pending.
+
+Under Rust 1.100.1, `cargo clippy --locked --workspace --all-targets --jobs 3`
+and `cargo test --locked --workspace --all-targets` passed. The tests
+completed with 1,220 passes, zero failures, and 14 ignored tests. The first run also
+revealed that the shown Dedup feature row omitted its lab case names. The
+feature matrix now names `dedup`, `dedup-report-resume`, and
+`dedup-report-rollback`, and the test suite passes on the corrected document.
+The exact command output is retained as
+`.lab/builds/completion-rust-1.100.1-1128-005902/workspace-tests-final.log`.
+
+Native attempt `scale-rust101-100k-1128-010751` used that frozen compiler
+and converter. The 100,107-object source converted to Dev Drive ReFS 3.14
+with 4 KiB clusters, a healthy mounted writable target, zero listing
+differences, and successful cleanup. Its 1,240 MiB reservation was enough.
+The sampled worker reached 1,154 MiB of private bytes and 1,027 MiB of
+working set. This verifies one small-count native case for Rust 1.100.1.
+The 500k and recovery resource matrices still need the updated build.
+
+Rust 1.100.1 attempt `scale-rust101-100k-recovery-1128-014337-resume`
+passed a separate-process resume after `apply-mid-ranges`. The source had
+100,107 listed objects and no unreadable entries. Writable ReFS returned
+with zero differences under the existing System Volume Information
+allowance and cleanup passed. The verified process trace recorded 101,473
+peak handles for conversion and 215 for the recovery worker, with 1,093 MiB
+and 501 MiB of peak private memory respectively. Both process identities,
+the trace digest and the candidate hashes are retained.
+
+Attempt `scale-split-500k-1128-000609` repeated the grouped 500,511-object
+fixture with development converter SHA-256
+`1762bf3aef3b2e033e2b78ca2c03b1a9cbdcf3fed244e79cfe56a3709b6268ca`.
+The converter took 1,610.8 seconds and returned a healthy writable 4 KiB
+Dev Drive. The independent listing found zero differences with the existing
+System Volume Information allowance. The process trace reached 987,113
+handles, 6,865 MiB of private memory, and 3,974 MiB of working set. Peak
+logical working storage was 17,026 MiB. The case passed cleanup and the
+trace digest matched. The host receipt verified 636 samples and observed
+minimum free space of 86.9 GiB on C: and 26.6 GiB on D:.
+
+The case exposed a lab reader that treated the framed native-event ledger
+as JSON lines. It left the optional payload totals unavailable for this
+case. The reader now checks length, SHA-256, predecessor, and commit bytes
+before decoding the payload receipt. Both PowerShell 7 and Windows
+PowerShell 5.1 accepted an archived native ledger and rejected a copy
+with a corrupted frame body.
+
+Rust 1.100.1 wide-directory attempt
+`scale-rust101-wide-default-100k-1128-020305` created 100,000 files in one
+directory plus its ancestors. With the default memory budget, the source
+converted to healthy writable Dev Drive ReFS 3.14 and the independent listing
+found zero differences across 100,006 objects. The native process used
+2,204 MiB of private memory and 5,411 MiB of reserved memory. Cleanup passed.
+This is the first completed native test of the wide-directory layout on this
+build.
+
+The same fixture with a 1,240 MiB limit refused before publication because
+the directory membership index exceeded admitted RAM. NTFS remained writable
+and the before/after listings were identical. The refusal evidence names the
+three nonqualifying source fields.
+
+After the source comparison began spilling its wide-directory index,
+`wide-100k-directory-spill-1128-023713` converted the same shape with a
+1,240 MiB limit. The Rust 1.100.1 converter SHA-256 was
+`d28a918e1a6b95a1875d3392b2942e82dbce0e9cff2710c67b1f4e221aa3cfcc`.
+The comparison uses the full UTF-16 name and child identity to resolve each
+Windows entry to its authenticated raw index ordinal, then sorts the ordinal
+and pass on scratch. It verifies each expected type and both passes'
+membership. The 100,006-object independent listing matched, writable
+ReFS 3.14 mounted healthy, and cleanup passed. The converter took 277.9 s
+and the sampled worker peaked at 1,088 MiB private memory, 1,045 MiB working
+set and 101,337 handles. Peak logical working storage was 5,886 MiB.
+
+The updated build, with converter SHA-256
+`f883a2f5e42454489946234856fff0feb22329f5b1d427e134c6769ae1ce54bb`,
+passed the two `wide-100k-directory-stream-1128-025314-*` cases at the same
+1,240 MiB limit. Both reached `apply-mid-ranges` and started a distinct
+recovery process. Resume returned writable ReFS with zero differences and
+rollback returned writable NTFS with an exact zero-difference listing.
+Both verified 100,006 objects and passed cleanup. The sampled recovery
+workers peaked at 219 and 168 handles, respectively.
+
+Native source capture now spills large directory responses to authenticated
+pages and compares each pass without reassembling the row. The reader still
+accepts the earlier buffered format. Local Windows verification captured a
+real directory by file ID, round-tripped both passes through those pages, and
+checked that the reader rejects a missing EOF and incorrect pass boundary.
+Attempt `wide-100k-paged-capture-1128-033622-resume` used converter SHA-256
+`19c5e6384b33e7fdeaab19077cc153db48595283317e7ad3500ca59a75896388` and
+reached `apply-mid-ranges` at the 1,240 MiB ceiling. A distinct recovery
+process returned healthy writable ReFS. Its independent listing matched
+all 100,006 objects and cleanup passed. The trace verified 101,414 peak
+handles and 1,090 MiB peak private memory for conversion, with 216 handles
+and 493 MiB peak private memory for recovery. The hold took about 186 s
+to reach and recovery took 147.3 s. The preceding spill-only build reached
+the same hold in about 203 s and recovered in 132.2 s. These single runs
+verify the route and record its cost. A controlled performance series and
+rollback on the new capture build are still due.
+
+The ReFS resource-backed walk keeps small listings inline and transfers wide
+listings to a single authenticated scratch file per walk. The same open
+directory handle supplies the complete restart-to-EOF pass, with metadata
+readback on both sides. Namespace and formatter-cache validation replay the
+stored entries in order. The complete report continues to serialize the
+original name array. Validation indexes and constructor handles still grow
+with object count. The 2 GiB, 2-million-file profile remains open.
+
+The Rust 1.100.1 development build in
+`.lab/builds/refs-directory-pages-1128-041435/` has converter SHA-256
+`d7883b558baa03cc9c87863f1255b9f29b6d76ab7317c1491ebd9e4135926336`.
+The locked workspace suite passed 1,224 tests with 15 ignored. The focused
+namespace regression reopens spilled rows, preserves exact UTF-16 names
+in the report, and rejects a listing span read for the wrong row.
+Windows 11 build 26300.9457 attempt
+`wide-100k-refs-directory-pages-1128-041540-resume` reached
+`apply-mid-ranges` with the 1,240 MiB limit. A separate process at the
+same limit returned healthy writable ReFS 3.14 with 4 KiB clusters. The
+independent listing covered 100,006 objects with zero differences after
+the existing System Volume Information allowance. Cleanup passed.
+Sampled peak private memory was 1,094 MiB for conversion and 489 MiB
+for recovery. The workers peaked at 101,419 and 222 handles, respectively.
+The matching `wide-100k-refs-directory-pages-1128-041540-rollback` case
+reached the same hold and returned healthy writable NTFS by a separate
+process at the same limit. Its exact listing matched all 100,006 objects
+with zero differences and no exceptions. Cleanup passed. Sampled peak
+private memory was 1,091 MiB for conversion and 52 MiB for rollback, and
+the workers peaked at 101,306 and 168 handles. Other host work overlapped
+part of these runs, so their elapsed times do not establish a speedup.
+The constructor in that build reserved 124 MiB at this width to collect a
+separate directory listing before comparing it.
+
+The constructor now compares wide listings one native response at a time.
+Its query workspace is 768 KiB, and the comparison records each observed
+name in the existing index. That index stores the parent path once per
+directory. It still checks the exact child name, native identity, type,
+duplicates, coverage and terminal EOF. Smaller directories keep their
+parallel buffered path.
+
+The Rust 1.100.1 build in
+`.lab/builds/constructor-directory-stream-1128-050435/` has converter
+SHA-256 `e68bd1f8bda220da4e8e9afaa4eb310ed2e5ab4f77de6ddfb262dc2889fe44b2`.
+All 1,225 locked workspace tests passed, with 15 ignored. The two native
+attempts ran on Windows 11 build 26300.9457 at 1,240 MiB, returned healthy
+writable ReFS 3.14 with 4 KiB clusters, and matched the independent listings.
+
+| Attempt | Listed objects | Streamed constructor passes | Peak private memory | Peak handles |
+| --- | ---: | ---: | ---: | ---: |
+| `constructor-stream-100000-1128-050838-fast` | 100,006 | 1 | 1,085 MiB | 101,409 |
+| `constructor-stream-5000-1128-050838-thorough` | 5,015 | 2 | 354 MiB | 6,171 |
+
+The fast case's directory-check step peaked at 357 MiB of required
+reservations with the rest of the constructor still live. The prior
+100,000-file sample recorded 380 MiB for that step. The thorough case
+also exercised junctions and symbolic links through both metadata passes.
+Both verdicts reported cleanup success. An independent check confirmed
+that the test drive and both fixture files were gone.
+
+The fast fixture's detach took about three minutes. The guest recorded
+six Disk event 51 warnings naming its disk at the end of cleanup, after
+the successful conversion and listing comparison. The raw XML is in
+`constructor-stream-storage-events.json` in the fast attempt directory.
+These attempts establish functional and resource evidence for the
+constructor change. Clean storage qualification and the two-million-file
+target still require their own gates.
+
+The frozen ReFS namespace verifier now records each successful observation
+in the expected-name entry it already holds. This removes the second set
+of decoded names and the report pass used to size its reservation. Exact
+name, identity, attributes, duplicate detection and complete membership
+are still checked. The former reservation formula charged 7.63 MiB for
+the 25,000 sixteen-unit names in the wide fixture alone.
+
+Matched attempts `closing-membership-25000-1128-053730-baseline` and
+`closing-membership-25000-1128-053730-revised` ran on Windows 11
+26300.9457 with a 1,240 MiB converter limit. Both reached
+`apply-seal-recorded`, resumed in a separate process at the same limit,
+and returned healthy writable ReFS 3.14. Both independent listings
+matched all 25,006 objects and both fixtures were removed. The baseline
+converter SHA-256 was
+`e68bd1f8bda220da4e8e9afaa4eb310ed2e5ab4f77de6ddfb262dc2889fe44b2`.
+The revised converter SHA-256 was
+`46516d742e3fde7d7aa5f23f4abb33fcb0264d8ff7c21740be424fa69f734b29`.
+Its locked workspace suite passed 1,226 tests with 15 ignored.
+
+| Build | Required reservations in closing walk | Required reservations in final observation | Conversion peak private memory | Resume peak private memory |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 309 MiB | 159 MiB | 553 MiB | 165 MiB |
+| Revised | 309 MiB | 159 MiB | 549 MiB | 162 MiB |
+
+This pair verifies the changed path at the tested count and records
+unchanged stage reservation peaks. The larger count-dependent indexes
+and handles still need engineering and qualification. Both fixtures
+logged six Disk event 51 warnings at detach, after the successful listing
+comparisons.
+The raw event XML and test window are retained in
+`.lab/builds/closing-membership-1128-053638/guest-storage-events.json`.
+
+Diagnostic control `native-refs-detach-control-1128-054545` used a
+Windows-formatted 2 GiB Dev Drive with 4 KiB clusters and the same
+25,000-file generator. The converter did not run. The native use
+workload passed, including five offline/online cycles, and cleanup
+removed the drive and its backing file. The separate event query,
+which included detach, recorded zero storage warnings or errors.
+`native-control-storage-events.json` retains that interval.
+
+The follow-up 50 GiB pair used the same 25,000-file generator and 4 KiB
+Dev Drive target. Native control
+`native-refs-detach-matched-1128-054753` and fast conversion
+`converted-refs-detach-matched-1128-055117` passed the same use workload,
+including a 6 GiB fill and delete, a snapshot, and five offline/online
+cycles. The revised converter matched all 25,006 objects before the use
+workload. Both attempts removed the fixture and drive letter. Their
+event windows included detach. The native control recorded zero storage
+warnings or errors. The converted case recorded two ReFS event 135
+warnings during the intentional offline/online cycles and zero Disk
+event 51 warnings. Its final detach still took about three minutes.
+The causes of that delay and the earlier Disk event 51 warnings remain
+open.
+
+Rust 1.100.1 also completed 100,107-object interrupted runs at the 1,240 MiB
+memory ceiling. The separate-process resume returned writable ReFS with zero
+listing differences and zero payload bytes replayed. The separate-process
+rollback returned writable NTFS with an exact zero-difference comparison.
+The sampled conversion workers reached 101,473 and 101,322 handles. The
+resume and rollback recovery workers reached 215 and 168 handles. Each run
+retained its listing, host storage trace, process trace and verdict under
+`.lab/hyperv/attempts/scale-rust101-100k-recovery-1128-014337-*`.
+
+The Rust 1.100.1 500k attempts `scale-rust101-handles-500k-1128-011520`
+and `scale-rust101-handles-500k-12g-1128-013104` stopped before writes.
+Their 1,240 MiB converter limit capped the memory used by the admission
+estimate at 1,860 MiB of effective free memory against a 7,714 MiB
+requirement. The first run verified an exact source listing and sampled
+541 handles before refusal. The harness now forwards the same memory
+limit to check, conversion and recovery, and preflight uses the configured
+limit in the refusal message when it is the constraint. A successful
+500k run is still needed to measure the new build's handle peak.
 
 The single-file payload development build used SHA-256
 `68c28a9eab5e7ae3da27c1cd14e91dd95a88bcf83a181dbc1892603ab3e70d27`.
@@ -135,11 +636,212 @@ installation reached the desktop from disk 0 alone with Secure Boot on.
 C: was partition 3 on ReFS 3.14 with 4 KiB clusters, and both the loader
 and ReFS driver had valid Microsoft signatures.
 
+### Windows 11 restart handoff evidence
+
+The archived Windows 11 attempt `w11restart-1124-095639` used the v1
+outer bundle and v1 core with converter SHA-256
+`4b3bebb0b5260ca36753e40fb76ccecf9fd56c6dbe90220a867574bd8420aaa5`.
+The bundle hash matches the recorded request and bootstrap pins. Its terminal
+receipt records the original handoff-before-finalization protocol. A v1
+cancellation archive from `goal-ntfs-restart-1123-233843` also retains matching
+request and bootstrap pins.
+
+Native cross-version attempt `wr-legacy-current-1127-224148` paired that
+historical producer with current WinRE recovery executable SHA-256
+`f6d58e59affc9002316a5dce1c98b4de3126c5c5fe2fc35b3b24962a6a42cefd`.
+The producer prepared a fresh v1 outer bundle and core. The native boot
+intent pinned the current recovery executable before restart. Both pins and
+the archived records were verified. The current runner followed the v1
+lifecycle and returned healthy writable ReFS with zero listing differences
+across 505 objects and the existing System Volume Information allowance.
+The same historical producer refused the controlled post-flush flag in
+`wr-legacy-post-rb-1127-232205` before restarting. The harness found the
+source writable as NTFS and retained its failure checkpoint. That attempt
+exercised option admission. The v1 producer at `cff8dcc8` includes the
+controlled post-flush path and can prepare the interrupted fixture while
+pinning the current recovery executable.
+
+Attempt `wr-legacy-post-rb-1127-233306` used that v1 producer, built from
+`cff8dcc8b68a7aca8fdda2f77a87ba4f82863edb` with converter SHA-256
+`83ab1ce550054c838967e024f216080eef75b1bb0bdf4423878493ad001a79e5`.
+The current recovery executable retained the same hash. The VM powered off
+after flushing and reading back 21,712,896 bytes, with the 4,096-byte
+discovery write still pending. A fresh WinRE boot restored the bundle's
+pinned old selected-range digest, verified the original boot selection,
+and returned writable NTFS. The independent comparison matched all 505
+objects exactly, with zero allowances. The archive digest and v1 bundle
+and recovery executable pins all matched.
+
+The paired forward attempt `wr-legacy-post-rs-1127-234835` used the same
+producer and recovery executables. WinRE read back 22,544,384 bytes before
+the VM power cut. The fresh runner wrote the pending 4,096-byte discovery
+block and its terminal receipt matched the bundle's pinned new selected
+digest. It verified the original boot selection and returned healthy
+writable ReFS with zero differences across 505 objects under the existing
+System Volume Information allowance.
+
+Native attempt `wrev2-1127-133518` completed an ordinary fast version 2
+restart conversion with development converter SHA-256
+`ad300193f06272bfd859b5907b7b98ca22293fd82995beb039d4035f9b8f462a`.
+The independent before/after listings covered 505 objects with zero
+differences. WinRE recorded `actual-cold-verified-before-handoff-v2` and
+505 retained-map bindings. The receipt records journal closure, partition
+attribute restoration and readback of the original boot selection. Windows
+returned with P: mounted writable as healthy ReFS. Interruption cases and
+signed-candidate qualification still require their own runs.
+
+Native attempt `wr-fast-rb-1127-141918` used the same build and powered off
+after fast read-only verification at `winpe-before-verified-handoff`. A new
+WinRE boot accepted rollback. Its closed ABT receipt matched the expected
+restored-range digest, verified the original boot selection, and preserved
+unrelated boot entries. Windows returned with healthy writable NTFS and
+all 505 objects matched exactly with zero allowances or differences.
+
+Native attempt `wr-fast-rs-1127-143245` used the same build and power-cut
+point, then selected Resume in the new WinRE boot. The terminal receipt
+recorded read-only verification before handoff, the same selected digest
+and 505 retained-map bindings. Recovery replay wrote zero payload bytes.
+Windows returned with healthy writable ReFS and the independent listing
+comparison reported zero differences across 505 objects.
+
+Native attempt `wr-thor-rs-1127-145252` repeated that power cut in thorough
+mode. The separate WinRE worker verified the same selected digest and
+hashed all 405 streams against their content baselines before handoff.
+Recovery replay wrote zero payload bytes. The 507-object manifest showed
+zero differences after Windows returned with healthy writable ReFS.
+
+Native attempt `wr-thor-rb-1127-152953` used the same build in thorough
+mode. It hashed all 403 streams before handoff and the harness observed
+the VM powered off at that point. A fresh WinRE boot accepted rollback.
+The terminal ABT receipt matched the restored-range digest calculated
+before the cut and verified the original boot selection. Healthy writable
+NTFS returned with an exact 505-object manifest and zero allowances.
+
+Attempt `wr-fast-torn-1127-151454` reached the simulated torn-marker stop.
+The fresh WinRE boot refused the journal because its index opener required
+an exact lifecycle before the interrupted-handoff proof could run. The
+failure checkpoint retains the source and working disk. The fix gives this
+proof a separate opener that authenticates the journal body and requires
+the recognized torn handoff beside exact apply intent; the native proof
+still verifies the selected source bytes before marker settlement. The
+release-mode build receipt is in `.lab/builds/completion-torn-fix-1127-152850/`.
+
+The corrected fast run `wr-torn-v2-1127-154550` used converter SHA-256
+`a6722ffd00e4afd4975ef5f51345eef53241a1a166d09348caf5e0860d1d1642`.
+A fresh WinRE boot authenticated the selected ReFS bytes, recognized the
+injected marker by its digest and settled the partial handoff to the
+pre-handoff state. Resume wrote zero payload bytes and finished with 505
+retained-map bindings. Healthy writable ReFS returned with zero listing
+differences across 505 objects and one existing System Volume Information
+allowance.
+
+Fast attempt `wr-fast-hnd-1127-155920` used the corrected build and
+stopped after writing a durable handoff. WinPE lacked `findstr`, so the
+rollback probe was retried using the same pinned startup command and
+`cmd` built-ins. The raw frames, failed command and retry are retained.
+The probe exited 1 and the native refusal receipt records that no payload
+writer was issued. After an observed VM power cut, WinRE recovered the
+same selected-range digest and wrote zero payload bytes. Writable ReFS
+returned with zero differences in the independent 505-object listing
+under its existing System Volume Information allowance. The harness now
+uses the built-in command and orders OCR lines by position. The automatic
+thorough run below covers the corrected harness.
+
+Thorough attempt `wr-thor-hnd-1127-162132` used a 4 GiB working disk.
+The constructor charged a diagnostic snapshot for the native witness's full
+budget and tried to grow a shrink-only reservation. The converter returned
+the source as writable NTFS. The fix obtains a separate lease before opening
+the witness and charges the snapshot for its retained fields. The harness
+also handles missing archived records without masking the preparation error.
+The locked release build is recorded in
+`.lab/builds/completion-partition-witness-1127-162840/`.
+
+Thorough retry `wr-witness-hnd-1127-163425` used converter SHA-256
+`1762bf3aef3b2e033e2b78ca2c03b1a9cbdcf3fed244e79cfe56a3709b6268ca`.
+It passed the earlier reservation step and reached payload materialization.
+The 4 GiB working profile exhausted its 15,241,216-byte diagnostic ledger
+before the restart, and the source returned as writable NTFS. The archived
+ledger and failure checkpoints were retained. The ledger attributes 8.6 MB
+to source/shadow checks and 5.3 MB to closing source-owner checks.
+
+With more host storage, `wr-storage-hnd-1127-220409` passed the fully
+automated thorough durable-handoff case using the same converter. The
+rollback probe exited 1 and the refusal receipt shows that no payload
+writer was issued. A new WinRE boot hashed all 403 streams against their
+baselines and resumed with zero payload replay. Writable ReFS returned
+with zero differences across 505 objects and the existing System Volume
+Information allowance. The three executable hashes, archived records,
+and boot chronology match the case evidence.
+
+Thorough attempt `wr-thor-torn-1127-222841` used the same frozen build.
+The fresh WinRE boot matched the partial marker by digest and authenticated
+the selected payload before settling it. Resume hashed all 403 streams and
+wrote zero payload bytes. Writable ReFS returned with zero listing differences
+across 505 objects and the existing System Volume Information allowance.
+The journal proof, boot chronology, archive digest, and all three executable
+hashes passed the updated validator.
+
+Fast attempt `wr-fast-vfail-1127-225431` used the same frozen build and
+injected a failure after observing 504 native metadata objects. The stop
+receipt confirms that the handoff write had not started. The harness
+powered off the VM and selected rollback in a fresh WinRE boot. The
+terminal receipt matches the expected restored-range digest and verifies
+the original boot selection. Writable NTFS returned with an exact
+505-object manifest and zero allowances.
+
+Thorough attempt `wr-thor-vfail-1127-230808` repeated the same failure at
+final verification with the full-content policy. A fresh WinRE boot
+restored the expected selected-range bytes and verified the original boot
+selection. The returned writable NTFS listing matched all 505 objects
+exactly. The updated validator accepted the archived proof and boot order
+with the original three executable hashes.
+
+The post-flush restart harness now preserves both manifests and requires
+an exact comparison for rollback, including the v1 test path. The release
+gate rejects a post-flush rollback verdict without that exact comparison.
+
+The release validator requires the observed VM power cut to fall between
+the previous and returned Windows boots. Torn and durable handoff receipts
+require integer journal offsets, payload replay and stream counts, and the
+rollback exit code. The saved native receipts pass these stricter checks.
+
+The standing 1-in-40 administrator fixture `wr-adm40-1127-133755` used
+the same development converter. The source and target listings matched
+with zero differences, including the expected short-name links. The
+fixture mounted as healthy ReFS 3.14 and cleanup succeeded.
+The 1-in-10 SYSTEM fixture `wr-fixt10-1127-141403` also matched with zero
+differences and passed cleanup. Its source listing covered 26,591 objects,
+and its ReFS listing included 15,620 short-name links.
+
+Attempt `wrp-native-090918-fast` used converter SHA-256
+`5aaabd5f1bd647a7e57b6833b96342094d4429cb857eeea5bffd89556eeb3d3b`.
+The 2 GiB data partition contained 505 listed objects. Windows prepared
+543 journal rows before the diagnostic ledger reached its admitted
+65,449,984 bytes. Preparation stopped before reboot and the harness
+observed the partition back online and writable as NTFS. The attempt did
+not reach the revised read-only verification or produce a final listing.
+The source-host records and working VHD are retained. The harness now
+captures diagnostic ledgers separately from its small-file archive so
+a subsequent attempt can preserve the complete trace.
+
+The retained preparation ledger contains 270,201 events. Its repeated
+object keys and reference metadata accounted for most of the space that
+can be removed. The compact ledger records each event's six fields in
+order, encodes buffers as hex and refers to earlier literals by ID.
+Literal lengths and digests remain in the trace. The format applies to
+diagnostics. Replay and source authorization use their existing records.
+`python lab/Read-PartitionNativeEvents.py <ledger>` expands either ledger
+format into named events and validates its literal digests and references.
+Replaying all 32,539 retained records through the compact encoder reduced
+the ledger from 65,443,118 to 39,637,545 bytes. The decoded records
+matched, including all native input and output buffers. A native restart
+attempt still needs to demonstrate that the complete run fits its budget.
+
 ## Execution and verification
 
 - Preserve the Windows-built shadow, source ownership and read-only boundaries, prewrite checks, byte comparison, strict manifests, and journal flush and readback order. Use the authenticated marker bytes and recorded lifecycle to decide rollback eligibility.
 - For transformation recovery, bind the canonical affected object and stream identities and their source, consent and frozen-list commitments through the authenticated publication. Use a versioned, reopenable artifact and verify it before it can affect coverage. The human report is separate. Legacy forward recovery needs independently proven coverage, and rollback retains its journal and source checks.
-- The dedicated recovery opener currently calls `new_tree_objects()` while validating the publication, before it branches into resume or rollback. That count uses declared omissions. Move authority off the CLI report loader and separate the transform-dependent target checks from the legacy rollback path, keeping the published envelope, expected-store, source, locator and journal checks intact. Cover omitted objects as well as dropped streams in the interruption cases.
+- Keep transformation-dependent target coverage in forward recovery and use the authenticated journal and source state for legacy rollback. Preserve the envelope, expected-store, source, locator and journal checks. Cover omitted objects as well as dropped streams in the interruption cases.
 - For each case record the commit and executable hashes, route and platform, verification mode, requested and reached hold, recovered result, manifest and integrity outcomes, cleanup result and retained evidence. Keep pre-preparation state, authorized preparation changes and the frozen rollback baseline distinct.
 - Run locked workspace tests and the standing fixture gates before commits, and CI on the PR head before merging. Exercise native interruption boundaries on affected paths. Keep failed workload and resource observations, including admission refusals.
 - Protect the lab's shared disk chains and checkpoints. Get approval for removal under `.lab` and for destructive physical tests on a designated device. Keep credentials in the established environments.

@@ -75,11 +75,9 @@ pub(super) struct Estimate {
 }
 
 impl Estimate {
-    /// The time a conversion takes, as a range in seconds. From the lab's
-    /// data volumes and its Windows volume, on virtual disks: about 25 s of
-    /// fixed work, 5 ms for each file and directory and 45 s for each GiB
-    /// of data, which overstated every measured run by a fifth to a third;
-    /// the range is 0.6 to 1.2 times that figure.
+    /// Planning range in seconds from the original virtual-disk measurements.
+    /// The model uses object counts and logical bytes. Verification mode,
+    /// memory pressure and storage throughput can shift the observed duration.
     pub fn seconds(&self) -> (u64, u64) {
         let objects = self.files.saturating_add(self.directories);
         let model = 25_000u64
@@ -653,7 +651,7 @@ fn read(
     } else {
         resources
     };
-    match SourceResourceAdmission::new(
+    let admission = SourceResourceAdmission::new(
         sha,
         header.mft_record_count,
         raw.file_count(),
@@ -661,12 +659,23 @@ fn read(
         directories,
         streams,
         resources,
-    ) {
-        Err(_) => report.refusals.push(format!(
-            "the volume has {files} file(s), {directories} directories and {streams} data stream(s): a conversion needs about {} MiB of free memory for them, and {} MiB are free. Close other programs, or convert on a machine with more memory",
-            estimate.memory_needed_bytes >> 20,
-            estimate.memory_free_bytes >> 20
-        )),
+    );
+    let admission_failed = admission.is_err();
+    match admission {
+        Err(error) => {
+            let detail = if estimate.memory_needed_bytes > estimate.memory_free_bytes {
+                crate::run_memory::memory_refusal(
+                    estimate.memory_needed_bytes,
+                    estimate.memory_free_bytes,
+                    n2r_win32::resource_native::memory_limit(),
+                )
+            } else {
+                format!("resource admission refused: {error}")
+            };
+            report.refusals.push(format!(
+                "the volume has {files} file(s), {directories} directories and {streams} data stream(s): {detail}"
+            ));
+        }
         Ok(admission) => {
             let mut refused = ntfs_admission::RefusedObjects::default();
             let mut plain = Vec::new();
@@ -706,14 +715,16 @@ fn read(
                         object_ids.as_deref(),
                     )?;
                     if !issues.is_empty() {
-                        refused.note(file.record_number, paths.first().map(Vec::as_slice), &issues);
+                        refused.note(
+                            file.record_number,
+                            paths.first().map(Vec::as_slice),
+                            &issues,
+                        );
                         continue;
                     }
                     not_carried += 1;
-                    not_carried_bytes = file
-                        .streams
-                        .iter()
-                        .fold(not_carried_bytes, |sum, stream| {
+                    not_carried_bytes =
+                        file.streams.iter().fold(not_carried_bytes, |sum, stream| {
                             sum.saturating_add(stream.logical_size)
                         });
                     not_carried_allocated = not_carried_allocated
@@ -757,8 +768,7 @@ fn read(
                     {
                         efs_files.push(crate::plain_projection::listing_path(&path));
                     }
-                    if let Ok(Some(placeholder)) = crate::plain_projection::placeholder_of(&file)
-                    {
+                    if let Ok(Some(placeholder)) = crate::plain_projection::placeholder_of(&file) {
                         cloud.push((crate::plain_projection::listing_path(&path), placeholder));
                     }
                     plain.push(crate::plain_projection::entry(
@@ -789,12 +799,14 @@ fn read(
             // Files API says; it downloads nothing to say it.
             report.cloud = crate::drive_plain_prefreeze::find(&root, &cloud);
             crate::drive_plain_prefreeze::apply_downloads(&mut plain, &report.cloud);
-            report.notes.extend(crate::drive_plain_prefreeze::summary(&report.cloud));
+            report
+                .notes
+                .extend(crate::drive_plain_prefreeze::summary(&report.cloud));
             report
                 .refusals
                 .extend(crate::drive_plain_prefreeze::check_refusals(&report.cloud)?);
-            report.plain = crate::plain_projection::PlainList::new(plain)
-                .map_err(anyhow::Error::msg)?;
+            report.plain =
+                crate::plain_projection::PlainList::new(plain).map_err(anyhow::Error::msg)?;
             // Each EFS file is opened for its data as this account, which
             // proves it holds the key, without reading a byte. One it cannot
             // open is refused by name; its ciphertext is never read as plain.
@@ -917,12 +929,7 @@ fn read(
             estimate.object_ids
         ));
     }
-    if estimate.memory_needed_bytes > estimate.memory_free_bytes
-        && !report
-            .refusals
-            .iter()
-            .any(|text| text.contains("free memory"))
-    {
+    if estimate.memory_needed_bytes > estimate.memory_free_bytes && !admission_failed {
         match crate::run_memory::short_of_memory(
             estimate.memory_needed_bytes,
             estimate.memory_free_bytes,
@@ -990,7 +997,7 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             mib(estimate.memory_free_bytes)
         ),
         format!(
-            "Time: roughly {} to {}, from the lab's runs on virtual disks; a slower disk takes longer.",
+            "Time: planning estimate {} to {} for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.",
             minutes(low),
             minutes(high)
         ),
@@ -1070,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn the_time_range_holds_the_runs_the_lab_measured() {
+    fn the_time_range_holds_the_original_calibration_samples() {
         // (files and directories, bytes of data, seconds the conversion took)
         for (objects, bytes, measured) in [
             (23_137u64, 452_086_345u64, 133u64), // lived-in, to 4 KiB clusters

@@ -140,8 +140,15 @@ impl Ledger {
             .bytes
             .checked_add(n.0)
             .and_then(|n| n.checked_add(1))
-            .filter(|n| *n <= self.maximum)
-            .ok_or_else(|| io::Error::other("partition alpha evidence budget exhausted"))?;
+            .ok_or_else(|| io::Error::other("partition alpha evidence byte count overflow"))?;
+        if end > self.maximum {
+            return Err(io::Error::other(format!(
+                "partition diagnostic ledger {} needs {end} bytes for its next checkpoint ({} written, {} admitted)",
+                self.run.display(),
+                self.bytes,
+                self.maximum,
+            )));
+        }
         self.poisoned = true;
         {
             let mut writer = io::BufWriter::with_capacity(65536, &mut self.file);

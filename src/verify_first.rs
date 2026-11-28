@@ -13,8 +13,9 @@
 //! What such a run may do that another may not is decided by its recovery
 //! publication alone (`verify_before_handoff`), which is pinned by the
 //! checksum the run printed before it wrote anything. Older publications
-//! without that field keep their recorded apply-time handoff. The partition
-//! backend and the existing preparation continuation also hand off in apply.
+//! without that field keep their recorded apply-time handoff. Windows-prepared
+//! WinRE bundles record their own versioned policy. Direct partition apply
+//! and the existing preparation continuation hand off during apply.
 //!
 //! The seal is recorded in `verification-seal.json` beside the publication.
 //! A recovery environment starts every disk offline and read-only, so there

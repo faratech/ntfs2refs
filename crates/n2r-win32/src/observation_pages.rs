@@ -16,6 +16,10 @@ pub(crate) mod memory;
 
 const PURPOSE: [u8; 8] = *b"N2RNAT01";
 const INDEX_BYTES: u64 = 24;
+// Legacy namespace rows begin at chunk zero. Paged listings occupy the low
+// chunk keys, followed by their ordinary namespace metadata at this key.
+const DIRECTORY_METADATA: u64 = 1 << 63;
+const DIRECTORY_QUERY_HEADER: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +95,49 @@ fn decode_key(key: &[u8]) -> io::Result<(u8, u64, u64)> {
         u64::from_be_bytes(key[9..17].try_into().unwrap()),
     ))
 }
+
+fn directory_query_window(budget: NativeObservationBudget) -> usize {
+    budget.chunk_bytes().min(crate::namespace_layout::CAPACITY)
+}
+
+fn is_directory_query(payload: &[u8]) -> bool {
+    matches!(payload, [RAW_CHUNK_TAG, 1 | 2, ..])
+}
+
+fn encode_directory_query(pass: u8, query: &Query) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(DIRECTORY_QUERY_HEADER + query.bytes.len());
+    payload.extend_from_slice(&[RAW_CHUNK_TAG, pass]);
+    payload.extend_from_slice(&query.class.to_le_bytes());
+    payload.push(u8::from(query.native_error.is_some()));
+    payload.extend_from_slice(&query.native_error.unwrap_or(0).to_le_bytes());
+    payload.extend_from_slice(&query.bytes);
+    payload
+}
+
+fn directory_query(
+    payload: &[u8],
+    budget: NativeObservationBudget,
+) -> io::Result<(u8, i32, Option<i32>, &[u8])> {
+    require(
+        (DIRECTORY_QUERY_HEADER..=DIRECTORY_QUERY_HEADER + directory_query_window(budget))
+            .contains(&payload.len())
+            && is_directory_query(payload)
+            && payload[6] <= 1,
+        "paged namespace query encoding differs",
+    )?;
+    let class = i32::from_le_bytes(payload[2..6].try_into().unwrap());
+    let status = i32::from_le_bytes(payload[7..11].try_into().unwrap());
+    require(
+        payload[6] == 1 || status == 0,
+        "paged namespace query status differs",
+    )?;
+    Ok((
+        payload[1],
+        class,
+        (payload[6] == 1).then_some(status),
+        &payload[DIRECTORY_QUERY_HEADER..],
+    ))
+}
 /// The value of each lowercase hexadecimal digit; 0xff for any other byte.
 const HEX_VALUES: [u8; 256] = {
     let mut values = [0xffu8; 256];
@@ -150,6 +197,14 @@ struct BorrowedFileRow<'a> {
     request: &'a NativeRequestRow,
     observation: &'a Observation,
     logical: &'a LogicalFile,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagedNamespaceRow {
+    file: NamespaceFile,
+    before_queries: u64,
+    evidence_bytes: u64,
 }
 
 pub(crate) struct NativePageWriter {
@@ -214,6 +269,15 @@ impl NativePageWriter {
         self.beyond_window = Some((accountant, window_row));
     }
     fn row(&mut self, phase: u8, ordinal: u64, value: &impl Serialize) -> io::Result<()> {
+        self.row_at(phase, ordinal, 0, value)
+    }
+    fn row_at(
+        &mut self,
+        phase: u8,
+        ordinal: u64,
+        chunk: u64,
+        value: &impl Serialize,
+    ) -> io::Result<()> {
         require(!self.poisoned, "native page writer is incomplete")?;
         self.poisoned = true;
         // The rows' byte fields are written as hex (owner's decision D3).
@@ -223,7 +287,7 @@ impl NativePageWriter {
             budget: self.budget,
             phase,
             ordinal,
-            chunk: 0,
+            chunk,
             bytes: 0,
             buffer: Vec::new(),
             payer: self.beyond_window.as_ref().map(|(payer, _)| &**payer),
@@ -288,6 +352,63 @@ impl NativePageWriter {
         self.namespace = add(self.namespace, 1)?;
         Ok(())
     }
+    pub(crate) fn paged_namespace(
+        &mut self,
+        volume: &std::fs::File,
+        id: FileIdentity,
+        limit: usize,
+    ) -> io::Result<usize> {
+        require(
+            !self.poisoned && self.namespace < self.files,
+            "native namespace row order differs",
+        )?;
+        self.poisoned = true;
+        let window = directory_query_window(self.budget);
+        let mut records = 0u64;
+        let mut before_queries = 0u64;
+        let (row, used) = crate::namespace_native::capture_directory_queries(
+            volume,
+            id,
+            window,
+            limit,
+            |pass, query| {
+                require(
+                    records < DIRECTORY_METADATA,
+                    "paged namespace query count overflow",
+                )?;
+                let payload = encode_directory_query(pass, query);
+                self.total = add(self.total, payload.len() as u64)?;
+                require(
+                    self.total <= self.budget.max_total_row_bytes,
+                    "native observation total budget exhausted",
+                )?;
+                self.writer
+                    .push(&key(1, self.namespace, records), &payload)?;
+                records += 1;
+                if pass == 1 {
+                    before_queries += 1;
+                }
+                Ok(())
+            },
+        )?;
+        let row = PagedNamespaceRow {
+            file: row,
+            before_queries,
+            evidence_bytes: used as u64,
+        };
+        self.poisoned = false;
+        self.row_at(1, self.namespace, DIRECTORY_METADATA, &row)?;
+        self.add_resources(measured_row_resources(
+            self.resources.profile,
+            None,
+            None,
+            Some(&row.file),
+        )?)?;
+        self.resources.namespace_evidence_bytes =
+            add(self.resources.namespace_evidence_bytes, row.evidence_bytes)?;
+        self.namespace = add(self.namespace, 1)?;
+        Ok(used)
+    }
     fn add_resources(&mut self, row: ResourceAudit) -> io::Result<()> {
         self.resources.merge(row)
     }
@@ -296,6 +417,10 @@ impl NativePageWriter {
     }
     pub(crate) fn maximum_row_bytes(&self) -> u64 {
         self.budget.max_row_bytes
+    }
+
+    pub(crate) fn supports_paged_namespace(&self) -> bool {
+        directory_query_window(self.budget) >= crate::namespace_layout::CAPACITY
     }
     pub(crate) fn finish(mut self, header: &Report) -> io::Result<Summary> {
         require(
@@ -404,6 +529,45 @@ struct RowIndex {
     first: u64,
     records: u64,
     bytes: u64,
+}
+
+pub(crate) struct DirectoryQueries<'a> {
+    reader: &'a RefCell<Reader>,
+    budget: NativeObservationBudget,
+    start: u64,
+    middle: u64,
+    end: u64,
+    pub(crate) evidence_bytes: u64,
+}
+
+impl DirectoryQueries<'_> {
+    pub(crate) fn visit(
+        &self,
+        after: bool,
+        visit: impl FnMut(crate::namespace_layout::Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let range = if after {
+            self.middle..self.end
+        } else {
+            self.start..self.middle
+        };
+        let pass = if after { 2 } else { 1 };
+        crate::namespace_layout::visit_admitted_queries(
+            range.map(|at| {
+                self.reader.borrow_mut().with_record(at, |_, payload| {
+                    let (observed_pass, class, native_error, bytes) =
+                        directory_query(payload, self.budget)?;
+                    require(observed_pass == pass, "paged namespace pass differs")?;
+                    Ok(Query {
+                        class,
+                        native_error,
+                        bytes: bytes.to_vec(),
+                    })
+                })
+            }),
+            visit,
+        )
+    }
 }
 
 /// Held ordinary file, authenticated and fully decoded/validated before return.
@@ -617,7 +781,10 @@ impl PagedNativeObservation {
             }
         };
         while at < reader.len() {
-            let ((phase, ordinal, chunk), _) = chunk_at(&mut reader, at)?;
+            let ((phase, ordinal, chunk), paged_directory) = reader
+                .with_record(at, |key, payload| {
+                    Ok((decode_key(key)?, is_directory_query(payload)))
+                })?;
             require(
                 chunk == 0
                     && match phase {
@@ -639,6 +806,49 @@ impl PagedNativeObservation {
                     },
                 "native observation row sequence differs",
             )?;
+            let mut before_queries = 0u64;
+            let mut evidence_bytes = 0u64;
+            let chunk_offset = if phase == 1 && paged_directory {
+                let mut count = 0;
+                while at < reader.len() {
+                    let query = reader.with_record(at, |wire_key, payload| {
+                        if !is_directory_query(payload) {
+                            return Ok(None);
+                        }
+                        require(
+                            decode_key(wire_key)? == (1, ordinal, count),
+                            "paged namespace query sequence differs",
+                        )?;
+                        let (pass, _, _, bytes) = directory_query(payload, budget)?;
+                        Ok(Some((pass, bytes.len(), payload.len())))
+                    })?;
+                    let Some((pass, bytes, record_bytes)) = query else {
+                        break;
+                    };
+                    if pass == 1 {
+                        require(
+                            before_queries == count,
+                            "paged namespace pass order differs",
+                        )?;
+                        before_queries = add(before_queries, 1)?;
+                    }
+                    evidence_bytes = add(evidence_bytes, bytes as u64)?;
+                    total = add(total, record_bytes as u64)?;
+                    require(
+                        total <= budget.max_total_row_bytes,
+                        "native observation total budget exceeded",
+                    )?;
+                    count = add(count, 1)?;
+                    at = add(at, 1)?;
+                }
+                require(
+                    before_queries > 0 && before_queries < count,
+                    "paged namespace pass absent",
+                )?;
+                DIRECTORY_METADATA
+            } else {
+                0
+            };
             let mut index = RowIndex {
                 first: at,
                 records: 0,
@@ -651,7 +861,7 @@ impl PagedNativeObservation {
                 )?;
                 let (key, length) = chunk_at(&mut reader, at)?;
                 require(
-                    key == (phase, ordinal, index.records),
+                    key == (phase, ordinal, add(chunk_offset, index.records)?),
                     "native observation chunk sequence differs",
                 )?;
                 index.bytes = add(index.bytes, length as u64)?;
@@ -675,6 +885,25 @@ impl PagedNativeObservation {
                 total <= budget.max_total_row_bytes,
                 "native observation total budget exceeded",
             )?;
+            if chunk_offset == DIRECTORY_METADATA {
+                require(
+                    index.bytes <= budget.max_row_bytes,
+                    "paged namespace metadata exceeds row budget",
+                )?;
+                let row: PagedNamespaceRow = decode_row(&mut reader, index, budget)?;
+                require(
+                    row.before_queries == before_queries
+                        && row.evidence_bytes == evidence_bytes
+                        && [&row.file.before, &row.file.after]
+                            .into_iter()
+                            .all(|capture| {
+                                capture
+                                    .as_ref()
+                                    .is_some_and(|c| c.calls.is_empty() && c.refusal.is_none())
+                            }),
+                    "paged namespace metadata and query counts differ",
+                )?;
+            }
             let entries = add(add(files.len() as u64, namespace.len() as u64)?, 1)?;
             require(
                 entries
@@ -788,6 +1017,41 @@ impl PagedNativeObservation {
             .map(|m| m.decode(self.budget, row.bytes, 0))
             .transpose()?;
         decode_row(&mut self.reader.borrow_mut(), row, self.budget)
+    }
+    fn namespace_row(
+        &self,
+        i: usize,
+        row: RowIndex,
+    ) -> io::Result<(NamespaceFile, Option<DirectoryQueries<'_>>)> {
+        let preceding = if i == 0 {
+            self.files.last()
+        } else {
+            self.namespace.get(i - 1)
+        }
+        .ok_or_else(|| io::Error::other("native namespace predecessor absent"))?;
+        let start = add(preceding.first, preceding.records)?;
+        require(start <= row.first, "native namespace query range differs")?;
+        let mut reader = self.namespace_reader.borrow_mut();
+        if start == row.first {
+            return Ok((decode_row(&mut reader, row, self.budget)?, None));
+        }
+        let metadata: PagedNamespaceRow = decode_row(&mut reader, row, self.budget)?;
+        let middle = add(start, metadata.before_queries)?;
+        require(
+            start < middle && middle < row.first,
+            "native namespace pass bounds differ",
+        )?;
+        Ok((
+            metadata.file,
+            Some(DirectoryQueries {
+                reader: &self.namespace_reader,
+                budget: self.budget,
+                start,
+                middle,
+                end: row.first,
+                evidence_bytes: metadata.evidence_bytes,
+            }),
+        ))
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -981,18 +1245,15 @@ impl NativeObservationDomain for PagedNativeObservation {
             .transpose()?
             .flatten();
         let file: FileRow = decode_row(&mut self.reader.borrow_mut(), file_index, self.budget)?;
-        let namespace: NamespaceFile = decode_row(
-            &mut self.namespace_reader.borrow_mut(),
-            namespace_index,
-            self.budget,
-        )?;
+        let (namespace, queries) = self.namespace_row(i, namespace_index)?;
         Ok(NativeObservationRow::new(
             Cow::Owned(file.request),
             Cow::Owned(file.observation),
             Some(Cow::Owned(file.logical)),
             Some(Cow::Owned(namespace)),
         )
-        .with_memory(memory))
+        .with_memory(memory)
+        .with_directory_queries(queries))
     }
     fn observation(&self, i: usize) -> io::Result<Cow<'_, Observation>> {
         Ok(Cow::Owned(self.file_row(i)?.observation))
@@ -1014,11 +1275,12 @@ impl NativeObservationDomain for PagedNativeObservation {
             .as_ref()
             .map(|m| m.decode(self.budget, 0, row.bytes))
             .transpose()?;
-        Ok(Cow::Owned(decode_row(
-            &mut self.namespace_reader.borrow_mut(),
-            row,
-            self.budget,
-        )?))
+        let (namespace, queries) = self.namespace_row(i, row)?;
+        require(
+            queries.is_none(),
+            "paged namespace must be read through the bounded row view",
+        )?;
+        Ok(Cow::Owned(namespace))
     }
     fn request_row(&self, i: usize) -> io::Result<Cow<'_, NativeRequestRow>> {
         Ok(Cow::Owned(self.file_row(i)?.request))
@@ -1117,4 +1379,159 @@ fn decode_row<T: serde::de::DeserializeOwned>(
     let result = T::deserialize(&mut decoder).map_err(io::Error::other)?;
     decoder.end().map_err(io::Error::other)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use crate::namespace_layout::{CONTINUE, END, RESTART};
+
+    #[test]
+    fn stored_directory_queries_stream_each_pass_and_require_eof() -> io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("namespace.pages");
+        let budget = NativeObservationBudget {
+            pages: PageBudget {
+                max_page_bytes: 256 * 1024,
+                max_records_per_page: 1,
+                max_records: 4,
+                max_pages: 4,
+                max_file_bytes: 1024 * 1024,
+            },
+            max_row_bytes: 1024,
+            max_total_row_bytes: 4096,
+            max_index_bytes: INDEX_BYTES,
+        };
+        let mut writer = Writer::new(&path, PURPOSE, budget.pages)?;
+        let mut bytes = vec![0; 90];
+        bytes[60..64].copy_from_slice(&2u32.to_le_bytes());
+        bytes[72..80].copy_from_slice(&17u64.to_le_bytes());
+        bytes[88..90].copy_from_slice(&u16::from(b'a').to_le_bytes());
+        let page = Query {
+            class: RESTART,
+            bytes,
+            native_error: None,
+        };
+        let eof = Query {
+            class: CONTINUE,
+            bytes: vec![],
+            native_error: Some(END),
+        };
+        for (ordinal, (pass, query)) in [(1, &page), (1, &eof), (2, &page), (2, &eof)]
+            .into_iter()
+            .enumerate()
+        {
+            writer.push(
+                &key(1, 0, ordinal as u64),
+                &encode_directory_query(pass, query),
+            )?;
+        }
+        assert!(!is_directory_query(b"\0{\"identity\":{}}"));
+        let digest = writer.finish()?.sha256;
+        let reader = RefCell::new(Reader::open(&path, &digest, PURPOSE, budget.pages)?);
+        let mut queries = DirectoryQueries {
+            reader: &reader,
+            budget,
+            start: 0,
+            middle: 2,
+            end: 4,
+            evidence_bytes: 180,
+        };
+        for after in [false, true] {
+            let mut found = Vec::new();
+            queries.visit(after, |entry| {
+                found.push(entry);
+                Ok(())
+            })?;
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].name_utf16, [u16::from(b'a')]);
+            assert_eq!(found[0].file_id[..8], 17u64.to_le_bytes());
+        }
+        queries.end = 3;
+        assert!(queries.visit(true, |_| Ok(())).is_err());
+        queries.middle = 1;
+        assert!(queries.visit(true, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_directory_pages_retain_the_readonly_identity_and_both_passes() -> io::Result<()> {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+
+        let temporary = tempfile::tempdir()?;
+        let directory = temporary.path().join("source");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("known-file"), b"contents")?;
+        let directory_hint = fs::File::options()
+            .access_mode(0x81)
+            .share_mode(7)
+            .custom_flags(0x0220_0000)
+            .open(&directory)?;
+        let actual_id = hex::decode(crate::file_storage::file_id_info(&directory_hint)?)
+            .map_err(io::Error::other)?;
+        // OpenFileById on NTFS takes a 64-bit file reference. The synthetic
+        // record test above also runs when TEMP is on a ReFS volume.
+        if actual_id[16..].iter().any(|b| *b != 0) {
+            return Ok(());
+        }
+        let reference = u64::from_le_bytes(actual_id[8..16].try_into().unwrap());
+        let identity = FileIdentity {
+            record_number: reference & 0x0000_ffff_ffff_ffff,
+            sequence_number: (reference >> 48) as u16,
+        };
+        let budget = NativeObservationBudget {
+            pages: PageBudget {
+                max_page_bytes: 256 * 1024,
+                max_records_per_page: 1,
+                max_records: 16,
+                max_pages: 16,
+                max_file_bytes: 2 * 1024 * 1024,
+            },
+            max_row_bytes: 1024,
+            max_total_row_bytes: 1024 * 1024,
+            max_index_bytes: INDEX_BYTES,
+        };
+        let path = temporary.path().join("native-namespace.pages");
+        let mut writer =
+            NativePageWriter::new(&path, budget, ResourceProfile::ExperimentalLargeTreeV1)?;
+        writer.files = 1;
+        let measured = writer.paged_namespace(&directory_hint, identity.clone(), 1024 * 1024)?;
+        let digest = writer.writer.finish()?.sha256;
+        let mut reader = Reader::open(&path, &digest, PURPOSE, budget.pages)?;
+        let last = reader.len() - 1;
+        let record = reader.get(last)?;
+        assert_eq!(decode_key(&record.key)?, (1, 0, DIRECTORY_METADATA));
+        let metadata: PagedNamespaceRow =
+            serde_json::from_slice(&decode_chunk(&record.payload, budget.chunk_bytes())?)
+                .map_err(io::Error::other)?;
+        assert_eq!(metadata.file.identity, identity);
+        assert_eq!(metadata.evidence_bytes, measured as u64);
+        assert_eq!(metadata.file.identity_before, metadata.file.identity_after);
+        assert_eq!(metadata.file.identity_before.unwrap().bytes, actual_id);
+        let reader = RefCell::new(reader);
+        let queries = DirectoryQueries {
+            reader: &reader,
+            budget,
+            start: 0,
+            middle: metadata.before_queries,
+            end: last,
+            evidence_bytes: metadata.evidence_bytes,
+        };
+        let mut listings = Vec::new();
+        for after in [false, true] {
+            let mut entries = Vec::new();
+            queries.visit(after, |entry| {
+                entries.push(entry);
+                Ok(())
+            })?;
+            assert!(
+                entries.iter().any(
+                    |entry| entry.name_utf16 == "known-file".encode_utf16().collect::<Vec<_>>()
+                )
+            );
+            listings.push(entries);
+        }
+        assert_eq!(listings[0], listings[1]);
+        Ok(())
+    }
 }

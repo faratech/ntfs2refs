@@ -21,6 +21,24 @@ pub const MAX_JOURNAL_BYTES: u64 = 768 * 1024 * 1024;
 pub const JOURNAL_OVERHEAD_RESERVE: u64 = 16 * 1024 * 1024;
 pub const MAX_CHANGED_BYTES: u64 = (MAX_JOURNAL_BYTES - JOURNAL_OVERHEAD_RESERVE) / 2 / 4096 * 4096;
 pub const MAX_EXPERIMENTAL_JOURNAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const PREPARED_VERIFY_FIRST_BUNDLE_KIND: &str =
+    "windows-prepared-offline-verify-before-handoff-bundle-v2";
+pub const PREPARED_VERIFY_FIRST_CORE_KIND: &str =
+    "windows-native-prepared-offline-verify-before-handoff-core-v2";
+
+/// Tests a 4 KiB marker whose 512-byte sectors may have been written separately.
+pub fn marker_write_interrupted(
+    observed: &[u8; 4096],
+    before: &[u8; 4096],
+    after: &[u8; 4096],
+) -> bool {
+    observed != before
+        && observed != after
+        && (0..4096).step_by(512).all(|at| {
+            let sector = &observed[at..at + 512];
+            sector == &before[at..at + 512] || sector == &after[at..at + 512]
+        })
+}
 
 /// Selected explicitly by request/ticket schema, never inferred from a file's
 /// size or current free space. CapacityV3 is bound into the trusted request and

@@ -45,6 +45,7 @@ points! {
     SourceObject => "source object observation",
     SourceNamespace => "source namespace observation",
     ShadowObject => "shadow object observation",
+    OwnedDirectoryStream => "streamed shadow constructor directory",
     JournalScan => "journal scan",
     TargetCheck => "changed-range check",
     ContentRead => "file content read",
@@ -57,6 +58,8 @@ points! {
     // up, not wall clock.
     AtOnce => "objects at once (thread time)",
     InTurn => "objects in turn",
+    SpareBudgetRefusal => "spare reservations refused by the RAM budget",
+    SpareHeadroomRefusal => "spare reservations refused to retain mandatory headroom",
     // Calls only: one row of a sorted record store decoded from its text.
     // The rows of every store pass there, down to a few dozen bytes each,
     // and reading the clock at both ends of each would weigh on those: the

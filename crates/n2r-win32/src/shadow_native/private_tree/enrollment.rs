@@ -207,6 +207,7 @@ pub fn enroll_partition_with_resource_profile(
     admission: &native::partition_lifecycle::PartitionNtfsAdmission,
     pair: &GeneralSourceShadowBinding,
     profile: crate::attestation::ResourceProfile,
+    memory: &dyn crate::shadow_native::report_memory::ReportMemoryAccountant,
 ) -> io::Result<PartitionConstructionEnrollment> {
     profile.resource_admission()?;
     pair.validate_with_resource_profile(Some(profile))?;
@@ -214,7 +215,10 @@ pub fn enroll_partition_with_resource_profile(
         return Err(invalid("partition enrollment source binding differs"));
     }
     let mut events = Vec::new();
-    let witness = source.construction_metadata_witness(admission, &mut events)?;
+    let paid = memory.reserve(source.construction_metadata_memory_bytes())?;
+    let witness = source
+        .construction_metadata_witness(admission, &mut events)?
+        .retain_memory(paid);
     witness.require_profile(profile)?;
     let source_before = source_scope::ConstructionSourceState::Partition(witness.state().clone());
     let shadow_before =

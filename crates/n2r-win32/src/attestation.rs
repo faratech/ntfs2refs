@@ -1562,6 +1562,7 @@ pub fn measured_domain_resources(
                 Some(owner.logical()?),
                 Some(owner.namespace()?),
             )?)?;
+            owner.add_paged_namespace_resources(&mut out)?;
         }
     } else {
         for index in 0..domain.len() {
@@ -1584,6 +1585,7 @@ pub fn measured_domain_resources(
             let owner = domain.row_view(index)?;
             let row = owner.namespace()?;
             out.merge(measured_row_resources(profile, None, None, Some(&row))?)?;
+            owner.add_paged_namespace_resources(&mut out)?;
         }
     }
     Ok(out)
@@ -2093,6 +2095,7 @@ fn validate_regular_paged_resources(
             Some(owner.logical()?),
             Some(owner.namespace()?),
         )?)?;
+        owner.add_paged_namespace_resources(&mut actual)?;
         // Preserve the old THREE same_ids set checks, including valid
         // permutations, rather than adding a stronger per-row identity rule.
         // All four columns have count rows. A union of count unique requested

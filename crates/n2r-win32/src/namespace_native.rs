@@ -14,6 +14,8 @@ use windows_sys::Win32::{
     },
 };
 
+const DIRECTORY_BUDGET_REFUSAL: &str = "directory evidence budget exhausted";
+
 fn info(file: &File, class: i32, capacity: usize) -> Query {
     match info_measured(file, class, capacity, |response| Ok(response.len())) {
         Ok(query) => query,
@@ -87,12 +89,11 @@ fn pass_with_budget(file: &File, budget: &mut usize, paged: bool) -> DirectoryCa
             return out;
         }
         if !paged && *budget < layout::CAPACITY {
-            out.refusal = Some("directory evidence budget exhausted".into());
+            out.refusal = Some(DIRECTORY_BUDGET_REFUSAL.into());
             return out;
         }
         // The page is parsed where Windows wrote it and only its entries
         // are copied out, not the 64 KiB they were written into.
-        let entries = *budget / std::mem::size_of::<layout::Entry>();
         let q = match info_measured(
             file,
             if i == 0 {
@@ -102,12 +103,10 @@ fn pass_with_budget(file: &File, budget: &mut usize, paged: bool) -> DirectoryCa
             },
             layout::CAPACITY,
             |page| {
-                let parsed = if paged {
-                    layout::parse_with_limits(page, layout::CAPACITY, entries.max(1))
-                } else {
-                    layout::parse(page)
-                };
-                parsed.map(|(_, used)| used)
+                // Decode the physical query window even near the end of a
+                // row budget. A valid response too big to retain is a storage
+                // fallback, not a malformed-directory refusal.
+                layout::parse(page).map(|(_, used)| used)
             },
         ) {
             Ok(q) => q,
@@ -119,7 +118,7 @@ fn pass_with_budget(file: &File, budget: &mut usize, paged: bool) -> DirectoryCa
         let end = q.native_error.is_some();
         let confirm_empty = i == 0 && q.native_error == Some(layout::FIRST_EMPTY);
         let Some(remaining) = budget.checked_sub(q.bytes.len()) else {
-            out.refusal = Some("directory evidence budget exhausted".into());
+            out.refusal = Some(DIRECTORY_BUDGET_REFUSAL.into());
             return out;
         };
         *budget = remaining;
@@ -158,7 +157,7 @@ pub(crate) fn collect_rows_domain(
     selectors: &impl crate::attestation::NativeRequestDomain,
     paged: bool,
     row_limit: Option<usize>,
-    sink: impl FnMut(NamespaceFile) -> io::Result<()>,
+    mut sink: impl FnMut(NamespaceFile) -> io::Result<()>,
 ) -> io::Result<()> {
     collect_rows_domain_with_helpers(
         volume,
@@ -169,8 +168,85 @@ pub(crate) fn collect_rows_domain(
         None,
         Vec::new(),
         None,
-        sink,
+        |row, used, _| {
+            sink(row)?;
+            Ok(used)
+        },
     )
+}
+
+pub(crate) fn needs_paged_directory(row: &NamespaceFile) -> bool {
+    let passes = || [&row.before, &row.after].into_iter().flatten();
+    passes().any(|pass| pass.refusal.as_deref() == Some(DIRECTORY_BUDGET_REFUSAL))
+        && passes().all(|pass| {
+            pass.refusal
+                .as_deref()
+                .is_none_or(|e| e == DIRECTORY_BUDGET_REFUSAL)
+                && pass
+                    .calls
+                    .iter()
+                    .enumerate()
+                    .all(|(i, q)| match q.native_error {
+                        None | Some(layout::END) => true,
+                        Some(layout::FIRST_EMPTY) => i == 0,
+                        Some(_) => false,
+                    })
+        })
+}
+
+/// Reobserve a directory by native identity with one query window held at a
+/// time. Both passes have their own EOF and are bracketed by live identity
+/// queries on the same handle. The caller owns the page store for the output.
+pub(crate) fn capture_directory_queries(
+    volume: &File,
+    id: FileIdentity,
+    capacity: usize,
+    limit: usize,
+    mut emit: impl FnMut(u8, &Query) -> io::Result<()>,
+) -> io::Result<(NamespaceFile, usize)> {
+    let mut remaining = limit;
+    let file = open(volume, &id)?;
+    let identity_before = info(&file, 18, 24);
+    let standard = info(&file, 1, 24);
+    if standard.native_error.is_some() || standard.bytes.get(21) != Some(&1) {
+        return Err(io::Error::other(
+            "paged namespace object is no longer a directory",
+        ));
+    }
+    for pass in [1, 2] {
+        let mut class = layout::RESTART;
+        loop {
+            let query = info_measured(&file, class, capacity, |page| {
+                layout::parse_with_limits(page, capacity, layout::MAX_ENTRIES).map(|(_, used)| used)
+            })?;
+            remaining = remaining
+                .checked_sub(query.bytes.len())
+                .ok_or_else(|| io::Error::other(DIRECTORY_BUDGET_REFUSAL))?;
+            emit(pass, &query)?;
+            if query.native_error.is_some()
+                && !(class == layout::RESTART && query.native_error == Some(layout::FIRST_EMPTY))
+            {
+                break;
+            }
+            class = layout::CONTINUE;
+        }
+    }
+    let completed = DirectoryCapture {
+        calls: Vec::new(),
+        refusal: None,
+    };
+    Ok((
+        NamespaceFile {
+            identity: id,
+            open_error: None,
+            identity_before: Some(identity_before),
+            identity_after: Some(info(&file, 18, 24)),
+            standard: Some(standard),
+            before: Some(completed.clone()),
+            after: Some(completed),
+        },
+        limit - remaining,
+    ))
 }
 
 /// One object's namespace row as Windows shows it, its directory listed
@@ -290,7 +366,7 @@ pub(crate) fn collect_rows_domain_with_helpers(
     payer: Option<&std::sync::Arc<dyn crate::shadow_native::report_memory::ReportMemoryAccountant>>,
     mut workspaces: Vec<Box<dyn crate::shadow_native::report_memory::ReportMemoryLease>>,
     needs_open: Option<&[u64]>,
-    mut sink: impl FnMut(NamespaceFile) -> io::Result<()>,
+    mut sink: impl FnMut(NamespaceFile, usize, usize) -> io::Result<usize>,
 ) -> io::Result<()> {
     struct Pass<'w, S> {
         budget: usize,
@@ -350,7 +426,8 @@ pub(crate) fn collect_rows_domain_with_helpers(
                     before: None,
                     after: None,
                 };
-                return (pass.sink)(row);
+                (pass.sink)(row, 0, pass.budget)?;
+                return Ok(());
             }
             let row_budget = budget_for(pass.budget);
             let (row, used) = match listed.filter(|_| gathered.row_budget == row_budget) {
@@ -361,8 +438,12 @@ pub(crate) fn collect_rows_domain_with_helpers(
                     observe_object(volume, &gathered.id, paged, row_budget)
                 }
             };
-            pass.budget -= used;
-            (pass.sink)(row)
+            let used = (pass.sink)(row, used, pass.budget)?;
+            pass.budget = pass
+                .budget
+                .checked_sub(used)
+                .ok_or_else(|| io::Error::other(DIRECTORY_BUDGET_REFUSAL))?;
+            Ok(())
         },
         |pass| pass.workspaces.clear(),
     )

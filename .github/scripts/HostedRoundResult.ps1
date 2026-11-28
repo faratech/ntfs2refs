@@ -42,6 +42,52 @@ function Get-RefsIntegrityFailures($Events, [string[]]$Aliases, [string[]]$Other
     }
 }
 
+function Get-IntegrityDetachFailures($Scope, $Events) {
+    if ($Scope -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
+    $detach = $Scope.detach
+    $windowStart = [datetimeoffset]::MinValue
+    $windowEnd = [datetimeoffset]::MinValue
+    $detachStart = [datetimeoffset]::MinValue
+    $detachEnd = [datetimeoffset]::MinValue
+    if ($detach -isnot [Collections.IDictionary] -or $detach.schema -ne 1 -or
+        $detach.verified_detached -isnot [bool] -or !$detach.verified_detached -or
+        !$detach.partition -or $detach.partition -ne $Scope.partition -or
+        ($detach.disk_number -isnot [int] -and $detach.disk_number -isnot [long]) -or $detach.disk_number -lt 0 -or
+        $detach.other_disk_numbers -isnot [Collections.IList] -or $detach.disk_number -in $detach.other_disk_numbers -or
+        -not [datetimeoffset]::TryParse($Scope.started_utc, [ref]$windowStart) -or
+        -not [datetimeoffset]::TryParse($Scope.ended_utc, [ref]$windowEnd) -or
+        -not [datetimeoffset]::TryParse($detach.started_utc, [ref]$detachStart) -or
+        -not [datetimeoffset]::TryParse($detach.finished_utc, [ref]$detachEnd) -or
+        $windowStart -gt $detachStart -or $detachStart -gt $detachEnd -or $detachEnd -gt $windowEnd) {
+        'fixture detach observation is incomplete'
+        return
+    }
+    foreach ($number in $detach.other_disk_numbers) {
+        if (($number -isnot [int] -and $number -isnot [long]) -or $number -lt 0) {
+            'fixture detach observation contains an invalid other disk number'
+            return
+        }
+    }
+    foreach ($event in $Events) {
+        if ($event -isnot [Collections.IDictionary] -or $event.provider -ine 'disk' -or $event.id -ne 51) { continue }
+        $time = [datetimeoffset]::MinValue
+        if (-not [datetimeoffset]::TryParse($event.time_utc, [ref]$time) -or $time -lt $windowStart -or $time -gt $windowEnd) {
+            'Disk event 51 has no valid time in the observation window'
+            continue
+        }
+        if ($time -lt $detachStart) { continue }
+        $number = 0L
+        if ($event.storage_device -notmatch '^\\Device\\Harddisk(\d+)\\DR\d+$' -or
+            -not [long]::TryParse($Matches[1], [ref]$number)) {
+            'Disk event 51 during fixture detach has no attributable device'
+        } elseif ($number -eq $detach.disk_number) {
+            "Disk event 51 on $($event.storage_device) during fixture detach"
+        } elseif ($number -notin $detach.other_disk_numbers) {
+            "Disk event 51 on unverified device $($event.storage_device) during fixture detach"
+        }
+    }
+}
+
 function Assert-HostedRoundPassed([Collections.IDictionary]$Row, [string]$Label) {
     $problems = @(Get-HostedRoundFailures $Row)
     if ($Row.passed -isnot [bool] -or -not $Row.passed -or $Row.failures -isnot [Collections.IList] -or $Row.failures.Count -or $problems.Count) {

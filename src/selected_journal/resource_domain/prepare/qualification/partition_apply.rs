@@ -957,8 +957,8 @@ impl PartitionResourcePreparedConversion<'_, '_, '_, '_, '_, '_> {
         )?;
         artifacts.extend(fingerprint_artifacts);
         let result = WindowsPreparedBundleCore {
-            schema_version: 1,
-            kind: "windows-native-prepared-offline-apply-core-v1",
+            schema_version: 2,
+            kind: n2r_win32::journal_file::PREPARED_VERIFY_FIRST_CORE_KIND,
             source,
             shadow: p.facts.native.shadow.clone(),
             source_preparation,

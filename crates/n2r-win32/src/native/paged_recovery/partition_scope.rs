@@ -67,6 +67,7 @@ pub(crate) enum PartitionJournalPhase {
     FreshOld,
     Applying,
     New,
+    InterruptedHandoff,
     Handoff,
     Aborted,
     Mixed(PagedRecoveryDirection),
@@ -95,6 +96,26 @@ fn lifecycle(
         PartitionJournalPhase::FreshOld => check_clear_lifecycle(j),
         PartitionJournalPhase::Applying | PartitionJournalPhase::New => {
             check_lifecycle(j, p, PagedRecoveryDirection::Resume)
+        }
+        PartitionJournalPhase::InterruptedHandoff => {
+            let mut completion = [0; GRANULE as usize];
+            let mut intent = [0; GRANULE as usize];
+            read_at(j, 0, &mut completion)?;
+            read_at(j, GRANULE, &mut intent)?;
+            let ap = marker(b"N2RSAP01", &p.immutable_sha256, &p.new_selected_sha256);
+            let hnd = marker(b"N2RSHN01", &p.immutable_sha256, &p.new_selected_sha256);
+            if intent != ap
+                || !crate::journal_file::marker_write_interrupted(
+                    &completion,
+                    &[0; GRANULE as usize],
+                    &hnd,
+                )
+            {
+                return Err(invalid(
+                    "interrupted partition handoff does not belong to the active AP",
+                ));
+            }
+            Ok(())
         }
         PartitionJournalPhase::Handoff => check_handoff_lifecycle(j, p),
         PartitionJournalPhase::Aborted => check_aborted_lifecycle(j, p).map(|_| ()),
@@ -469,7 +490,9 @@ pub(in crate::native) fn authenticate_scoped_partition_reader<R: Read + Seek>(
         PartitionJournalPhase::Mixed(_) => {
             mixed = Some(verify_mixed(source, policy, j, p.digest)?);
         }
-        PartitionJournalPhase::New | PartitionJournalPhase::Handoff => {
+        PartitionJournalPhase::New
+        | PartitionJournalPhase::InterruptedHandoff
+        | PartitionJournalPhase::Handoff => {
             verify_selected_digest(source, policy, p.digest, p.new_selected_sha256)?
         }
         PartitionJournalPhase::Aborted => {
@@ -582,6 +605,66 @@ pub(crate) fn publish_partition_apply_marker(
         native_error: None,
         output: b"AP flushed/read back before bounded partition writer issuance; no device setter"
             .to_vec(),
+    });
+    Ok(())
+}
+
+pub(in crate::native) fn publish_verified_partition_handoff(
+    journal: &mut File,
+    pins: &PagedRecoveryPins<'_>,
+    torn_receipt: Option<&Path>,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<()> {
+    check_lifecycle(journal, pins, PagedRecoveryDirection::Resume)?;
+    let value = marker(
+        b"N2RSHN01",
+        &pins.immutable_sha256,
+        &pins.new_selected_sha256,
+    );
+    journal.seek(SeekFrom::Start(0))?;
+    if let Some(path) = torn_receipt {
+        let point = crate::lab_fail::WINPE_TORN_VERIFIED_HANDOFF;
+        if !crate::lab_fail::is_armed(point) {
+            return Err(invalid(
+                "torn HND simulation requires its laboratory failure point",
+            ));
+        }
+        // The completion granule is clear and AP is exact, as checked above.
+        // Write and flush only the first sector of the HND granule on purpose.
+        journal.write_all(&value[..512])?;
+        journal.sync_all()?;
+        let mut mixed = [0; GRANULE as usize];
+        read_at(journal, 0, &mut mixed)?;
+        if !crate::journal_file::marker_write_interrupted(&mixed, &[0; GRANULE as usize], &value) {
+            return Err(invalid(
+                "the laboratory HND prefix did not read back as a torn marker",
+            ));
+        }
+        let mut receipt = File::create_new(path)?;
+        serde_json::to_writer(
+            &mut receipt,
+            &serde_json::json!({
+                "kind": "offline-prepared-torn-handoff-injected-v1",
+                "journal_offset": 0,
+                "prefix_bytes": 512,
+                "marker_sha256": hex::encode(Sha256::digest(mixed)),
+                "selected_sha256": hex::encode(pins.new_selected_sha256),
+            }),
+        )
+        .map_err(io::Error::other)?;
+        receipt.sync_all()?;
+        return crate::lab_fail::reached(point);
+    }
+    journal.write_all(&value)?;
+    journal.sync_all()?;
+    check_handoff_lifecycle(journal, pins)?;
+    events.push(NativeEvent {
+        operation: "partition-paged-verified-handoff-durable".into(),
+        control_code: 0,
+        input: vec![],
+        succeeded: true,
+        native_error: None,
+        output: b"HND flushed and read back while verified ReFS remained read-only".to_vec(),
     });
     Ok(())
 }

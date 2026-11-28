@@ -92,7 +92,7 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
 ## Lab
 
 - Host: 16 logical CPUs, 64 GB RAM. `cargo` is at `%USERPROFILE%\.cargo\bin`
-  (not on PATH), toolchain 1.100.0. Build both binaries first: `cargo build
+  (not on PATH), toolchain 1.100.1. Build both binaries first: `cargo build
   --locked --release --bin ntfs2refs --bin lab-volume-manifest`.
 - VM `ntfs2refs-reference-isolated`, Id `8f7fc646-8c9f-41d0-b65a-ecfadccfc36a`,
   generation 2, Secure Boot on, no network adapter. Guest credential:
@@ -172,8 +172,10 @@ Keep it that way. Before a change is committed:
    `-InterruptAt apply-seal-recorded` (sealed for the verification, before
    finalization) and `-InterruptAt handoff-sealed` (handed off). New
    whole-disk runs in both verification modes hand off after read-only
-   verification. The partition backend and existing preparation
-   continuation hand off during apply. A change to a
+   verification. Version 2 Windows-prepared restart bundles follow that
+   order in WinRE. Version 1 and existing preparation continuations hand
+   off during apply. Direct live partition apply is an internal backend.
+   A change to a
    per-object path also passes a full run (several defects only showed at
    full size), and one to source inspection or stream planning also converts
    data volumes of 512-byte clusters and on a 4Kn disk, to both target units,
@@ -196,7 +198,9 @@ reorder the work:
 
 1. Stabilize conversion and qualify the signed candidate. Preserve evidence
    for #253 and keep recovery results tied to the tested build and mode.
-   Complete late handoff for new partition runs with their own protocol.
+   Qualify the version 2 WinRE late handoff. Direct live partition apply
+   needs its own late-handoff protocol and native qualification before
+   public use.
 2. Walk rows already spill. A 500,511-object conversion passed on an 8 GB VM
    under memory pressure (#129). Constructor handles, identities and
    validation indexes still scale with object count. Measure conversion and

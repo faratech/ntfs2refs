@@ -14,6 +14,7 @@ use crate::journal_file::{GeneralJournalStorageBinding, JournalFileIdentity, Jou
 mod partition_scope;
 pub(in crate::native) use partition_scope::authenticate_basic_ro_closed;
 pub(in crate::native) use partition_scope::authenticate_scoped_partition_reader;
+pub(in crate::native) use partition_scope::publish_verified_partition_handoff;
 pub(super) use partition_scope::{
     OwnedPartitionJournalPins, PartitionJournalPhase, authenticate_partition_mixed,
     authenticate_scoped_partition_paged_source, publish_partition_apply_marker,

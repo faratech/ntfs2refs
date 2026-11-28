@@ -115,6 +115,10 @@ matrix checks alongside the existing CI checks in the main branch rules.
   that private repository in the public `lab-qualification` environment.
 - The lab records native and converted ReFS acceptance runs at 4 KiB, under
   idle and host CPU load, including a guest reboot and subsequent mutation.
+  The event window runs through verified fixture detach. The lab binds the
+  detach to the tested partition and backing file and retains the raw XML
+  before removing the image. A Disk event 51 on the fixture during detach,
+  or one in that phase with unresolved device identity, fails qualification.
   Failed images, journals and full event XML stay on the private host.
   Hosted soak failures keep compact evidence. Many-file rounds with larger
   ReFS clusters also keep the NTFS extents of `sparse.bin` and the preflight

@@ -18,7 +18,8 @@ param(
     [int]$DirectoryEntries = 20000,
     # Size of the dense file, in GiB.
     [int]$BigFileGB = 6,
-    # Files of the 'manyfiles' feature.
+    [switch]$BigFileCompressed,
+    # Files of the 'manyfiles' and 'manyfiles-wide' features.
     [int]$FileCount = 500000,
     # A directory of the control OS to copy onto the volume with its security.
     [string]$CopyFrom = 'C:\Program Files',
@@ -41,6 +42,154 @@ function Run([string]$exe, [string[]]$arguments) {
 function ObjectId([string]$path) {
     $text = & fsutil.exe objectid query $path 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and $text -match 'Object ID\s*:\s*([0-9a-fA-F]+)') { $Matches[1] } else { $null }
+}
+function Write-DenseFixture([string]$Path, [long]$Bytes, [switch]$Compressed) {
+    if (-not ('N2RLabDenseFile' -as [type])) {
+        # Windows PowerShell's .NET File.Open rejects named stream paths.
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class N2RLabDenseFile {
+    const uint GenericRead = 0x80000000;
+    const uint GenericWrite = 0x40000000;
+    const uint ShareRead = 1;
+    const uint CreateNew = 1;
+    const uint OpenExisting = 3;
+    const uint SequentialScan = 0x08000000;
+    const int FileStandardInfoClass = 1;
+    const uint FsctlSetCompression = 0x0009c040;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileStandardInfo {
+        public long AllocationSize;
+        public long EndOfFile;
+        public uint NumberOfLinks;
+        public byte DeletePending;
+        public byte Directory;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out FileStandardInfo info, uint bytes);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, ref ushort input, uint inputSize, IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
+
+    static SafeFileHandle Open(string path, uint access, uint share, uint disposition, uint flags) {
+        var handle = CreateFileW(path, access, share, IntPtr.Zero, disposition, flags, IntPtr.Zero);
+        if (handle.IsInvalid) {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(error, "Opening dense fixture stream " + path);
+        }
+        return handle;
+    }
+
+    public static FileStream Create(string path, bool compressed) {
+        var handle = Open(path, GenericRead | GenericWrite, 0, CreateNew, SequentialScan);
+        try {
+            if (compressed) {
+                ushort defaultCompression = 1;
+                uint returned;
+                if (!DeviceIoControl(handle, FsctlSetCompression, ref defaultCompression, sizeof(ushort), IntPtr.Zero, 0, out returned, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Setting NTFS compression on fixture stream " + path);
+            }
+            return new FileStream(handle, FileAccess.Write);
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    public static long AllocatedBytes(string path, long expectedBytes) {
+        using (var handle = Open(path, GenericRead, ShareRead, OpenExisting, 0)) {
+            FileStandardInfo info;
+            if (!GetFileInformationByHandleEx(handle, FileStandardInfoClass, out info, (uint)Marshal.SizeOf(typeof(FileStandardInfo))))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Reading dense fixture allocation for " + path);
+            if (info.EndOfFile != expectedBytes || info.AllocationSize < expectedBytes)
+                throw new IOException(string.Format("Fixture {0}: expected {1} bytes, observed length {2} and allocation {3}",
+                                                    path, expectedBytes, info.EndOfFile, info.AllocationSize));
+            return info.AllocationSize;
+        }
+    }
+}
+'@
+    }
+    $buffer = New-Object byte[] 1048576
+    $randomBytes = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $file = [N2RLabDenseFile]::Create($Path, [bool]$Compressed)
+        try {
+            for ($remaining = $Bytes; $remaining -gt 0; $remaining -= $count) {
+                $count = [int][Math]::Min($remaining, $buffer.Length)
+                $randomBytes.GetBytes($buffer)
+                $file.Write($buffer, 0, $count)
+            }
+            $file.Flush($true)
+        } finally { $file.Dispose() }
+    } finally { $randomBytes.Dispose() }
+    # Closing the writer releases transient write-ahead allocation.
+    [N2RLabDenseFile]::AllocatedBytes($Path, $Bytes)
+}
+
+function Read-DenseFixtureExtents([string]$Text) {
+    $runs = [regex]::Matches($Text, '(?im)^\s*VCN:\s*0x([0-9a-f]+)\s+Clusters:\s*0x([0-9a-f]+)\s+LCN:\s*0x([0-9a-f]+)\s*$')
+    if (!$runs.Count) { throw "No extent map returned for the dense fixture: $Text" }
+    $virtualEnd = 0L
+    $physicalEnd = 0L
+    $noncontiguous = 0
+    foreach ($run in $runs) {
+        $virtual = [Convert]::ToInt64($run.Groups[1].Value, 16)
+        $clusters = [Convert]::ToInt64($run.Groups[2].Value, 16)
+        $physical = [Convert]::ToInt64($run.Groups[3].Value, 16)
+        if ($virtual -ne $virtualEnd -or $clusters -le 0 -or $physical -lt 0) {
+            throw 'The dense fixture extent map contains a gap, hole or invalid range'
+        }
+        if ($virtualEnd -gt 0 -and $physical -ne $physicalEnd) { $noncontiguous++ }
+        $virtualEnd = $virtual + $clusters
+        $physicalEnd = $physical + $clusters
+    }
+    @{ extents = $runs.Count; noncontiguous_boundaries = $noncontiguous; clusters = $virtualEnd }
+}
+
+function Write-LargeSparseFixture([string]$Path, [long]$Bytes) {
+    $islandBytes = 1MB
+    if ($Bytes -le 2 * $islandBytes) { throw 'Sparse fixture length must leave a hole between its data islands' }
+    $null = New-Item -ItemType File -Path $Path
+    $null = Run 'fsutil.exe' @('sparse', 'setflag', $Path)
+    if (!((Get-Item -LiteralPath $Path).Attributes -band [IO.FileAttributes]::SparseFile)) {
+        throw "Windows did not mark $Path sparse"
+    }
+    $file = [IO.File]::OpenWrite($Path)
+    try {
+        $file.SetLength($Bytes)
+        $file.Write((Bytes $islandBytes), 0, $islandBytes)
+        $file.Position = $Bytes - $islandBytes
+        $file.Write((Bytes $islandBytes), 0, $islandBytes)
+        $file.Flush($true)
+    } finally { $file.Dispose() }
+    $ranges = Run 'fsutil.exe' @('sparse', 'queryrange', $Path)
+    $allocationRanges = [regex]::Matches($ranges, '(?im)^\s*Allocated range\[\d+\]:\s*Offset:\s*0x([0-9a-f]+)\s+Length:\s*0x([0-9a-f]+)\s*$')
+    $allocated = 0L
+    $previousEnd = 0L
+    foreach ($range in $allocationRanges) {
+        $offset = [Convert]::ToInt64($range.Groups[1].Value, 16)
+        $length = [Convert]::ToInt64($range.Groups[2].Value, 16)
+        if ($offset -lt $previousEnd -or $length -ne $islandBytes -or $offset -gt $Bytes - $length -or
+            ($allocated -eq 0 -and $offset -ne 0)) {
+            throw "Sparse fixture allocation map for $Path is invalid"
+        }
+        $previousEnd = $offset + $length
+        $allocated += $length
+    }
+    $info = Get-Item -LiteralPath $Path
+    if ($info.Length -ne $Bytes -or !($info.Attributes -band [IO.FileAttributes]::SparseFile) -or
+        $allocationRanges.Count -ne 2 -or $allocated -ne 2 * $islandBytes -or $previousEnd -ne $Bytes) {
+        throw "Sparse fixture $Path does not have the expected two allocated data islands and one hole"
+    }
+    @{ logical_bytes = $Bytes; allocated_bytes = $allocated; allocated_ranges = $allocationRanges.Count }
 }
 
 foreach ($feature in $Features) {
@@ -165,22 +314,23 @@ public static class N2RLabEa {
             foreach ($i in 0..($DirectoryEntries - 1)) { [IO.File]::WriteAllBytes(('{0}\entry-{1:d7}-{2}.dat' -f $dir, $i, ($i * 2654435761 % 1000003)), $small) }
             $made[$feature] = "a directory of $DirectoryEntries entries"
         }
-        'manyfiles' {
-            # A volume of very many files, for measuring how a run grows
-            # with their number: directories of 1,000 files under
-            # directories of 100; nine files in ten small enough to live in
-            # their file record, the tenth of 4 to 36 KiB.
-            if (-not ('ManyFiles' -as [type])) {
+        { $_ -in 'manyfiles', 'manyfiles-wide' } {
+            # Both layouts use the same file sizes and contents.
+            $wide = $feature -eq 'manyfiles-wide'
+            if (-not ('N2RLabManyFiles' -as [type])) {
                 Add-Type -TypeDefinition @'
 using System; using System.IO;
-public static class ManyFiles {
-    public static long Make(string root, int count) {
+public static class N2RLabManyFiles {
+    public static long Make(string root, int count, bool wide) {
         var small = new byte[700]; var large = new byte[36 * 1024];
         new Random(7).NextBytes(small); new Random(8).NextBytes(large);
         long bytes = 0;
+        string directory = root;
         for (int i = 0; i < count; i++) {
-            string directory = Path.Combine(root, (i / 100000).ToString("d2"), (i / 1000).ToString("d5"));
-            if (i % 1000 == 0) Directory.CreateDirectory(directory);
+            if (!wide && i % 1000 == 0) {
+                directory = Path.Combine(root, (i / 100000).ToString("d2"), (i / 1000).ToString("d5"));
+                Directory.CreateDirectory(directory);
+            }
             uint mixed = unchecked((uint)i * 2654435761u);
             bool big = i % 10 == 9;
             int length = big ? 4096 + (int)(mixed % (32 * 1024)) : (int)(mixed % 700);
@@ -192,22 +342,57 @@ public static class ManyFiles {
         }
         return bytes;
     }
+
+    public static int CountFiles(string directory) {
+        int count = 0;
+        foreach (var path in Directory.EnumerateFiles(directory)) count++;
+        return count;
+    }
 }
 '@
             }
             $null = New-Item -ItemType Directory -Path $dir -Force
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            $bytes = [ManyFiles]::Make($dir, $FileCount)
-            $made[$feature] = "$FileCount files in $([int][Math]::Ceiling($FileCount / 1000)) directories, $([Math]::Round($bytes / 1MB)) MiB, made in $([int]$clock.Elapsed.TotalSeconds) s"
+            $bytes = [N2RLabManyFiles]::Make($dir, $FileCount, $wide)
+            $made[$feature] = if ($wide) {
+                $clock.Stop()
+                $observed = [N2RLabManyFiles]::CountFiles($dir)
+                if ($observed -ne $FileCount -or ([IO.Directory]::EnumerateDirectories($dir) | Select-Object -First 1)) {
+                    throw "Wide fixture $dir has $observed files in its root; expected $FileCount files in one directory"
+                }
+                @{ file_count = $observed; directories = 1; logical_bytes = $bytes; construction_seconds = $clock.Elapsed.TotalSeconds }
+            } else {
+                "$FileCount files in $([int][Math]::Ceiling($FileCount / 1000)) directories, $([Math]::Round($bytes / 1MB)) MiB, made in $([int]$clock.Elapsed.TotalSeconds) s"
+            }
         }
         'bigfile' {
-            # A dense file past 4 GiB, written in 64 MiB pieces.
+            # Fill both streams with fresh bytes so repeated host blocks do not
+            # stand in for physical allocation in a large-payload test.
+            if ($BigFileGB -le 0) { throw '-BigFileGB must be positive for bigfile' }
+            $bytes = [long]$BigFileGB * 1GB
+            $streamBytes = 1MB
+            $before = (Get-Volume -DriveLetter $letter).SizeRemaining
+            if ($before -lt $bytes + $streamBytes) { throw "Volume $drive lacks space for $bytes data bytes and $streamBytes named-stream bytes" }
             $null = New-Item -ItemType Directory -Path $dir -Force
-            $piece = Bytes (64 * 1048576)
-            $file = [IO.File]::Open("$dir\dense.bin", 'Create')
-            foreach ($i in 1..($BigFileGB * 16)) { $piece[0] = [byte]($i -band 255); $piece[1] = [byte]($i -shr 8); $file.Write($piece, 0, $piece.Length) }
-            $file.Dispose()
-            $made[$feature] = "a dense file of $BigFileGB GiB"
+            $path = Join-Path $dir 'dense.bin'
+            $unnamedAllocated = Write-DenseFixture $path $bytes -Compressed:$BigFileCompressed
+            $namedAllocated = Write-DenseFixture "${path}:payload" $streamBytes
+            $file = Get-Item -LiteralPath $path
+            $compressed = [bool]($file.Attributes -band [IO.FileAttributes]::Compressed)
+            if ($file.Length -ne $bytes -or ($file.Attributes -band [IO.FileAttributes]::SparseFile) -or $compressed -ne [bool]$BigFileCompressed) {
+                throw "Fixture $path has unexpected length, sparse state or NTFS compression"
+            }
+            $made[$feature] = [ordered]@{
+                unnamed_bytes = $bytes; named_stream = 'payload'; named_stream_bytes = $streamBytes
+                unnamed_allocated_bytes = $unnamedAllocated; named_stream_allocated_bytes = $namedAllocated
+                ntfs_compressed = $compressed
+                free_before_bytes = $before; free_after_bytes = (Get-Volume -DriveLetter $letter).SizeRemaining
+            }
+        }
+        'large-sparse' {
+            if ($BigFileGB -le 0) { throw '-BigFileGB must be positive for large-sparse' }
+            $null = New-Item -ItemType Directory -Path $dir -Force
+            $made[$feature] = Write-LargeSparseFixture (Join-Path $dir 'sparse.bin') ([long]$BigFileGB * 1GB)
         }
         'full' {
             # Fill the volume, free every second file, then write files that
@@ -220,7 +405,18 @@ public static class ManyFiles {
             $late = 0
             while ((Get-Volume -DriveLetter $letter).SizeRemaining -gt 96MB) { [IO.File]::WriteAllBytes(('{0}\late\g{1:d4}.bin' -f $dir, $late), (Bytes (5 * 1048576 + 4097))); $late++ }
             $volume = Get-Volume -DriveLetter $letter
-            $made[$feature] = [ordered]@{ fillers_kept = [int]($index / 2); late_files = $late; free_bytes = $volume.SizeRemaining; size_bytes = $volume.Size }
+            $fragmented = $null
+            for ($i = 0; $i -lt $late; $i++) {
+                $path = '{0}\late\g{1:d4}.bin' -f $dir, $i
+                $map = Read-DenseFixtureExtents (Run 'fsutil.exe' @('file', 'queryextents', $path))
+                if ($map.noncontiguous_boundaries -gt 0) {
+                    $map.path = $path
+                    $fragmented = $map
+                    break
+                }
+            }
+            $made[$feature] = [ordered]@{ fillers_kept = [int][math]::Floor($index / 2); late_files = $late; free_bytes = $volume.SizeRemaining; size_bytes = $volume.Size
+                fragmented_file = $fragmented }
         }
         'copy' {
             # Real files with the security Windows gave them.
@@ -428,10 +624,17 @@ public static class N2RLabReparseTag {
 '@
             }
             $dedupTag = [uint32]'0x80000013'
-            foreach ($i in 1..4) {
-                $tag = [N2RLabReparseTag]::Of("$dir\dedup-$i.bin")
+            $hasher = [Security.Cryptography.SHA256]::Create()
+            try { $written = [BitConverter]::ToString($hasher.ComputeHash($block)).Replace('-', '').ToLowerInvariant() }
+            finally { $hasher.Dispose() }
+            $seedContent = @(foreach ($i in 1..4) {
+                $seedPath = "$dir\dedup-$i.bin"
+                $tag = [N2RLabReparseTag]::Of($seedPath)
                 if ($tag -ne $dedupTag) { throw ("dedup-$i.bin was not optimized: its reparse tag is 0x{0:X8}, not 0x80000013" -f $tag) }
-            }
+                $observed = (Get-FileHash -LiteralPath $seedPath -ErrorAction Stop).Hash.ToLowerInvariant()
+                if ($observed -cne $written) { throw "Optimized seed $seedPath reads different contents through the deduplication filter" }
+                [ordered]@{ path = "\feature-$feature\dedup-$i.bin"; sha256 = $observed }
+            })
             # The job optimizes whatever else on the volume qualifies too (the
             # content's own files, the lab's dd2): every file that holds the
             # dedup tag afterwards is made plain, and is declared here, as the
@@ -452,7 +655,7 @@ public static class N2RLabReparseTag {
             # The chunk store below System Volume Information\Dedup is then not
             # carried over: the ledger has to record objects below it.
             $made[$feature] = [ordered]@{ what = "four identical files Data Deduplication has optimized, and $($plain.Count - 4) other file(s) of the volume it optimized as well"
-                plain = $plain.ToArray(); not_carried_under = @('\System Volume Information\Dedup') }
+                plain = $plain.ToArray(); not_carried_under = @('\System Volume Information\Dedup'); seed_content = $seedContent }
         }
         'svi-deep' {
             # What Windows writes below System Volume Information's own folders

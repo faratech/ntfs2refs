@@ -563,6 +563,7 @@ mod tests {
             storage_validity_pages: None,
             integrity: blob(4),
             namespace: vec![],
+            namespace_span: None,
             source_candidate: None,
             streams: blob(5),
         }
@@ -638,6 +639,7 @@ mod tests {
                 2,
                 vec![ioctl(seed, 16)],
             )),
+            namespace_span: None,
             namespace: vec![
                 namespace_layout::Entry {
                     file_id: [seed; 16],

@@ -1066,9 +1066,8 @@ fn compare_domain_with_header(
                     Some(Check::from(
                         crate::ntfs_namespace_attestation::check_projected_directory_domain(
                             source,
-                            source.directories(),
                             &file,
-                            &directory,
+                            &native_row,
                             admission,
                         )
                         .map(|_| ()),

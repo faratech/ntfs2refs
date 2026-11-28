@@ -479,6 +479,24 @@ impl PagedInspection {
     pub(crate) fn metadata_scratch(&self) -> SourceScratch {
         self.scratch.clone()
     }
+    pub(crate) fn native_directory_sort(
+        &self,
+        directory: &super::SourceDirectoryHeader,
+    ) -> Result<super::external_sort::ExternalSort> {
+        let base = self
+            .pin
+            .namespace
+            .entries
+            .data
+            .path
+            .with_file_name(format!("native-directory-{:016x}", directory.record_number));
+        super::external_sort::ExternalSort::with_record_hint(
+            &base,
+            *b"N2RNDIR1",
+            &self.scratch,
+            directory.entries.saturating_mul(2),
+        )
+    }
     pub fn blocker_count(&self) -> u64 {
         self.blockers.len()
     }

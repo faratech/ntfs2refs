@@ -75,9 +75,12 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
     let folded_node = node(mem::size_of::<String>(), 0)?;
     let parent_node = node(
         mem::size_of::<Vec<String>>(),
-        mem::size_of::<std::collections::BTreeMap<Vec<u16>, (usize, u32)>>(),
+        mem::size_of::<std::collections::BTreeMap<Vec<u16>, ExpectedNamespaceChild>>(),
     )?;
-    let child_node = node(mem::size_of::<Vec<u16>>(), mem::size_of::<(usize, u32)>())?;
+    let child_node = node(
+        mem::size_of::<Vec<u16>>(),
+        mem::size_of::<ExpectedNamespaceChild>(),
+    )?;
     let id_node = node(mem::size_of::<Vec<u8>>(), 0)?;
     for index in 0..input.len() {
         let owner = input.object(index)?;
@@ -135,26 +138,6 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
         validation_bytes: validation,
     })
 }
-pub(super) fn validation_bytes(report: &Report, input: &impl InputDomain) -> io::Result<u64> {
-    let mut bytes = input_plan(input)?.validation_bytes;
-    // Directory membership's seen-name set exists for one directory at a time.
-    let seen_node = node(mem::size_of::<Vec<u16>>(), 0)?;
-    let mut maximum = 0u64;
-    report.objects.for_each(|_, object| {
-        let mut seen = 0u64;
-        for entry in &object.namespace {
-            seen = add(
-                seen,
-                add(mul(entry.name_utf16.len() as u64, 4)?, seen_node)?,
-            )?;
-        }
-        maximum = maximum.max(seen);
-        Ok(())
-    })?;
-    bytes = add(bytes, maximum)?;
-    Ok(bytes)
-}
-
 pub(super) fn expected_vector_bytes(
     objects: usize,
     pair: &GeneralSourceShadowBinding,

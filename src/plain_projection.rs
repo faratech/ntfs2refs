@@ -1431,8 +1431,9 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
     let takes_plain = crate::plain_consent::takes_plain();
     let mut system = SystemFolders::new(files);
     let mut not_carried_allocated = 0u64;
-    let mut not_present: Vec<String> = Vec::new();
-    let mut not_present_families: Vec<PlaceholderFamily> = Vec::new();
+    let mut not_present = 0u64;
+    let mut first_not_present = None;
+    let mut not_present_families = std::collections::BTreeSet::new();
     // What the user agreed to leave out: those paths, and everything below
     // a folder among them. Each object is found and declared by its own
     // row; nothing is left out by inference afterwards.
@@ -1576,11 +1577,14 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
             // its length. A placeholder that is not was neither downloaded
             // before the freeze nor agreed to be left out.
             if placeholder.raw_missing_bytes != 0 {
-                not_present_families.push(placeholder.family);
-                not_present.push(format!(
-                    "{first} ({} of its {} bytes)",
-                    placeholder.raw_missing_bytes, placeholder.plain_bytes
-                ));
+                not_present += 1;
+                not_present_families.insert(placeholder.family);
+                first_not_present.get_or_insert_with(|| {
+                    format!(
+                        "{first} ({} of its {} bytes)",
+                        placeholder.raw_missing_bytes, placeholder.plain_bytes
+                    )
+                });
                 continue;
             }
             if !placeholder.directory {
@@ -1658,10 +1662,9 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
             recorded_streams: Vec::new(),
         });
     }
-    if let Some(first) = not_present.first() {
+    if let Some(first) = first_not_present {
         anyhow::bail!(
-            "{} placeholder(s) of the frozen source are not wholly on this device, for example {first}: nothing brought them onto it before the volume was frozen, and leaving them out was not agreed. Nothing was changed: {}",
-            not_present.len(),
+            "{not_present} placeholder(s) of the frozen source still need data on this device, for example {first}. Leaving these objects out requires explicit consent. Preparation stopped before journal application. {}",
             remedies(not_present_families)
         );
     }

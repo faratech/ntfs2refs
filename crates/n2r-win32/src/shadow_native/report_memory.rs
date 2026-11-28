@@ -475,7 +475,7 @@ fn sparse_peak(s: Option<&crate::sparse_layout::SparseLayout>) -> io::Result<u64
 /// One currently collected row only, not object_count multiplied by a row
 /// maximum. Covers the existing bounded raw retrieval/namespace APIs and
 /// their simultaneous decode buffers; all arithmetic is checked before I/O.
-pub(super) fn row_peak(i: &Input<'_>, maximum: u64) -> io::Result<u64> {
+pub(super) fn row_peak(i: &Input<'_>, maximum: u64, page_directories: bool) -> io::Result<u64> {
     // Each stream's mapping is charged by what a stream of its length can
     // need. Charging every stream the largest mapping there is refused a
     // file with a few hundred small named streams for want of memory.
@@ -490,7 +490,16 @@ pub(super) fn row_peak(i: &Input<'_>, maximum: u64) -> io::Result<u64> {
         )
     };
     let namespace = if i.directory && i.reparse.is_none() {
-        mul(namespace_layout::MAX_EVIDENCE as u64, 12)?
+        if page_directories {
+            // The growing inline listing, an active native reply, and the
+            // parsing buffers used to decode or write one reply at a time.
+            add(
+                super::directory_pages::INLINE_BYTES as u64,
+                namespace_layout::LIVE_WORKSPACE_BYTES,
+            )?
+        } else {
+            mul(namespace_layout::MAX_EVIDENCE as u64, 12)?
+        }
     } else {
         0
     };

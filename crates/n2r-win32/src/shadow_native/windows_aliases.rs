@@ -913,11 +913,11 @@ impl VerifiedWindowsAliases {
         Ok(())
     }
     /// What the validation of the shadow holds for these links beside the
-    /// links themselves: for each its identity in the set of identities
-    /// (16 bytes in a Vec), its name in UTF-16 with a pair of numbers under
+    /// links themselves: for each its name in UTF-16 with a pair of numbers under
     /// its parent's expected children, and that parent's path as a key
     /// where the parent had no other child. Twice its path covers the name
-    /// and the key; 512 bytes the two map nodes and the identity.
+    /// and the key; 512 bytes cover the two map nodes. The identity pass
+    /// reserves its own memory before the namespace maps are built.
     ///
     /// It was sixteen times the path and 8 KiB a link: 1.5 GiB for the
     /// 96,000 of the full Windows volume.

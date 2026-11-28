@@ -238,13 +238,11 @@ pub struct DriveArgs {
     /// the same.
     #[arg(long, requires = "drive", conflicts_with_all = ["list", "recover", "rollback"])]
     pub recheck_everything: bool,
-    /// A ceiling on the memory the run may use, in MiB. Without it a run
-    /// fits itself to the machine: it takes up to two thirds of the memory
-    /// that is free when it starts and, where a volume needs more, goes on
-    /// with the page file and is slower. With a limit it never goes beyond
-    /// it: --check says what a volume needs at least, and a limit below
-    /// that is refused before anything is built. Give a recovery the limit
-    /// too if it should keep to one.
+    /// A ceiling on the run's tracked memory reservations, in MiB. The
+    /// Windows process can use more memory than the reservation ceiling.
+    /// Without a limit the run sizes its budget from the machine and can
+    /// use the page file if needed. --check estimates the volume's needs.
+    /// Recovery also accepts the option.
     #[arg(long, value_name = "MIB", conflicts_with = "list", value_parser = clap::value_parser!(u64).range(256..=16_777_216))]
     pub memory_limit: Option<u64>,
     /// Laboratory: sample the worker's call stack a hundred times a second
@@ -2271,10 +2269,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             &format!("{}\\", before.binding.volume_path()?),
             mode,
         )?;
-        if let Some(root) = &compare_listing {
-            // Before anything of this run touches the volume.
-            super::listing::before(root, &run)?;
-        }
+        let compare_listing = if let Some(root) = compare_listing {
+            let marked_root = super::listing::before(&root, &run)?;
+            Some((root, marked_root))
+        } else {
+            None
+        };
         // The ledger of what this run makes plain files of is kept here.
         crate::plain_consent::keep_ledger_in(&run);
         let native_creation_admission =
@@ -2499,14 +2499,15 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     "Conversion completed. Recovery records: {}",
                     output.display()
                 );
-                if let Some(root) = &compare_listing {
+                if let Some((root, marked_root)) = &compare_listing {
                     // The conversion stands whatever this finds or fails at.
                     // The decision the run took when it admitted the
                     // source, for the same Windows and kind of volume.
                     let case_marks = n2r_win32::directory_case::CaseMarkCarry::of_this_windows(
                         before.binding.layout_profile
                             == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
-                    )?;
+                    )?
+                    .with_source_root(*marked_root);
                     // The objects this run made plain files, as it kept
                     // them when the source was frozen: held apart by the
                     // content verdict, and left out of the listing's.

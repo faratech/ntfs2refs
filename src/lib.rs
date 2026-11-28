@@ -39,6 +39,8 @@ pub mod lab_native;
 #[cfg(windows)]
 pub(crate) mod lab_native_reconstruct;
 pub mod lab_reconstruct;
+#[doc(hidden)]
+pub mod manifest_files;
 pub mod ntfs_admission;
 pub mod ntfs_allocation;
 pub mod ntfs_attestation;

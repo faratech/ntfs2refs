@@ -547,6 +547,12 @@ To establish only the two-million-file default baseline, select
 selected cases' result in `requested_cases_complete`. The `complete`
 field requires the full planned series for the chosen layout. The
 runner checks each worker's identity and peaks against the raw trace.
+Use `-ScaleModes recovery-limited-resume,recovery-limited-rollback` with
+`-ScaleMemoryLimitMiB` to measure recovery at that ceiling after preparation
+and application under the default memory policy. The report checks the
+conversion and recovery arguments and records each requested ceiling.
+It shows whether verified process private-memory samples stayed within each
+ceiling separately from whether the reservation ledger respected it.
 When preparing the control OS, `Invoke-BootConversionAttempt.ps1`
 accepts `-ScratchHostDirectory` to create its scratch VHDX in an existing
 host directory. The VM baseline and attempt records keep their usual

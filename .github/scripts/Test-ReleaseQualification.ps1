@@ -1141,11 +1141,19 @@ try {
         function Get-VM($Id) { [pscustomobject]@{ Name = 'scale selection test'; State = 'Running' } }
         function Start-Job($ScriptBlock, $ArgumentList) {
             $case = ConvertFrom-Json -AsHashtable -InputObject $ArgumentList[4]
-            $interrupted = $case.Name.EndsWith('-default-resume')
-            if ($case.FileCount -ne 2000000 -or $case.Contains('ConverterArgs') -or
-                ($interrupted -and ($case.InterruptAt -ne 'apply-mid-ranges' -or $case.RecoverMode -ne 'resume')) -or
+            $recoveryOnly = $case.Name -match '-recovery-limited-(resume|rollback)$'
+            $limitedConversion = $case.Name.StartsWith('both-workers-')
+            $rollback = $case.Name.EndsWith('-rollback')
+            $interrupted = $recoveryOnly -or $limitedConversion -or $case.Name.EndsWith('-default-resume')
+            $direction = if ($rollback) { 'rollback' } else { 'resume' }
+            if ($case.FileCount -ne 2000000 -or
+                ($limitedConversion -and $case['ConverterArgs'] -cne '--memory-limit=2048') -or
+                (!$limitedConversion -and $case.Contains('ConverterArgs')) -or
+                ($recoveryOnly -and $case['RecoveryMemoryLimitMiB'] -ne 2048) -or
+                (!$recoveryOnly -and $case.Contains('RecoveryMemoryLimitMiB')) -or
+                ($interrupted -and ($case.InterruptAt -ne 'apply-mid-ranges' -or $case.RecoverMode -ne $direction)) -or
                 (!$interrupted -and $case.Contains('InterruptAt'))) {
-                throw 'Unexpected scale baseline case arguments'
+                throw 'Unexpected scale case arguments'
             }
             $directory = Join-Path $case.RecordsDirectory $case.Name
             $null = New-Item -ItemType Directory -Path $directory
@@ -1156,7 +1164,8 @@ try {
                     handles = 513; working_set_bytes = 1024; private_bytes = 2048 })
             if ($interrupted) {
                 $samples += @{ executable = $recovery; process_id = 101; started_utc = '2026-11-24T12:01:00Z'
-                    handles = 64; working_set_bytes = 512; private_bytes = 1024 }
+                    handles = 64; working_set_bytes = 512
+                    private_bytes = $(if ($case.Name.StartsWith('peak-above-limit-')) { 3GB } else { 1024 }) }
             }
             $samples | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress } | Set-Content -LiteralPath $trace -Encoding utf8
             $workers = Read-ScaleWorkerSamples $trace "$guest\ntfs2refs.exe" $recovery
@@ -1170,20 +1179,32 @@ try {
             })
             $hostSamples | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 4 } |
                 Set-Content -LiteralPath (Join-Path $directory 'host-storage.jsonl') -Encoding utf8
-            $outcome = if ($interrupted) { 'resumed' } else { 'converted' }
-            $verdict = @{ outcome = $outcome; cleanup_ok = $true; manifest = @{result = 'identical'; differences = 0}
+            $outcome = if ($rollback) { 'rolled-back' } elseif ($interrupted) { 'resumed' } else { 'converted' }
+            $verdict = @{ outcome = $outcome; cleanup_ok = $true; manifest = @{result = 'identical'; differences = 0; exact = $rollback}
                 converter_sha256 = (Get-FileHash -LiteralPath $case.Binary).Hash.ToLowerInvariant()
                 listing_tool_sha256 = (Get-FileHash -LiteralPath $case.ManifestBinary).Hash.ToLowerInvariant()
+                converter_arguments = @('--drive', 'V')
+                recovery_arguments = if ($interrupted) { @('--recover', 'test') }
                 resources = @{ ledger_complete = !$interrupted }; recovery_resources = @{ ledger_complete = $interrupted }
                 interrupted_at = $case['InterruptAt']; recover_mode = $case['RecoverMode']; guest_records_directory = $guest
                 windows_build = '26300'; windows_revision = 9457; windows_edition = 'Professional'
                 volume_after = @{ health = 'Healthy'; mounted = $true; disk_offline = $false; disk_read_only = $false
-                    filesystem = 'ReFS'; observed_format = 'dev-drive'; refs_bytes_per_cluster = 4096; refs_bytes_per_sector = 512 }
+                    filesystem = $(if ($rollback) { 'NTFS' } else { 'ReFS' })
+                    observed_format = 'dev-drive'; refs_bytes_per_cluster = 4096; refs_bytes_per_sector = 512 }
                 source = @{ fixture_layout = 'grouped'; requested_fixture_files = 2000000
                     features = @{ manyfiles = '2000000 files in 2000 directories, test fixture' }
                     listing_before = @{ objects = 2000006; logical_bytes = 1048576; unreadable_objects = 0 }
                     observed = @{ bytes_per_sector = 512; bytes_per_cluster = 4096 } }
                 sampled_workers = $workers; fixture_host_storage = @{ before = $hostSamples[0]; after = $hostSamples[0] } }
+            if ($limitedConversion) {
+                $verdict.converter_arguments += '--memory-limit=2048'
+                $verdict.resources.reserved_limit_mib = 2048
+            }
+            if ($recoveryOnly -or $limitedConversion) {
+                $verdict.recovery_arguments = @('--recover', '--memory-limit=2048')
+                $verdict.recovery_resources.reserved_limit_mib = if ($case.Name.StartsWith('wrong-limit-')) { 3000 } else { 2048 }
+            }
+            if ($case.Name.StartsWith('missing-conversion-')) { $verdict.Remove('converter_arguments') }
             Save-Json $verdict (Join-Path $directory 'verdict.json')
             [pscustomobject]@{ State = 'Completed'; Result = [pscustomobject]@{
                 name = $case.Name; vm = $ArgumentList[3]; outcome = $outcome; seconds = 1; detail = 'synthetic'
@@ -1210,6 +1231,52 @@ try {
         $tampered = Read-ScaleWorkerEvidence $trace $v.sampled_workers $v.guest_records_directory $true
         if ($tampered.complete -or $tampered.error -notlike '*peak_handles*') {
             throw 'A modified worker summary passed against an unchanged raw trace'
+        }
+        $recoveryModes = @('recovery-limited-resume', 'recovery-limited-rollback')
+        $matrix = @{
+            VmId = 'test-vm'; ScaleFileCounts = 2000000; ScaleModes = $recoveryModes
+            ScaleTimeoutMinutes = 60; ScaleTargetFormat = 'dev-drive'; ScaleGuestRecordsOnScratch = $true
+            Binary = (Join-Path $bin 'ntfs2refs.exe'); ManifestBinary = (Join-Path $bin 'lab-volume-manifest.exe')
+            RecordsDirectory = $scaleRecords; LogDirectory = $scaleRecords
+        }
+        $failure = $null
+        try {
+            & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" @matrix -Prefix 'missing-limit'
+        } catch { $failure = $_ }
+        if ("$failure" -cne 'Scale modes with a memory ceiling need -ScaleMemoryLimitMiB') { throw "Unexpected missing-ceiling result: $failure" }
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" @matrix -Prefix 'only-recovery' -ScaleMemoryLimitMiB 2048 6>$null | Out-Null
+        $report = Get-Content -LiteralPath (Join-Path $scaleRecords 'only-recovery-scale.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($report.complete -or !$report.requested_cases_complete -or $report.cases.Count -ne 2 -or
+            @($report.cases | Where-Object { !$_.conversion_limit_matches -or $null -ne $_.requested_conversion_limit_mib -or
+                !$_.recovery_limit_matches -or $_.requested_recovery_limit_mib -ne 2048 -or
+                !$_.sampled_recovery_private_within_limit -or $null -ne $_.sampled_conversion_private_within_limit }).Count) {
+            throw 'Selected recovery-only ceilings did not validate with a default-budget conversion'
+        }
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" @matrix -Prefix 'peak-above-limit' -ScaleMemoryLimitMiB 2048 6>$null | Out-Null
+        $report = Get-Content -LiteralPath (Join-Path $scaleRecords 'peak-above-limit-scale.json') -Raw | ConvertFrom-Json -AsHashtable
+        if (!$report.requested_cases_complete -or $report.cases.Count -ne 2 -or
+            @($report.cases | Where-Object { !$_.recovery_limit_matches -or $_.recovery_peak_private_bytes -ne 3GB -or
+                $_.sampled_recovery_private_within_limit -ne $false }).Count) {
+            throw 'The report confused a verified private-memory overage with the reservation ledger result'
+        }
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" @matrix -Prefix 'wrong-limit' -ScaleMemoryLimitMiB 2048 6>$null | Out-Null
+        $report = Get-Content -LiteralPath (Join-Path $scaleRecords 'wrong-limit-scale.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($report.requested_cases_complete -or $report.cases.Count -ne 2 -or
+            @($report.cases | Where-Object { !$_.conversion_limit_matches -or $_.recovery_limit_matches }).Count) {
+            throw 'Recovery ledgers outside the requested ceiling passed or were attributed to conversion'
+        }
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" @matrix -Prefix 'missing-conversion' -ScaleMemoryLimitMiB 2048 6>$null | Out-Null
+        $report = Get-Content -LiteralPath (Join-Path $scaleRecords 'missing-conversion-scale.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($report.requested_cases_complete -or $report.cases.Count -ne 2 -or
+            @($report.cases | Where-Object { $_.conversion_limit_matches -or !$_.recovery_limit_matches }).Count) {
+            throw 'Missing conversion arguments were accepted as proof of the default budget'
+        }
+        $matrix.ScaleModes = @('resume', 'rollback')
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" @matrix -Prefix 'both-workers' -ScaleMemoryLimitMiB 2048 6>$null | Out-Null
+        $report = Get-Content -LiteralPath (Join-Path $scaleRecords 'both-workers-scale.json') -Raw | ConvertFrom-Json -AsHashtable
+        if (!$report.requested_cases_complete -or $report.cases.Count -ne 2 -or
+            @($report.cases | Where-Object { $_.requested_conversion_limit_mib -ne 2048 -or $_.requested_recovery_limit_mib -ne 2048 }).Count) {
+            throw 'The original limited interruption modes lost a conversion or recovery ceiling'
         }
     }
     'Release archive, qualification gate, integrity evidence, scale storage, and platform reporting checks passed.'

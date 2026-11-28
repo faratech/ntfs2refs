@@ -1044,8 +1044,8 @@ pub struct ObjectReport {
     pub named_streams: Vec<NamedStreamReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparse: Option<sparse_stream::Observation>,
-    pub before: Snapshot,
-    pub after: Snapshot,
+    pub before: Arc<Snapshot>,
+    pub after: Arc<Snapshot>,
     pub logical_sha256: Option<String>,
     /// Explicit complete-map encoding when page proof is present; empty for
     /// the separately checked resident/empty cases.
@@ -2497,6 +2497,86 @@ impl ExpectedNamespaceChild {
     }
 }
 
+type ExpectedChildren = std::collections::BTreeMap<Box<[u16]>, ExpectedNamespaceChild>;
+type ExpectedNamespace = std::collections::BTreeMap<Vec<String>, ExpectedChildren>;
+
+/// Returns whether this exact name already has an entry under `parent`.
+fn insert_expected_child(
+    namespace: &mut ExpectedNamespace,
+    parent: &[String],
+    name: &str,
+    child: ExpectedNamespaceChild,
+) -> bool {
+    let name = name.encode_utf16().collect::<Box<[u16]>>();
+    if let Some(children) = namespace.get_mut(parent) {
+        children.insert(name, child).is_some()
+    } else {
+        namespace
+            .entry(parent.to_vec())
+            .or_default()
+            .insert(name, child)
+            .is_some()
+    }
+}
+
+/// A separate identity pass keeps the checker's temporary array out of the
+/// namespace index's lifetime. The rows already retain the native IDs.
+fn validate_native_file_ids(
+    objects: &Rows,
+    aliases: Option<&windows_aliases::VerifiedWindowsAliases>,
+    indexer_file_id: Option<&[u8; 16]>,
+    memory: Option<&dyn report_memory::ReportMemoryAccountant>,
+) -> io::Result<()> {
+    let count = objects
+        .len()
+        .checked_add(aliases.map_or(0, |aliases| aliases.entries.len()))
+        .ok_or_else(|| invalid("native identity count overflow"))?;
+    let bytes = count
+        .checked_mul(mem::size_of::<[u8; 16]>())
+        .ok_or_else(|| invalid("native identity workspace overflow"))?;
+    let _memory = memory
+        .map(|payer| {
+            payer.reserve(
+                (bytes as u64)
+                    .checked_add(payer.lease_heap_bytes())
+                    .ok_or_else(|| invalid("native identity adapter RAM overflow"))?,
+            )
+        })
+        .transpose()?;
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count).map_err(io::Error::other)?;
+    for index in 0..objects.len() {
+        let identity = objects.identity(index)?;
+        ids.push(identity[8..].try_into().expect("16-byte file ID"));
+    }
+    if let Some(aliases) = aliases {
+        for alias in &aliases.entries {
+            ids.push(
+                alias.file_id_info[8..]
+                    .try_into()
+                    .expect("16-byte alias file ID"),
+            );
+        }
+    }
+    check_distinct_native_file_ids(&mut ids, indexer_file_id)
+}
+
+fn check_distinct_native_file_ids(
+    ids: &mut [[u8; 16]],
+    indexer_file_id: Option<&[u8; 16]>,
+) -> io::Result<()> {
+    ids.sort_unstable();
+    if ids.first() == Some(&[0; 16]) || ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid("zero or duplicate existing shadow identity"));
+    }
+    if indexer_file_id.is_some_and(|id| ids.binary_search(id).is_ok()) {
+        return Err(invalid(
+            "post-mount indexer cache aliases an admitted source object",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_existing_content_domain_with_memory_and_windows_aliases(
     report: &Report,
     input: &impl InputDomain,
@@ -2509,17 +2589,27 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
     aliases: Option<&windows_aliases::VerifiedWindowsAliases>,
     allow_layout_only_security: bool,
 ) -> io::Result<()> {
-    use std::collections::{BTreeMap, BTreeSet};
     if report.objects.len() != input.len() {
         return Err(invalid("existing shadow object coverage differs"));
     }
-    let _alias_memory = if let Some(aliases) = aliases {
+    if let Some(aliases) = aliases {
         aliases.require_input(input)?;
         if !aliases.is_empty() && memory.is_none() {
             return Err(invalid(
                 "derived alias validation requires its actual resource memory payer",
             ));
         }
+    }
+    validate_native_file_ids(
+        &report.objects,
+        aliases,
+        report
+            .post_mount_indexer_cache
+            .as_ref()
+            .map(|cache| &cache.file_id),
+        memory,
+    )?;
+    let _alias_memory = if let Some(aliases) = aliases {
         aliases.reserve_validation_memory(memory)?
     } else {
         None
@@ -2540,10 +2630,8 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
     // path of the volume for it: with what was charged for it, 538 MiB of
     // the full Windows volume's walks.)
     let mut roots = 0usize;
-    let mut unique = BTreeSet::new();
     let mut directories = Vec::new();
-    let mut expected_children: BTreeMap<Vec<String>, BTreeMap<Vec<u16>, ExpectedNamespaceChild>> =
-        BTreeMap::new();
+    let mut expected_children = ExpectedNamespace::new();
     // Set when only the root's later times differ; cleared by the entry that
     // explains them.
     let mut root_times_refusal = None;
@@ -2668,30 +2756,24 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             }
             root_times_refusal = Some(refusal);
         }
-        let id = query_bytes(&o.before, 18, 24)?[8..24].to_vec();
-        if id == [0; 16]
-            || !unique.insert(id)
-            || (i.components.is_empty() && {
-                roots += 1;
-                roots > 1
-            })
-        {
-            return Err(invalid("duplicate existing shadow identity"));
+        if i.components.is_empty() {
+            roots += 1;
+            if roots > 1 {
+                return Err(invalid("duplicate existing shadow root"));
+            }
         }
         if i.directory {
             directories.push((index, i.components.to_vec(), i.reparse.is_some()));
         }
         let attributes = i.attributes | if has_sparse(i) { 0x200 } else { 0 };
-        for path in hard_links::paths(i).filter(|path| !path.is_empty()) {
-            let children = expected_children
-                .entry(path[..path.len() - 1].to_vec())
-                .or_default();
-            if children
-                .insert(
-                    path.last().unwrap().encode_utf16().collect(),
+        for path in hard_links::paths(i) {
+            if let Some((name, parent)) = path.split_last()
+                && insert_expected_child(
+                    &mut expected_children,
+                    parent,
+                    name,
                     ExpectedNamespaceChild::new(NamespaceChild::Source(index), attributes)?,
                 )
-                .is_some()
             {
                 return Err(invalid("duplicate expected namespace name"));
             }
@@ -2788,8 +2870,6 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                 || (alias.attributes & 16 != 0) != alias.directory
                 || alias.attributes & 0x400 == 0
                 || alias.file_id_info[..8] != root_identity[..8]
-                || alias.file_id_info[8..] == [0; 16]
-                || !unique.insert(alias.file_id_info[8..].to_vec())
             {
                 return Err(invalid(
                     "Windows alias parent, identity, type or source mapping differs",
@@ -2812,32 +2892,16 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     "Windows alias point does not name a canonical sibling",
                 ));
             }
-            let children = expected_children
-                .entry(parent.components.to_vec())
-                .or_default();
-            if children
-                .insert(
-                    alias
-                        .components
-                        .last()
-                        .expect("nonempty alias path")
-                        .encode_utf16()
-                        .collect(),
-                    ExpectedNamespaceChild::new(NamespaceChild::Alias(ordinal), alias.attributes)?,
-                )
-                .is_some()
-            {
+            if insert_expected_child(
+                &mut expected_children,
+                parent.components,
+                alias.components.last().expect("nonempty alias path"),
+                ExpectedNamespaceChild::new(NamespaceChild::Alias(ordinal), alias.attributes)?,
+            ) {
                 return Err(invalid(
                     "Windows alias collides with an expected namespace name",
                 ));
             }
-        }
-    }
-    if let Some(cache) = &report.post_mount_indexer_cache {
-        if unique.contains(cache.file_id.as_slice()) {
-            return Err(invalid(
-                "post-mount indexer cache aliases an admitted source object",
-            ));
         }
     }
     let svi_name: Vec<u16> = "System Volume Information".encode_utf16().collect();
@@ -2847,7 +2911,7 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             continue;
         }
         let components = path.as_slice();
-        let mut empty = BTreeMap::new();
+        let mut empty = ExpectedChildren::new();
         let expected = expected_children.get_mut(components).unwrap_or(&mut empty);
         let mut matched = 0;
         let mut cache_seen = false;
@@ -2876,14 +2940,14 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             if components.is_empty()
                 && allow_post_mount_svi
                 && entry.name_utf16 == svi_name
-                && !expected.contains_key(&entry.name_utf16)
+                && !expected.contains_key(entry.name_utf16.as_slice())
                 && entry.attributes & 16 != 0
                 && entry.attributes & 0x400 == 0
             {
                 root_times_refusal = None;
                 return Ok(());
             }
-            let child = expected.get_mut(&entry.name_utf16).ok_or_else(|| {
+            let child = expected.get_mut(entry.name_utf16.as_slice()).ok_or_else(|| {
                 let name = String::from_utf16_lossy(&entry.name_utf16);
                 let path = components.join("\\");
                 let overlay = aliases.map_or_else(|| "absent".to_owned(), |a| format!("{} entries", a.entries.len()));
@@ -3513,7 +3577,7 @@ fn observe_post_mount_indexer_cache_domain(
             return Ok(None);
         };
         let parent = open(&format!("{root}{system}"), true, false)?;
-        if repeat_snapshot(&parent, &parent_observation.after) != parent_observation.after {
+        if repeat_snapshot(&parent, &parent_observation.after) != *parent_observation.after {
             return Err(invalid(
                 "system directory changed before post-mount cache observation",
             ));
@@ -3569,7 +3633,7 @@ fn observe_post_mount_indexer_cache_domain(
         }
         let after = snapshot(&file);
         if before != after
-            || repeat_snapshot(&parent, &parent_observation.after) != parent_observation.after
+            || repeat_snapshot(&parent, &parent_observation.after) != *parent_observation.after
         {
             return Err(invalid(
                 "post-mount indexer cache or parent changed during observation",
@@ -4284,7 +4348,7 @@ pub(crate) fn observe_general_layout_residuals_readonly_domain(
         native.objects.with(expected.object_index, |object| {
             let path = streams::path(&root, &object.components, &expected.stream_name_utf16)?;
             let (before_stream, after_stream) = if expected.stream_name_utf16.is_empty() {
-                (&object.before, &object.after)
+                (object.before.as_ref(), object.after.as_ref())
             } else {
                 let stream = object
                     .named_streams
@@ -4813,7 +4877,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
         {
             let object = residual.row.row();
             let (before_stream, after_stream) = if name.is_empty() {
-                (&object.before, &object.after)
+                (object.before.as_ref(), object.after.as_ref())
             } else {
                 let stream = object
                     .named_streams
@@ -5479,13 +5543,13 @@ pub fn verify_general_converted_known_contents_domain(
             let path = streams::path(&root, item.components, &[])?;
             let mut file = open_input(&path, item, false)?;
             let actual = rows.with(index, |object| {
-                if metadata_snapshot(&file, item) != object.before {
+                if metadata_snapshot(&file, item) != *object.before {
                     return Err(invalid(
                         "recovery known-content file identity or metadata changed",
                     ));
                 }
                 let actual = hash_exact_stream(&mut file, item.logical_length())?;
-                if actual != expected || metadata_snapshot(&file, item) != object.after {
+                if actual != expected || metadata_snapshot(&file, item) != *object.after {
                     return Err(invalid("recovery known-content bytes or metadata differ"));
                 }
                 Ok(actual)
@@ -6882,7 +6946,7 @@ fn run_role_content_domain_accounted(
         } else {
             open_input_metadata(&path, i, readonly_object_access)?
         };
-        let before = capture_metadata(&h, i);
+        let mut before = capture_metadata(&h, i);
         if type_from_snapshot {
             validate_open_type_from(&h, &before, i.directory)?;
         }
@@ -7067,15 +7131,12 @@ fn run_role_content_domain_accounted(
                     vec![],
                 )
             };
-        let after = if readonly_object_access && crate::verify_policy::verifies_once() {
-            before.clone()
-        } else {
+        if !(readonly_object_access && crate::verify_policy::verifies_once()) {
             let after = capture_metadata(&h, i);
             if before != after {
                 return Err(invalid("shadow metadata changed during observation"));
             }
-            after
-        };
+        }
         let streams = if i.directory && i.named_streams.is_empty() {
             vec![]
         } else if i.directory {
@@ -7191,17 +7252,25 @@ fn run_role_content_domain_accounted(
                 residual_results.push((id, sha));
             }
         }
+        let sparse = i
+            .sparse
+            .map(|s| sparse_stream::observe(&h, s, i.logical_length()))
+            .transpose()?;
+        let additional_names = hard_links::observe(&root, i, &before, readonly_object_access)?;
+        if memory_accountant.is_some() {
+            report_memory::compact_snapshot(&mut before);
+        }
+        // Both report fields carry the same verified bytes. Keep one copy
+        // in memory after the stability check and serialize both fields.
+        let before = Arc::new(before);
         Ok((
             ObjectReport {
                 components: i.components.to_vec(),
                 named_streams,
-                sparse: i
-                    .sparse
-                    .map(|s| sparse_stream::observe(&h, s, i.logical_length()))
-                    .transpose()?,
-                additional_names: hard_links::observe(&root, i, &before, readonly_object_access)?,
-                before,
-                after,
+                sparse,
+                additional_names,
+                before: Arc::clone(&before),
+                after: before,
                 logical_sha256,
                 retrieval,
                 retrieval_page_proof,
@@ -7477,6 +7546,60 @@ fn run_role_content_domain_accounted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_namespace_borrows_exact_parent_and_child_names() {
+        let mut namespace = ExpectedNamespace::new();
+        let first_parent = [String::from("parent"), String::from("first")];
+        let second_parent = [String::from("parent"), String::from("second")];
+        let name = "Ä名🙂";
+        let canonical = ExpectedNamespaceChild::new(NamespaceChild::Source(2), 0x20).unwrap();
+        let alias = || ExpectedNamespaceChild::new(NamespaceChild::Alias(3), 0x400).unwrap();
+        assert!(!insert_expected_child(
+            &mut namespace,
+            &first_parent,
+            name,
+            canonical
+        ));
+        assert!(!insert_expected_child(
+            &mut namespace,
+            &second_parent,
+            name,
+            alias()
+        ));
+        let units: Vec<_> = name.encode_utf16().collect();
+        let other_units: Vec<_> = "ä名🙂".encode_utf16().collect();
+        let children = namespace.get(first_parent.as_slice()).unwrap();
+        assert!(matches!(
+            children.get(units.as_slice()).unwrap().child(),
+            NamespaceChild::Source(2)
+        ));
+        assert!(!children.contains_key(other_units.as_slice()));
+        let children = namespace.get(second_parent.as_slice()).unwrap();
+        assert!(matches!(
+            children.get(units.as_slice()).unwrap().child(),
+            NamespaceChild::Alias(3)
+        ));
+        assert!(insert_expected_child(
+            &mut namespace,
+            &first_parent,
+            name,
+            alias()
+        ));
+    }
+
+    #[test]
+    fn native_file_ids_reject_zero_duplicates_and_indexer_overlap() {
+        let canonical = [1; 16];
+        let alias = [2; 16];
+        let indexer = [3; 16];
+        check_distinct_native_file_ids(&mut [alias, canonical], Some(&indexer)).unwrap();
+        assert!(check_distinct_native_file_ids(&mut [canonical, [0; 16]], None).is_err());
+        assert!(check_distinct_native_file_ids(&mut [canonical, alias, canonical], None).is_err());
+        for id in [canonical, alias] {
+            assert!(check_distinct_native_file_ids(&mut [alias, canonical], Some(&id)).is_err());
+        }
+    }
 
     #[test]
     fn expected_namespace_children_mark_only_successful_observations() {

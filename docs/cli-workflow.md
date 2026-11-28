@@ -558,7 +558,8 @@ times a second it looks at the memory Windows has available: where more has
 become free it uses it, and where another program has taken memory it gives
 its caches back, those it used longest ago first, so that a tenth of the
 machine's memory (at least 1 GiB) stays free and Windows does not have to
-page for them. A run with `--memory-limit` keeps to its limit instead.
+page for them. A run with `--memory-limit` keeps tracked reservations within
+its specified budget.
 
 What a run holds in memory only to go faster (stores it looks things up in,
 objects it has decoded) it gives back when the memory is needed for
@@ -569,16 +570,14 @@ that stops for memory all the same says which reservations were the largest,
 and every run prints how high its reservations went and, step by step, what
 held them (`memory-steps:`).
 
-`--memory-limit <MiB>` sets the most memory a run may use, where it would
-otherwise use up to two thirds of what is free: for a machine that has to
-keep memory for something else, or to see how a volume does with little. A
-run with less memory holds less in memory and takes longer. A limit is a
-ceiling: a run given one does not go beyond it, so a limit below what the
-volume needs is refused before anything is built, and the refusal says what
-the limit would have to be. A recovery takes the option too. The recovery
-that converting the running Windows starts by itself after a restart keeps
-to the limit the conversion was given; if it does not finish under it, it
-is made once more without it.
+`--memory-limit <MiB>` caps tracked memory reservations. Windows measures
+process memory separately. Both private bytes and working set can exceed
+the reservation ceiling. With a smaller budget the converter can evict more
+caches and run slower. `--check` estimates the memory the volume needs, and
+admission can refuse an insufficient reservation budget before building the
+shadow. Recovery accepts the option too. The automatic recovery of a running
+Windows conversion starts with the conversion's configured budget. If it
+fails under that budget, it retries with the default budget.
 
 ## A partition on the Windows disk
 
@@ -887,7 +886,7 @@ differences it accepts.
 | `--list` | Lists disks and partitions, and whether each NTFS partition can be converted |
 | `--drive <letter or disk>` `[--partition N]` | Selects the volume |
 | `--scratch-directory <dir>` | Working storage, on another disk |
-| `--memory-limit <MiB>` | The most memory the run may use; without it, up to two thirds of what is free |
+| `--memory-limit <MiB>` | Ceiling on tracked memory reservations |
 | `--check` | Reads the volume while it stays online: what would refuse it, and what a conversion takes |
 | `--compare-listing` | Lists the volume before and after the conversion and compares the two |
 | `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
@@ -1089,11 +1088,17 @@ The lab judges every conversion by listing the volume before and after and
 comparing the two: every file's name, size and contents, its streams, hard
 links, times, attributes, security, reparse points and extended attributes.
 `--compare-listing` does that for your volume, with the same code. The run
-lists the volume after you confirm and before it touches anything, converts,
-lists it again and compares. It prints the result, keeps both listings and the
+takes the first listing after confirmation and any agreed placeholder
+hydration or recall. It converts the volume, takes the second listing and
+compares them. It prints the result, keeps both listings and the
 report in the run's directory (`listing-before.jsonl`, `listing-after.jsonl`,
 `listing-report.json`), and exits 6 if they differ. The conversion stands
 either way.
+
+On a separate working volume, the listing records are written in batches.
+Ordinary ordered comparisons read the two listings incrementally. A plain
+conversion ledger or separately stored 8.3 aliases can still require both
+listings in memory. The path enumeration also grows with the file count.
 
 It costs two full reads of the volume. What a conversion is meant to change
 is accepted and counted (the NTFS compression flag, what Windows keeps in

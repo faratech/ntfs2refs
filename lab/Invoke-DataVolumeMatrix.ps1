@@ -38,7 +38,9 @@
   -ScaleGuestRecordsOnScratch puts guest manifests and worker records on S:.
   -ScaleFileCounts and -ScaleModes select particular cases. The modes
   default-resume and default-rollback measure interrupted runs without
-  a memory ceiling. A selected subset has its own result in the report.
+  a memory ceiling. The modes recovery-limited-resume and
+  recovery-limited-rollback apply -ScaleMemoryLimitMiB to recovery alone.
+  A selected subset has its own result in the report.
 
 .EXAMPLE
   lab\Invoke-DataVolumeMatrix.ps1 -Prefix x1 -VmId $b, $c -Binary C:\frozen\ntfs2refs.exe -ManifestBinary C:\frozen\lab-volume-manifest.exe `
@@ -54,7 +56,8 @@ param(
     [Parameter(ParameterSetName = 'Scale')][ValidateSet('grouped', 'wide')][string]$ScaleLayout = 'grouped',
     [Parameter(ParameterSetName = 'Scale')][switch]$ScaleGuestRecordsOnScratch,
     [Parameter(ParameterSetName = 'Scale')][ValidateSet('100000', '500000', '2000000')][int[]]$ScaleFileCounts = @(100000, 500000, 2000000),
-    [Parameter(ParameterSetName = 'Scale')][ValidateSet('default', 'limited', 'resume', 'rollback', 'default-resume', 'default-rollback')]
+    [Parameter(ParameterSetName = 'Scale')][ValidateSet('default', 'limited', 'resume', 'rollback', 'default-resume', 'default-rollback',
+        'recovery-limited-resume', 'recovery-limited-rollback')]
     [string[]]$ScaleModes = @('default', 'limited', 'resume', 'rollback'),
     # The VMs to use, by their Hyper-V id.
     [Parameter(Mandatory)][string[]]$VmId,
@@ -83,8 +86,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Scale') {
     $ScaleFileCounts = @($ScaleFileCounts | Select-Object -Unique)
     $ScaleModes = @($ScaleModes | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
     if (!$ScaleFileCounts.Count -or !$ScaleModes.Count) { throw 'The scale selection must contain a file count and a mode' }
-    if (!$ScaleMemoryLimitMiB -and @($ScaleModes | Where-Object { $_ -in 'limited', 'resume', 'rollback' }).Count) {
-        throw 'The limited, resume and rollback scale modes need -ScaleMemoryLimitMiB'
+    $applyLimitModes = @('limited', 'resume', 'rollback')
+    $recoveryOnlyLimitModes = @('recovery-limited-resume', 'recovery-limited-rollback')
+    if (!$ScaleMemoryLimitMiB -and @($ScaleModes | Where-Object { $_ -in ($applyLimitModes + $recoveryOnlyLimitModes) }).Count) {
+        throw 'Scale modes with a memory ceiling need -ScaleMemoryLimitMiB'
     }
     . "$PSScriptRoot/ScaleHostStorage.ps1"
     $scaleReport = Join-Path $LogDirectory "$Prefix-scale.json"
@@ -99,13 +104,17 @@ if ($PSCmdlet.ParameterSetName -eq 'Scale') {
         if ($ScaleGuestRecordsOnScratch) { $common += ' -GuestRecordsOnScratch' }
         foreach ($mode in $ScaleModes) {
             $name = "$count-$mode"
-            $limited = $mode -in 'limited', 'resume', 'rollback'
             $direction = switch -Wildcard ($mode) { '*resume' { 'resume' }; '*rollback' { 'rollback' } }
+            $conversionLimit = if ($mode -in $applyLimitModes) { $ScaleMemoryLimitMiB }
+            $recoveryOnly = $mode -in $recoveryOnlyLimitModes
+            $recoveryLimit = if ($direction -and ($recoveryOnly -or $conversionLimit)) { $ScaleMemoryLimitMiB }
             $arguments = $common
-            if ($limited) { $arguments += " -ConverterArgs --memory-limit=$ScaleMemoryLimitMiB" }
+            if ($conversionLimit) { $arguments += " -ConverterArgs --memory-limit=$conversionLimit" }
             $hold = if ($direction) { 'apply-mid-ranges' }
             if ($hold) { $arguments += " -InterruptAt $hold -RecoverMode $direction" }
-            $scalePlan[$name] = @{ mode = $mode; count = $count; hold = $hold; direction = $direction; limited = $limited }
+            if ($recoveryOnly) { $arguments += " -RecoveryMemoryLimitMiB $recoveryLimit" }
+            $scalePlan[$name] = @{ mode = $mode; count = $count; hold = $hold; direction = $direction
+                conversion_limit = $conversionLimit; recovery_limit = $recoveryLimit }
             "$name|$arguments"
         }
     })
@@ -233,18 +242,27 @@ if ($PSCmdlet.ParameterSetName -eq 'Scale') {
             $processTrace = Read-ScaleWorkerEvidence (Join-Path $traceDirectory 'worker-resources.jsonl') $evidence.sampled_workers $guestDirectory $interrupted
             $recordsMatch = $evidence.guest_records_directory -ieq $guestDirectory
             $resources = if ($interrupted) { $evidence.recovery_resources } else { $evidence.resources }
-            $limitFlag = "--memory-limit=$ScaleMemoryLimitMiB"
             $conversionLimits = @($evidence.converter_arguments | Where-Object { $_ -like '--memory-limit*' })
             $recoveryLimits = @($evidence.recovery_arguments | Where-Object { $_ -like '--memory-limit*' })
-            $conversionLimitMatches = if ($planned.limited) {
-                $conversionLimits.Count -eq 1 -and $conversionLimits[0] -ceq $limitFlag -and
-                    $evidence.resources.reserved_limit_mib -gt 0 -and $evidence.resources.reserved_limit_mib -le $ScaleMemoryLimitMiB
+            $conversionLimitMatches = if ($evidence.converter_arguments -isnot [array] -or !$evidence.converter_arguments.Count) { $false }
+            elseif ($planned.conversion_limit) {
+                $conversionLimits.Count -eq 1 -and $conversionLimits[0] -ceq "--memory-limit=$($planned.conversion_limit)" -and
+                    $evidence.resources.reserved_limit_mib -gt 0 -and $evidence.resources.reserved_limit_mib -le $planned.conversion_limit
             } else { $conversionLimits.Count -eq 0 }
-            $recoveryLimitMatches = if ($interrupted -and $planned.limited) {
-                $recoveryLimits.Count -eq 1 -and $recoveryLimits[0] -ceq $limitFlag -and
-                    $resources.reserved_limit_mib -gt 0 -and $resources.reserved_limit_mib -le $ScaleMemoryLimitMiB
+            $recoveryLimitMatches = if ($interrupted -and ($evidence.recovery_arguments -isnot [array] -or !$evidence.recovery_arguments.Count)) { $false }
+            elseif ($planned.recovery_limit) {
+                $recoveryLimits.Count -eq 1 -and $recoveryLimits[0] -ceq "--memory-limit=$($planned.recovery_limit)" -and
+                    $resources.reserved_limit_mib -gt 0 -and $resources.reserved_limit_mib -le $planned.recovery_limit
             } else { $recoveryLimits.Count -eq 0 }
             $measured = $resources.ledger_complete -eq $true -and $conversionLimitMatches -and $recoveryLimitMatches -and $processTrace.complete
+            $conversionPrivate = if ($processTrace.complete) { $evidence.sampled_workers.conversion[0].peak_private_bytes }
+            $recoveryPrivate = if ($processTrace.complete -and $interrupted) { $evidence.sampled_workers.recovery[0].peak_private_bytes }
+            $conversionPrivateWithinLimit = if ($planned.conversion_limit) {
+                $processTrace.complete -and $conversionPrivate -le ([long]$planned.conversion_limit * 1MB)
+            }
+            $recoveryPrivateWithinLimit = if ($planned.recovery_limit) {
+                $processTrace.complete -and $recoveryPrivate -le ([long]$planned.recovery_limit * 1MB)
+            }
             $observed = $evidence.volume_after
             $targetMatches = $observed.health -ceq 'Healthy' -and $observed.mounted -eq $true -and
                 $observed.disk_offline -eq $false -and $observed.disk_read_only -eq $false -and $(if ($planned.direction -eq 'rollback') {
@@ -258,6 +276,11 @@ if ($PSCmdlet.ParameterSetName -eq 'Scale') {
                 sector = $evidence.source.observed.bytes_per_sector; cluster = $evidence.source.observed.bytes_per_cluster }
             [ordered]@{ attempt = $result.name; file_count = $count; mode = $planned.mode; outcome = $result.outcome; verdict = $file
                 candidate_matches = $identity; source_listing = $evidence.source.listing_before; worker_measurement_complete = $measured; platform = $platform
+                requested_conversion_limit_mib = $planned.conversion_limit; requested_recovery_limit_mib = $planned.recovery_limit
+                conversion_limit_matches = $conversionLimitMatches; recovery_limit_matches = $recoveryLimitMatches
+                conversion_peak_private_bytes = $conversionPrivate; recovery_peak_private_bytes = $recoveryPrivate
+                sampled_conversion_private_within_limit = $conversionPrivateWithinLimit
+                sampled_recovery_private_within_limit = $recoveryPrivateWithinLimit
                 observed_layout = $evidence.source.fixture_layout; layout_matches = $layoutMatches
                 target_matches = $targetMatches; host_storage = $storageTrace; process_trace_matches = $processTrace.complete; process_trace_error = $processTrace.error
                 hold_matches = $holdMatches; guest_records_match = $recordsMatch

@@ -1054,7 +1054,7 @@ impl StreamLocation {
                 } else {
                     (
                         &[] as &[u16],
-                        &object.before,
+                        object.before.as_ref(),
                         object.retrieval.as_slice(),
                         object.retrieval_page_proof.is_some(),
                         object.resident_data,

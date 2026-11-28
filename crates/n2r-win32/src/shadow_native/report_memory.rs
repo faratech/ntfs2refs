@@ -223,20 +223,21 @@ fn bitmap_proof(p: &crate::bitmap_paging::Proof) -> io::Result<u64> {
     }
     Ok(n)
 }
+pub(super) fn compact_snapshot(snapshot: &mut Snapshot) {
+    for query in &mut snapshot.queries {
+        query.bytes.shrink_to_fit();
+    }
+    snapshot.queries.shrink_to_fit();
+    snapshot.security.shrink_to_fit();
+    if let Some(kernel) = &mut snapshot.kernel_security {
+        kernel.bytes.shrink_to_fit();
+    }
+}
+
 /// Release spare query storage after validation, retaining every returned byte
 /// and namespace/stream entry. The original row query lease remains alive
 /// during reallocations; retain() measures the capacities actually left.
 pub(super) fn compact_row(row: &mut ObjectReport) {
-    fn snapshot(snapshot: &mut Snapshot) {
-        for query in &mut snapshot.queries {
-            query.bytes.shrink_to_fit();
-        }
-        snapshot.queries.shrink_to_fit();
-        snapshot.security.shrink_to_fit();
-        if let Some(kernel) = &mut snapshot.kernel_security {
-            kernel.bytes.shrink_to_fit();
-        }
-    }
     fn sparse(sparse: &mut sparse_stream::Observation) {
         for query in sparse
             .cached_regions
@@ -250,8 +251,6 @@ pub(super) fn compact_row(row: &mut ObjectReport) {
         sparse.storage_regions.shrink_to_fit();
         sparse.actual_allocated.shrink_to_fit();
     }
-    snapshot(&mut row.before);
-    snapshot(&mut row.after);
     for bytes in [
         &mut row.retrieval,
         &mut row.cached_validity,
@@ -271,8 +270,8 @@ pub(super) fn compact_row(row: &mut ObjectReport) {
         pages.compact();
     }
     for stream in &mut row.named_streams {
-        snapshot(&mut stream.before);
-        snapshot(&mut stream.after);
+        compact_snapshot(&mut stream.before);
+        compact_snapshot(&mut stream.after);
         for bytes in [
             &mut stream.retrieval,
             &mut stream.cached_validity,
@@ -300,12 +299,26 @@ pub(super) fn compact_row(row: &mut ObjectReport) {
     row.named_streams.shrink_to_fit();
     row.namespace.shrink_to_fit();
 }
+pub(super) const SNAPSHOT_OWNER_BYTES: u64 =
+    (mem::size_of::<Snapshot>() + 2 * mem::size_of::<usize>()) as u64;
+
+/// Keep the serialized size bound independent of how the snapshots are
+/// shared in memory. Both fields are still written to the spill file.
+pub(super) fn spill_row_bytes(r: &ObjectReport) -> io::Result<u64> {
+    let bytes = row_bytes(r)?;
+    if std::sync::Arc::ptr_eq(&r.before, &r.after) {
+        add(bytes - SNAPSHOT_OWNER_BYTES, snapshot_bytes(&r.after)?)
+    } else {
+        Ok(bytes - 2 * SNAPSHOT_OWNER_BYTES)
+    }
+}
+
 pub(super) fn row_bytes(r: &ObjectReport) -> io::Result<u64> {
     let mut n = strings(&r.components)?;
-    n = add(
-        n,
-        add(snapshot_bytes(&r.before)?, snapshot_bytes(&r.after)?)?,
-    )?;
+    n = add(n, add(SNAPSHOT_OWNER_BYTES, snapshot_bytes(&r.before)?)?)?;
+    if !std::sync::Arc::ptr_eq(&r.before, &r.after) {
+        n = add(n, add(SNAPSHOT_OWNER_BYTES, snapshot_bytes(&r.after)?)?)?;
+    }
     n = add(n, option_string(&r.logical_sha256))?;
     for b in [
         &r.retrieval,

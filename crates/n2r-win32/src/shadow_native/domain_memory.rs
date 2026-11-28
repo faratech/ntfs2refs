@@ -65,23 +65,16 @@ fn path_heap(path: &[String]) -> io::Result<u64> {
 pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
     let mut source_ranges = 0usize;
     let mut preflight = add(4096, TREES_IN_FLIGHT)?;
-    let mut validation = add(
-        add(4096, TREES_IN_FLIGHT)?,
-        mul(
-            input.len() as u64,
-            2 * (mem::size_of::<(usize, Vec<String>, bool)>() as u64),
-        )?,
-    )?;
+    let mut validation = add(4096, TREES_IN_FLIGHT)?;
     let folded_node = node(mem::size_of::<String>(), 0)?;
     let parent_node = node(
         mem::size_of::<Vec<String>>(),
-        mem::size_of::<std::collections::BTreeMap<Vec<u16>, ExpectedNamespaceChild>>(),
+        mem::size_of::<ExpectedChildren>(),
     )?;
     let child_node = node(
-        mem::size_of::<Vec<u16>>(),
+        mem::size_of::<Box<[u16]>>(),
         mem::size_of::<ExpectedNamespaceChild>(),
     )?;
-    let id_node = node(mem::size_of::<Vec<u8>>(), 0)?;
     for index in 0..input.len() {
         let owner = input.object(index)?;
         let item = owner.input();
@@ -89,6 +82,12 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
             .checked_add(usize::from(item.source_offset.is_some()))
             .and_then(|n| n.checked_add(item.source_runs.len()))
             .ok_or_else(|| invalid("source range index count overflow"))?;
+        if item.directory {
+            validation = add(
+                validation,
+                2 * mem::size_of::<(usize, Vec<String>, bool)>() as u64,
+            )?;
+        }
         for path in hard_links::paths(&item) {
             let heap = path_heap(path)?;
             // The path's key and its entry, twice: a directory's key is
@@ -96,10 +95,9 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
             let folded = folded_key(joined(path))?;
             preflight = add(preflight, mul(add(folded, folded_node)?, 2)?)?;
             // Under its parent's expected children: its name in UTF-16
-            // (two bytes a unit, a unit for a byte of UTF-8 at most, in a
-            // Vec that was collected) and its node.
+            // (two bytes a unit, at most one unit per UTF-8 byte) and its node.
             let name = path.last().map_or(0, |name| name.len() as u64);
-            validation = add(validation, add(mul(name, 4)?, add(child_node, 32)?)?)?;
+            validation = add(validation, add(mul(name, 2)?, add(child_node, 32)?)?)?;
             // A directory's path is held twice: in the list of directories
             // and as the key of its children. Each in a Vec of Strings made
             // by `to_vec`, with what the allocator rounds them up by.
@@ -113,7 +111,6 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
                 )?;
             }
         }
-        validation = add(validation, add(id_node, 128)?)?;
         // Named-stream validation retains only this bounded object's names.
         let mut names = 0u64;
         for named in &item.named_streams {

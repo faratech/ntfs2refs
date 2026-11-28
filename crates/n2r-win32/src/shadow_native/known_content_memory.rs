@@ -276,12 +276,12 @@ impl Check<'_> {
             )?;
             let mut file = self.open_unnamed(item)?;
             let actual = rows.with(index, |object| {
-                if metadata_snapshot_with_limit(&file, item, Some(maximum)) != object.before {
+                if metadata_snapshot_with_limit(&file, item, Some(maximum)) != *object.before {
                     return Err(invalid("known-content file identity or metadata changed"));
                 }
                 let actual = hash_exact_stream(&mut file, item.logical_length())?;
                 if actual != expected
-                    || metadata_snapshot_with_limit(&file, item, Some(maximum)) != object.after
+                    || metadata_snapshot_with_limit(&file, item, Some(maximum)) != *object.after
                 {
                     return Err(invalid("known-content bytes, metadata or EOF differ"));
                 }
@@ -486,9 +486,9 @@ impl Check<'_> {
         let lengths = rows.with(index, |object| {
             let unnamed_same = match (&expected, &ahead.unnamed) {
                 (Some(expected), Some(seen)) => {
-                    seen.before == object.before
+                    seen.before == *object.before
                         && seen.digest == *expected
-                        && seen.after == object.after
+                        && seen.after == *object.after
                 }
                 (None, None) => true,
                 _ => false,

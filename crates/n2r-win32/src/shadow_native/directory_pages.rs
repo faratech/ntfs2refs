@@ -66,7 +66,7 @@ impl Capture {
         if !row.namespace.is_empty() || row.namespace_span.is_some() {
             return Err(invalid("wide directory row already has namespace data"));
         }
-        if repeat_snapshot(directory, &row.after) != row.after {
+        if repeat_snapshot(directory, &row.after) != *row.after {
             return Err(invalid(
                 "shadow metadata changed before paging its directory",
             ));
@@ -74,7 +74,7 @@ impl Capture {
         let span = self.write(payer, index, |write| {
             visit_admitted_queries(directory_queries(directory, usize::MAX), write)
         })?;
-        if repeat_snapshot(directory, &row.after) != row.after {
+        if repeat_snapshot(directory, &row.after) != *row.after {
             return Err(invalid(
                 "shadow metadata changed while paging its directory",
             ));

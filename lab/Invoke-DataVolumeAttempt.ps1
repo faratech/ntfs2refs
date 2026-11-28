@@ -2999,11 +2999,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         if ($left) { Say "the cancellation said: $left" }
         elseif ($verdict.outcome -in 'preparation-cancelled', 'preparation-cancelled-after-power-off', 'restart-refused-then-cancelled') { $verdict.outcome = "$($verdict.outcome)-without-naming-what-is-left" }
     }
-    if ($Review -and ($InterruptAt -or $reviewStopped)) {
-        # What the recovery recorded of itself (result.json in the folder it
-        # named). The rollback of a review run holds the restored NTFS volume
-        # to the fingerprint of the source taken before the conversion, and
-        # has to say that it did.
+    $reviewRecovery = $Review -and ($InterruptAt -or $reviewStopped)
+    if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -eq 'rolled-back')) {
+        # Keep the recovery's own result as well as the independent listing.
+        # A review rollback must report the frozen-source fingerprint check.
         $recordsLine = & $said '^Recovery completed\. Records: (.+)$'
         $result = $null
         if ($recordsLine) {
@@ -3014,10 +3013,13 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             } catch { $result = $null; Say "the recovery's record could not be read: $($_.Exception.Message)" }
         }
         $parsed = try { "$result" | ConvertFrom-Json } catch { $null }
-        $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified']) { [bool]$parsed.source_fingerprint_verified } else { $null }
+        $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified'] -and
+            $parsed.source_fingerprint_verified -is [bool]) { $parsed.source_fingerprint_verified } else { $null }
         $verdict.recovery_result = [ordered]@{ records = "$recordsLine"; direction = $(if ($parsed -and $parsed.PSObject.Properties['direction']) { "$($parsed.direction)" } else { $null }); source_fingerprint_verified = $verified }
         Say "the recovery's own record: direction $($verdict.recovery_result.direction); source fingerprint verified: $(if ($null -eq $verified) { 'not said' } else { $verified })"
-        if ($verdict.outcome -eq 'rolled-back' -and $verified -ne $true) { $verdict.outcome = 'rolled-back-without-the-fingerprint-check' }
+        if ($reviewRecovery -and $verdict.outcome -eq 'rolled-back' -and $verified -ne $true) {
+            $verdict.outcome = 'rolled-back-without-the-fingerprint-check'
+        }
     }
     $lengthBefore = $verdict.source.observed.partition_bytes; $lengthAfter = $verdict.volume_after.partition_bytes
     if ($lengthBefore -and $lengthAfter -and $lengthAfter -ne $lengthBefore) {

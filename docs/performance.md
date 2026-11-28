@@ -362,6 +362,15 @@ final read-only verification still used helper threads. The retained trace
 shows where batching stopped. A repeat also needs to count whether spare
 reservations hit the total budget or the headroom kept for mandatory work.
 
+The later Windows 11 development run
+`constructor-stream-100000-1128-050838-fast` measured those refusal reasons
+with 100,000 files in one directory and the 1,240 MiB limit. Protected target
+capture recorded 1,080 refusals to retain mandatory headroom and zero
+total-budget refusals. That phase still reported 100,006 parallel object
+observations. Protected volume verification recorded 494 total-budget
+refusals and zero headroom refusals. These are phase totals from a different
+build and workload than the Server comparison above.
+
 The default run set aside 4,228 MiB at startup and its adaptive reservations
 peaked at 5,380 MiB. The limited conversion and recovery reserved at most
 1,234 and 1,165 MiB respectively. The recorder captures whole-process I/O and

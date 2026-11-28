@@ -14,7 +14,8 @@
 //! makes no file and is not slowed. Where the payer has no working storage the
 //! rows are one vector, as before.
 use super::report_memory::{
-    ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource, row_bytes,
+    ReportMemoryAccountant, ReportMemoryLease, SNAPSHOT_OWNER_BYTES, SpillFile, SpillSource,
+    spill_row_bytes,
 };
 use super::{ObjectReport, directory_pages};
 use crate::layout::invalid;
@@ -53,7 +54,29 @@ impl fmt::Debug for Rows {
 }
 
 type Lease = Box<dyn ReportMemoryLease>;
-type BlockRows = Arc<Vec<ObjectReport>>;
+type BlockRows = Arc<BlockData>;
+
+pub(super) struct BlockData {
+    rows: Vec<ObjectReport>,
+    // The allocations stay charged even if a reader still holds this block
+    // after the store moves it to the spill file.
+    _row_leases: Vec<Lease>,
+    _slots: Option<Lease>,
+}
+impl std::ops::Deref for BlockData {
+    type Target = [ObjectReport];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+fn block_slot_bytes(capacity: usize, lease_heap_bytes: u64) -> u64 {
+    let bytes = capacity * std::mem::size_of::<ObjectReport>()
+        + std::mem::size_of::<BlockData>()
+        + 2 * std::mem::size_of::<usize>();
+    (bytes as u64).saturating_add(lease_heap_bytes)
+}
 
 struct Paged {
     state: Mutex<State>,
@@ -74,6 +97,7 @@ struct State {
     // The block being filled, each row with the reservation it came with.
     tail: Vec<ObjectReport>,
     tail_leases: Vec<Lease>,
+    tail_slots: Option<Lease>,
     tail_bytes: u64,
     // All rows are in: nothing is pushed any more.
     complete: bool,
@@ -100,7 +124,7 @@ struct Block {
     rows: usize,
     bytes: u64,
     // In memory, with what pays for it.
-    held: Option<(BlockRows, Vec<Lease>)>,
+    held: Option<BlockRows>,
     // In the file.
     written: bool,
 }
@@ -179,6 +203,17 @@ fn failed(error: impl fmt::Display) -> io::Error {
 }
 
 impl State {
+    fn take_tail(&mut self) -> (BlockData, u64) {
+        (
+            BlockData {
+                rows: std::mem::take(&mut self.tail),
+                _row_leases: std::mem::take(&mut self.tail_leases),
+                _slots: self.tail_slots.take(),
+            },
+            std::mem::take(&mut self.tail_bytes),
+        )
+    }
+
     fn check(&self) -> io::Result<()> {
         match &self.failed {
             Some(reason) => Err(failed(reason)),
@@ -202,7 +237,7 @@ impl State {
                 if block.written {
                     continue;
                 }
-                let Some((rows, _)) = &block.held else {
+                let Some(rows) = &block.held else {
                     return Err(io::Error::other("a block is neither held nor written"));
                 };
                 // JSON of byte fields in hexadecimal pages: at most eight
@@ -298,7 +333,7 @@ impl State {
     /// The rows of a closed block: from memory, or read back.
     fn block(&mut self, number: usize) -> io::Result<BlockRows> {
         self.check()?;
-        if let Some((rows, _)) = &self.blocks[number].held {
+        if let Some(rows) = &self.blocks[number].held {
             return Ok(Arc::clone(rows));
         }
         if let Some(at) = self.window.iter().position(|(held, _)| *held == number) {
@@ -322,6 +357,9 @@ impl State {
         let FileState::Reading(reader) = self.file.get()? else {
             return Err(failed("a block is in neither memory nor the file"));
         };
+        if self.window.len() >= 2 {
+            self.window.remove(0);
+        }
         let rows = match reader.read_block(number as u64) {
             Ok(rows) => rows,
             Err(error) => {
@@ -334,10 +372,11 @@ impl State {
             self.failed = Some(reason.to_owned());
             return Err(failed(reason));
         }
-        let rows = Arc::new(rows);
-        if self.window.len() >= 2 {
-            self.window.remove(0);
-        }
+        let rows = Arc::new(BlockData {
+            rows,
+            _row_leases: Vec::new(),
+            _slots: None,
+        });
         self.window.push((number, Arc::clone(&rows)));
         Ok(rows)
     }
@@ -397,8 +436,7 @@ impl Paged {
     fn close_block(
         &self,
         payer: &dyn ReportMemoryAccountant,
-        rows: Vec<ObjectReport>,
-        leases: Vec<Lease>,
+        rows: BlockData,
         bytes: u64,
     ) -> io::Result<()> {
         if rows.is_empty() {
@@ -409,12 +447,18 @@ impl Paged {
         let kept = payer.reserve((rows.len() as u64).saturating_mul(64))?;
         self.lock()?._leases.push(kept);
         // The window holds two blocks read back: it has to cover this one.
+        // The spill wire decodes separate snapshot owners. Include them
+        // and the growing Vec, with room on both sides of a reallocation.
+        let slots = (rows.len() as u64).saturating_mul(3).max(4);
+        let read_bytes = bytes
+            .saturating_add(slots.saturating_mul(std::mem::size_of::<ObjectReport>() as u64))
+            .saturating_add((rows.len() as u64).saturating_mul(2 * SNAPSHOT_OWNER_BYTES));
         let covered = self.lock()?.window_block_bytes;
-        if bytes > covered {
-            let more = payer.reserve((bytes - covered).saturating_mul(2))?;
+        if read_bytes > covered {
+            let more = payer.reserve((read_bytes - covered).saturating_mul(2))?;
             let mut state = self.lock()?;
             state._leases.push(more);
-            state.window_block_bytes = bytes;
+            state.window_block_bytes = read_bytes;
         }
         // Asked with no lock held, like everything of the payer's.
         let spare = payer.has_memory_to_spare();
@@ -426,7 +470,7 @@ impl Paged {
             first,
             rows: count,
             bytes,
-            held: Some((Arc::new(rows), leases)),
+            held: Some(Arc::new(rows)),
             written: false,
         });
         // No memory to spare: the blocks go to the file now, before the
@@ -510,6 +554,7 @@ impl Rows {
                 identities: Vec::new(),
                 tail: Vec::new(),
                 tail_leases: Vec::new(),
+                tail_slots: None,
                 tail_bytes: 0,
                 complete: false,
                 window: Vec::new(),
@@ -608,13 +653,37 @@ impl Rows {
                 "rows in one vector are added without a reservation",
             ));
         };
-        let bytes = row_bytes(&row)?;
+        let bytes = spill_row_bytes(&row)?;
         let identity = identity_of(&row).ok();
-        let closed = {
-            let mut state = paged.lock()?;
+        let capacity = {
+            let state = paged.lock()?;
             state.check()?;
             if state.complete {
                 return Err(invalid("a row was added after the last"));
+            }
+            (state.tail.len() == state.tail.capacity())
+                .then(|| (2 * state.tail.capacity()).clamp(4, BLOCK_ROWS))
+        };
+        // Take the whole new allocation before growing the Vec. The old
+        // allocation remains charged until reallocation has succeeded.
+        let slots = capacity
+            .map(|capacity| payer.reserve(block_slot_bytes(capacity, payer.lease_heap_bytes())))
+            .transpose()?;
+        let closed = {
+            let mut state = paged.lock()?;
+            state.check()?;
+            if let Some(capacity) = capacity {
+                let additional = capacity - state.tail.len();
+                state
+                    .tail
+                    .try_reserve_exact(additional)
+                    .map_err(io::Error::other)?;
+                if state.tail.capacity() != capacity {
+                    return Err(invalid(
+                        "shadow row slot capacity differs from prepaid allocation",
+                    ));
+                }
+                state.tail_slots = slots;
             }
             state.identities.try_reserve(1).map_err(io::Error::other)?;
             state.identities.push(identity);
@@ -622,16 +691,11 @@ impl Rows {
             state.tail_leases.push(lease);
             state.tail_bytes = state.tail_bytes.saturating_add(bytes);
             state.count += 1;
-            (state.tail.len() >= BLOCK_ROWS || state.tail_bytes >= BLOCK_BYTES).then(|| {
-                (
-                    std::mem::take(&mut state.tail),
-                    std::mem::take(&mut state.tail_leases),
-                    std::mem::take(&mut state.tail_bytes),
-                )
-            })
+            (state.tail.len() >= BLOCK_ROWS || state.tail_bytes >= BLOCK_BYTES)
+                .then(|| state.take_tail())
         };
         match closed {
-            Some((rows, leases, bytes)) => paged.close_block(payer, rows, leases, bytes),
+            Some((rows, bytes)) => paged.close_block(payer, rows, bytes),
             None => Ok(()),
         }
     }
@@ -642,15 +706,8 @@ impl Rows {
             return Ok(());
         };
         let payer = payer.ok_or_else(|| invalid("rows in blocks have a payer"))?;
-        let (rows, leases, bytes) = {
-            let mut state = paged.lock()?;
-            (
-                std::mem::take(&mut state.tail),
-                std::mem::take(&mut state.tail_leases),
-                std::mem::take(&mut state.tail_bytes),
-            )
-        };
-        paged.close_block(payer, rows, leases, bytes)?;
+        let (rows, bytes) = paged.lock()?.take_tail();
+        paged.close_block(payer, rows, bytes)?;
         let mut state = paged.lock()?;
         state.complete = true;
         // A file that was begun is finished here, with every block that
@@ -1024,6 +1081,7 @@ impl ObjectReport {
 mod tests {
     use super::*;
     use crate::attestation::Snapshot;
+    use crate::shadow_native::report_memory::row_bytes;
 
     fn snapshot() -> Snapshot {
         Snapshot {
@@ -1044,8 +1102,8 @@ mod tests {
             additional_names: vec![],
             named_streams: vec![],
             sparse: None,
-            before: snapshot(),
-            after: snapshot(),
+            before: snapshot().into(),
+            after: snapshot().into(),
             logical_sha256: None,
             retrieval: vec![1, 2, 3],
             retrieval_page_proof: None,
@@ -1333,12 +1391,43 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_snapshot_keeps_both_wire_fields_and_pays_for_one_copy() {
+        let mut object = row("stable");
+        Arc::get_mut(&mut object.before).unwrap().security = vec![9; 512];
+        object.after = Arc::clone(&object.before);
+        let shared_bytes = row_bytes(&object).unwrap();
+        let json = serde_json::to_string(&object).unwrap();
+        let decoded: ObjectReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(object.before, object.after);
+        assert_eq!(object.before, decoded.before);
+        assert_eq!(object.after, decoded.after);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        let spill_bytes = spill_row_bytes(&object).unwrap();
+        object.after = Arc::new((*object.before).clone());
+        assert_eq!(spill_row_bytes(&object).unwrap(), spill_bytes);
+        assert!(row_bytes(&object).unwrap() > shared_bytes + 512);
+    }
+
+    #[test]
     fn rows_in_blocks_stay_in_memory_and_make_no_file_while_nothing_asks() {
         let mut walk = Walk::new();
         walk.add(700);
         walk.finish();
         assert!(!walk.file());
-        assert_eq!(walk.held(), walk.own() + walk.paid);
+        let slots = walk
+            .inner()
+            .lock()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|block| {
+                block_slot_bytes(
+                    block.held.as_ref().unwrap().rows.capacity(),
+                    walk.payer.lease_heap_bytes(),
+                )
+            })
+            .sum::<u64>();
+        assert_eq!(walk.held(), walk.own() + walk.paid + slots);
         assert_eq!(text(&walk.rows), walk.expected);
         assert_eq!(
             walk.rows
@@ -1367,9 +1456,16 @@ mod tests {
             .unwrap();
         // A reservation the run needs found no room: every block goes to
         // the file, which is closed at once, and the rows read as before.
+        let pinned_before_spill = walk.rows.pin(5).unwrap();
         assert!(inner.give_up());
         assert!(walk.file());
         assert!(walk.payer.closed.load(Ordering::SeqCst));
+        assert!(
+            walk.held() > walk.own(),
+            "the pinned block still owns its reservations"
+        );
+        assert_eq!(pinned_before_spill.row().components[0], "object-5");
+        drop(pinned_before_spill);
         assert_eq!(walk.held(), walk.own());
         assert!(!inner.give_up(), "nothing is left to give up");
         assert_eq!(text(&walk.rows), walk.expected);

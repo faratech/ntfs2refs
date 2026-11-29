@@ -2941,6 +2941,40 @@ impl PagedExpectedTree {
         Ok(Some(arena.reserve_ram(bytes)?))
     }
     pub fn object_leased(&self, index: usize) -> Result<LeasedExpectedObject> {
+        // Fast path, as in `object_leased_spare`: when the decoded cache
+        // already holds this object, no page-decode workspace is reserved,
+        // only what the lease keeps. (The cache's borrow ends with this
+        // statement, before anything is reserved.)
+        let cached = if self.arena.is_some() && self.keeps_decoded() && index < self.len() {
+            self.decoded
+                .0
+                .borrow()
+                .rows
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(Arc::clone)
+        } else {
+            None
+        };
+        if let Some(object) = cached
+            && let (Some(arena), Some(admission)) = (&self.arena, self.resource_admission)
+        {
+            ensure!(
+                self.directory[index].bytes <= admission.budget.max_row_bytes,
+                "resource object compact bytes exceed budget"
+            );
+            self.decoded.1.set(n2r_win32::evict::now());
+            // Room for the two native source-run/name views made from this
+            // object while its lease is alive, as below.
+            let keep = object_memory_bytes(&object, 0, admission.budget.max_row_bytes)?
+                .checked_mul(3)
+                .context("expected leased native-view RAM overflow")?;
+            return Ok(LeasedExpectedObject {
+                object,
+                _ram: arena.reserve_ram(keep)?,
+                _more: None,
+            });
+        }
         let mut ram = self
             .reserve_decode_ram(index)?
             .context("actual shared expected memory owner required")?;

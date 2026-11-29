@@ -6,8 +6,10 @@ mod expected_namespace;
 mod hard_links;
 pub mod input_domain;
 mod known_content_memory;
+mod namespace_sorted;
 pub mod report_memory;
 mod rows;
+mod spill_sort;
 pub mod windows_aliases;
 pub use known_content_memory::verify_known_contents_in_accounted_report;
 pub(crate) use known_content_memory::verify_known_contents_in_accounted_report_with_lease;
@@ -2524,15 +2526,33 @@ fn validate_native_file_ids(
     let bytes = count
         .checked_mul(mem::size_of::<[u8; 16]>())
         .ok_or_else(|| invalid("native identity workspace overflow"))?;
-    let _memory = memory
-        .map(|payer| {
-            payer.reserve(
-                (bytes as u64)
-                    .checked_add(payer.lease_heap_bytes())
-                    .ok_or_else(|| invalid("native identity adapter RAM overflow"))?,
-            )
-        })
-        .transpose()?;
+    // The array where the ledger has room for it now; where it has not and
+    // the payer offers working storage, the identities are put in order
+    // there instead (`namespace_sorted::check_file_ids`), which holds a
+    // batch and a page window a run whatever the number of objects. A payer
+    // with no storage pays for the array as memory it cannot do without.
+    let _memory = match memory {
+        None => None,
+        Some(payer) => {
+            let bytes = (bytes as u64)
+                .checked_add(payer.lease_heap_bytes())
+                .ok_or_else(|| invalid("native identity adapter RAM overflow"))?;
+            match payer.reserve_if_room(bytes) {
+                Ok(lease) => Some(lease),
+                Err(_) => match payer.spill_source() {
+                    Some(source) => {
+                        return namespace_sorted::check_file_ids(
+                            spill_sort::SpillSort::new(payer, source)?,
+                            objects,
+                            aliases,
+                            indexer_file_id,
+                        );
+                    }
+                    None => Some(payer.reserve(bytes)?),
+                },
+            }
+        }
+    };
     let mut ids = Vec::new();
     ids.try_reserve_exact(count).map_err(io::Error::other)?;
     for index in 0..objects.len() {
@@ -2616,20 +2636,43 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             namespace_capacity.include(name)?;
         }
     }
-    let _index_memory = memory
-        .map(|payer| {
-            payer.reserve(
-                validation_bytes
-                    .checked_add(payer.lease_heap_bytes())
-                    .ok_or_else(|| invalid("validation adapter RAM overflow"))?,
-            )
-        })
-        .transpose()?;
+    // The packed namespace is held in memory where the ledger has room for
+    // it now; where it has not and the payer offers working storage, the
+    // same names are put in order there and checked as they come back
+    // (`namespace_sorted::check_namespace`), which holds a batch and a page
+    // window a run whatever the number of objects. (In memory, the index of
+    // the walks of two million files took 695 MiB.) A payer with no storage
+    // pays for the index as memory it cannot do without, as before.
+    let mut sorted = None;
+    let _index_memory = match memory {
+        None => None,
+        Some(payer) => {
+            let bytes = validation_bytes
+                .checked_add(payer.lease_heap_bytes())
+                .ok_or_else(|| invalid("validation adapter RAM overflow"))?;
+            match payer.reserve_if_room(bytes) {
+                Ok(lease) => Some(lease),
+                Err(_) => match payer.spill_source() {
+                    Some(source) => {
+                        sorted = Some(spill_sort::SpillSort::new(payer, source)?);
+                        None
+                    }
+                    None => Some(payer.reserve(bytes)?),
+                },
+            }
+        }
+    };
     // The packed namespace rejects duplicate paths under their parent. The
     // root has no parent and is still counted separately.
     let mut roots = 0usize;
     let mut directories = Vec::new();
-    let mut expected_children = expected_namespace::ExpectedNamespace::new(namespace_capacity)?;
+    let mut expected_children = if sorted.is_none() {
+        Some(expected_namespace::ExpectedNamespace::new(
+            namespace_capacity,
+        )?)
+    } else {
+        None
+    };
     // Set when only the root's later times differ; cleared by the entry that
     // explains them.
     let mut root_times_refusal = None;
@@ -2761,16 +2804,41 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             }
         }
         if i.directory {
-            directories.push((index, i.components.to_vec(), i.reparse.is_some()));
+            match &mut sorted {
+                Some(sort) => {
+                    if i.reparse.is_none() {
+                        namespace_sorted::push_directory(sort, report, index, i.components, o)?;
+                    }
+                }
+                None => directories.push((index, i.components.to_vec(), i.reparse.is_some())),
+            }
         }
         let attributes = i.attributes | if has_sparse(i) { 0x200 } else { 0 };
-        for path in hard_links::paths(i) {
+        for (link, path) in hard_links::paths(i).enumerate() {
             if let Some((name, parent)) = path.split_last() {
-                expected_children.insert(
-                    parent,
-                    name,
-                    ExpectedNamespaceChild::new(NamespaceChild::Source(index), attributes)?,
-                )?;
+                match (&mut sorted, &mut expected_children) {
+                    (Some(sort), _) => namespace_sorted::push_expected(
+                        sort,
+                        parent,
+                        name,
+                        namespace_sorted::Expected {
+                            alias: false,
+                            index,
+                            link,
+                            attributes,
+                            // The child's identity as its row has it.
+                            id: query_bytes(&o.before, 18, 24)?[8..24]
+                                .try_into()
+                                .map_err(|_| invalid("native file identity length differs"))?,
+                        },
+                    )?,
+                    (None, Some(expected_children)) => expected_children.insert(
+                        parent,
+                        name,
+                        ExpectedNamespaceChild::new(NamespaceChild::Source(index), attributes)?,
+                    )?,
+                    (None, None) => return Err(invalid("expected namespace absent")),
+                }
             }
         }
         let standard = query_bytes(&o.before, 1, 24)?;
@@ -2887,13 +2955,51 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     "Windows alias point does not name a canonical sibling",
                 ));
             }
-            expected_children.insert(
-                parent.components,
-                alias.components.last().expect("nonempty alias path"),
-                ExpectedNamespaceChild::new(NamespaceChild::Alias(ordinal), alias.attributes)?,
-            )?;
+            let name = alias.components.last().expect("nonempty alias path");
+            match (&mut sorted, &mut expected_children) {
+                (Some(sort), _) => namespace_sorted::push_expected(
+                    sort,
+                    parent.components,
+                    name,
+                    namespace_sorted::Expected {
+                        alias: true,
+                        index: ordinal,
+                        link: 0,
+                        attributes: alias.attributes,
+                        id: alias.file_id_info[8..]
+                            .try_into()
+                            .map_err(|_| invalid("Windows alias identity length differs"))?,
+                    },
+                )?,
+                (None, Some(expected_children)) => expected_children.insert(
+                    parent.components,
+                    name,
+                    ExpectedNamespaceChild::new(NamespaceChild::Alias(ordinal), alias.attributes)?,
+                )?,
+                (None, None) => return Err(invalid("expected namespace absent")),
+            }
         }
     }
+    if let Some(sort) = sorted {
+        namespace_sorted::check_namespace(
+            sort,
+            &namespace_sorted::Context {
+                report,
+                input,
+                aliases,
+                before_restore,
+                verify_contents,
+                allow_post_mount_svi,
+                accounted: memory.is_some(),
+            },
+            &mut root_times_refusal,
+        )?;
+        // The root's times moved and no new "System Volume Information"
+        // explains it.
+        return root_times_refusal.map_or(Ok(()), Err);
+    }
+    let mut expected_children =
+        expected_children.ok_or_else(|| invalid("expected namespace absent"))?;
     expected_children.finish()?;
     let svi_name: Vec<u16> = "System Volume Information".encode_utf16().collect();
     let indexer_name: Vec<u16> = "IndexerVolumeGuid".encode_utf16().collect();
@@ -2937,16 +3043,20 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                 root_times_refusal = None;
                 return Ok(());
             }
-            let child = expected.get_mut(entry.name_utf16.as_slice()).ok_or_else(|| {
-                let name = String::from_utf16_lossy(&entry.name_utf16);
-                let path = components.join("\\");
-                let overlay = aliases.map_or_else(|| "absent".to_owned(), |a| format!("{} entries", a.entries.len()));
-                invalid(&format!(
-                    "unexpected existing shadow directory entry {name:?} in \\{path} (attributes 0x{:x}; alias overlay {overlay}; before_restore={before_restore} verify_contents={verify_contents} allow_post_mount_svi={allow_post_mount_svi} accounted={})",
-                    entry.attributes,
-                    memory.is_some(),
-                ))
-            })?;
+            let child = expected
+                .get_mut(entry.name_utf16.as_slice())
+                .ok_or_else(|| {
+                    namespace_sorted::unexpected_entry(
+                        &entry.name_utf16,
+                        components,
+                        entry.attributes,
+                        aliases,
+                        before_restore,
+                        verify_contents,
+                        allow_post_mount_svi,
+                        memory.is_some(),
+                    )
+                })?;
             // The entry is held to the child it names. The child's path is
             // read only to say what differs: a directory's children lie
             // anywhere among the rows, and reading each one's row to look
@@ -2960,15 +3070,11 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     // The child's identity as its row has it: what the map
                     // of identities holds under the child's path.
                     let identity = report.objects.identity(child_index)?;
-                    child.observe(
-                        entry.attributes,
-                        identity[8..] == entry.file_id[..],
-                        || {
-                            report
-                                .objects
-                                .with(child_index, |child| Ok(child.components.clone()))
-                        },
-                    )?;
+                    child.observe(entry.attributes, identity[8..] == entry.file_id[..], || {
+                        report
+                            .objects
+                            .with(child_index, |child| Ok(child.components.clone()))
+                    })?;
                 }
                 NamespaceChild::Alias(alias_index) => {
                     let alias = aliases
@@ -2985,11 +3091,11 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             Ok(())
         })?;
         if matched != expected.len() {
-            return Err(invalid(&format!(
-                "missing existing shadow directory entry in \\{}: saw {matched} of {}",
-                components.join("\\"),
+            return Err(namespace_sorted::missing_entry(
+                components,
+                matched,
                 expected.len(),
-            )));
+            ));
         }
         if is_svi && report.post_mount_indexer_cache.is_some() && !cache_seen {
             return Err(invalid("post-mount indexer cache missing from directory"));

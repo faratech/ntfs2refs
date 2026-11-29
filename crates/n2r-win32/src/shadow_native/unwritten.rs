@@ -225,6 +225,31 @@ pub(super) struct DestinationWindows {
     pub metadata: bitmap_window_transport::Proof,
 }
 
+impl DestinationWindows {
+    /// What a move records of its destination in a run that verifies each
+    /// thing once: the request alone, no capture of either view. Known
+    /// before the move, so that a caller can charge a move's evidence
+    /// before it is submitted on another thread.
+    pub(super) fn omitted_fast(request: bitmap_window::Request) -> Self {
+        Self {
+            schema_version: 1,
+            scope: "destination-window-omitted-fast-v1".into(),
+            legacy: bitmap_window_transport::Proof::omitted_fast(request),
+            metadata: bitmap_window_transport::Proof::omitted_fast(request),
+        }
+    }
+
+    /// [`Self::omitted_fast`] for a move of `clusters` to `destination_lcn`
+    /// on a partition of `partition` bytes.
+    pub(super) fn omitted_fast_for(partition: u64, destination_lcn: u64, clusters: u32) -> Self {
+        Self::omitted_fast(bitmap_window::Request {
+            volume_clusters: partition / crate::target_cluster::bytes(),
+            starting_lcn: destination_lcn,
+            clusters: u64::from(clusters),
+        })
+    }
+}
+
 /// Window storage follows the requested cluster count, not volume capacity.
 /// Rounding may require larger native responses; allow two maximum-sized pages
 /// of overhead and a finite page-growth allowance, retaining every response.
@@ -1481,12 +1506,7 @@ impl PrivatePlaceholder {
                 })
             };
         let destination_bitmap = if fast_skip_bitmap {
-            DestinationWindows {
-                schema_version: 1,
-                scope: "destination-window-omitted-fast-v1".into(),
-                legacy: bitmap_window_transport::Proof::omitted_fast(request),
-                metadata: bitmap_window_transport::Proof::omitted_fast(request),
-            }
+            DestinationWindows::omitted_fast(request)
         } else {
             capture_destination_windows(None)?
         };

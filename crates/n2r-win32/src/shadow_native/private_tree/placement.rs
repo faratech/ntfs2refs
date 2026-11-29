@@ -5,6 +5,7 @@ use super::*;
 use crate::{bitmap_observation::Observation, retention_layout, shadow_evacuation};
 
 mod resource;
+mod rounds;
 use resource::Limits as PlacementLimits;
 pub use resource::{PlacementEvidenceSink, ResourcePlacementReport};
 
@@ -694,6 +695,8 @@ struct Reservation {
     per_extent: usize,
     empty_destination: usize,
     maximum_resource_extents: Option<usize>,
+    // The widest record of no page and no extent (`Self::landed_bound`).
+    landed_base: usize,
 }
 
 impl Reservation {
@@ -725,7 +728,50 @@ impl Reservation {
             per_extent,
             empty_destination,
             maximum_resource_extents: None,
+            landed_base: widest_move_record_size(0, 0)?,
         })
+    }
+
+    /// Upper bound on the record of a move that landed, in a run that
+    /// verifies each thing once on the resource route: its proof holds no
+    /// mapping and no page (`retrieval_paging::DEFERRED_ENCODING`), so it is
+    /// no wider than the widest record of no page and no extent, with its
+    /// destination. Only a move that did not land is recorded with its
+    /// complete mapping, and the first of those ends the run: a round of
+    /// moves made at once is charged one [`Self::bound`] and this for each
+    /// of its moves (`rounds`).
+    fn landed_bound(&self, destination: &unwritten::DestinationWindows) -> Result<usize, String> {
+        self.landed_base
+            .checked_add(self.destination_bytes(destination)?)
+            .ok_or_else(|| "placement evidence reservation overflow".into())
+    }
+
+    /// What `destination` adds to a record whose destination is null.
+    fn destination_bytes(
+        &self,
+        destination: &unwritten::DestinationWindows,
+    ) -> Result<usize, String> {
+        // Use the exact enclosing shape so the pretty-printed indentation and
+        // line count are charged at the proof's real nesting depth. Replacing
+        // null here adds exactly the same bytes as in widest_move_record.
+        // Measured as it is written, not built as a JSON value first: a
+        // pretty-printed object takes the same bytes and lines whatever the
+        // order of its keys.
+        #[derive(serde::Serialize)]
+        struct Destination<'a> {
+            destination_bitmap: &'a unwritten::DestinationWindows,
+        }
+        #[derive(serde::Serialize)]
+        struct Enclosing<'a> {
+            proof: Destination<'a>,
+        }
+        saved_size(&Enclosing {
+            proof: Destination {
+                destination_bitmap: destination,
+            },
+        })?
+        .checked_sub(self.empty_destination)
+        .ok_or_else(|| "placement destination evidence accounting differs".into())
     }
 
     fn with_resource_limits(limits: crate::retrieval_paging::Limits) -> Result<Self, String> {
@@ -760,27 +806,7 @@ impl Reservation {
                 .and_then(|n| n.checked_add(allowance))
                 .ok_or("placement evidence reservation overflow")?
         };
-        // Use the exact enclosing shape so the pretty-printed indentation and
-        // line count are charged at the proof's real nesting depth. Replacing
-        // null here adds exactly the same bytes as in widest_move_record.
-        // Measured as it is written, not built as a JSON value first: a
-        // pretty-printed object takes the same bytes and lines whatever the
-        // order of its keys.
-        #[derive(serde::Serialize)]
-        struct Destination<'a> {
-            destination_bitmap: &'a unwritten::DestinationWindows,
-        }
-        #[derive(serde::Serialize)]
-        struct Enclosing<'a> {
-            proof: Destination<'a>,
-        }
-        let destination_bytes = saved_size(&Enclosing {
-            proof: Destination {
-                destination_bitmap: destination,
-            },
-        })?
-        .checked_sub(self.empty_destination)
-        .ok_or("placement destination evidence accounting differs")?;
+        let destination_bytes = self.destination_bytes(destination)?;
         self.per_extent
             .checked_mul(extents)
             .and_then(|n| n.checked_add(self.base))
@@ -1401,7 +1427,192 @@ fn allocate_deferred(
     // Fresh plans since the last step that moved: the bound is on plans that
     // make no progress, not on how many steps the phase has.
     let mut drifts_since_progress = 0usize;
+    // Steps of unrelated files moved at once (`rounds`), where allowed.
+    let mover = rounds::Mover::new(tree, wanted.limits.resource);
     while let Some(&step) = deferred.get(next_step) {
+        if let Some(mover) = &mover {
+            let mut gathered = rounds::gather(
+                tree,
+                deferred[next_step..].iter().map(|step| rounds::Step {
+                    slot: step.index,
+                    logical: step.logical,
+                    destination: step.destination,
+                    length: step.length,
+                }),
+                mover.most(tree),
+                *move_bytes,
+                max_move_bytes,
+                reservation,
+                wanted.partition,
+            )?;
+            let round: Vec<Deferred> = deferred[next_step..next_step + gathered.len()].to_vec();
+            let steps: Vec<rounds::Step> = round
+                .iter()
+                .map(|step| rounds::Step {
+                    slot: step.index,
+                    logical: step.logical,
+                    destination: step.destination,
+                    length: step.length,
+                })
+                .collect();
+            for step in &round {
+                progress(
+                    tree,
+                    step.phase,
+                    *move_bytes,
+                    evidence,
+                    Some(serde_json::json!({
+                    "object_index":step.index,"logical_offset":step.logical,"destination":step.destination,
+                    "length":step.length,"placement_result_recorded":false,"budget_charged":false})),
+                    counters,
+                );
+                charge_move(move_bytes, step.length, max_move_bytes)?;
+                tree.placement_progress["charged_move_bytes"] = (*move_bytes).into();
+                tree.placement_progress["pending"]["budget_charged"] = true.into();
+            }
+            // Every step's evidence is charged before anything is submitted;
+            // where the round's does not fit, its first step goes alone, and
+            // one that does not fit alone is refused as in turn.
+            let (mut round, mut steps) = (round, steps);
+            if round.len() > 1 && evidence.reserve(gathered.charge(round.len())).is_err() {
+                for step in &round[1..] {
+                    uncharge_move(tree, move_bytes, step.length);
+                }
+                round.truncate(1);
+                steps.truncate(1);
+                gathered.truncate(1);
+            }
+            let bounds = gathered.bounds.clone();
+            counters.move_evidence_reservation_bytes = *bounds.last().unwrap_or(&0);
+            if round.len() == 1 {
+                evidence
+                    .reserve(bounds[0])
+                    .map_err(|message| invalid(&message))?;
+            }
+            tree.placement_progress["counters"]["move_evidence_reservation_bytes"] =
+                counters.move_evidence_reservation_bytes.into();
+            gathered.release_room();
+            let outcomes = rounds::run(
+                tree,
+                mover,
+                &steps,
+                false,
+                &bounds,
+                &gathered.extents[..steps.len()],
+                reservation,
+            )?;
+            drop(gathered);
+            // The proofs in plan order; the steps not made are planned again.
+            let first = next_step;
+            let mut drifted = None;
+            let mut rest = Vec::new();
+            for (at, ((step, outcome), bound)) in
+                round.iter().zip(outcomes).zip(&bounds).enumerate()
+            {
+                let proof = match outcome {
+                    rounds::Outcome::Moved(proof) => proof,
+                    rounds::Outcome::Drifted(error) => {
+                        uncharge_move(tree, move_bytes, step.length);
+                        if drifted.is_none() {
+                            drifted = Some((step.index, first + at, error));
+                        }
+                        rest.push(*step);
+                        continue;
+                    }
+                    rounds::Outcome::NotRun => {
+                        uncharge_move(tree, move_bytes, step.length);
+                        rest.push(*step);
+                        continue;
+                    }
+                    rounds::Outcome::Failed(error) => return Err(error),
+                };
+                if proof["native_error"] != serde_json::Value::Null
+                    || proof["all_placements_match"] != true
+                {
+                    tree.placement_progress["failed_native_move"] = evidence
+                        .failed_move(serde_json::json!({
+                            "object_index":step.index,"phase":step.phase,"proof":proof
+                        }))
+                        .map_err(|e| invalid(&e))?;
+                    return Err(invalid(
+                        "deferred unwritten allocation refused; preserve without retry",
+                    ));
+                }
+                if step.phase == DEFERRED_ORIGINAL {
+                    counters.deferred_original_submissions += 1;
+                } else {
+                    counters.deferred_scratch_submissions += 1;
+                }
+                count_proof_form(counters, &proof);
+                // The sink holds one record's prepayment at a time: each
+                // record is charged again at its bound (inside what the
+                // round charged) before it is written.
+                counters.move_evidence_reservation_bytes = *bound;
+                if round.len() > 1
+                    && let Err(message) = evidence.reserve(*bound)
+                {
+                    return Err(refuse(tree, counters, message));
+                }
+                let recorded = evidence.push_move_proof(step.index as u64, step.phase, &proof);
+                counters.move_evidence_bytes = evidence.compact_bytes;
+                counters.placement_artifact_bytes = evidence.saved_bytes;
+                if let Err(message) = recorded {
+                    return Err(refuse(tree, counters, message));
+                }
+                drifts_since_progress = 0;
+            }
+            next_step += round.len();
+            if let Some((slot, at, error)) = drifted {
+                note_drift("deferred", slot, at, &error);
+                if drifts_since_progress == MAX_DRIFT_REPLANS {
+                    return Err(refuse(
+                        tree,
+                        counters,
+                        format!(
+                            "deferred allocation destination allocated after {MAX_DRIFT_REPLANS} \
+                             fresh-snapshot re-plans in a row ({} in the phase): {error}; preserve \
+                             shadow without retry",
+                            counters.deferred_drift_replans
+                        ),
+                    ));
+                }
+                counters.deferred_drift_replans += 1;
+                drifts_since_progress += 1;
+                rest.extend_from_slice(&deferred[next_step..]);
+                let remaining = remaining_holes(&rest);
+                drop(rest);
+                crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                let (legacy, metadata) = views(tree, wanted.limits)?;
+                counters.phase_bitmap_snapshots += 1;
+                // Every move made was recorded: the budget used is the
+                // evidence's count.
+                deferred = match plan_deferred(
+                    wanted,
+                    &legacy,
+                    &metadata,
+                    &remaining,
+                    evidence.len(),
+                    counters,
+                    deferred_memory.as_mut(),
+                )? {
+                    Ok(steps) => steps,
+                    Err(message) => return Err(refuse(tree, counters, message)),
+                };
+                next_step = 0;
+                base_moves = evidence.len();
+                continue;
+            }
+            if !rest.is_empty() {
+                return Err(invalid(
+                    "a step of a placement round was not made, and none failed",
+                ));
+            }
+            if next_step >= deferred.len() {
+                let phase = round.last().map_or(step.phase, |last| last.phase);
+                progress(tree, phase, *move_bytes, evidence, None, counters);
+            }
+            continue;
+        }
         progress(
             tree,
             step.phase,
@@ -3000,21 +3211,51 @@ fn run_domain_inner(
     }
     // Only actual post-flush/post-deferred views can make a destination eligible.
     let mut planner = resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
-    for &index in &indexes {
-        for run in desired_runs(&desired, index) {
-            // Current ownership, never old FSCTL records, identifies pieces
-            // already at the exact desired logical/physical coordinates.
-            let remaining;
-            let runs = if recovered.is_some() {
-                remaining = unfinished_runs(&*tree.file_by_slot(index)?, run, limits.tracked)?;
-                remaining.as_slice()
-            } else {
-                std::slice::from_ref(run)
-            };
-            for run in runs {
-                loop {
-                    let Some(remaining) = max_moves.checked_sub(evidence.len()).filter(|v| *v > 0)
-                    else {
+    // Pieces of unrelated files moved at once (`rounds`), where allowed:
+    // never on a recovered tree.
+    let final_mover = if recovered.is_none() {
+        rounds::Mover::new(tree, limits.resource)
+    } else {
+        None
+    };
+    if let Some(mover) = &final_mover {
+        // The runs are planned ahead, in plan order, into a queue of
+        // pieces, and each round is taken from its front. A run is planned
+        // from the same snapshot as in turn, with the submissions of the
+        // pieces queued before it counted as used, so it has the plan it
+        // would have had in turn; a run whose plan would fail is planned
+        // again when the queue before it is empty, and fails there.
+        struct Piece {
+            index: usize,
+            logical: u64,
+            physical: u64,
+            length: u64,
+            // Its run: the place in `indexes` and in the object's runs.
+            run: (usize, usize),
+        }
+        let step_of = |piece: &Piece| rounds::Step {
+            slot: piece.index,
+            logical: piece.logical,
+            destination: piece.physical,
+            length: piece.length,
+        };
+        let most = mover.most(tree);
+        let mut cursor = (0usize, 0usize);
+        let mut queue: std::collections::VecDeque<Piece> = std::collections::VecDeque::new();
+        loop {
+            while queue.len() < 2 * most {
+                while cursor.0 < indexes.len()
+                    && cursor.1 >= desired_runs(&desired, indexes[cursor.0]).len()
+                {
+                    cursor = (cursor.0 + 1, 0);
+                }
+                let Some(&index) = indexes.get(cursor.0) else {
+                    break;
+                };
+                let run = &desired_runs(&desired, index)[cursor.1];
+                let used = evidence.len() + queue.len();
+                let Some(remaining) = max_moves.checked_sub(used).filter(|v| *v > 0) else {
+                    if queue.is_empty() {
                         return Err(refuse(
                             tree,
                             &counters,
@@ -3023,21 +3264,28 @@ fn run_domain_inner(
                                 evidence.len()
                             ),
                         ));
-                    };
-                    let plan = planner.plan(
-                        retention_layout::SourceRun {
-                            logical_offset: run.logical_offset,
-                            physical_offset: run.physical_offset.unwrap(),
-                            length: run.length,
-                        },
-                        remaining.min(limits.subruns),
-                    )?;
-                    let required: usize = plan
-                        .subruns
-                        .iter()
-                        .map(|r| r.length.div_ceil(MOVE_BYTES) as usize)
-                        .sum();
-                    if required > remaining {
+                    }
+                    break;
+                };
+                let plan = match planner.plan(
+                    retention_layout::SourceRun {
+                        logical_offset: run.logical_offset,
+                        physical_offset: run.physical_offset.unwrap(),
+                        length: run.length,
+                    },
+                    remaining.min(limits.subruns),
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) if queue.is_empty() => return Err(error),
+                    Err(_) => break,
+                };
+                let required: usize = plan
+                    .subruns
+                    .iter()
+                    .map(|r| r.length.div_ceil(MOVE_BYTES) as usize)
+                    .sum();
+                if required > remaining {
+                    if queue.is_empty() {
                         return Err(refuse(
                             tree,
                             &counters,
@@ -3046,112 +3294,336 @@ fn run_domain_inner(
                             ),
                         ));
                     }
-                    let mut drifted = None;
-                    'pieces: for subrun in plan.subruns.iter().copied() {
-                        let mut offset = 0;
-                        while offset < subrun.length {
-                            let length = (subrun.length - offset).min(MOVE_BYTES);
-                            let logical = subrun.logical_offset + offset;
-                            let physical = subrun.physical_offset + offset;
-                            progress(
+                    break;
+                }
+                for subrun in plan.subruns.iter().copied() {
+                    let mut offset = 0;
+                    while offset < subrun.length {
+                        let length = (subrun.length - offset).min(MOVE_BYTES);
+                        queue.push_back(Piece {
+                            index,
+                            logical: subrun.logical_offset + offset,
+                            physical: subrun.physical_offset + offset,
+                            length,
+                            run: cursor,
+                        });
+                        offset += length;
+                    }
+                }
+                cursor.1 += 1;
+            }
+            if queue.is_empty() {
+                break;
+            }
+            let mut gathered = rounds::gather(
+                tree,
+                queue.iter().map(step_of),
+                most,
+                move_bytes,
+                max_move_bytes,
+                &reservation,
+                partition,
+            )?;
+            let mut round: Vec<Piece> = queue.drain(..gathered.len()).collect();
+            for piece in &round {
+                progress(
+                    tree,
+                    "original-coordinate",
+                    move_bytes,
+                    &evidence,
+                    Some(serde_json::json!({
+                "object_index":piece.index,"logical_offset":piece.logical,"destination":piece.physical,
+                "length":piece.length,"placement_result_recorded":false,"budget_charged":false})),
+                    &counters,
+                );
+                charge_move(&mut move_bytes, piece.length, max_move_bytes)?;
+                tree.placement_progress["charged_move_bytes"] = move_bytes.into();
+                tree.placement_progress["pending"]["budget_charged"] = true.into();
+            }
+            let mut steps: Vec<rounds::Step> = round.iter().map(step_of).collect();
+            // Every piece's evidence is charged before anything is
+            // submitted; where the round's does not fit, its first piece
+            // goes alone, and one that does not fit alone is refused as in
+            // turn.
+            if round.len() > 1 && evidence.reserve(gathered.charge(round.len())).is_err() {
+                for piece in round.drain(1..).rev() {
+                    uncharge_move(tree, &mut move_bytes, piece.length);
+                    queue.push_front(piece);
+                }
+                steps.truncate(1);
+                gathered.truncate(1);
+            }
+            let bounds = gathered.bounds.clone();
+            counters.move_evidence_reservation_bytes = *bounds.last().unwrap_or(&0);
+            if round.len() == 1 {
+                evidence
+                    .reserve(bounds[0])
+                    .map_err(|message| invalid(&message))?;
+            }
+            tree.placement_progress["counters"]["move_evidence_reservation_bytes"] =
+                counters.move_evidence_reservation_bytes.into();
+            gathered.release_room();
+            let outcomes = rounds::run(
+                tree,
+                mover,
+                &steps,
+                true,
+                &bounds,
+                &gathered.extents[..steps.len()],
+                &reservation,
+            )?;
+            drop(gathered);
+            // The proofs in plan order; from the run of the first piece not
+            // made, everything is planned again.
+            let mut drifted = None;
+            let mut restart = None;
+            for ((piece, outcome), bound) in round.iter().zip(outcomes).zip(&bounds) {
+                let proof = match outcome {
+                    rounds::Outcome::Moved(proof) => proof,
+                    rounds::Outcome::Drifted(error) => {
+                        uncharge_move(tree, &mut move_bytes, piece.length);
+                        if drifted.is_none() {
+                            drifted = Some((piece.index, error));
+                        }
+                        restart.get_or_insert(piece.run);
+                        continue;
+                    }
+                    rounds::Outcome::NotRun => {
+                        uncharge_move(tree, &mut move_bytes, piece.length);
+                        restart.get_or_insert(piece.run);
+                        continue;
+                    }
+                    rounds::Outcome::Failed(error) => return Err(error),
+                };
+                settle_progress(tree);
+                if proof["native_error"] != serde_json::Value::Null
+                    || proof["all_placements_match"] != true
+                {
+                    let message = format!(
+                        "original-coordinate reposition refused (native_error={}, mapping_matches={}, all_placements_match={}); preserve without retry",
+                        proof["native_error"],
+                        proof["mapping_matches"],
+                        proof["all_placements_match"]
+                    );
+                    tree.placement_progress["failed_native_move"] = evidence
+                        .failed_move(serde_json::json!({
+                            "object_index":piece.index,"phase":"original-coordinate","proof":proof
+                        }))
+                        .map_err(|e| invalid(&e))?;
+                    return Err(invalid(&message));
+                }
+                counters.final_submissions += 1;
+                final_stalls = 0;
+                count_proof_form(&mut counters, &proof);
+                // The sink holds one record's prepayment at a time: each
+                // record is charged again at its bound (inside what the
+                // round charged) before it is written.
+                counters.move_evidence_reservation_bytes = *bound;
+                if round.len() > 1
+                    && let Err(message) = evidence.reserve(*bound)
+                {
+                    return Err(refuse(tree, &counters, message));
+                }
+                let recorded =
+                    evidence.push_move_proof(piece.index as u64, "original-coordinate", &proof);
+                counters.move_evidence_bytes = evidence.compact_bytes;
+                counters.placement_artifact_bytes = evidence.saved_bytes;
+                if let Err(message) = recorded {
+                    return Err(refuse(tree, &counters, message));
+                }
+            }
+            let Some((index, error)) = drifted else {
+                if restart.is_some() {
+                    return Err(invalid(
+                        "a step of a placement round was not made, and none failed",
+                    ));
+                }
+                continue;
+            };
+            note_drift("original-coordinate", index, 0, &error);
+            if final_stalls == MAX_DRIFT_REPLANS {
+                return Err(refuse(
+                    tree,
+                    &counters,
+                    format!(
+                        "original-coordinate destination allocated after {MAX_DRIFT_REPLANS} \
+                     fresh-snapshot re-plans in a row ({} in the phase): {error}; preserve shadow without retry",
+                        counters.final_drift_replans
+                    ),
+                ));
+            }
+            counters.final_drift_replans += 1;
+            final_stalls += 1;
+            queue.clear();
+            if let Some(run) = restart {
+                cursor = run;
+            }
+            drop(planner);
+            crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+            (legacy, metadata) = views(tree, limits)?;
+            planner = resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
+            counters.phase_bitmap_snapshots += 1;
+        }
+    } else {
+        for &index in &indexes {
+            for run in desired_runs(&desired, index) {
+                // Current ownership, never old FSCTL records, identifies pieces
+                // already at the exact desired logical/physical coordinates.
+                let remaining;
+                let runs = if recovered.is_some() {
+                    remaining = unfinished_runs(&*tree.file_by_slot(index)?, run, limits.tracked)?;
+                    remaining.as_slice()
+                } else {
+                    std::slice::from_ref(run)
+                };
+                for run in runs {
+                    loop {
+                        let Some(remaining) =
+                            max_moves.checked_sub(evidence.len()).filter(|v| *v > 0)
+                        else {
+                            return Err(refuse(
                                 tree,
-                                "original-coordinate",
-                                move_bytes,
-                                &evidence,
-                                Some(serde_json::json!({
+                                &counters,
+                                format!(
+                                    "tree placement move budget exhausted: {} of {max_moves} submissions used",
+                                    evidence.len()
+                                ),
+                            ));
+                        };
+                        let plan = planner.plan(
+                            retention_layout::SourceRun {
+                                logical_offset: run.logical_offset,
+                                physical_offset: run.physical_offset.unwrap(),
+                                length: run.length,
+                            },
+                            remaining.min(limits.subruns),
+                        )?;
+                        let required: usize = plan
+                            .subruns
+                            .iter()
+                            .map(|r| r.length.div_ceil(MOVE_BYTES) as usize)
+                            .sum();
+                        if required > remaining {
+                            return Err(refuse(
+                                tree,
+                                &counters,
+                                format!(
+                                    "final-placement split budget exceeded: {required} submissions needed, {remaining} of {max_moves} remaining"
+                                ),
+                            ));
+                        }
+                        let mut drifted = None;
+                        'pieces: for subrun in plan.subruns.iter().copied() {
+                            let mut offset = 0;
+                            while offset < subrun.length {
+                                let length = (subrun.length - offset).min(MOVE_BYTES);
+                                let logical = subrun.logical_offset + offset;
+                                let physical = subrun.physical_offset + offset;
+                                progress(
+                                    tree,
+                                    "original-coordinate",
+                                    move_bytes,
+                                    &evidence,
+                                    Some(serde_json::json!({
                             "object_index":index,"logical_offset":logical,"destination":physical,"length":length,
                             "placement_result_recorded":false,"budget_charged":false})),
-                                &counters,
-                            );
-                            let current_extents = tree.file_by_slot(index)?.retrieval_extents();
-                            charge_move(&mut move_bytes, length, max_move_bytes)?;
-                            tree.placement_progress["charged_move_bytes"] = move_bytes.into();
-                            tree.placement_progress["pending"]["budget_charged"] = true.into();
-                            let attempt = resource::move_slot(
-                                tree,
-                                index,
-                                logical / cluster(),
-                                physical / cluster(),
-                                move_clusters(length)?,
-                                true,
-                                limits.resource,
-                                |destination| {
-                                    reserve_move(
-                                        &mut counters,
-                                        &mut evidence,
-                                        &reservation,
-                                        current_extents,
-                                        length,
-                                        destination,
-                                    )
-                                },
-                            );
-                            tree.placement_progress["counters"]["move_evidence_reservation_bytes"] =
-                                counters.move_evidence_reservation_bytes.into();
-                            let proof = match attempt {
-                                Err(error) if destination_drifted(&error) => {
-                                    uncharge_move(tree, &mut move_bytes, length);
-                                    drifted = Some(error);
-                                    break 'pieces;
-                                }
-                                result => result?,
-                            };
-                            settle_progress(tree);
-                            if proof["native_error"] != serde_json::Value::Null
-                                || proof["all_placements_match"] != true
-                            {
-                                let message = format!(
-                                    "original-coordinate reposition refused (native_error={}, mapping_matches={}, all_placements_match={}); preserve without retry",
-                                    proof["native_error"],
-                                    proof["mapping_matches"],
-                                    proof["all_placements_match"]
+                                    &counters,
                                 );
-                                tree.placement_progress["failed_native_move"] = evidence
+                                let current_extents = tree.file_by_slot(index)?.retrieval_extents();
+                                charge_move(&mut move_bytes, length, max_move_bytes)?;
+                                tree.placement_progress["charged_move_bytes"] = move_bytes.into();
+                                tree.placement_progress["pending"]["budget_charged"] = true.into();
+                                let attempt = resource::move_slot(
+                                    tree,
+                                    index,
+                                    logical / cluster(),
+                                    physical / cluster(),
+                                    move_clusters(length)?,
+                                    true,
+                                    limits.resource,
+                                    |destination| {
+                                        reserve_move(
+                                            &mut counters,
+                                            &mut evidence,
+                                            &reservation,
+                                            current_extents,
+                                            length,
+                                            destination,
+                                        )
+                                    },
+                                );
+                                tree.placement_progress["counters"]["move_evidence_reservation_bytes"] =
+                                    counters.move_evidence_reservation_bytes.into();
+                                let proof = match attempt {
+                                    Err(error) if destination_drifted(&error) => {
+                                        uncharge_move(tree, &mut move_bytes, length);
+                                        drifted = Some(error);
+                                        break 'pieces;
+                                    }
+                                    result => result?,
+                                };
+                                settle_progress(tree);
+                                if proof["native_error"] != serde_json::Value::Null
+                                    || proof["all_placements_match"] != true
+                                {
+                                    let message = format!(
+                                        "original-coordinate reposition refused (native_error={}, mapping_matches={}, all_placements_match={}); preserve without retry",
+                                        proof["native_error"],
+                                        proof["mapping_matches"],
+                                        proof["all_placements_match"]
+                                    );
+                                    tree.placement_progress["failed_native_move"] = evidence
                                 .failed_move(serde_json::json!({
                                     "object_index":index,"phase":"original-coordinate","proof":proof
                                 }))
                                 .map_err(|e| invalid(&e))?;
-                                return Err(invalid(&message));
+                                    return Err(invalid(&message));
+                                }
+                                counters.final_submissions += 1;
+                                final_stalls = 0;
+                                count_proof_form(&mut counters, &proof);
+                                let recorded = evidence.push_move_proof(
+                                    index as u64,
+                                    "original-coordinate",
+                                    &proof,
+                                );
+                                counters.move_evidence_bytes = evidence.compact_bytes;
+                                counters.placement_artifact_bytes = evidence.saved_bytes;
+                                if let Err(message) = recorded {
+                                    return Err(refuse(tree, &counters, message));
+                                }
+                                offset += length;
                             }
-                            counters.final_submissions += 1;
-                            final_stalls = 0;
-                            count_proof_form(&mut counters, &proof);
-                            let recorded = evidence.push_move_proof(
-                                index as u64,
-                                "original-coordinate",
-                                &proof,
-                            );
-                            counters.move_evidence_bytes = evidence.compact_bytes;
-                            counters.placement_artifact_bytes = evidence.saved_bytes;
-                            if let Err(message) = recorded {
-                                return Err(refuse(tree, &counters, message));
-                            }
-                            offset += length;
                         }
-                    }
-                    let Some(error) = drifted else {
-                        break;
-                    };
-                    note_drift("original-coordinate", index, 0, &error);
-                    if final_stalls == MAX_DRIFT_REPLANS {
-                        return Err(refuse(
-                            tree,
-                            &counters,
-                            format!(
-                                "original-coordinate destination allocated after {MAX_DRIFT_REPLANS} \
+                        let Some(error) = drifted else {
+                            break;
+                        };
+                        note_drift("original-coordinate", index, 0, &error);
+                        if final_stalls == MAX_DRIFT_REPLANS {
+                            return Err(refuse(
+                                tree,
+                                &counters,
+                                format!(
+                                    "original-coordinate destination allocated after {MAX_DRIFT_REPLANS} \
                              fresh-snapshot re-plans in a row ({} in the phase): {error}; preserve shadow without retry",
-                                counters.final_drift_replans
-                            ),
-                        ));
+                                    counters.final_drift_replans
+                                ),
+                            ));
+                        }
+                        counters.final_drift_replans += 1;
+                        final_stalls += 1;
+                        drop(planner);
+                        crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                        (legacy, metadata) = views(tree, limits)?;
+                        planner = resource::planner(
+                            &legacy,
+                            &metadata,
+                            partition,
+                            limits,
+                            payer.as_deref(),
+                        )?;
+                        counters.phase_bitmap_snapshots += 1;
                     }
-                    counters.final_drift_replans += 1;
-                    final_stalls += 1;
-                    drop(planner);
-                    crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
-                    (legacy, metadata) = views(tree, limits)?;
-                    planner =
-                        resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
-                    counters.phase_bitmap_snapshots += 1;
                 }
             }
         }

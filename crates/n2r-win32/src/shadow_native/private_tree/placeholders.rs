@@ -956,6 +956,49 @@ impl Placeholders {
         Ok(Some(unsafe { &mut *file }))
     }
 
+    /// The open placeholders of `keys` to change at once, each opened again
+    /// where it was closed: a round of moves of distinct streams, made on
+    /// helper threads (`placement::rounds`). The keys are distinct, so each
+    /// borrow is of a placeholder of its own.
+    pub(super) fn get_many_mut(
+        &mut self,
+        keys: &[StreamKey],
+    ) -> io::Result<Vec<&mut PrivatePlaceholder>> {
+        for (at, key) in keys.iter().enumerate() {
+            if keys[..at].contains(key) {
+                return Err(invalid(&format!(
+                    "private placeholder of object {} is lent twice at once",
+                    key.object_index
+                )));
+            }
+        }
+        let files = {
+            let (parts, mut window) = self.locked()?;
+            let mut files = Vec::with_capacity(keys.len());
+            for key in keys {
+                // A lent slot is not closed to open the next one.
+                if parts.load(&mut window, key, false)?.is_none() {
+                    return Err(invalid(&format!(
+                        "private placeholder of object {} is absent",
+                        key.object_index
+                    )));
+                }
+                files.push(Self::lend(&mut window, key)?);
+            }
+            files
+        };
+        // SAFETY: as in `get_mut`, for each of them: every placeholder is in
+        // its own allocation (an `Arc` held only by its slot, checked by
+        // `lend`), which nothing moves or frees while the slot is lent, and
+        // the keys are distinct, so no two borrows are of one placeholder.
+        // The returned borrows of `self` exclude every other use of this
+        // store until they end, which then ends the lending.
+        Ok(files
+            .into_iter()
+            .map(|file| unsafe { &mut *file })
+            .collect())
+    }
+
     /// Takes the placeholder of `key` out of the tree, open.
     pub(super) fn remove(&mut self, key: &StreamKey) -> io::Result<Option<PrivatePlaceholder>> {
         let file = {

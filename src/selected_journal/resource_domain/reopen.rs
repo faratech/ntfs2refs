@@ -41,6 +41,32 @@ const SCAN_WINDOW: usize = 4 * BUFFER;
 /// [`InOrder`]): hundreds of the rows that store nothing. A fraction of the
 /// megabytes every observation of a journal leases for its buffers.
 const DESCRIPTOR_WINDOW: usize = 4 * 1024;
+/// The mean distance between two rows below which a pass over the
+/// descriptors alone reads through the payloads between them: a request
+/// costs more than reading this many bytes it has no use for.
+const DENSE_STRIDE: u64 = 64 * 1024;
+
+/// The window a pass over the descriptors alone reads the journal through,
+/// from the mean distance between its rows (its length over its rows). Where
+/// rows are close together a window of 64 of them (at least
+/// [`DESCRIPTOR_WINDOW`], at most [`SCAN_WINDOW`]) is asked for at once, and
+/// [`InOrder`] passes over an eighth of it, eight rows' worth, without
+/// giving up the window: one request for dozens of descriptors where a
+/// 4 KiB window took one for each row with more than 512 bytes stored (a
+/// scan of 0.45 GiB took 46 s). Where they are far apart, each descriptor
+/// comes with a request of its own, as before. The window is paid for by
+/// the scan's own lease (`12 * BUFFER`), which a descriptor pass uses little
+/// else of: it hashes no payload.
+fn descriptor_window(ticket: &SelectedTicket) -> usize {
+    let stride = ticket.journal_length / u64::from(ticket.range_count.max(1));
+    if stride > DENSE_STRIDE {
+        return DESCRIPTOR_WINDOW;
+    }
+    usize::try_from(stride.saturating_mul(64))
+        .unwrap_or(SCAN_WINDOW)
+        .next_power_of_two()
+        .clamp(DESCRIPTOR_WINDOW, SCAN_WINDOW)
+}
 
 /// The window a pass over every byte of the journal reads it through
 /// ([`InOrder`]), and the lease that pays for it. A window only buys speed,
@@ -744,7 +770,7 @@ impl<'a> JournalObservation<'a> {
         // file is counted by the reader, which is what the positions below
         // are held to: the file is not asked after every payload.
         let (window, spare_window) = if descriptors_only {
-            (vec![0u8; DESCRIPTOR_WINDOW], None)
+            (vec![0u8; descriptor_window(ticket)], None)
         } else {
             scan_window(group)
         };

@@ -477,12 +477,28 @@ impl RecordHashes {
     }
 
     fn on_a_worker(algorithm: Algorithm) -> Result<Self> {
+        Self::on_a_worker_with(algorithm, 2)
+    }
+
+    /// [`Self::overlapped`] with a worker that may fall `buffers` buffers of
+    /// [`BUFFER`] bytes behind before the reading thread waits for it; the
+    /// caller pays for them.
+    fn overlapped_with(algorithm: Algorithm, buffers: usize) -> Result<Self> {
+        if std::thread::available_parallelism().is_ok_and(|cores| cores.get() >= 4) {
+            Self::on_a_worker_with(algorithm, buffers)
+        } else {
+            Ok(Self::here(algorithm))
+        }
+    }
+
+    fn on_a_worker_with(algorithm: Algorithm, buffers: usize) -> Result<Self> {
         Ok(Self {
             algorithm,
             worker: Some(
-                crate::retained_compare::digest_pipeline::RecordDigests::with_native_backend(
+                crate::retained_compare::digest_pipeline::RecordDigests::with_buffers(
                     BUFFER,
                     backend(algorithm),
+                    buffers,
                 )?,
             ),
         })
@@ -537,6 +553,15 @@ impl RecordHash<'_> {
         }
     }
 
+    /// [`Self::update`] with bytes the caller shares: a worker hashes them
+    /// where they lie, without a copy.
+    fn update_shared(&mut self, bytes: n2r_win32::bulk_digest::SharedBytes) -> Result<()> {
+        match self {
+            Self::Here(hash) => hash.update(bytes.as_slice()),
+            Self::There(worker) => worker.update_shared(bytes),
+        }
+    }
+
     fn finish(self, zero_length: Option<u64>) -> Result<RowDigest> {
         match self {
             Self::Here(hash) => Ok(RowDigest::Known(finish(hash)?)),
@@ -587,6 +612,13 @@ impl ZeroDigests {
         }
     }
 }
+/// Whether every byte of `bytes` is zero: sixteen at a time, the same answer
+/// as asking byte by byte, which was 8% of a journal's preparation.
+fn all_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<16>();
+    words.iter().all(|word| u128::from_ne_bytes(*word) == 0) && rest.iter().all(|&byte| byte == 0)
+}
+
 fn frame(hash: &mut PinHash, range: &SelectedRange) -> Result<()> {
     hash.update(&range.offset.to_le_bytes())?;
     hash.update(&range.length.to_le_bytes())
@@ -1231,7 +1263,7 @@ fn verify_zero_selected_with<R: Read + Seek>(
     while remaining > 0 {
         let count = usize::try_from(remaining.min(BUFFER as u64))?;
         input.read_exact(&mut buffer[..count])?;
-        ensure!(buffer[..count].iter().all(|&byte| byte == 0), mismatch);
+        ensure!(all_zero(&buffer[..count]), mismatch);
         selected.update(&buffer[..count])?;
         if let Some(restored) = restored.as_deref_mut() {
             restored.update(&buffer[..count])?;

@@ -70,6 +70,18 @@ pub fn changed_byte_budget_for_profile(
 /// Caller keeps the exact storage binding and exclusive lease intact.
 pub trait ReadSeek: Read + Seek {
     fn byte_len(&mut self) -> io::Result<u64>;
+
+    /// The next bytes at the position, at most `most` and at least one,
+    /// where the reader already holds them in a buffer it can share: the
+    /// position moves past them. `None` where it does not; the caller then
+    /// reads them into a buffer of its own, as with any reader.
+    fn shared_next(
+        &mut self,
+        most: usize,
+    ) -> io::Result<Option<n2r_win32::bulk_digest::SharedBytes>> {
+        let _ = most;
+        Ok(None)
+    }
 }
 pub trait DurableIo: ReadSeek + Write {
     fn sync_all(&mut self) -> io::Result<()>;

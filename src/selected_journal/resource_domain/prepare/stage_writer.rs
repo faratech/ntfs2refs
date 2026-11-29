@@ -91,18 +91,27 @@ impl DurableIo for SharedJournal<'_> {
 }
 
 /// A batch for the writing thread: where it begins in the journal, and its
-/// bytes, descriptors in place.
+/// bytes, descriptors in place, which the journal's digest may be hashing
+/// at the same time.
 struct Batch {
     base: u64,
-    bytes: Vec<u8>,
+    bytes: n2r_win32::bulk_digest::SharedBytes,
+}
+
+/// What comes back to the preparing thread: that a batch is written (and
+/// read back), or the error that stopped the writing thread; and each
+/// batch's buffer, once neither the writing thread nor a digest holds it.
+enum Returned {
+    Written(Result<()>),
+    Buffer(Vec<u8>),
 }
 
 /// The preparing thread's side of the writing thread.
 pub(super) struct StageWriter<'scope, 'a> {
     jobs: Option<mpsc::SyncSender<Batch>>,
-    /// Each batch's buffer, emptied, once the batch is written (and read
-    /// back), or the error that stopped the writing thread.
-    returned: mpsc::Receiver<Result<Vec<u8>>>,
+    returned: mpsc::Receiver<Returned>,
+    /// Where a shared batch's buffer goes back to.
+    home: mpsc::Sender<Returned>,
     /// Empty buffers the preparing thread may fill next.
     idle: Vec<Vec<u8>>,
     /// How many batches are with the writing thread; [`SharedJournal`] reads
@@ -129,7 +138,8 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
         in_flight: &'a Cell<usize>,
     ) -> io::Result<Self> {
         let (jobs, queue) = mpsc::sync_channel::<Batch>(2);
-        let (back, returned) = mpsc::channel::<Result<Vec<u8>>>();
+        let (back, returned) = mpsc::channel::<Returned>();
+        let home = back.clone();
         let journal = path.to_path_buf();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
@@ -139,27 +149,29 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
                 let _sampled = n2r_win32::stack_sampler::helper();
                 let mut file = file;
                 let mut read_back = read_back;
-                for Batch { base, mut bytes } in queue {
+                for Batch { base, bytes } in queue {
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    match write_batch(&mut file, &journal, base, &bytes, read_back.as_deref_mut()) {
-                        Ok(()) => {
-                            bytes.clear();
-                            if back.send(Ok(bytes)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(error) => {
-                            let _ = back.send(Err(error));
-                            return;
-                        }
+                    let written = write_batch(
+                        &mut file,
+                        &journal,
+                        base,
+                        bytes.as_slice(),
+                        read_back.as_deref_mut(),
+                    );
+                    // The buffer goes back once the digest is done with it.
+                    drop(bytes);
+                    let stopped = written.is_err();
+                    if back.send(Returned::Written(written)).is_err() || stopped {
+                        return;
                     }
                 }
             })?;
         Ok(Self {
             jobs: Some(jobs),
             returned,
+            home,
             idle: vec![spare],
             in_flight,
             worker: Some(worker),
@@ -171,7 +183,31 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
     /// Hands the batch `bytes`, which begins at `base` in the journal, to the
     /// writing thread, and returns an empty buffer for the next one: the
     /// other buffer, once the batch before this one is written.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn submit(&mut self, base: u64, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let shared = self.share(bytes);
+        self.submit_shared(base, shared)?;
+        self.next_buffer()
+    }
+
+    /// The batch in `bytes`, to be shared by the writing thread and the
+    /// journal's digest: its buffer comes back to [`Self::next_buffer`] once
+    /// both have let go of it.
+    pub(super) fn share(&self, bytes: Vec<u8>) -> n2r_win32::bulk_digest::SharedBytes {
+        let home = self.home.clone();
+        let length = bytes.len();
+        n2r_win32::bulk_digest::SharedBytes::pooled(bytes, length, move |buffer| {
+            let _ = home.send(Returned::Buffer(buffer));
+        })
+    }
+
+    /// Hands the shared batch `bytes`, which begins at `base` in the journal,
+    /// to the writing thread.
+    pub(super) fn submit_shared(
+        &mut self,
+        base: u64,
+        bytes: n2r_win32::bulk_digest::SharedBytes,
+    ) -> Result<()> {
         let sent = self
             .jobs
             .as_ref()
@@ -180,9 +216,21 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
             return Err(self.stopped());
         }
         self.in_flight.set(self.in_flight.get() + 1);
-        match self.idle.pop() {
-            Some(buffer) => Ok(buffer),
-            None => self.take_back(),
+        Ok(())
+    }
+
+    /// An empty buffer for the next batch: one not in use, or the next that
+    /// the writing thread and the journal's digest let go of.
+    pub(super) fn next_buffer(&mut self) -> Result<Vec<u8>> {
+        loop {
+            if let Some(mut buffer) = self.idle.pop() {
+                buffer.clear();
+                return Ok(buffer);
+            }
+            // Waiting for the writing thread or the body's digest to let a
+            // buffer go.
+            let _waiting = n2r_win32::perf::wait(n2r_win32::perf::Point::JournalDigestWait);
+            self.take_back()?;
         }
     }
 
@@ -191,8 +239,7 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
     /// again, at the end of the last batch.
     pub(super) fn drain(&mut self) -> Result<()> {
         while self.in_flight.get() != 0 {
-            let buffer = self.take_back()?;
-            self.idle.push(buffer);
+            self.take_back()?;
         }
         Ok(())
     }
@@ -210,13 +257,18 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
         }
     }
 
-    fn take_back(&mut self) -> Result<Vec<u8>> {
+    /// The next message back: a batch written, or a buffer let go of.
+    fn take_back(&mut self) -> Result<()> {
         match self.returned.recv() {
-            Ok(Ok(buffer)) => {
+            Ok(Returned::Written(Ok(()))) => {
                 self.in_flight.set(self.in_flight.get() - 1);
-                Ok(buffer)
+                Ok(())
             }
-            Ok(Err(error)) => {
+            Ok(Returned::Buffer(buffer)) => {
+                self.idle.push(buffer);
+                Ok(())
+            }
+            Ok(Returned::Written(Err(error))) => {
                 self.jobs = None;
                 Err(error)
             }
@@ -229,7 +281,7 @@ impl<'scope, 'a> StageWriter<'scope, 'a> {
     fn stopped(&mut self) -> anyhow::Error {
         self.jobs = None;
         while let Ok(message) = self.returned.try_recv() {
-            if let Err(error) = message {
+            if let Returned::Written(Err(error)) = message {
                 return error;
             }
         }

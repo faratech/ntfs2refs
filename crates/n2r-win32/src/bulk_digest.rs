@@ -152,6 +152,98 @@ impl Hasher {
     }
 }
 
+/// Bytes that several threads read at once and none changes: a range of a
+/// buffer that the threads which hash it share with its owner, instead of
+/// each copying it. The buffer goes back to its owner (a read lane, a pool)
+/// when the last of them lets go.
+#[derive(Clone)]
+pub struct SharedBytes {
+    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    start: usize,
+    end: usize,
+}
+
+impl SharedBytes {
+    /// The first `length` bytes of `bytes`, handed to `give_back` once no
+    /// reader holds them any more.
+    pub fn pooled(
+        bytes: Vec<u8>,
+        length: usize,
+        give_back: impl FnOnce(Vec<u8>) + Send + 'static,
+    ) -> Self {
+        let end = length.min(bytes.len());
+        Self {
+            owner: std::sync::Arc::new(Pooled {
+                bytes,
+                give_back: std::sync::Mutex::new(Some(Box::new(give_back))),
+            }),
+            start: 0,
+            end,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &(*self.owner).as_ref()[self.start..self.end]
+    }
+
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    /// `range` of these bytes, sharing the same buffer.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        let start = (self.start + range.start).min(self.end);
+        let end = (self.start + range.end).clamp(start, self.end);
+        Self {
+            owner: std::sync::Arc::clone(&self.owner),
+            start,
+            end,
+        }
+    }
+}
+
+type GiveBack = Box<dyn FnOnce(Vec<u8>) + Send>;
+
+/// A buffer that goes back where it came from when it is dropped.
+struct Pooled {
+    bytes: Vec<u8>,
+    give_back: std::sync::Mutex<Option<GiveBack>>,
+}
+
+impl AsRef<[u8]> for Pooled {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let give_back = self
+            .give_back
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(give_back) = give_back {
+            give_back(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
+/// What a [`HashedBehind`] worker is handed: a buffer of its own, filled to
+/// a length, or bytes shared with their owner.
+enum Behind {
+    Owned(Vec<u8>, usize),
+    Shared(SharedBytes),
+}
+
+/// How many shared ranges may wait for a [`HashedBehind`] worker: they cost
+/// it nothing but a reference, and the caller does not wait for each.
+const SHARED_QUEUE: usize = 64;
+
 /// A streaming digest of exactly the bytes passed to it, in order, computed
 /// on a worker thread while the calling thread reads on.
 ///
@@ -167,10 +259,16 @@ impl Hasher {
 ///
 /// The digest is the one [`Hasher`] gives for the same bytes: a streaming
 /// digest does not depend on how its input is divided.
+///
+/// Bytes the caller already holds in a buffer it shares go to the worker as
+/// they are ([`Self::update_shared`]), after whatever was gathered before
+/// them: no copy is made of them.
 pub struct HashedBehind {
-    current: Vec<u8>,
+    /// The buffer being filled; `None` once it was handed over early, for
+    /// shared bytes, until the next bytes need room.
+    current: Option<Vec<u8>>,
     filled: usize,
-    jobs: Option<std::sync::mpsc::SyncSender<(Vec<u8>, usize)>>,
+    jobs: Option<std::sync::mpsc::SyncSender<Behind>>,
     free: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     worker: Option<std::thread::JoinHandle<io::Result<[u8; 32]>>>,
 }
@@ -180,7 +278,7 @@ impl HashedBehind {
         if buffer == 0 {
             return Err(io::Error::other("a digest worker needs a buffer"));
         }
-        let (jobs, queue) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(1);
+        let (jobs, queue) = std::sync::mpsc::sync_channel::<Behind>(1 + SHARED_QUEUE);
         let (recycle, free) = std::sync::mpsc::channel::<Vec<u8>>();
         let mut second = Vec::new();
         second
@@ -201,20 +299,49 @@ impl HashedBehind {
                 let _sampled = crate::stack_sampler::helper();
                 // A SHA-256 hash object belongs to the thread that made it.
                 let mut hash = Hasher::new(algorithm)?;
-                for (buffer, length) in queue {
-                    hash.update(&buffer[..length])?;
-                    // The caller may have stopped; the buffer then goes.
-                    let _ = recycle.send(buffer);
+                for job in queue {
+                    match job {
+                        Behind::Owned(buffer, length) => {
+                            hash.update(&buffer[..length])?;
+                            // The caller may have stopped; the buffer then goes.
+                            let _ = recycle.send(buffer);
+                        }
+                        // Let go of at once: the owner may be waiting for it.
+                        Behind::Shared(bytes) => hash.update(bytes.as_slice())?,
+                    }
                 }
                 hash.finish()
             })?;
         Ok(Self {
-            current,
+            current: Some(current),
             filled: 0,
             jobs: Some(jobs),
             free: Some(free),
             worker: Some(worker),
         })
+    }
+
+    /// Adds `bytes`, which the caller shares, after everything added so far,
+    /// without copying them.
+    pub fn update_shared(&mut self, bytes: SharedBytes) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let _waiting = crate::perf::wait(crate::perf::Point::JournalDigestWait);
+        if self.filled != 0 {
+            let full = self.current.take().unwrap_or_default();
+            self.send(Behind::Owned(full, self.filled))?;
+            self.filled = 0;
+        }
+        self.send(Behind::Shared(bytes))
+    }
+
+    fn send(&mut self, job: Behind) -> io::Result<()> {
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        if sent { Ok(()) } else { Err(self.stopped()) }
     }
 
     /// Adds `bytes` after everything added so far.
@@ -232,31 +359,40 @@ impl HashedBehind {
     /// Room for the next bytes, never empty: the caller writes the bytes that
     /// come next into its start and says how many with [`Self::filled`].
     pub fn space(&mut self) -> io::Result<&mut [u8]> {
-        if self.filled == self.current.len() {
-            self.hand_over()?;
+        match &self.current {
+            Some(current) if self.filled == current.len() => self.hand_over()?,
+            Some(_) => {}
+            None => {
+                let next = self.next_free()?;
+                self.current = Some(next);
+                self.filled = 0;
+            }
         }
-        Ok(&mut self.current[self.filled..])
+        let filled = self.filled;
+        match self.current.as_mut() {
+            Some(current) => Ok(&mut current[filled..]),
+            None => Err(io::Error::other("digest worker's buffer absent")),
+        }
     }
 
     /// The first `count` bytes of the last [`Self::space`] come next.
     pub fn filled(&mut self, count: usize) {
-        self.filled = (self.filled + count).min(self.current.len());
+        let length = self.current.as_ref().map_or(0, Vec::len);
+        self.filled = (self.filled + count).min(length);
+    }
+
+    fn next_free(&mut self) -> io::Result<Vec<u8>> {
+        match self.free.as_ref().map(std::sync::mpsc::Receiver::recv) {
+            Some(Ok(next)) => Ok(next),
+            _ => Err(self.stopped()),
+        }
     }
 
     fn hand_over(&mut self) -> io::Result<()> {
         let _waiting = crate::perf::wait(crate::perf::Point::JournalDigestWait);
-        let next = match self.free.as_ref().map(std::sync::mpsc::Receiver::recv) {
-            Some(Ok(next)) => next,
-            _ => return Err(self.stopped()),
-        };
-        let full = std::mem::replace(&mut self.current, next);
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send((full, self.filled)).is_ok());
-        if !sent {
-            return Err(self.stopped());
-        }
+        let next = self.next_free()?;
+        let full = self.current.replace(next).unwrap_or_default();
+        self.send(Behind::Owned(full, self.filled))?;
         self.filled = 0;
         Ok(())
     }
@@ -275,14 +411,8 @@ impl HashedBehind {
     /// The digest of everything added.
     pub fn finish(mut self) -> io::Result<[u8; 32]> {
         if self.filled != 0 {
-            let full = std::mem::take(&mut self.current);
-            let sent = self
-                .jobs
-                .as_ref()
-                .is_some_and(|jobs| jobs.send((full, self.filled)).is_ok());
-            if !sent {
-                return Err(self.stopped());
-            }
+            let full = self.current.take().unwrap_or_default();
+            self.send(Behind::Owned(full, self.filled))?;
         }
         self.jobs.take();
         match self.worker.take().map(std::thread::JoinHandle::join) {

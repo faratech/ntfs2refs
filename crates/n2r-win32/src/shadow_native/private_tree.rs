@@ -1456,6 +1456,7 @@ impl PrivateTree {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for chunk in work.chunks_mut(chunk_size) {
+                crate::perf::add_call(crate::perf::Point::ThreadStarts);
                 handles.push(scope.spawn(move || {
                     let mut out = Vec::with_capacity(chunk.len());
                     for (idx, file) in chunk.iter_mut() {

@@ -172,6 +172,7 @@ pub struct StorageUse {
 /// reopen, payload I/O or permission changes occur here.
 pub fn file_id_info(file: &std::fs::File) -> io::Result<String> {
     let mut info = [0u64; 3];
+    crate::perf::add_call(crate::perf::Point::Queries);
     // SAFETY: live handle and aligned initialized FILE_ID_INFO buffer.
     if unsafe {
         GetFileInformationByHandleEx(file.as_raw_handle(), 18, info.as_mut_ptr().cast(), 24)
@@ -340,6 +341,7 @@ fn final_path(file: &std::fs::File, form: u32, name: &str) -> io::Result<String>
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut path = vec![0u16; 256];
     loop {
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: live borrowed handle and initialized declared-size output.
         let count = unsafe {
             GetFinalPathNameByHandleW(
@@ -487,6 +489,7 @@ pub fn duplicate_readonly(file: &std::fs::File) -> io::Result<std::fs::File> {
     }
     let id = file_id_info(file)?;
     let mut duplicated = std::ptr::null_mut();
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: current-process pseudo handles, caller's live file handle, and an
     // initialized output slot. No SAME_ACCESS or CLOSE_SOURCE flags are used.
     let succeeded = unsafe {

@@ -1511,7 +1511,10 @@ impl Projecting<'_> {
             std::thread::scope(|scope| -> Result<Vec<_>> {
                 let handles: Vec<_> = chunks
                     .into_iter()
-                    .map(|chunk| scope.spawn(|| chunk.into_iter().map(&encode).collect::<Vec<_>>()))
+                    .map(|chunk| {
+                        n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
+                        scope.spawn(|| chunk.into_iter().map(&encode).collect::<Vec<_>>())
+                    })
                     .collect();
                 let mut out = Vec::with_capacity(built);
                 for handle in handles {

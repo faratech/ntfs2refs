@@ -435,6 +435,7 @@ fn close_at_once<I: Iterator<Item = File> + Send>(
     std::thread::scope(|scope| {
         let mut started = 0usize;
         for _ in 0..helpers.len() {
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
             let spawned = std::thread::Builder::new()
                 .stack_size(CLOSING_THREAD_BYTES as usize)
                 .spawn_scoped(scope, || {
@@ -3141,6 +3142,7 @@ fn ctl(file: &File, code: u32, input: &[u8], size: usize) -> io::Result<Vec<u8>>
     if size > 2 * 1024 * 1024 || input.len() > 64 {
         return Err(invalid("shadow control bound"));
     }
+    crate::perf::add_call(crate::perf::Point::Controls);
     crate::query_scratch::with(size, |response| {
         let mut used = 0;
         // SAFETY: borrowed handle, initialized separate buffers, synchronous call.
@@ -3174,6 +3176,7 @@ fn info_read<T>(
     size: usize,
     read: impl FnOnce(&[u8]) -> io::Result<T>,
 ) -> io::Result<T> {
+    crate::perf::add_call(crate::perf::Point::Queries);
     crate::query_scratch::with(size, |response| {
         // SAFETY: aligned initialized storage of the exact class-specific size.
         check(unsafe {
@@ -3195,6 +3198,7 @@ fn stream_info_read<T>(file: &File, read: impl FnOnce(&[u8]) -> io::Result<T>) -
     let mut size = stream_layout::MAX_STREAM_BUFFER;
     let mut read = Some(read);
     loop {
+        crate::perf::add_call(crate::perf::Point::Queries);
         let result = crate::query_scratch::with(size, |response| {
             // SAFETY: aligned initialized storage of the stated size.
             check(unsafe {
@@ -3228,6 +3232,7 @@ fn suppress_access(file: &File) -> io::Result<()> {
         dwLowDateTime: u32::MAX,
         dwHighDateTime: u32::MAX,
     };
+    crate::perf::add_call(crate::perf::Point::Sets);
     // SAFETY: documented per-handle suppression, no stored timestamp supplied.
     check(unsafe { SetFileTime(file.as_raw_handle(), ptr::null(), &no_update, ptr::null()) })
 }
@@ -3274,6 +3279,7 @@ pub(crate) fn create_fresh(
     if path.last() != Some(&0) {
         return Err(invalid("private object path is not NUL-terminated"));
     }
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: NUL-terminated path, live descriptor, no sharing, no template.
     let handle = unsafe {
         CreateFileW(
@@ -3379,6 +3385,7 @@ fn create_directory_held(
     };
     let mut handle = ptr::null_mut();
     let mut status_block = windows_sys::Win32::System::IO::IO_STATUS_BLOCK::default();
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: the name, its counted string and the attributes are live for
     // the synchronous call; the descriptor is the caller's validated one or
     // null; the handle is written only on success.
@@ -3415,6 +3422,7 @@ fn create_directory_held(
 }
 
 fn open(path: &str, directory: bool, write: bool) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     let f = File::options()
         // Metadata handles need WRITE_DAC/WRITE_OWNER, never DELETE. Retaining
         // the root handle must not prevent its later finalization/observation.
@@ -3446,6 +3454,7 @@ fn open_protected(path: &str, directory: bool, access: u32) -> io::Result<File> 
 /// check itself from the basic information it reads through the handle
 /// ([`validate_open_type_from`]).
 fn open_protected_unchecked(path: &str, access: u32) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     File::options()
         .access_mode(access)
         .share_mode(3)
@@ -3530,6 +3539,7 @@ fn open_input_with(
             open(path, item.directory, false)
         };
     }
+    crate::perf::add_call(crate::perf::Point::Opens);
     let file = File::options()
         .access_mode(if protected {
             protected_access
@@ -3902,6 +3912,7 @@ fn existing_system_entries_domain(
     // handles exclude other writers/deleters; Windows updates its own allocator.
     for (file, id, bytes) in target_only {
         let delete: u8 = 1; // FILE_DISPOSITION_INFO::DeleteFile
+        crate::perf::add_call(crate::perf::Point::Sets);
         // SAFETY: a live DELETE-authorized file handle and a one-byte Windows
         // BOOLEAN, with FileDispositionInfo (4). No raw filesystem edits.
         check(unsafe {
@@ -4070,6 +4081,7 @@ fn basic_with_reparse_check(file: &File, i: &Input<'_>, check_reparse: bool) -> 
     if b[4] == 0 {
         b[4] = 0x80;
     }
+    crate::perf::add_call(crate::perf::Point::Sets);
     // SAFETY: FILE_BASIC_INFO layout, aligned initialized forty-byte buffer.
     check(unsafe { SetFileInformationByHandle(file.as_raw_handle(), 0, b.as_ptr().cast(), 40) })?;
     if let Some(expected) = sparse_before {

@@ -3221,6 +3221,7 @@ fn run_domain_inner(
                 let handles: Vec<_> = files
                     .chunks(chunk_size)
                     .map(|chunk| {
+                        crate::perf::add_call(crate::perf::Point::ThreadStarts);
                         scope.spawn(move || {
                             for (index, file) in chunk {
                                 let index = *index;

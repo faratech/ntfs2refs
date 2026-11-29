@@ -54,6 +54,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn open(path: &str) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     File::options()
         .read(true)
         .share_mode(7)
@@ -61,6 +62,7 @@ fn open(path: &str) -> io::Result<File> {
         .open(path)
 }
 pub(crate) fn control(file: &File, code: u32, capacity: usize) -> io::Result<Vec<u8>> {
+    crate::perf::add_call(crate::perf::Point::Controls);
     crate::query_scratch::with(capacity, |response| {
         let mut used = 0;
         // SAFETY: live borrowed handle and writable output of the declared
@@ -143,6 +145,7 @@ fn query(file: &File, class: i32, count: usize) -> Query {
     // FileStandardInfo, FileIdInfo, etc.
     let mut aligned = [0u64; 5];
     let ok = if count <= std::mem::size_of_val(&aligned) {
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: exact class-specific 8-byte-aligned fixed buffer, synchronous query, live handle.
         unsafe {
             GetFileInformationByHandleEx(
@@ -173,6 +176,7 @@ fn security(file: &File) -> (Vec<u8>, Option<i32>) {
 }
 fn security_with_limit(file: &File, maximum: usize) -> (Vec<u8>, Option<i32>) {
     let mut sd = ptr::null_mut();
+    crate::perf::add_call(crate::perf::Point::Queries);
     // SAFETY: borrowed file handle; all optional component pointers are null.
     // The returned descriptor is owned by LocalFree, including error paths.
     let error = unsafe {
@@ -231,6 +235,7 @@ pub(crate) fn snapshot(file: &File) -> Snapshot {
     held.resize(MAX_SECURITY_BYTES / 8, 0);
     let storage = &mut held;
     let mut used = 0;
+    crate::perf::add_call(crate::perf::Point::Queries);
     // SAFETY: live handle, aligned caller-owned descriptor output; synchronous
     // query with an explicit 64 KiB bound and returned required byte count.
     let ok = unsafe {
@@ -501,6 +506,7 @@ fn kernel_security_paged(file: &File, maximum: usize) -> SecurityQuery {
             held.resize(initial_words, 0);
         }
         let mut required = 0u32;
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: live handle and 8-byte-aligned output buffer of `initial_bytes`.
         let ok = unsafe {
             GetKernelObjectSecurity(
@@ -541,6 +547,7 @@ fn kernel_security_paged(file: &File, maximum: usize) -> SecurityQuery {
         storage.try_reserve_exact(words).map_err(io::Error::other)?;
         storage.resize(words, 0);
         let mut used = 0;
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: live handle and aligned initialized output of required bytes.
         let ok = unsafe {
             GetKernelObjectSecurity(
@@ -594,6 +601,7 @@ fn case_only_fallback(volume: &File, descriptor: &FILE_ID_DESCRIPTOR) -> Directo
         before: None,
         after: None,
     };
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: same requested NTFS file reference, READ_ATTRIBUTES only; no
     // payload, security or write access, and no reparse-point following.
     let handle = unsafe { OpenFileById(raw(volume), descriptor, 0x80, 7, ptr::null(), 0x02200000) };
@@ -918,6 +926,7 @@ impl SourceObjects<'_> {
                 FileId: identity.reference() as i64,
             },
         };
+        crate::perf::add_call(crate::perf::Point::Opens);
         // SAFETY: descriptor is initialized, valid volume hint remains open.
         // READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_EA | ACCESS_SYSTEM_SECURITY;
         // BACKUP_SEMANTICS | OPEN_REPARSE_POINT avoids following reparse targets.

@@ -823,6 +823,7 @@ impl SemanticHash {
             buf.try_reserve_exact(Self::BLOCK)?;
             let _ = rtx.send(buf);
         }
+        n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
         let worker = std::thread::Builder::new()
             .name("expected-semantic-sha256".into())
             .spawn(move || -> Result<[u8; 32]> {
@@ -1560,6 +1561,7 @@ impl<'c> DecodeBack<'c> {
                 let handles: Vec<_> = pending
                     .chunks(part)
                     .map(|objects| {
+                        n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
                         scope.spawn(move || {
                             objects
                                 .iter()

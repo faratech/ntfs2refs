@@ -31,6 +31,7 @@ fn info_measured(
     capacity: usize,
     measure: impl FnOnce(&[u8]) -> io::Result<usize>,
 ) -> io::Result<Query> {
+    crate::perf::add_call(crate::perf::Point::Queries);
     crate::query_scratch::with(capacity, |response| {
         // SAFETY: initialized and 8-byte-aligned output of the stated
         // capacity; synchronous query against a borrowed live handle. Failed
@@ -65,6 +66,7 @@ fn open(volume: &File, id: &FileIdentity) -> io::Result<File> {
             FileId: id.reference() as i64,
         },
     };
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: initialized descriptor, live pinned volume hint. Read/list only;
     // backup semantics and OPEN_REPARSE_POINT avoid traversal through links.
     let h = unsafe { OpenFileById(volume.as_raw_handle(), &d, 0x81, 7, ptr::null(), 0x02200000) };

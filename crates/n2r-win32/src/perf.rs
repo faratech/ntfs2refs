@@ -95,6 +95,18 @@ points! {
     ProcessReads => "process reads",
     ProcessWrites => "process writes",
     ProcessOtherIo => "process other I/O",
+    // Calls only, counted in the helpers that make them and not at each
+    // call site: files and directories opened or created, information
+    // queried of a handle (GetFileInformationByHandleEx, security reads),
+    // information set on a handle, device and file-system controls
+    // (DeviceIoControl), the file pointer moved before a read, and helper
+    // threads started. What a pass asks of Windows, against what it does.
+    Opens => "opens",
+    Queries => "queries",
+    Sets => "sets",
+    Controls => "controls",
+    Seeks => "seeks",
+    ThreadStarts => "thread starts",
 }
 const COUNT: usize = LABELS.len();
 

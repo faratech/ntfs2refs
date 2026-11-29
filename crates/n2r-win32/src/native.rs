@@ -835,6 +835,7 @@ fn control_admitted(
     }
     let mut output = vec![0; capacity];
     let mut returned = 0_u32;
+    crate::perf::add_call(crate::perf::Point::Controls);
     // SAFETY: File owns a live Windows handle; input/output are separately owned
     // buffers of the declared sizes. Synchronous I/O retains neither pointer.
     let success = unsafe {
@@ -4927,6 +4928,7 @@ impl Read for GeneralFrozenLane {
         // time is that thread's.
         let _timed = crate::perf::scope(crate::perf::Point::LaneRead);
         crate::perf::add_bytes(crate::perf::Point::LaneRead, count as u64);
+        crate::perf::add_call(crate::perf::Point::Seeks);
         self.file.seek(SeekFrom::Start(
             self.binding.identity.partition_offset + aligned,
         ))?;

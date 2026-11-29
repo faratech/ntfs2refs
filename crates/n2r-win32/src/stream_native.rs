@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 };
 
 pub(crate) fn ioctl(file: &File, code: u32, input: &[u8], capacity: usize) -> IoctlQuery {
+    crate::perf::add_call(crate::perf::Point::Controls);
     // The response is written into this thread's query buffer; the bytes the
     // call reports as returned are the only ones copied out.
     let (bytes, native_error) = crate::query_scratch::with(capacity, |response| {
@@ -293,6 +294,7 @@ fn info_kept(
     length: usize,
     meaningful: impl FnOnce(&[u8]) -> usize,
 ) -> Query {
+    crate::perf::add_call(crate::perf::Point::Queries);
     crate::query_scratch::with(length, |response| {
         // SAFETY: aligned fixed-size output and a live borrowed handle.
         let ok = unsafe {
@@ -363,6 +365,7 @@ fn named_on_volume(file: &File, volume_root: &str, name: &[u16]) -> io::Result<F
         return Err(io::Error::other("named stream path exceeds bound"));
     }
     path.push(0);
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: terminated bounded path; read attributes only, share all and
     // open reparse points themselves. The new handle's identity is verified
     // before issuing any retrieval query.
@@ -394,6 +397,7 @@ const READ_FLAGS: u32 = 0x0220_0000;
 const _: () = assert!(READ_FLAGS & 0x0010_0000 == 0);
 
 fn read_handle(file: &File, id: &FileIdentity, named_stream: bool) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     // Named streams originated from CreateFileW, so ReOpenFile retains their
     // stream. Default streams reopen by ID using the existing volume hint.
     let h = if named_stream {

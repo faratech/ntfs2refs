@@ -350,6 +350,7 @@ impl WindowedHandles {
             0 => 0x80,
             other => other,
         };
+        crate::perf::add_call(crate::perf::Point::Sets);
         // SAFETY: FILE_BASIC_INFO layout, aligned initialized forty-byte
         // buffer; zero times leave the times as they are.
         if unsafe {
@@ -436,6 +437,7 @@ impl WindowedHandles {
             },
         };
         let open = |access: u32| {
+            crate::perf::add_call(crate::perf::Point::Opens);
             // SAFETY: an initialized descriptor and a live handle on the
             // shadow volume; read and write sharing, never DELETE, backup
             // semantics and no reparse traversal, as the handle was taken.

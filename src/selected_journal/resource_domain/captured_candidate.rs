@@ -333,6 +333,7 @@ fn read_copy_spans(lanes: &mut [GeneralFrozenLane], spans: &[CopySpan]) -> Optio
         std::thread::scope(|scope| {
             for ((lane_idx, lane), slot) in lanes.iter_mut().enumerate().zip(results.iter_mut()) {
                 let spans = &spans;
+                n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
                 scope.spawn(move || {
                     let mut buf = Vec::new();
                     let mut out = Vec::new();

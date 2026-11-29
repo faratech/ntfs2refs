@@ -1526,6 +1526,7 @@ fn observe_ordered<T: Send, S, R: Send>(
             let work = &work;
             let pending = &pending;
             let sender = send_result.clone();
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
             scope.spawn(move || {
                 let worked = catch_unwind(AssertUnwindSafe(|| {
                     let mut own = state();

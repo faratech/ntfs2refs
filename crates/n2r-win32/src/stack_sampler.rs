@@ -49,6 +49,9 @@ pub fn finish() {
 /// sampled too until the returned guard is dropped (on the same thread).
 /// Costs one atomic load when sampling is off.
 pub fn helper() -> Helper {
+    // Every helper thread says so here, sampled or not: the run's thread
+    // starts are counted with it.
+    crate::perf::add_call(crate::perf::Point::ThreadStarts);
     Helper(imp::helper())
 }
 

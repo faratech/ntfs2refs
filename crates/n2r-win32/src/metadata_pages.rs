@@ -673,6 +673,7 @@ impl Writer {
         let body = &self.body;
         let page = if body.len() >= OVERLAP_PAGE_BYTES && previous.is_some() {
             let (page, caught_up) = std::thread::scope(|scope| {
+                crate::perf::add_call(crate::perf::Point::ThreadStarts);
                 let page = scope.spawn(move || page_digest(Algorithm::WRITTEN, body));
                 let caught_up = catch_up();
                 (page.join(), caught_up)

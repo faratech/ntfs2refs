@@ -137,6 +137,7 @@ pub fn read_throughput(
         let mut readers = Vec::new();
         for lane in 0..queue_depth as u64 {
             let path = &path;
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
             readers.push(scope.spawn(move || -> io::Result<()> {
                 let mut file = OpenOptions::new()
                     .read(true)

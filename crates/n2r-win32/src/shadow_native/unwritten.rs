@@ -779,6 +779,7 @@ impl PrivatePlaceholder {
             .and_then(|slash| state.path[slash..].find(':').map(|colon| slash + colon))
             .map(|colon| &state.path[..colon]);
         let open_by_id = |access: u32, share: u32| -> io::Result<File> {
+            crate::perf::add_call(crate::perf::Point::Opens);
             // SAFETY: an initialized descriptor and a live handle on the
             // shadow volume; the access, sharing and flags given.
             let handle = unsafe {
@@ -838,6 +839,7 @@ impl PrivatePlaceholder {
                 check_identity(&base, "identity check of the stream's file")?;
                 check_path(&base, base_path)?;
                 use std::os::windows::fs::OpenOptionsExt;
+                crate::perf::add_call(crate::perf::Point::Opens);
                 let file = File::options()
                     .access_mode(state.access)
                     .share_mode(0)

@@ -929,6 +929,7 @@ fn compare_domain_with_header(
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|chunk| {
+                        n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
                         scope.spawn(|| chunk.into_iter().map(&evaluate_one).collect::<Vec<_>>())
                     })
                     .collect();

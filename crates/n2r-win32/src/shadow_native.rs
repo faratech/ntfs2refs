@@ -4083,6 +4083,19 @@ fn create_returning_file_inner(
     crate::verify_policy::flush_working_file(&f)?;
     Ok(Some(f))
 }
+/// A private directory made, and its metadata handle: what [`create`] and
+/// then `open(path, true, true)` make. In a run that verifies once, a
+/// directory without a case mark to settle is made and opened by one call
+/// ([`create_directory_held`]), as a short-name link's directory is; a
+/// thorough run, a marked directory and a path not in the extended-length
+/// form are made and then opened again, as before.
+fn create_directory_with_handle(path: &str, i: &Input<'_>, index: usize) -> io::Result<File> {
+    let once = crate::verify_policy::verifies_once();
+    match create_returning_file_inner(path, i, index, None, false, once)? {
+        Some(directory) => Ok(directory),
+        None => open(path, true, true),
+    }
+}
 fn create(
     path: &str,
     i: &Input<'_>,

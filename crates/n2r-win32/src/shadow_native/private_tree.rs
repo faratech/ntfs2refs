@@ -2804,8 +2804,7 @@ fn allocate_domain_with_memory(
                     // Fresh-only CreateDirectory refuses every collision. Do not
                     // merge, adopt, clear or delete an existing child directory.
                     input.before_mutation(0)?;
-                    create(&path, &private, index, None)?;
-                    let handle = open(&path, true, true)?;
+                    let handle = create_directory_with_handle(&path, &private, index)?;
                     let id = info(&handle, 18, 24)?;
                     if id[..8] != info(&metadata_targets[&0], 18, 24)?[..8]
                         || system_identities
@@ -2896,15 +2895,13 @@ fn allocate_domain_with_memory(
                     sparse: None,
                 };
                 input.before_mutation(0)?;
-                create(
-                    &format!("{root}{}", item.components.join("\\")),
-                    &private,
-                    index,
-                    None,
-                )?;
                 metadata_targets.insert(
                     index,
-                    open(&format!("{root}{}", item.components.join("\\")), true, true)?,
+                    create_directory_with_handle(
+                        &format!("{root}{}", item.components.join("\\")),
+                        &private,
+                        index,
+                    )?,
                 );
                 // A directory's named streams, made beside it as a file's
                 // are: their data is placed and supplied like any other

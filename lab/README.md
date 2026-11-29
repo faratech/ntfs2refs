@@ -994,6 +994,9 @@ the same commit; nothing in CI or a release uses them.
   `-Stage optimize -Output <dir>` merges them with `llvm-profdata` from the
   rustup component `llvm-tools` and builds `<dir>\optimized` with
   `-Cprofile-use`. `-BuildProfile release-max` combines the two.
+- `cargo build --locked --release --features mimalloc --bin ntfs2refs` uses
+  mimalloc as the global allocator instead of the process heap. Run it under
+  `--memory-limit` as well: the ledger does not see what the allocator keeps.
 
 Adopt one only if `timing: TOTAL` moves by more than 2 % over three runs.
 

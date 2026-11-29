@@ -225,7 +225,7 @@ impl Check<'_> {
     /// opened as a file whatever its object is). The type is then checked
     /// with [`Self::check_type`].
     fn type_from_snapshot(&self, item: &Input<'_>, named: bool) -> bool {
-        self.protected && (named || item.reparse.is_none()) && crate::verify_policy::verifies_once()
+        self.protected && (named || item.reparse.is_none()) && observes_frozen_once()
     }
     fn open_unnamed(&self, item: &Input<'_>) -> io::Result<File> {
         let path = streams::path(self.root, item.components, &[])?;
@@ -433,7 +433,11 @@ impl Check<'_> {
         let before = snapshot(&file).ok()?;
         self.check_type(item, named, &file, &before).ok()?;
         let digest = hash_exact_stream(&mut file, length).ok()?;
-        let after = if crate::verify_policy::verifies_once() {
+        // A recovery leaves the second snapshot out only on a volume held
+        // read-only, as its walk does.
+        let after = if crate::verify_policy::verifies_once()
+            || (self.protected && crate::verify_policy::repeats_once_as_verified())
+        {
             before.clone()
         } else {
             snapshot(&file).ok()?

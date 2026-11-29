@@ -3500,6 +3500,13 @@ fn validate_open_type_from(f: &File, snapshot: &Snapshot, directory: bool) -> io
         Err(_) => validate_open_type(f, directory),
     }
 }
+/// Whether this process observes each thing of a volume held read-only once:
+/// a run that verifies once, or the recovery of one
+/// ([`crate::verify_policy::repeats_once_as_verified`]), which walks the
+/// same volume as the conversion does and leaves out what it leaves out.
+fn observes_frozen_once() -> bool {
+    crate::verify_policy::verifies_once() || crate::verify_policy::repeats_once_as_verified()
+}
 fn validate_bound_type(file: &File, item: &Input<'_>) -> io::Result<()> {
     let Some(expected) = item.reparse else {
         return validate_open_type(file, item.directory);
@@ -7093,13 +7100,14 @@ fn run_role_content_domain_accounted(
         // walk reads the file's `< target_cluster` residual tail inline.
         let reads_data =
             i.directory || verify_file_contents || i.sparse.is_some() || has_unnamed_residual;
-        // On a volume held read-only, in a run that verifies once, an object
+        // On a volume held read-only, in a run that verifies once (or the
+        // recovery of one), an object
         // without a reparse point is held to its type (its attributes) from
         // the basic information its metadata snapshot reads just after, not
         // from a query of its own as it is opened: the same attributes of the
         // same handle, asked for once.
         let type_from_snapshot =
-            readonly_object_access && i.reparse.is_none() && crate::verify_policy::verifies_once();
+            readonly_object_access && i.reparse.is_none() && observes_frozen_once();
         let mut h = if type_from_snapshot {
             open_protected_unchecked(
                 &path,
@@ -7299,7 +7307,7 @@ fn run_role_content_domain_accounted(
                     vec![],
                 )
             };
-        if !(readonly_object_access && crate::verify_policy::verifies_once()) {
+        if !(readonly_object_access && observes_frozen_once()) {
             let after = capture_metadata(&h, i);
             if before != after {
                 return Err(invalid("shadow metadata changed during observation"));

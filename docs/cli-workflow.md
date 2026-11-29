@@ -1062,8 +1062,10 @@ plain").
   also writes a range that needs writing without reading it first (every
   range was classified before the first write and everything written is
   read back) and probes a converted Windows volume's short-name links once,
-  as the conversion did; the recovery of a thorough run makes both checks
-  as before. A fast run's
+  as the conversion did. Its walk of a volume held read-only observes each
+  object, hard link and hashed stream once, as the conversion's does, and
+  takes each object's type from that observation. The recovery of a
+  thorough run makes all of these checks as before. A fast run's
   preparation that was cut off is therefore not resumed: it is cancelled
   with the `--rollback` command the run printed at its start ([A run that
   is cut off while it prepares](#a-run-that-is-cut-off-while-it-prepares)),

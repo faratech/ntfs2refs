@@ -331,7 +331,7 @@ pub(super) fn observe_with_tails(
         // stream's type is held to the basic information its snapshot reads
         // just after, as the walk does for its object: the same attributes
         // of the same handle, asked for once.
-        let type_from_snapshot = protected && crate::verify_policy::verifies_once();
+        let type_from_snapshot = protected && observes_frozen_once();
         let mut file = if type_from_snapshot {
             open_protected_unchecked(&path, PROTECTED_READ_ACCESS)?
         } else if protected {

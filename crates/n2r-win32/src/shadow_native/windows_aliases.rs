@@ -516,9 +516,14 @@ impl VerifiedWindowsAliases {
         // follows, which holds each link's name in it to the link's identity
         // and attributes. Each link's parent is then taken as the walk found
         // it and not opened and examined again here, on this thread, one
-        // after another (`probe_alias_walked`). A recovery, which never
-        // verifies once, examines each parent as before.
-        let walked = known_canonicals.filter(|_| crate::verify_policy::verifies_once());
+        // after another (`probe_alias_walked`). The recovery of a run made
+        // with `--verify fast` walks the converted volume as the run does and
+        // takes each parent from that walk too; a thorough run and its
+        // recovery examine each parent as before.
+        let walked = known_canonicals.filter(|_| {
+            crate::verify_policy::verifies_once()
+                || crate::verify_policy::repeats_once_as_verified()
+        });
         let mut next = 0;
         while next < count {
             let end = (next + ALIAS_BATCH).min(count);

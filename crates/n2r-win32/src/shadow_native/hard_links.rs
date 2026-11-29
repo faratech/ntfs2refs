@@ -214,8 +214,7 @@ pub(super) fn observe(
         // Only the name's metadata is read through this handle. Where the
         // walk takes its object's type from its snapshot, so does each name:
         // the same attributes of the same handle, asked for once.
-        let type_from_snapshot =
-            protected && item.reparse.is_none() && crate::verify_policy::verifies_once();
+        let type_from_snapshot = protected && item.reparse.is_none() && observes_frozen_once();
         let file = if type_from_snapshot {
             open_protected_unchecked(&name, PROTECTED_METADATA_ACCESS)?
         } else {
@@ -228,7 +227,7 @@ pub(super) fn observe(
         // On a volume held read-only (`protected`), in a run that verifies
         // once, the name is read once, as the walk reads its object once:
         // nothing can change it between two reads back to back.
-        let after = if protected && crate::verify_policy::verifies_once() {
+        let after = if protected && observes_frozen_once() {
             before.clone()
         } else {
             repeat_snapshot(&file, canonical)

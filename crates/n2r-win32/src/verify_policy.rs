@@ -199,7 +199,15 @@ static REPEAT_ONCE_AS_VERIFIED: AtomicBool = AtomicBool::new(false);
 ///   conversion under [`verify_once`]. It still holds the volume to its
 ///   extent, to its write protection and to an unchanged device state
 ///   around it, and a second observation with the same ledger probes
-///   again.
+///   again; the parents of the links are taken from the walk of the
+///   converted volume, as a conversion takes them;
+/// - the second observation, by the walk of a volume held read-only, of an
+///   object's metadata, of each of its hard links and of each stream whose
+///   known content is hashed, through the same handle with nothing but
+///   queries or the read between them; and an object's, link's or stream's
+///   type asked for by itself as it is opened, where the snapshot taken
+///   just after reads the same attributes, as a conversion does under
+///   [`verify_once`].
 ///
 /// The recovery of a run published with `--verify thorough` never selects
 /// this and keeps every such pass. A `--recover` process never selects

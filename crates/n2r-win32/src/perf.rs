@@ -624,8 +624,60 @@ fn finish_steps(phase: &str, ops: Ops) {
     }
 }
 
+/// Work done before the first phase, which is not part of the conversion's
+/// total: the inspection of a data volume before it is converted.
+static PREPHASE: Mutex<Option<Current>> = Mutex::new(None);
+
+/// Ends the pre-phase it was returned for when dropped ([`end_prephase`]).
+#[must_use = "the pre-phase ends when this is dropped"]
+pub struct Prephase(());
+impl Drop for Prephase {
+    fn drop(&mut self) {
+        end_prephase();
+    }
+}
+
+/// Starts a named pre-phase: work before the conversion's first [`phase`],
+/// printed under its own `timing:` line (and `threads:`, `timing-steps:`
+/// lines as a phase's) when it ends, but not counted in the run's TOTAL,
+/// whose clock starts with the first phase. Nothing while a phase or
+/// another pre-phase runs.
+pub fn prephase(name: &str) -> Prephase {
+    let running = CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some();
+    let mut prephase = PREPHASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !running && prephase.is_none() {
+        crate::stack_sampler::note_phase(name);
+        sample_os();
+        *prephase = Some(Current {
+            name: name.to_owned(),
+            started: Instant::now(),
+            at_start: snapshot(),
+        });
+    }
+    Prephase(())
+}
+
+/// Ends the running pre-phase, if there is one, and prints what it cost.
+pub fn end_prephase() {
+    let previous = PREPHASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(previous) = previous {
+        let ops = sample_os();
+        print_phase(&previous, &snapshot());
+        finish_steps(&previous.name, ops);
+    }
+}
+
 /// Starts a named phase and prints what the previous one cost.
 pub fn phase(name: &str) {
+    end_prephase();
     crate::stack_sampler::note_phase(name);
     let ops = sample_os();
     let now = snapshot();
@@ -826,6 +878,7 @@ fn memory_line(
 /// Prints the last phase and the totals. Safe to call more than once.
 pub fn finish() {
     crate::stack_sampler::finish();
+    end_prephase();
     let ops = sample_os();
     let now = snapshot();
     let previous = CURRENT
@@ -1056,6 +1109,18 @@ mod tests {
             threads_line("apply", &from, &to).as_deref(),
             Some("threads: apply | apply writer wait 2.0s x7 | kernel CPU 1.5s x2")
         );
+    }
+
+    /// A pre-phase is printed when it ends and does not start the clock of
+    /// the run's total, which the first phase starts.
+    #[test]
+    fn a_prephase_does_not_start_the_total_clock() {
+        {
+            let _prephase = prephase("check-inspection");
+            assert!(PREPHASE.lock().unwrap().is_some());
+        }
+        assert!(PREPHASE.lock().unwrap().is_none());
+        assert!(PROCESS_START.lock().unwrap().is_none());
     }
 
     /// Page loads are told apart by their store's purpose, up to a fixed

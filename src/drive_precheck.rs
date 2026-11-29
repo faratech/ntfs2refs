@@ -289,6 +289,8 @@ pub(super) fn examine(
     parent: &Path,
     run_id: &str,
 ) -> Result<Outcome> {
+    // Printed as a phase of its own, before the conversion's clock starts.
+    let _timed = n2r_win32::perf::prephase("check-inspection");
     let mut failures: Vec<Failure> = Vec::new();
     for reading in 1..=READINGS {
         // What the inspection decided is read again at once, to see it

@@ -862,6 +862,8 @@ fn load_page(
     known_sum: Option<PageSum>,
     // The digest the file's index carries for its pages.
     algorithm: Algorithm,
+    // The file's purpose tag: page loads are counted by store.
+    purpose: [u8; 8],
 ) -> io::Result<()> {
     require(
         e.bytes as u64 > FRAME
@@ -875,6 +877,7 @@ fn load_page(
     )?;
     let _timed = crate::perf::scope(crate::perf::Point::PageLoad);
     crate::perf::add_bytes(crate::perf::Point::PageLoad, e.bytes as u64);
+    crate::perf::add_page_load(purpose, e.bytes as u64);
     let mut frame = [0; 64];
     read_at(file, e.offset, &mut frame)?;
     require(
@@ -1009,6 +1012,8 @@ pub struct Reader {
     // Never holds its file by itself: its owner keeps what it reads.
     page_by_page: bool,
     statistics: PageCacheStatistics,
+    // The purpose tag of the file, which its header carries.
+    purpose: [u8; 8],
 }
 
 struct ResidentPage {
@@ -1197,6 +1202,7 @@ impl Reader {
                 &mut statistics,
                 None,
                 algorithm,
+                purpose,
             )?;
             let mut at = 0;
             for _ in 0..e.count {
@@ -1256,6 +1262,7 @@ impl Reader {
             resident_asked_again_after: 0,
             page_by_page: false,
             statistics,
+            purpose,
         })
     }
     /// Upper bound of what `install_resident_pages` retains: every page body,
@@ -1344,6 +1351,7 @@ impl Reader {
                 &mut self.statistics,
                 known_sum,
                 self.algorithm,
+                self.purpose,
             )?;
             let mut starts = Vec::new();
             starts
@@ -1601,6 +1609,7 @@ impl Reader {
                 &mut self.statistics,
                 known_sum,
                 self.algorithm,
+                self.purpose,
             )?;
             // Without its offsets the page is still read correctly, by
             // scanning; a malformed page is reported by that scan as before.

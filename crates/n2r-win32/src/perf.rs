@@ -367,6 +367,99 @@ fn threads_line(name: &str, from: &[Row; COUNT], to: &[Row; COUNT]) -> Option<St
     any.then_some(text)
 }
 
+/// The stores whose pages are read: one entry for each 8-byte purpose tag a
+/// metadata page file carries, the last for every purpose beyond the others.
+const PURPOSE_SLOTS: usize = 32;
+const OTHER_PURPOSES: [u8; 8] = *b"(others)";
+struct PageLoads {
+    entries: [([u8; 8], u64, u64); PURPOSE_SLOTS],
+    used: usize,
+}
+static PAGE_LOADS: Mutex<PageLoads> = Mutex::new(PageLoads {
+    entries: [([0; 8], 0, 0); PURPOSE_SLOTS],
+    used: 0,
+});
+
+/// A page of `bytes` was loaded from a metadata page file of `purpose`.
+/// Takes a lock: for a page load, which costs a read and a check of the
+/// page, not for anything done per record.
+pub fn add_page_load(purpose: [u8; 8], bytes: u64) {
+    let mut loads = PAGE_LOADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    add_to_page_loads(&mut loads, purpose, bytes);
+}
+
+fn add_to_page_loads(loads: &mut PageLoads, purpose: [u8; 8], bytes: u64) {
+    let used = loads.used;
+    let slot = match loads.entries[..used]
+        .iter()
+        .position(|(known, _, _)| *known == purpose)
+    {
+        Some(slot) => slot,
+        None if used < PURPOSE_SLOTS - 1 => {
+            loads.entries[used] = (purpose, 0, 0);
+            loads.used += 1;
+            used
+        }
+        None => {
+            if used < PURPOSE_SLOTS {
+                loads.entries[used] = (OTHER_PURPOSES, 0, 0);
+                loads.used += 1;
+            }
+            PURPOSE_SLOTS - 1
+        }
+    };
+    let (_, calls, total) = &mut loads.entries[slot];
+    *calls = calls.saturating_add(1);
+    *total = total.saturating_add(bytes);
+}
+
+/// A purpose tag as text for a line: printable ASCII, with what is not (and
+/// the separator of the line's items) shown as a dot, and the padding off.
+fn purpose_text(purpose: &[u8; 8]) -> String {
+    let end = purpose
+        .iter()
+        .rposition(|byte| *byte != 0 && *byte != b' ')
+        .map_or(0, |last| last + 1);
+    purpose[..end]
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii_graphic() && byte != b'|' {
+                byte as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// The `page-loads:` line of a phase, from the loads since the last one,
+/// which it clears: the stores read the most bytes of first.
+fn page_loads_line(name: &str) -> Option<String> {
+    let mut loads = PAGE_LOADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let used = loads.used;
+    let mut entries = loads.entries[..used].to_vec();
+    loads.used = 0;
+    drop(loads);
+    entries.retain(|(_, calls, _)| *calls > 0);
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+    let mut text = format!("page-loads: {name}");
+    for (purpose, calls, bytes) in entries {
+        text.push_str(&format!(
+            " | {} x{calls} {:.2} GB",
+            purpose_text(&purpose),
+            bytes as f64 / (1u64 << 30) as f64
+        ));
+    }
+    Some(text)
+}
+
 /// Prints the lines of a phase that ended with the counters at `now`.
 fn print_phase(previous: &Current, now: &[Row; COUNT]) {
     eprintln!(
@@ -380,6 +473,9 @@ fn print_phase(previous: &Current, now: &[Row; COUNT]) {
     );
     if let Some(threads) = threads_line(&previous.name, &previous.at_start, now) {
         eprintln!("{threads}");
+    }
+    if let Some(loads) = page_loads_line(&previous.name) {
+        eprintln!("{loads}");
     }
 }
 
@@ -957,6 +1053,30 @@ mod tests {
             threads_line("apply", &from, &to).as_deref(),
             Some("threads: apply | apply writer wait 2.0s x7 | kernel CPU 1.5s x2")
         );
+    }
+
+    /// Page loads are told apart by their store's purpose, up to a fixed
+    /// number of stores; the rest share one entry.
+    #[test]
+    fn page_loads_are_counted_by_store() {
+        let mut loads = PageLoads {
+            entries: [([0; 8], 0, 0); PURPOSE_SLOTS],
+            used: 0,
+        };
+        add_to_page_loads(&mut loads, *b"walkrows", 100);
+        add_to_page_loads(&mut loads, *b"names\0\0\0", 10);
+        add_to_page_loads(&mut loads, *b"walkrows", 50);
+        assert_eq!(loads.used, 2);
+        assert_eq!(loads.entries[0], (*b"walkrows", 2, 150));
+        for tag in 0..40u8 {
+            add_to_page_loads(&mut loads, [b'p', tag, 0, 0, 0, 0, 0, 0], 1);
+        }
+        assert_eq!(loads.used, PURPOSE_SLOTS);
+        let (others, calls, bytes) = loads.entries[PURPOSE_SLOTS - 1];
+        // Two stores and 29 of the forty have entries of their own.
+        assert_eq!((others, calls, bytes), (OTHER_PURPOSES, 11, 11));
+        assert_eq!(purpose_text(b"names\0\0\0"), "names");
+        assert_eq!(purpose_text(b"a|b\x01 c  "), "a.b..c");
     }
 
     #[test]

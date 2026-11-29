@@ -4076,14 +4076,10 @@ impl SpareMemory {
     /// Spare memory was returned, or kept and is spare no longer.
     fn returned(&mut self, bytes: u64) {
         self.held = self.held.saturating_sub(bytes);
-        // A pass that worked in batches has ended. What it reserved beside
-        // them is remembered at half its weight for the next pass, so that a
-        // single large reservation early in a run does not hold every later
-        // pass's batches to one object; a pass that asks for it again
-        // restores its full weight at once.
-        if self.held == 0 {
-            self.largest_beside /= 2;
-        }
+        // What was reserved beside batches is not forgotten when spare memory
+        // returns to nothing: that happens between every two batches of a
+        // pass, and forgetting it there let the next batch take the room a
+        // stream taken by itself then needed (minq-50k-8g-s10, supply).
     }
 }
 

@@ -68,10 +68,18 @@ pub struct StreamSupplySummary {
 
 /// No native query, path construction, owned key, or map clone precedes this
 /// estimate. A caller can therefore pay before the first summary observation.
+///
+/// The mapping term follows the file's own length, as for a batch: a file
+/// has no more extents than clusters. Sized by the longest mapping any file
+/// may have, a stream of 312 bytes taken by itself asked for 72 MB and a
+/// 2 GiB machine was refused for it (minq-50k-8g-s10).
 pub(super) fn workspace_bytes(tree: &PrivateTree, index: usize, name: &[u16]) -> io::Result<u64> {
-    workspace_bytes_with(tree, index, name, |_| {
-        crate::retrieval_paging::max_returned_bytes()
-    })
+    workspace_bytes_with(
+        tree,
+        index,
+        name,
+        crate::retrieval_paging::returned_bytes_for_stream,
+    )
 }
 /// [`workspace_bytes`] for a stream that a batch pays for before a helper
 /// thread observes it. A batch holds one of these for every stream it

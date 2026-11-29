@@ -152,18 +152,13 @@ const HEX_VALUES: [u8; 256] = {
 /// JSON strings and therefore always start with `b'"'` (`0x22`), never `0x00`.
 const RAW_CHUNK_TAG: u8 = 0x00;
 
-fn decode_chunk(payload: &[u8], maximum: usize) -> io::Result<Vec<u8>> {
+fn decode_chunk(payload: &[u8], maximum: usize) -> io::Result<Cow<'_, [u8]>> {
     if let Some((&RAW_CHUNK_TAG, raw)) = payload.split_first() {
         require(
             raw.len() <= maximum,
             "noncanonical native observation chunk",
         )?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(raw.len())
-            .map_err(io::Error::other)?;
-        bytes.extend_from_slice(raw);
-        return Ok(bytes);
+        return Ok(Cow::Borrowed(raw));
     }
     let text: &str = serde_json::from_slice(payload).map_err(io::Error::other)?;
     let input = text.as_bytes();
@@ -183,7 +178,7 @@ fn decode_chunk(payload: &[u8], maximum: usize) -> io::Result<Vec<u8>> {
         bytes.push((high << 4) | (low & 0x0f));
     }
     require(seen & 0xf0 == 0, "noncanonical native observation chunk")?;
-    Ok(bytes)
+    Ok(Cow::Owned(bytes))
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,37 +230,41 @@ impl FileRow {
     }
 }
 
-#[derive(Serialize)]
 struct BorrowedFileRow<'a> {
     request: &'a NativeRequestRow,
     observation: BorrowedObservation<'a>,
     logical: BorrowedLogical<'a>,
-    #[serde(skip_serializing_if = "zero")]
     repeated: u8,
 }
 
-fn zero(value: &u8) -> bool {
-    *value == 0
+// The existing reader accepts both positional and named forms for these
+// structures. Keep their field order identical to FileRow, Observation and
+// LogicalFile. Query values still carry all the independently read bytes.
+impl Serialize for BorrowedFileRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            self.request,
+            &self.observation,
+            &self.logical,
+            self.repeated,
+        )
+            .serialize(serializer)
+    }
 }
 
 #[derive(Serialize)]
-struct BorrowedObservation<'a> {
-    identity: &'a FileIdentity,
-    open_error: Option<i32>,
-    before: &'a Option<Snapshot>,
-    after: Option<&'a Snapshot>,
-    streams_before: &'a Option<StreamCapture>,
-    streams_after: Option<&'a StreamCapture>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    case_only_fallback: Option<&'a DirectoryCaseFallback>,
-}
+struct BorrowedObservation<'a>(
+    &'a FileIdentity,
+    Option<i32>,
+    &'a Option<Snapshot>,
+    Option<&'a Snapshot>,
+    &'a Option<StreamCapture>,
+    Option<&'a StreamCapture>,
+    Option<&'a DirectoryCaseFallback>,
+);
 
 #[derive(Serialize)]
-struct BorrowedLogical<'a> {
-    identity: &'a FileIdentity,
-    before: &'a [StreamHash],
-    after: &'a [StreamHash],
-}
+struct BorrowedLogical<'a>(&'a FileIdentity, &'a [StreamHash], &'a [StreamHash]);
 
 impl<'a> BorrowedFileRow<'a> {
     fn new(
@@ -279,28 +278,28 @@ impl<'a> BorrowedFileRow<'a> {
         let hashes = !logical.before.is_empty() && logical.before == logical.after;
         Self {
             request,
-            observation: BorrowedObservation {
-                identity: &observation.identity,
-                open_error: observation.open_error,
-                before: &observation.before,
-                after: if snapshot {
+            observation: BorrowedObservation(
+                &observation.identity,
+                observation.open_error,
+                &observation.before,
+                if snapshot {
                     None
                 } else {
                     observation.after.as_ref()
                 },
-                streams_before: &observation.streams_before,
-                streams_after: if streams {
+                &observation.streams_before,
+                if streams {
                     None
                 } else {
                     observation.streams_after.as_ref()
                 },
-                case_only_fallback: observation.case_only_fallback.as_ref(),
-            },
-            logical: BorrowedLogical {
-                identity: &logical.identity,
-                before: &logical.before,
-                after: if hashes { &[] } else { &logical.after },
-            },
+                observation.case_only_fallback.as_ref(),
+            ),
+            logical: BorrowedLogical(
+                &logical.identity,
+                &logical.before,
+                if hashes { &[] } else { &logical.after },
+            ),
             repeated: u8::from(snapshot) * SNAPSHOT_REPEATED
                 | u8::from(streams) * STREAMS_REPEATED
                 | u8::from(hashes) * HASHES_REPEATED,
@@ -314,6 +313,30 @@ struct PagedNamespaceRow {
     file: NamespaceFile,
     before_queries: u64,
     evidence_bytes: u64,
+}
+
+/// The ordinary-file row that carries identity alone. The existing namespace
+/// reader restores absent optional fields as None. Directory results and
+/// open failures keep all of their own fields.
+#[derive(Serialize)]
+struct EmptyNamespaceRow {
+    identity: (u64, u16),
+}
+
+fn decode_namespace_row(
+    reader: &mut Reader,
+    row: RowIndex,
+    budget: NativeObservationBudget,
+) -> io::Result<NamespaceFile> {
+    let mut file: NamespaceFile = decode_row(reader, row, budget)?;
+    if row.repeats() {
+        require(
+            file.before.is_some() && file.after.is_none(),
+            "native namespace row cannot repeat its directory listing",
+        )?;
+        file.after.clone_from(&file.before);
+    }
+    Ok(file)
 }
 
 pub(crate) struct NativePageWriter {
@@ -390,8 +413,13 @@ impl NativePageWriter {
     ) -> io::Result<()> {
         require(!self.poisoned, "native page writer is incomplete")?;
         self.poisoned = true;
-        // The rows' byte fields are written as hex (owner's decision D3).
-        let _hex = crate::attestation::byte_text::hex_rows();
+        // File rows use positional query fields. Namespace and header rows
+        // retain their existing format and decode memory factors.
+        let _encoding = if phase == 0 {
+            crate::attestation::byte_text::compact_file_rows()
+        } else {
+            crate::attestation::byte_text::hex_rows()
+        };
         let mut sink = ChunkSink {
             writer: &mut self.writer,
             budget: self.budget,
@@ -399,7 +427,8 @@ impl NativePageWriter {
             ordinal,
             chunk,
             bytes: 0,
-            buffer: Vec::new(),
+            buffer: vec![RAW_CHUNK_TAG],
+            repeated,
             payer: self.beyond_window.as_ref().map(|(payer, _)| &**payer),
             paid: self
                 .beyond_window
@@ -450,7 +479,36 @@ impl NativePageWriter {
             self.namespace < self.files,
             "native namespace row count differs",
         )?;
-        self.row(1, self.namespace, row)?;
+        if row.open_error.is_none()
+            && row.identity_before.is_none()
+            && row.identity_after.is_none()
+            && row.standard.is_none()
+            && row.before.is_none()
+            && row.after.is_none()
+        {
+            self.row(
+                1,
+                self.namespace,
+                &EmptyNamespaceRow {
+                    identity: (row.identity.record_number, row.identity.sequence_number),
+                },
+            )?;
+        } else if row.before.is_some() && row.before == row.after {
+            // The reader accepts the existing named row and this positional
+            // form. Omit an after-listing only when every value is equal.
+            let repeated = (
+                &row.identity,
+                row.open_error,
+                &row.identity_before,
+                &row.identity_after,
+                &row.standard,
+                &row.before,
+                Option::<&DirectoryCapture>::None,
+            );
+            self.row_at(1, self.namespace, 0, &repeated, true)?;
+        } else {
+            self.row(1, self.namespace, row)?;
+        }
         self.add_resources(measured_row_resources(
             self.resources.profile,
             None,
@@ -569,7 +627,9 @@ struct ChunkSink<'a> {
     ordinal: u64,
     chunk: u64,
     bytes: u64,
+    // The raw tag is retained at byte zero between chunks.
     buffer: Vec<u8>,
+    repeated: bool,
     // A row longer than the collection's window was made for pays for the
     // rest as it grows, in steps that double: who is paid, the length paid
     // for so far, and what was paid, returned when the row is written.
@@ -579,13 +639,10 @@ struct ChunkSink<'a> {
 }
 impl ChunkSink<'_> {
     fn emit(&mut self) -> io::Result<()> {
-        let mut payload = Vec::with_capacity(1 + self.buffer.len());
-        payload.push(RAW_CHUNK_TAG);
-        payload.extend_from_slice(&self.buffer);
         self.writer
-            .push(&key(self.phase, self.ordinal, self.chunk), &payload)?;
+            .push(&key(self.phase, self.ordinal, self.chunk), &self.buffer)?;
         self.chunk = add(self.chunk, 1)?;
-        self.buffer.clear();
+        self.buffer.truncate(1);
         Ok(())
     }
 }
@@ -596,7 +653,10 @@ impl Write for ChunkSink<'_> {
         // A directory's row is its listing; every other row is held to the
         // row limit and paid for at the factor of rows of small values.
         let (limit, factor) = if self.phase == 1 {
-            (directory_row_limit(self.budget), DIRECTORY_ROW_FACTOR)
+            (
+                directory_row_limit(self.budget),
+                DIRECTORY_ROW_FACTOR * (1 + u64::from(self.repeated)),
+            )
         } else {
             (self.budget.max_row_bytes, 32)
         };
@@ -629,13 +689,12 @@ impl Write for ChunkSink<'_> {
                 self.paid = next;
             }
         }
+        let tagged_chunk_bytes = self.budget.chunk_bytes() + 1;
         while !bytes.is_empty() {
-            let n = bytes
-                .len()
-                .min(self.budget.chunk_bytes() - self.buffer.len());
+            let n = bytes.len().min(tagged_chunk_bytes - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
-            if self.buffer.len() == self.budget.chunk_bytes() {
+            if self.buffer.len() == tagged_chunk_bytes {
                 self.emit()?;
             }
         }
@@ -893,26 +952,18 @@ impl PagedNativeObservation {
         // its quotes, instead of decoding every chunk only to measure it.
         let written_here = reader.written_by_this_process();
         let chunk_at = |reader: &mut Reader, at: u64| -> io::Result<((u8, u64, u64), usize)> {
-            if written_here {
-                reader.with_record(at, |key, payload| {
-                    if let Some((&RAW_CHUNK_TAG, raw)) = payload.split_first() {
-                        require(
-                            raw.len() <= budget.chunk_bytes(),
-                            "noncanonical native observation chunk",
-                        )?;
-                        return Ok((decode_key(key)?, raw.len()));
-                    }
+            reader.with_record(at, |key, payload| {
+                let length = if written_here && payload.first() != Some(&RAW_CHUNK_TAG) {
                     require(
                         payload.len() >= 2 && payload.len().is_multiple_of(2),
                         "noncanonical native observation chunk",
                     )?;
-                    Ok((decode_key(key)?, (payload.len() - 2) / 2))
-                })
-            } else {
-                let record = reader.get(at)?;
-                let bytes = decode_chunk(&record.payload, budget.chunk_bytes())?;
-                Ok((decode_key(&record.key)?, bytes.len()))
-            }
+                    (payload.len() - 2) / 2
+                } else {
+                    decode_chunk(payload, budget.chunk_bytes())?.len()
+                };
+                Ok((decode_key(key)?, length))
+            })
         };
         while at < reader.len() {
             let ((phase, ordinal, chunk), paged_directory, repeated) =
@@ -921,7 +972,7 @@ impl PagedNativeObservation {
                     Ok((
                         key,
                         is_directory_query(payload),
-                        key.0 == 0 && payload.starts_with(&[RAW_CHUNK_TAG, REPEATED_MARKER]),
+                        key.0 <= 1 && payload.starts_with(&[RAW_CHUNK_TAG, REPEATED_MARKER]),
                     ))
                 })?;
             require(
@@ -1050,13 +1101,11 @@ impl PagedNativeObservation {
                     .is_some_and(|n| n <= budget.max_index_bytes),
                 "native observation index budget exceeded",
             )?;
+            if repeated {
+                index.records |= RowIndex::REPEATED;
+            }
             match phase {
-                0 => {
-                    if repeated {
-                        index.records |= RowIndex::REPEATED;
-                    }
-                    files.push(index);
-                }
+                0 => files.push(index),
                 1 => namespace.push(index),
                 _ => {
                     header_index = Some(index);
@@ -1158,7 +1207,7 @@ impl PagedNativeObservation {
         let _decode = self
             .memory
             .as_ref()
-            .map(|m| m.decode_file(self.budget, row, 0))
+            .map(|m| m.decode_rows(self.budget, Some(row), None))
             .transpose()?;
         decode_file_row(&mut self.reader.borrow_mut(), row, self.budget)
     }
@@ -1177,7 +1226,7 @@ impl PagedNativeObservation {
         require(start <= row.first, "native namespace query range differs")?;
         let mut reader = self.namespace_reader.borrow_mut();
         if start == row.first {
-            return Ok((decode_row(&mut reader, row, self.budget)?, None));
+            return Ok((decode_namespace_row(&mut reader, row, self.budget)?, None));
         }
         let metadata: PagedNamespaceRow = decode_row(&mut reader, row, self.budget)?;
         let middle = add(start, metadata.before_queries)?;
@@ -1385,7 +1434,7 @@ impl NativeObservationDomain for PagedNativeObservation {
         let memory = self
             .memory
             .as_ref()
-            .map(|m| m.decode_file(self.budget, file_index, namespace_index.bytes))
+            .map(|m| m.decode_rows(self.budget, Some(file_index), Some(namespace_index)))
             .transpose()?
             .flatten();
         let file = decode_file_row(&mut self.reader.borrow_mut(), file_index, self.budget)?;
@@ -1417,7 +1466,7 @@ impl NativeObservationDomain for PagedNativeObservation {
         let _decode = self
             .memory
             .as_ref()
-            .map(|m| m.decode(self.budget, 0, row.bytes))
+            .map(|m| m.decode_rows(self.budget, None, Some(row)))
             .transpose()?;
         let (namespace, queries) = self.namespace_row(i, row)?;
         require(
@@ -1478,8 +1527,11 @@ impl Read for ChunkReader<'_> {
             if self.next == self.row.records() {
                 return Ok(0);
             }
-            let record = self.reader.get(self.row.first + self.next)?;
-            self.buffer = decode_chunk(&record.payload, self.budget.chunk_bytes())?;
+            self.buffer = self
+                .reader
+                .with_record(self.row.first + self.next, |_, payload| {
+                    Ok(decode_chunk(payload, self.budget.chunk_bytes())?.into_owned())
+                })?;
             self.next += 1;
             self.position = 0;
         }
@@ -1536,6 +1588,91 @@ fn decode_row<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+
+    #[test]
+    fn namespace_rows_omit_only_absent_or_equal_evidence() -> io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("namespace.pages");
+        let budget = NativeObservationBudget {
+            pages: PageBudget {
+                max_page_bytes: 4096,
+                max_records_per_page: 8,
+                max_records: 32,
+                max_pages: 32,
+                max_file_bytes: 128 << 10,
+            },
+            max_row_bytes: 4096,
+            max_total_row_bytes: 64 << 10,
+            max_index_bytes: 1024,
+        };
+        let mut row = NamespaceFile {
+            identity: FileIdentity {
+                record_number: 65543,
+                sequence_number: 4,
+            },
+            open_error: None,
+            identity_before: None,
+            identity_after: None,
+            standard: None,
+            before: None,
+            after: None,
+        };
+        let named = serde_json::to_vec(&row)?;
+        let mut writer =
+            NativePageWriter::new(&path, budget, ResourceProfile::ExperimentalStreamingTreeV2)?;
+        writer.files = 4;
+        writer.namespace(&row)?;
+        row.open_error = Some(5);
+        writer.namespace(&row)?;
+        let failed = serde_json::to_vec(&row)?;
+        row.open_error = None;
+        let listing = DirectoryCapture {
+            calls: vec![Query {
+                class: 10,
+                bytes: vec![17; 24],
+                native_error: None,
+            }],
+            refusal: None,
+        };
+        row.before = Some(listing.clone());
+        row.after = Some(listing.clone());
+        writer.namespace(&row)?;
+        row.after.as_mut().unwrap().calls[0].bytes[0] = 18;
+        writer.namespace(&row)?;
+        let file = writer.writer.finish()?;
+        let mut reader = Reader::open(&path, &file.sha256, PURPOSE, budget.pages)?;
+        reader.with_record(0, |_, payload| {
+            let bytes = decode_chunk(payload, budget.chunk_bytes())?;
+            assert!(matches!(bytes, Cow::Borrowed(_)));
+            assert_eq!(&*bytes, br#"{"identity":[65543,4]}"#);
+            let actual: NamespaceFile = serde_json::from_slice(&bytes)?;
+            assert_eq!(serde_json::to_vec(&actual)?, named);
+            Ok(())
+        })?;
+        reader.with_record(1, |_, payload| {
+            let bytes = decode_chunk(payload, budget.chunk_bytes())?;
+            assert_eq!(&*bytes, &failed);
+            Ok(())
+        })?;
+        for (first, expected_after) in [(2, &listing), (3, row.after.as_ref().unwrap())] {
+            let (bytes, repeated) = reader.with_record(first, |_, payload| {
+                Ok((
+                    payload.len() as u64 - 1,
+                    payload.starts_with(&[RAW_CHUNK_TAG, REPEATED_MARKER]),
+                ))
+            })?;
+            assert_eq!(repeated, first == 2);
+            let index = RowIndex {
+                first,
+                bytes,
+                records: if repeated { 1 | RowIndex::REPEATED } else { 1 },
+            };
+            let reopened = decode_namespace_row(&mut reader, index, budget)?;
+            assert_eq!(reopened.before.as_ref(), Some(&listing));
+            assert_eq!(reopened.after.as_ref(), Some(expected_after));
+        }
+        Ok(())
+    }
 
     #[test]
     fn repeated_file_evidence_round_trips_equal_values_and_preserves_differences() -> io::Result<()>
@@ -1616,12 +1753,29 @@ mod directory_tests {
             before: vec![hash.clone()],
             after: vec![hash],
         };
+        let legacy_bytes = {
+            let _hex = crate::attestation::byte_text::hex_rows();
+            let mut legacy = FileRow {
+                request: request.clone(),
+                observation: observation.clone(),
+                logical: logical.clone(),
+                repeated: SNAPSHOT_REPEATED | STREAMS_REPEATED | HASHES_REPEATED,
+            };
+            legacy.observation.after = None;
+            legacy.observation.streams_after = None;
+            legacy.logical.after.clear();
+            serde_json::to_vec(&legacy)?
+        };
+        let legacy = serde_json::from_slice::<FileRow>(&legacy_bytes)?.expand(true)?;
+        assert_eq!(legacy.observation.after, observation.after);
+        assert_eq!(legacy.logical.after, logical.after);
         let mut writer =
             NativePageWriter::new(&path, budget, ResourceProfile::ExperimentalStreamingTreeV2)?;
         writer.file(&request, &observation, &logical)?;
         // The metadata page reader can inspect the private row without a full
         // native observation header or any claim of source authority.
         let bytes = writer.total;
+        assert!(bytes < legacy_bytes.len() as u64);
         let file = writer.writer.finish()?;
         let mut reader = Reader::open(&path, &file.sha256, PURPOSE, budget.pages)?;
         reader.with_record(0, |_, payload| {

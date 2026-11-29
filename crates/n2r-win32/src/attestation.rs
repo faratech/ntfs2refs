@@ -1,5 +1,5 @@
 //! Read-only native file-handle observations. These do not authorize conversion.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use std::{borrow::Cow, collections::BTreeSet, io};
 
 pub const MAX_FILES: usize = 256;
@@ -649,12 +649,26 @@ mod request_tests {
         assert!(request.validate().is_err());
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Query {
     pub class: i32,
     #[serde(with = "byte_text")]
     pub bytes: Vec<u8>,
     pub native_error: Option<i32>,
+}
+
+impl Serialize for Query {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = byte_text::WireBytes(&self.bytes);
+        if byte_text::writing_compact_file_row() {
+            return (self.class, bytes, self.native_error).serialize(serializer);
+        }
+        let mut query = serializer.serialize_struct("Query", 3)?;
+        query.serialize_field("class", &self.class)?;
+        query.serialize_field("bytes", &bytes)?;
+        query.serialize_field("native_error", &self.native_error)?;
+        query.end()
+    }
 }
 
 /// How the byte fields of an observation (`Query::bytes`,
@@ -671,26 +685,43 @@ pub struct Query {
 /// earlier build (a run it left interrupted, which a recovery reopens) reads
 /// as it did.
 pub(crate) mod byte_text {
-    use serde::{Deserializer, Serializer, de};
+    use serde::{Deserializer, Serialize, Serializer, de};
     use std::cell::Cell;
 
+    #[derive(Clone, Copy)]
+    enum Wire {
+        Ordinary,
+        Hex,
+        CompactFile,
+    }
+
     thread_local! {
-        static HEX: Cell<bool> = const { Cell::new(false) };
+        static WIRE: Cell<Wire> = const { Cell::new(Wire::Ordinary) };
     }
 
     /// While held, this thread writes byte fields as hex strings.
-    pub(crate) struct HexRows(bool);
-    pub(crate) fn hex_rows() -> HexRows {
-        HexRows(HEX.with(|hex| hex.replace(true)))
+    pub(crate) struct RowEncoding(Wire);
+    pub(crate) fn hex_rows() -> RowEncoding {
+        RowEncoding(WIRE.with(|wire| wire.replace(Wire::Hex)))
     }
-    impl Drop for HexRows {
+    /// Private file rows also omit names of the fixed fields in each query.
+    pub(crate) fn compact_file_rows() -> RowEncoding {
+        RowEncoding(WIRE.with(|wire| wire.replace(Wire::CompactFile)))
+    }
+    pub(super) fn writing_compact_file_row() -> bool {
+        WIRE.with(|wire| matches!(wire.get(), Wire::CompactFile))
+    }
+    impl Drop for RowEncoding {
         fn drop(&mut self) {
-            HEX.with(|hex| hex.set(self.0));
+            WIRE.with(|wire| wire.set(self.0));
         }
     }
 
+    #[derive(Serialize)]
+    pub(super) struct WireBytes<'a>(#[serde(serialize_with = "serialize")] pub &'a [u8]);
+
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        if HEX.with(Cell::get) {
+        if WIRE.with(|wire| !matches!(wire.get(), Wire::Ordinary)) {
             serializer.serialize_str(&hex::encode(bytes))
         } else {
             // What `Vec<u8>` writes by itself.
@@ -721,7 +752,7 @@ pub(crate) mod byte_text {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{Query, SecurityQuery};
+        use super::super::{IoctlQuery, Query, SecurityQuery};
 
         #[test]
         fn byte_fields_are_hex_only_inside_a_scope_and_read_in_either_form() {
@@ -770,6 +801,38 @@ pub(crate) mod byte_text {
                 serde_json::from_str::<Query>(r#"{"class":1,"bytes":[256],"native_error":null}"#)
                     .is_err()
             );
+        }
+
+        #[test]
+        fn only_file_rows_write_queries_as_positions() {
+            let query = Query {
+                class: 18,
+                bytes: vec![0, 0xff],
+                native_error: None,
+            };
+            let ioctl = IoctlQuery {
+                code: 1,
+                input: vec![7, 1],
+                bytes: vec![0, 0xff],
+                native_error: Some(5),
+            };
+            let named = serde_json::to_string(&ioctl).unwrap();
+            let _compact = super::compact_file_rows();
+            let query_row = serde_json::to_string(&query).unwrap();
+            let ioctl_row = serde_json::to_string(&ioctl).unwrap();
+            assert_eq!(query_row, r#"[18,"00ff",null]"#);
+            assert_eq!(ioctl_row, r#"[1,[7,1],"00ff",5]"#);
+            assert_eq!(serde_json::from_str::<Query>(&query_row).unwrap(), query);
+            assert_eq!(
+                serde_json::from_str::<IoctlQuery>(&ioctl_row).unwrap(),
+                ioctl
+            );
+            assert_eq!(serde_json::from_str::<IoctlQuery>(&named).unwrap(), ioctl);
+            {
+                let _named_hex = super::hex_rows();
+                assert_eq!(serde_json::to_string(&ioctl).unwrap(), named);
+            }
+            assert_eq!(serde_json::to_string(&ioctl).unwrap(), ioctl_row);
         }
     }
 }
@@ -1281,12 +1344,12 @@ pub struct NamespaceFile {
     pub before: Option<DirectoryCapture>,
     pub after: Option<DirectoryCapture>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectoryCapture {
     pub calls: Vec<Query>,
     pub refusal: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct IoctlQuery {
     pub code: u32,
     pub input: Vec<u8>,
@@ -1294,9 +1357,29 @@ pub struct IoctlQuery {
     pub bytes: Vec<u8>,
     pub native_error: Option<i32>,
 }
+
+impl Serialize for IoctlQuery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = ioctl_bytes::WireBytes(&self.bytes);
+        if byte_text::writing_compact_file_row() {
+            return (self.code, &self.input, bytes, self.native_error).serialize(serializer);
+        }
+        let mut query = serializer.serialize_struct("IoctlQuery", 4)?;
+        query.serialize_field("code", &self.code)?;
+        query.serialize_field("input", &self.input)?;
+        query.serialize_field("bytes", &bytes)?;
+        query.serialize_field("native_error", &self.native_error)?;
+        query.end()
+    }
+}
+
 mod ioctl_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     const MAX: usize = crate::bitmap_paging::PAGE_BYTES;
+
+    #[derive(Serialize)]
+    pub(super) struct WireBytes<'a>(#[serde(serialize_with = "serialize")] pub &'a [u8]);
+
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         if bytes.len() > MAX {
             return Err(serde::ser::Error::custom("native IOCTL blob exceeds bound"));

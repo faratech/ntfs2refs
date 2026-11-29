@@ -312,12 +312,11 @@ fn prepare_partition_target_capture_inner(
                     .with_closing_bytes(closing);
             let mut capacity = |progress: CaptureProgress| -> Result<()> {
                 let available = n2r_win32::discovery::observe_volume_space(&scratch_root)?;
-                let required = progress.required_available_bytes(arena.allocation_slack_bytes())?;
-                ensure!(
-                    available.available_bytes_to_caller >= required,
-                    "partition capture lacks remaining journal/reserve capacity"
-                );
-                Ok(())
+                progress.require_available(
+                    &scratch_root,
+                    available.available_bytes_to_caller,
+                    arena.allocation_slack_bytes(),
+                )
             };
             capture_target_selected(
                 candidate,

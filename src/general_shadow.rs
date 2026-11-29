@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 #[cfg(windows)]
 pub(crate) mod capture_index;
+mod capture_memory;
 #[cfg(windows)]
 mod literal_pack;
 #[cfg(windows)]

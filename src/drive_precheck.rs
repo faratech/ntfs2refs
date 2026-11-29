@@ -69,12 +69,17 @@ pub(super) struct Estimate {
     /// what is free now.
     pub memory_needed_bytes: u64,
     pub memory_free_bytes: u64,
+    pub physical_available_bytes: Option<u64>,
+    pub commit_available_bytes: Option<u64>,
     /// Free working storage a conversion needs at least, and what is free.
     pub working_needed_bytes: u64,
     pub working_free_bytes: u64,
 }
 
 impl Estimate {
+    pub(super) fn projected_handles(&self) -> std::io::Result<u64> {
+        SourceResourceAdmission::handles_for(self.files, self.directories, self.streams)
+    }
     /// Planning range in seconds from the original virtual-disk measurements.
     /// The model uses object counts and logical bytes. Verification mode,
     /// memory pressure and storage throughput can shift the observed duration.
@@ -382,7 +387,13 @@ fn read_in(
             .saturating_sub(super::resource::reserve(available.scratch_available_bytes)),
     );
     let resources = super::resource::budget(available, scratch, 0)?;
-    let arena = ArtifactArena::new(directory, resources, &[source.binding.clone()])?;
+    let arena = ArtifactArena::new_with_reserve(
+        directory,
+        resources,
+        &[source.binding.clone()],
+        super::resource::reserve(available.scratch_available_bytes),
+        n2r_win32::resource_native::memory_limit(),
+    )?;
     ensure!(
         arena
             .volume_guid_path()?
@@ -628,6 +639,10 @@ fn read(
         object_ids: object_ids.as_ref().map_or(0, |ids| ids.len()),
         memory_needed_bytes: memory_needed(raw.file_count(), files, directories, streams),
         memory_free_bytes: available.available_physical_bytes,
+        physical_available_bytes: n2r_win32::resource_native::physical_memory_now()
+            .ok()
+            .map(|(free, _)| free),
+        commit_available_bytes: n2r_win32::resource_native::committable_bytes().ok(),
         working_needed_bytes: working_needed(logical_bytes),
         working_free_bytes: available.scratch_available_bytes,
     };
@@ -666,7 +681,10 @@ fn read(
         files,
         directories,
         streams,
-        conversion_resources,
+        super::resource::fund_observed_handles(
+            conversion_resources,
+            Some(estimate.projected_handles()?),
+        ),
     );
     match admission {
         Err(error) => {
@@ -990,9 +1008,21 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             mib(estimate.working_free_bytes)
         ),
         format!(
-            "Memory: planning estimate {} free; {} are free now.",
+            "Memory: planning estimate {} free; {} counted for this run.",
             mib(estimate.memory_needed_bytes),
             mib(estimate.memory_free_bytes)
+        ),
+        format!(
+            "Windows reports {} of available physical RAM and {} of available commit. The base reserve on the selected working volume is {}. Capture measures the durable journal requirement before apply.",
+            estimate
+                .physical_available_bytes
+                .map(mib)
+                .unwrap_or_else(|| "an unknown amount".into()),
+            estimate
+                .commit_available_bytes
+                .map(mib)
+                .unwrap_or_else(|| "an unknown amount".into()),
+            mib(super::resource::reserve(estimate.working_free_bytes))
         ),
         format!(
             "Time: planning estimate {} to {} for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.",
@@ -1072,6 +1102,8 @@ mod tests {
             object_ids: 0,
             memory_needed_bytes: memory_needed(files + directories + 30, files, directories, files),
             memory_free_bytes: 8 << 30,
+            physical_available_bytes: Some(8 << 30),
+            commit_available_bytes: Some(12 << 30),
             working_needed_bytes: working_needed(0),
             working_free_bytes: 100 << 30,
         }

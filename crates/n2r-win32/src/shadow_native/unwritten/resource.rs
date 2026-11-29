@@ -1,7 +1,10 @@
 //! V4-only native-placement budgets. These helpers carry real payer leases;
 //! they do not create file, source, device, or move authority.
-use super::{destination_limits, invalid};
+#[cfg(test)]
+use super::destination_limits;
+use super::invalid;
 use crate::{
+    bitmap_window,
     retrieval_paging::{self, Capture, Limits},
     shadow_native::report_memory::{ReportMemoryAccountant, ReportMemoryLease},
     tree_resources::SourceResourceAdmission,
@@ -134,14 +137,13 @@ impl ResourcePlacement {
     pub(super) fn move_workspace(
         &self,
         file_bytes: u64,
-        clusters: u32,
+        windows: bitmap_window::Limits,
         tracked: usize,
         record_destination_bitmap: bool,
     ) -> io::Result<Lease> {
-        if clusters == 0 || tracked > self.max_tracked_slots {
+        if tracked > self.max_tracked_slots {
             return Err(invalid("resource move workspace bounds differ"));
         }
-        let windows = destination_limits(clusters)?;
         let retrieval_bytes = self.retrieval_bytes_for(file_bytes);
         let bytes = (retrieval_bytes as u64)
             .checked_mul(8)
@@ -268,16 +270,35 @@ mod workspace_tests {
         )
         .unwrap();
         let state = payer.held();
-        let workspace = placement.move_workspace(1 << 30, 1, 0, true).unwrap();
+        let windows = destination_limits(1, (8 << 30) / 4096).unwrap();
+        let workspace = placement.move_workspace(1 << 30, windows, 0, true).unwrap();
         let full = payer.held() - state;
         assert!(full > 0);
         drop(workspace);
         assert_eq!(payer.held(), state);
-        let fast_workspace = placement.move_workspace(1 << 30, 1, 0, false).unwrap();
+        let fast_workspace = placement
+            .move_workspace(1 << 30, windows, 0, false)
+            .unwrap();
         let fast = payer.held() - state;
         assert!(fast < full, "fast {fast}, full {full}");
         drop(fast_workspace);
         assert_eq!(payer.held(), state);
+    }
+
+    #[test]
+    fn destination_query_can_cover_the_last_cluster_after_rounding_to_zero() {
+        for clusters in [1u64, 9, (8 << 30) / 4096 - 1] {
+            let limits = destination_limits(1, clusters).unwrap();
+            let last_byte = (clusters - 1) / 8;
+            assert_eq!(limits.page_bytes as u64, last_byte + 17);
+            assert!(limits.max_returned_bytes >= 2 * limits.page_bytes);
+        }
+        assert_eq!(
+            destination_limits(1, u64::MAX).unwrap().page_bytes,
+            crate::bitmap_paging::PAGE_BYTES
+        );
+        assert!(destination_limits(0, 1).is_err());
+        assert!(destination_limits(2, 1).is_err());
     }
 
     #[test]

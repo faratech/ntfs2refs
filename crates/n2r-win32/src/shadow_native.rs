@@ -243,7 +243,10 @@ fn gather_batch<O, L>(
                 objects.push(object);
                 leases.push(lease);
             }
-            Err(_) if !objects.is_empty() => break,
+            Err(_) if !objects.is_empty() => {
+                crate::perf::add_call(crate::perf::Point::BatchCut);
+                break;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -279,7 +282,10 @@ fn gather_ahead<O, L>(
                 objects.push(object);
                 leases.push(lease);
             }
-            Err(_) => break,
+            Err(_) => {
+                crate::perf::add_call(crate::perf::Point::BatchCut);
+                break;
+            }
         }
     }
     (objects, leases)
@@ -340,7 +346,10 @@ fn each_at_once_bounded<T: Sync, U: Send>(
         for item in items {
             match workspace(item).and_then(|bytes| payer.reserve_spare(bytes).ok()) {
                 Some(lease) => paid.push(lease),
-                None => break,
+                None => {
+                    crate::perf::add_call(crate::perf::Point::BatchCut);
+                    break;
+                }
             }
         }
         let wanted = std::thread::available_parallelism()

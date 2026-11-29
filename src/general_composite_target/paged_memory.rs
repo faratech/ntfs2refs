@@ -119,7 +119,7 @@ impl SpillSource for ArenaSpillSource {
         let permit = self
             .group
             .reserve_file(&path, INITIAL_RESERVATION)
-            .map_err(io::Error::other)?;
+            .map_err(crate::artifact_arena::scratch_write_error)?;
         Ok(Box::new(ArenaSpillFile {
             permit,
             reserved: INITIAL_RESERVATION,
@@ -155,12 +155,25 @@ impl SpillFile for ArenaSpillFile {
             .ok_or_else(|| io::Error::other("spill file size overflow"))?;
         if next > self.reserved {
             let needed = next - self.reserved;
-            if needed < GROWTH_BATCH && self.permit.extend(GROWTH_BATCH).is_ok() {
-                self.reserved += GROWTH_BATCH;
-            } else {
-                self.permit.extend(needed).map_err(io::Error::other)?;
-                self.reserved = next;
+            if next > self.budget.max_file_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "report exceeds its pinned file allowance",
+                ));
             }
+            let mut growth = needed
+                .max(GROWTH_BATCH)
+                .min(self.budget.max_file_bytes - self.reserved);
+            if let Err(error) = self.permit.extend(growth) {
+                if growth == needed || !crate::artifact_arena::is_scratch_capacity_error(&error) {
+                    return Err(crate::artifact_arena::scratch_write_error(error));
+                }
+                growth = needed;
+                self.permit
+                    .extend(growth)
+                    .map_err(crate::artifact_arena::scratch_write_error)?;
+            }
+            self.reserved += growth;
         }
         self.written = next;
         Ok(())

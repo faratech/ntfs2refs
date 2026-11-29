@@ -15,6 +15,8 @@ use std::{
 };
 
 const DIRECTORY_BYTES: u64 = 32;
+mod merge_memory;
+pub(crate) use merge_memory::MemoryRecords;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

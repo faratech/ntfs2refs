@@ -564,9 +564,10 @@ physical memory for admission. `--check` reports the current estimates.
 What a run holds only to go faster follows the machine while it runs. A few
 times a second it looks at the memory Windows has available: where more has
 become free it uses it, and where another program has taken memory it gives
-its caches back, those it used longest ago first, so that a tenth of the
-machine's memory (at least 1 GiB) stays free and Windows does not have to
-page for them. A run with `--memory-limit` keeps tracked reservations within
+its least recently used caches back. On a 2 GiB guest it keeps 256 MiB
+of physical headroom for optional work. The headroom grows to 1 GiB
+at 8 GiB of RAM and to a tenth of RAM on larger machines when that
+exceeds 1 GiB. A run with `--memory-limit` keeps tracked reservations within
 its specified budget.
 
 What a run holds in memory only to go faster (stores it looks things up in,
@@ -584,8 +585,25 @@ the reservation ceiling. With a smaller budget the converter can evict more
 caches and run slower. `--check` estimates the memory the volume needs, and
 admission can refuse an insufficient reservation budget before building the
 shadow. Recovery accepts the option too. The automatic recovery of a running
-Windows conversion starts with the conversion's configured budget. If it
-fails under that budget, it retries with the default budget.
+Windows conversion uses the conversion's configured ceiling. Older staged
+sessions retain their recorded recovery behavior, including an automatic
+retry under the default budget.
+
+During preparation the converter samples available physical memory and
+commit, including when a memory ceiling is set. Native walk blocks can
+stay in leased RAM when scratch is tight, spill when disk space returns,
+and stay in RAM again when memory pressure subsides. Fresh conversions
+share a metadata pool on the selected working volume. Files draw from
+it as they grow and return unused reservations when verified or retired.
+The aggregate working-storage budget and each file's format limit are
+set at the start of the run. Space freed later can fund a reservation
+within those limits. A merge can move a small, verified sort input into
+leased RAM to reclaim its temporary data file.
+During capture a temporary literal batch can stay in RAM if its
+disk allocation is refused. The full journal and recovery reserve must
+still fit on persistent storage. Before a required preparation metadata
+write or capture batch, the converter can wait up to five minutes for
+capacity and reports the shortage if the wait expires.
 
 ## A partition on the Windows disk
 

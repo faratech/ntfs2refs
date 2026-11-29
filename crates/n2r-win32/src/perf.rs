@@ -46,6 +46,10 @@ points! {
     SourceNamespace => "source namespace observation",
     ShadowObject => "shadow object observation",
     NativeReportSpill => "native report spill",
+    ReportBlockToScratch => "native report blocks moved from RAM to scratch",
+    ReportBlockInRam => "native report blocks kept in RAM after spilling",
+    MetadataBorrowed => "metadata growth using released scratch",
+    SortToRam => "temporary merge data reclaimed on disk after transfer to RAM",
     OwnedDirectoryStream => "streamed shadow constructor directory",
     JournalScan => "journal scan",
     TargetCheck => "changed-range check",
@@ -70,6 +74,18 @@ points! {
     // the owner's own "device read". Lanes read on their own threads: the
     // time is theirs added up, not wall clock.
     LaneRead => "lane read",
+    // Wall time a required writer waited for working storage to come back.
+    ScratchWait => "wait for working storage",
+    // Rows of a walk written to working storage, and read back from it.
+    RowsSpillWrite => "walk rows written to scratch",
+    RowsSpillRead => "walk rows read back from scratch",
+    // A chunk of a store decoded because the store was not held in memory.
+    StoreChunkDecode => "store chunk decode",
+    // Temporary RAM asked for instead of working storage, and refused.
+    TemporaryRefusal => "temporary RAM refused",
+    // A batch that ended before its size because its next object could not
+    // be paid for: one call per batch cut short.
+    BatchCut => "batches cut short for memory",
 }
 const COUNT: usize = LABELS.len();
 
@@ -262,6 +278,21 @@ fn finish_steps(phase: &str) {
     // moment the whole run peaked.
     let floor = LEDGER_LIMIT.load(Relaxed) / 16;
     let mut text = String::new();
+    // The live ceiling the machine allowed at its lowest and highest in the
+    // phase, and the largest single request the run could not do without.
+    let low = CEILING_LOW.swap(u64::MAX, Relaxed);
+    let high = CEILING_HIGH.swap(0, Relaxed);
+    let largest = LARGEST_NEEDED.swap(0, Relaxed);
+    if high != 0 {
+        text.push_str(&format!(
+            " | live ceiling {}..{} MiB",
+            low.min(high) >> 20,
+            high >> 20
+        ));
+    }
+    if largest != 0 {
+        text.push_str(&format!(" | largest single request {} MiB", largest >> 20));
+    }
     for (name, peak, holders) in steps.memory.drain(..) {
         if peak >= floor.max(1) {
             let largest: Vec<&str> = holders.split(", ").take(3).collect();
@@ -353,6 +384,23 @@ fn holders_due(needed: u64, described: u64, limit: u64) -> bool {
     described
         .checked_add((limit / 64).max(1))
         .is_some_and(|due| needed >= due)
+}
+
+static CEILING_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
+static CEILING_HIGH: AtomicU64 = AtomicU64::new(0);
+static LARGEST_NEEDED: AtomicU64 = AtomicU64::new(0);
+
+/// The ceiling a sample of the machine allowed the ledger (what it holds and
+/// what Windows has available beyond what is kept free). At most a few times
+/// a second.
+pub fn note_ceiling(bytes: u64) {
+    CEILING_LOW.fetch_min(bytes, Relaxed);
+    CEILING_HIGH.fetch_max(bytes, Relaxed);
+}
+
+/// A single reservation the run could not do without was asked for.
+pub fn note_needed_request(bytes: u64) {
+    LARGEST_NEEDED.fetch_max(bytes, Relaxed);
 }
 
 /// How far a run that fits itself to the machine went beyond the memory it
@@ -532,6 +580,12 @@ pub fn finish() {
             if given_up != 0 {
                 eprintln!(
                     "memory-caches: memory was short, and the run gave up {given_up} of the caches it holds only to go faster, those used longest ago first"
+                );
+            }
+            let last_resort = crate::evict::times_last_resort();
+            if last_resort != 0 {
+                eprintln!(
+                    "memory-last-resort: {last_resort} times a reservation the run needed found no room until rows it held went to working storage"
                 );
             }
         }

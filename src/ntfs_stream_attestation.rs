@@ -9,6 +9,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) const MATCHED_DETAIL: &str = "native observations match the supplied raw model";
+
 #[derive(Debug, Serialize)]
 pub struct Check {
     pub matched: bool,
@@ -19,7 +21,7 @@ impl Check {
         match result {
             Ok(()) => Self {
                 matched: true,
-                detail: "native observations match the supplied raw model".into(),
+                detail: MATCHED_DETAIL.into(),
             },
             Err(e) => Self {
                 matched: false,

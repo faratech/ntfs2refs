@@ -1728,8 +1728,8 @@ fn observe_and_select_scoped(
     } else {
         let opening_result_ram = capture_group.arena().reserve_ram(result_ram_bytes)?;
         let prelim_path = output.join("opening-native-tails.pages");
-        let prelim_permit =
-            capture_group.reserve_file(&prelim_path, result_budget.max_file_bytes)?;
+        let prelim_permit = capture_group
+            .reserve_preparation_metadata(&prelim_path, result_budget.max_file_bytes)?;
         n2r_win32::perf::step("walk shadow (opening)");
         let (preliminary, opening_aliases) = context.observe_target(
             target,
@@ -1874,7 +1874,8 @@ fn observe_and_select_scoped(
     };
     let closing_path = output.join("closing-native-tails.pages");
     let closing_result_ram = capture_group.arena().reserve_ram(result_ram_bytes)?;
-    let closing_permit = capture_group.reserve_file(&closing_path, result_budget.max_file_bytes)?;
+    let closing_permit =
+        capture_group.reserve_preparation_metadata(&closing_path, result_budget.max_file_bytes)?;
     n2r_win32::perf::step("walk shadow (closing)");
     let (native, windows_aliases) = context.observe_target(
         target,

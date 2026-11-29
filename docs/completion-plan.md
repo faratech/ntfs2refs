@@ -1107,6 +1107,38 @@ and Secure Boot enabled, Windows 11 build 26300.9457 reached the desktop
 from partition 3 on healthy ReFS 3.14 with 4 KiB clusters. Microsoft
 signatures on `winload.efi` and `refs.sys` were valid. Cleanup passed.
 
+The native observation writer now saves fixed file and query fields by
+position, records only identity for namespace rows without queries, and
+stores equal directory listings once. Reopening expands repeat records
+under the corresponding RAM lease and still reads the previous named
+rows. Single-chunk reads borrow authenticated raw bytes, and the writer
+passes its tagged buffer directly to the page store.
+
+On the 2 GiB guest with a 5 GiB scratch disk, the file-only change
+advanced the 100,000-file fixture from MFT record 93,585 to 50,744
+namespace rows. Compact identity rows advanced it to 60,095 namespace
+rows. With equal directory listings compacted too, converter SHA-256
+`2fef56a3e4e3a7186ff22d2540a0ea4bf567a9fd069c397d4e15f9f005eeeb0b`
+completed all 100,134 file and namespace rows. The resulting native
+page file was 253,739,509 bytes. The check passed with 3,267 MiB free
+and a 512 MiB converter ceiling. The harness sampled peak process
+memory at 346 MiB, and the converter reported 256 MiB of required
+reservations. The source metadata group then reached its separate
+258,241,536-byte scratch allowance while writing the comparison. The next
+page allocation would have exceeded that allowance by 421,043 bytes. The
+run restored unchanged NTFS before apply and passed cleanup. The amount
+needed to finish source comparison remains unmeasured on this fixture.
+
+The 50,000-file sample peaked at 913 MiB of sampled working storage,
+compared with 1,055 MiB on `8eb0f802`. Both runs used the 384 MiB ceiling
+and stopped on ReFS refusing deferred extent placement with error 5.
+The 76-object thorough fixture on the compact build reached its apply
+seal, resumed in a separate process, matched the independent listing
+and passed cleanup. The 20,027-object fast fixture used a 320 MiB ceiling
+for conversion and separate-process resume. It matched the independent
+listing and passed cleanup, with 125 MiB of required reservations in
+recovery. The workspace suite passed 1,272 tests with 15 ignored.
+
 Matrix probe `scale-readiness-capped-1128-072858-resume` used the
 expanded scratch volume and kept its host records on C: through
 `-RecordsDirectory`. Default-memory conversion of 25,000 wide files
@@ -1626,6 +1658,75 @@ Replaying all 32,539 retained records through the compact encoder reduced
 the ledger from 65,443,118 to 39,637,545 bytes. The decoded records
 matched, including all native input and output buffers. A native restart
 attempt still needs to demonstrate that the complete run fits its budget.
+
+## Adaptive RAM and working storage
+
+New whole-disk runs sample available physical memory and Windows commit
+during preparation. Required allocations can grow to the explicit converter
+limit after releasing optional work. Metadata groups can borrow unused
+admitted working storage. Temporary sort inputs, walk reports and capture
+batches can use leased RAM to relieve disk pressure. The journal, its
+recovery records and the provider's minimum free space require persistent
+storage. Existing publications keep their recorded limits.
+
+The 2 GiB guest with a 5 GiB scratch disk and a 320 MiB converter limit
+completed `adaptive-1129-0516-pressure` on converter SHA-256
+`1a2623c53903d23bdea3e63c7ce1a737bf812324b035dbab93ed25dca04758e5`.
+The pressure helper took and returned 128 MiB during payload supply. Guest
+free memory reached 153 MiB. Recovery started in another process at the
+same limit from the durable apply seal. All 20,027 objects matched and
+cleanup passed. The same binary's initial scratch-pressure attempt
+stopped in target capture before publication and restored NTFS. Required
+capture metadata reservations were subsequently given a bounded wait.
+
+Converter `7a823b5da9a6b564ab7beda23f579e203c4eb4ea46720351cda54d0b890a0f89`
+passed the corresponding `adaptive-1129-0536` trials for timed RAM
+pressure and resume, transient scratch pressure on the 4Kn fixture,
+mid-apply rollback, and thorough resume. The RAM trial spilled 79 report
+blocks. The scratch trial waited for a source-tail file when 530,075,648
+bytes were free and 1,068,819,228 were required. All four trials reported
+zero listing differences and successful cleanup. The 100,107-object case
+passed its check and stopped before publication at a 76,642,904-byte
+private-move workspace request. NTFS was restored. The bitmap query and
+its reservation can both use the bound from the actual partition geometry.
+
+On converter `1aee654a283f2e2853e34c6deffb2c837d6bc5ea2a574d9af425ed85b3729263`,
+the 8 GiB partition with 4 KiB clusters needed at most 262,160 bytes in
+one destination bitmap reply including the native header. The
+`adaptive-1129-0559-100k` precheck passed. The converter reached private
+placement, where both fresh bitmap views reported the requested destination
+occupied. Windows returned error 5 and all eight replans were exhausted.
+The converter reported restoring unchanged NTFS before publication, and
+the harness confirmed cleanup.
+Across 45 samples it reached 101,266 handles, 512,159,744 bytes of private
+memory and 1,852,346,232 bytes of working files. The apply hold was never
+reached, so this run provides no 100k recovery result.
+
+On that same binary, six native cases passed with zero reported listing
+differences and successful cleanup on a 2 GiB VM with a 5 GiB scratch disk.
+
+| Case | Verified result |
+| --- | --- |
+| 20,027 objects, 320 MiB cap, 128 MiB of pressure taken and released | 79 walk blocks spilled, then a new process resumed from the apply seal. |
+| 20,027 objects, transient scratch pressure on 4Kn | The converter waited before a required metadata write. Worker samples fell to about 506 MiB free and recovered above 3 GiB. Conversion completed. |
+| 20,027 objects, 320 MiB cap | Mid-apply rollback restored the exact NTFS listing. |
+| Mixed workload, 4 KiB ReFS | Thorough verification and fresh-process resume passed on 76 objects. |
+| 512-byte NTFS clusters to 64 KiB ReFS | Fresh-process resume passed on 79 objects. |
+| 4Kn, 4 KiB NTFS clusters to 64 KiB ReFS | Thorough-mode mid-apply rollback restored the exact 76-object NTFS listing. |
+
+The build used Rust 1.100.1. Formatting, Clippy, the release build and
+1,284 workspace tests passed. Fifteen tests were ignored. Independent
+listing-tool SHA-256 was
+`c0584cc1346e9793a3e5481a8c36099a68a1e41c8f81996b8720fd316e30cae2`.
+
+Per-file format ceilings and the aggregate scratch budget are fixed once
+the run records them. Large source indexes and constructor handles still
+grow with workload size. For two million ordinary single-stream files and
+a root directory, current admission requires at least 6,000,009 handle
+slots charged at 256 bytes each and 768,000,320 bytes for indexes. Together
+they exceed 2 GiB before any workspace or OS memory. Qualifying this count
+on a 2 GiB guest requires bounding those owners and indexes. The retained
+two-million-object result belongs to the larger guest profile.
 
 ## Execution and verification
 

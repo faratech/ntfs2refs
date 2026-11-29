@@ -117,6 +117,24 @@ struct ObjectRow {
     user_issues: Vec<String>,
     independent_internal_state_checks_passed: bool,
 }
+impl ObjectRow {
+    fn write_to(
+        &self,
+        writer: &mut SortedRecordWriter,
+        source: &PagedInspection,
+        file: &ntfs_inspect::FileInventory,
+    ) -> Result<()> {
+        writer.push(key(file.record_number), self).with_context(|| {
+            let path = ntfs_admission::paged::refused_object_path(source, file)
+                .map(|parts| format!("\\{}", parts.join("\\")))
+                .unwrap_or_else(|| "path unavailable".to_owned());
+            format!(
+                "writing source comparison for FILE {} (sequence {}) at {path}",
+                file.record_number, file.sequence_number
+            )
+        })
+    }
+}
 #[derive(Serialize)]
 pub struct ResourceSourceReport<'a> {
     pub kind: &'static str,
@@ -2047,15 +2065,12 @@ impl ResourceSourceContext {
                             }
                         }
                     }
-                    rows_writer.push(
-                        key(file.record_number),
-                        &ObjectRow {
-                            native: row,
-                            user_issues: issues,
-                            independent_internal_state_checks_passed: role.is_some()
-                                && internal_bound,
-                        },
-                    )?;
+                    ObjectRow {
+                        native: row,
+                        user_issues: issues,
+                        independent_internal_state_checks_passed: role.is_some() && internal_bound,
+                    }
+                    .write_to(&mut rows_writer, &raw, &file)?;
                     row_count = row_count
                         .checked_add(1)
                         .context("comparison row count overflow")?;

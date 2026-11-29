@@ -31,6 +31,22 @@ use std::{
 pub(super) fn aligned(bytes: u64) -> u64 {
     bytes / 4096 * 4096
 }
+
+/// Place the known handle demand inside unused space in a fresh RAM budget.
+/// The index and workspace shares keep their full funding. If the demand
+/// cannot be funded, normal source admission reports the shortfall.
+pub(super) fn fund_observed_handles(budget: ResourceBudget, demand: Option<u64>) -> ResourceBudget {
+    if let Some(handle_slots) = demand.filter(|required| *required > budget.handle_slots) {
+        let fitted = ResourceBudget {
+            handle_slots,
+            ..budget
+        };
+        if fitted.validate().is_ok() {
+            return fitted;
+        }
+    }
+    budget
+}
 pub(super) fn reserve(bytes: u64) -> u64 {
     (bytes / 4).min(16 * 1024 * 1024 * 1024)
 }
@@ -138,6 +154,7 @@ pub(crate) fn convert_owned(
         0,
         Ok(None),
         crate::execution_mode::ExecutionMode::Convert,
+        None,
     )
     .map(|_| ())
 }
@@ -154,6 +171,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     provider_minimum_free_bytes: u64,
     staging_meter: std::io::Result<Option<n2r_win32::managed_shadow::StagingAllocationMeter>>,
     mode: crate::execution_mode::ExecutionMode,
+    observed_handles: Option<u64>,
 ) -> Result<ConversionOutcome> {
     let first = n2r_win32::resource_native::observe_available_resources(run)?;
     let staging_meter = staging_meter.context("observe actual staging backing owner")?;
@@ -243,7 +261,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
                     .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
                     .context("prealignment cannot preserve free-space and evidence reserves")?,
             );
-            let resources = budget(available, scratch, observer.ram_bytes())?;
+            let resources = fund_observed_handles(
+                budget(available, scratch, observer.ram_bytes())?,
+                observed_handles,
+            );
             let evidence_remaining = observer.remaining_reservation_bytes();
             preparation::run(
                 &pair,
@@ -277,7 +298,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
             .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
             .context("working storage no longer covers reserve")?,
     );
-    let resources = budget(available, scratch, observer.ram_bytes())?;
+    let resources = fund_observed_handles(
+        budget(available, scratch, observer.ram_bytes())?,
+        observed_handles,
+    );
     let capture = aligned(scratch / 3);
     let combined = aligned(scratch - scratch / 6);
     // Literal backing and the journal compete for the same bounded space.
@@ -1212,6 +1236,35 @@ fn detach_after_completed_recovery(directory: &Path) {
 #[cfg(test)]
 mod bootstrap_budget_tests {
     use super::*;
+
+    #[test]
+    fn observed_handles_use_only_fully_funded_space_in_a_new_budget() {
+        let base = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 240 << 20,
+            scratch_bytes: 1 << 30,
+            page_bytes: 65536,
+            max_row_bytes: 3 << 20,
+            retained_index_bytes: 60 << 20,
+            handle_slots: 240 << 10,
+        };
+        let needed =
+            n2r_win32::tree_resources::SourceResourceAdmission::handles_for(100_000, 1, 100_000)
+                .unwrap();
+        let funded = fund_observed_handles(base, Some(needed));
+        assert_eq!(
+            funded,
+            ResourceBudget {
+                handle_slots: needed,
+                ..base
+            }
+        );
+        funded.validate().unwrap();
+        assert_eq!(fund_observed_handles(base, None), base);
+        assert_eq!(fund_observed_handles(base, Some(8)), base);
+        assert_eq!(fund_observed_handles(base, Some(1_000_000)), base);
+        assert_eq!(fund_observed_handles(base, Some(u64::MAX)), base);
+    }
 
     #[test]
     fn low_free_space_is_checked_against_the_journal_format() {

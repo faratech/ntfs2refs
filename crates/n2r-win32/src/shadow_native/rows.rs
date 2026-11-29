@@ -7,8 +7,8 @@
 //! came with, as rows always were, while the run has memory to spare
 //! (what it cannot do without is under half of what it may hold). When
 //! it has not, as a block is closed, the blocks go to a rows file and are
-//! read back from it, two at a time, and the rows that follow go there at
-//! once. They go there as well when a reservation the run cannot do
+//! read back from it, two at a time. Later blocks stay in RAM when it
+//! becomes available again. They go to the file when a reservation the run cannot do
 //! without finds no room after every cache was given up
 //! ([`crate::evict::register_last_resort`]). A run that has the memory
 //! makes no file and is not slowed. Where the payer has no working storage the
@@ -115,8 +115,8 @@ struct State {
     // The file is being written, and a file was made at all.
     writing: bool,
     made: bool,
-    // The working storage refused the file, or more room for it: what is
-    // not in the file stays in memory, paid for as it is.
+    // The source cannot create a spill file (for example its group was
+    // sealed). A shortage of space is retried at the next block or eviction.
     refused: bool,
     // Writing or reading the file failed: every later use says so.
     failed: Option<String>,
@@ -226,12 +226,13 @@ impl State {
     /// order. A failure is kept: the rows cannot be used after it.
     fn write_held(&mut self) -> io::Result<std::ops::Range<usize>> {
         let start = self.written_blocks;
+        let _timed = (start < self.blocks.len())
+            .then(|| crate::perf::scope(crate::perf::Point::RowsSpillWrite));
         let State {
             file,
             blocks,
             written_blocks,
             next_spill_bound,
-            refused,
             ..
         } = self;
         let result = (|| {
@@ -247,16 +248,20 @@ impl State {
                 // estimate. A tight reservation uses the measured wire size.
                 let mut funded = next_spill_bound
                     .unwrap_or_else(|| block.bytes.saturating_mul(8).saturating_add(65536));
-                if spill.extend(funded).is_err() {
+                if let Err(error) = spill.extend(funded) {
+                    if error.kind() != io::ErrorKind::StorageFull {
+                        return Err(error);
+                    }
                     if next_spill_bound.is_some() {
-                        *refused = true;
                         break;
                     }
                     funded = writer.measured_block_bound(rows)?;
                     *next_spill_bound = Some(funded);
-                    if spill.extend(funded).is_err() {
-                        *refused = true;
-                        break;
+                    if let Err(error) = spill.extend(funded) {
+                        if error.kind() == io::ErrorKind::StorageFull {
+                            break;
+                        }
+                        return Err(error);
                     }
                 }
                 let before = writer.projected_file_bytes()?;
@@ -267,6 +272,8 @@ impl State {
                 writer.write_block(number as u64, rows)?;
                 let after = writer.projected_file_bytes()?;
                 spill.refund_unwritten(limit - after)?;
+                crate::perf::add_call(crate::perf::Point::ReportBlockToScratch);
+                crate::perf::add_bytes(crate::perf::Point::ReportBlockToScratch, after - before);
                 *written_blocks = number + 1;
                 *next_spill_bound = None;
             }
@@ -292,8 +299,14 @@ impl State {
         }
         // Only the thread that made the rows writes their file.
         self.file.get()?;
-        let made = (|| {
-            let mut spill = self.source.create()?;
+        let mut spill = match self.source.create() {
+            Ok(spill) => spill,
+            Err(error) => {
+                self.refused = error.kind() != io::ErrorKind::StorageFull;
+                return Err(error);
+            }
+        };
+        let made: io::Result<FileState> = (|| {
             spill.extend(crate::metadata_pages::Writer::EMPTY_FILE_BYTES)?;
             let path = spill.path().to_owned();
             let budget = spill.page_budget();
@@ -311,7 +324,7 @@ impl State {
         match made {
             Ok(state) => *self.file.get()? = state,
             Err(error) => {
-                self.refused = true;
+                self.failed = Some(error.to_string());
                 return Err(error);
             }
         }
@@ -387,7 +400,10 @@ impl State {
         if self.window.len() >= 2 {
             self.window.remove(0);
         }
-        let rows = match reader.read_block(number as u64) {
+        let rows = match {
+            let _timed = crate::perf::scope(crate::perf::Point::RowsSpillRead);
+            reader.read_block(number as u64)
+        } {
             Ok(rows) => rows,
             Err(error) => {
                 self.failed = Some(error.to_string());
@@ -429,8 +445,18 @@ impl Paged {
         let Ok(mut state) = self.state.try_lock() else {
             return false;
         };
-        if state.failed.is_some()
-            || state.refused
+        if state.failed.is_some() {
+            return false;
+        }
+        // Blocks that are in the file and still held in memory: their copies
+        // go first, and nothing is written for them.
+        let in_file = state.written_blocks;
+        let copies = state.release_written(0..in_file);
+        if !copies.is_empty() {
+            drop(copies);
+            return true;
+        }
+        if state.refused
             || (state.made && !state.writing)
             || state.written_blocks == state.blocks.len()
         {
@@ -503,13 +529,16 @@ impl Paged {
         if !spare && !state.writing && !state.refused {
             let _ = state.make_file();
         }
-        // Once blocks had to go to the file, memory is short: the blocks
-        // that follow go there as they are closed.
-        if state.writing {
+        state.check()?;
+        // Re-evaluate each new block even when earlier blocks already spilled.
+        if !spare && state.writing {
             let written = state.write_held()?;
             let written = state.release_written(written);
             drop(state);
             drop(written);
+        } else if spare && state.written_blocks != 0 {
+            crate::perf::add_call(crate::perf::Point::ReportBlockInRam);
+            crate::perf::add_bytes(crate::perf::Point::ReportBlockInRam, bytes);
         }
         Ok(())
     }
@@ -729,14 +758,19 @@ impl Rows {
         let payer = payer.ok_or_else(|| invalid("rows in blocks have a payer"))?;
         let (rows, bytes) = paged.lock()?.take_tail();
         paged.close_block(payer, rows, bytes)?;
+        let spare = payer.has_memory_to_spare();
         let mut state = paged.lock()?;
         state.complete = true;
         // A file that was begun is finished here, with every block that
         // can go to it, and closed before the storage it is in is sealed.
         if state.writing {
+            // Every block goes to the file before it is closed, so that one
+            // kept in memory can still be given up later (`give_up`). Its
+            // memory goes now only where there is none to spare.
             let written = state.write_held()?;
-            let held = state.release_written(written);
-            drop(held);
+            if !spare {
+                drop(state.release_written(written));
+            }
             state.finish_file()?;
         }
         Ok(())
@@ -1238,7 +1272,7 @@ mod tests {
             Some(Box::new(Source {
                 path: self.directory.join("rows.pages"),
                 closed: Arc::clone(&self.closed),
-                quota: u64::MAX,
+                quota: Arc::new(AtomicU64::new(u64::MAX)),
             }))
         }
         fn lease_heap_bytes(&self) -> u64 {
@@ -1248,7 +1282,7 @@ mod tests {
     struct Source {
         path: std::path::PathBuf,
         closed: Arc<AtomicBool>,
-        quota: u64,
+        quota: Arc<AtomicU64>,
     }
     impl SpillSource for Source {
         fn create(&self) -> io::Result<Box<dyn SpillFile>> {
@@ -1256,7 +1290,7 @@ mod tests {
             Ok(Box::new(File {
                 path: self.path.clone(),
                 closed: Arc::clone(&self.closed),
-                quota: self.quota,
+                quota: self.quota.clone(),
                 funded: 0,
             }))
         }
@@ -1264,7 +1298,7 @@ mod tests {
     struct File {
         path: std::path::PathBuf,
         closed: Arc<AtomicBool>,
-        quota: u64,
+        quota: Arc<AtomicU64>,
         funded: u64,
     }
     impl SpillFile for File {
@@ -1284,8 +1318,10 @@ mod tests {
             self.funded = self
                 .funded
                 .checked_add(bytes)
-                .filter(|next| *next <= self.quota)
-                .ok_or_else(|| io::Error::other("test scratch quota exhausted"))?;
+                .filter(|next| *next <= self.quota.load(Ordering::SeqCst))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::StorageFull, "test scratch quota exhausted")
+                })?;
             Ok(())
         }
         fn refund_unwritten(&mut self, bytes: u64) -> io::Result<()> {
@@ -1336,7 +1372,7 @@ mod tests {
         let mut capture = directory_pages::Capture::new(Box::new(Source {
             path: payer.directory.join("directories.pages"),
             closed: Arc::new(AtomicBool::new(false)),
-            quota: u64::MAX,
+            quota: Arc::new(AtomicU64::new(u64::MAX)),
         }));
         let span = capture
             .write(payer, 0, |write| {
@@ -1544,6 +1580,7 @@ mod tests {
         assert!(!inner.give_up(), "nothing is left to give up");
         // Memory is short: the blocks that follow go to the file as they
         // are closed, and at the end of the walk every row is in it.
+        walk.payer.spare.store(false, Ordering::SeqCst);
         walk.add(400);
         assert!(!walk.payer.closed.load(Ordering::SeqCst));
         walk.finish();
@@ -1569,7 +1606,17 @@ mod tests {
         walk.add(300);
         walk.finish();
         assert!(walk.payer.closed.load(Ordering::SeqCst));
-        assert_eq!(walk.held(), walk.own());
+        assert!(walk.held() > walk.own());
+        assert!(
+            walk.inner()
+                .lock()
+                .unwrap()
+                .blocks
+                .last()
+                .unwrap()
+                .held
+                .is_some()
+        );
         assert_eq!(text(&walk.rows), walk.expected);
     }
 
@@ -1631,7 +1678,7 @@ mod tests {
                 Box::new(Source {
                     path: walk.payer.directory.join("rows.pages"),
                     closed: Arc::clone(&walk.payer.closed),
-                    quota,
+                    quota: Arc::new(AtomicU64::new(quota)),
                 }),
             )
             .unwrap();
@@ -1642,6 +1689,33 @@ mod tests {
             assert!(walk.payer.closed.load(Ordering::SeqCst));
             assert_eq!(text(&walk.rows), walk.expected);
         }
+    }
+
+    #[test]
+    fn blocks_change_backing_as_scratch_and_ram_return() {
+        let mut walk = Walk::new();
+        let quota = Arc::new(AtomicU64::new(4096));
+        walk.rows = Rows::paged(
+            &walk.payer,
+            Box::new(Source {
+                path: walk.payer.directory.join("changing.pages"),
+                closed: walk.payer.closed.clone(),
+                quota: quota.clone(),
+            }),
+        )
+        .unwrap();
+        walk.payer.spare.store(false, Ordering::SeqCst);
+        walk.add(BLOCK_ROWS);
+        assert_eq!(walk.inner().lock().unwrap().written_blocks, 0);
+        quota.store(u64::MAX, Ordering::SeqCst);
+        walk.add(BLOCK_ROWS);
+        let written = walk.inner().lock().unwrap().written_blocks;
+        assert!(written >= 2);
+        walk.payer.spare.store(true, Ordering::SeqCst);
+        walk.add(BLOCK_ROWS);
+        walk.finish();
+        assert_eq!(walk.inner().lock().unwrap().written_blocks, written);
+        assert_eq!(text(&walk.rows), walk.expected);
     }
 
     #[test]

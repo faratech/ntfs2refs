@@ -230,7 +230,10 @@ pub(super) struct DestinationWindows {
 /// of overhead and a finite page-growth allowance, retaining every response.
 /// The collector observes actual rounding and refuses before movement if this
 /// independent budget cannot reach the complete requested window.
-fn destination_limits(clusters: u32) -> io::Result<bitmap_window::Limits> {
+fn destination_limits(clusters: u32, volume_clusters: u64) -> io::Result<bitmap_window::Limits> {
+    if clusters == 0 || u64::from(clusters) > volume_clusters {
+        return Err(invalid("destination bitmap window exceeds its volume"));
+    }
     let window_bytes = usize::try_from(u64::from(clusters).div_ceil(8))
         .map_err(|_| invalid("destination bitmap window exceeds address space"))?;
     let max_pages = window_bytes
@@ -238,7 +241,13 @@ fn destination_limits(clusters: u32) -> io::Result<bitmap_window::Limits> {
         .checked_mul(2)
         .and_then(|n| n.checked_add(16))
         .ok_or_else(|| invalid("destination bitmap page budget overflow"))?;
-    let rounding_bytes = bitmap_paging::PAGE_BYTES
+    // Even a reply rounded back to LCN zero can reach the last cluster
+    // in one 16-byte header and the full volume bitmap. Limit the actual
+    // device query and the workspace used to hold its evidence together.
+    let page_bytes =
+        usize::try_from((16 + volume_clusters.div_ceil(8)).min(bitmap_paging::PAGE_BYTES as u64))
+            .map_err(|_| invalid("destination bitmap page exceeds address space"))?;
+    let rounding_bytes = page_bytes
         .checked_mul(2)
         .ok_or_else(|| invalid("destination bitmap rounding budget overflow"))?;
     let max_returned_bytes = window_bytes
@@ -254,7 +263,7 @@ fn destination_limits(clusters: u32) -> io::Result<bitmap_window::Limits> {
         max_window_bytes: window_bytes,
         max_pages,
         max_returned_bytes,
-        page_bytes: bitmap_paging::PAGE_BYTES,
+        page_bytes,
     })
 }
 
@@ -827,10 +836,11 @@ impl PrivatePlaceholder {
         mut guard: impl FnMut(&DestinationWindows) -> io::Result<()>,
     ) -> io::Result<Placement> {
         let fast_skip_bitmap = crate::verify_policy::verifies_once();
+        let limits = destination_limits(clusters, self.partition / crate::target_cluster::bytes())?;
         let resource_memory = self
             .resource
             .as_ref()
-            .map(|r| r.move_workspace(self.bytes, clusters, self.placed.len(), !fast_skip_bitmap))
+            .map(|r| r.move_workspace(self.bytes, limits, self.placed.len(), !fast_skip_bitmap))
             .transpose()?;
         let max_submissions = self
             .resource
@@ -958,7 +968,6 @@ impl PrivatePlaceholder {
             starting_lcn: destination_lcn,
             clusters: u64::from(clusters),
         };
-        let limits = destination_limits(clusters)?;
         let capture_destination_windows =
             |move_error: Option<&io::Error>| -> io::Result<DestinationWindows> {
                 let legacy = bitmap_window_native::capture(volume, request, &[0; 8], limits)?;

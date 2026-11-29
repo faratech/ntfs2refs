@@ -417,7 +417,14 @@ struct ComparedViews {
 #[derive(Deserialize)]
 struct ComparedCheck {
     matched: bool,
-    detail: String,
+    detail: Option<String>,
+}
+impl ComparedCheck {
+    fn refusal_detail(&self) -> &str {
+        self.detail
+            .as_deref()
+            .unwrap_or("source comparison failed without a detail")
+    }
 }
 #[derive(Deserialize)]
 struct ComparedTimestamps {
@@ -428,16 +435,27 @@ struct ComparedTimestamps {
 #[derive(Deserialize)]
 struct SecurityFacts {
     stored_sha256: String,
-    api_descriptor_hex: String,
+    api_descriptor_hex: Option<String>,
     api_matches_stored: bool,
     api_stable: bool,
     target_must_reproduce_both_views: bool,
+}
+impl SecurityFacts {
+    fn into_api_security(self) -> Result<Option<Vec<u8>>> {
+        if self.api_matches_stored {
+            return Ok(None);
+        }
+        let descriptor = self
+            .api_descriptor_hex
+            .context("different API security descriptor absent from the source comparison")?;
+        Ok(Some(hex::decode(descriptor)?))
+    }
 }
 impl From<crate::ntfs_source_view::SecurityView> for SecurityFacts {
     fn from(view: crate::ntfs_source_view::SecurityView) -> Self {
         Self {
             stored_sha256: view.stored_sha256,
-            api_descriptor_hex: view.api_descriptor_hex,
+            api_descriptor_hex: Some(view.api_descriptor_hex),
             api_matches_stored: view.api_matches_stored,
             api_stable: view.api_stable,
             target_must_reproduce_both_views: view.target_must_reproduce_both_views,
@@ -1018,13 +1036,14 @@ fn build_object(
                 .directory_case
                 .context("the comparison of a directory holds no case-sensitivity check")?;
             if !check.matched {
-                return Err(anyhow::anyhow!("{}", check.detail)).with_context(case_mark_context);
+                return Err(anyhow::anyhow!("{}", check.refusal_detail()))
+                    .with_context(case_mark_context);
             }
             Some(row.case_sensitive_mark)
         } else {
             None
         };
-        ensure!(row.metadata.matched, "{}", row.metadata.detail);
+        ensure!(row.metadata.matched, "{}", row.metadata.refusal_detail());
         (
             case_sensitive,
             row.timestamps
@@ -1198,11 +1217,7 @@ fn build_object(
                 & !plain_cleared,
             ntfs_compression_normalized: normalized,
             security: stored,
-            api_security: if views.api_matches_stored {
-                None
-            } else {
-                Some(hex::decode(views.api_descriptor_hex)?)
-            },
+            api_security: views.into_api_security()?,
             extended_attributes: Some(extended_attributes),
             reparse: if wof
                 || cloud
@@ -2566,6 +2581,25 @@ impl Serialize for SourceExpectedDomain {
 #[cfg(test)]
 mod descriptor_cache_tests {
     use super::*;
+
+    #[test]
+    fn comparison_requires_the_api_bytes_when_security_views_differ() {
+        let read = |matches, bytes: Option<&str>| {
+            serde_json::from_value::<SecurityFacts>(serde_json::json!({
+                "stored_sha256": "the stored descriptor's digest",
+                "api_descriptor_hex": bytes,
+                "api_matches_stored": matches,
+                "api_stable": true,
+                "target_must_reproduce_both_views": true,
+            }))
+            .unwrap()
+            .into_api_security()
+        };
+        assert_eq!(read(true, Some("0102")).unwrap(), None);
+        assert_eq!(read(true, None).unwrap(), None);
+        assert!(read(false, None).is_err());
+        assert_eq!(read(false, Some("0102")).unwrap(), Some(vec![1, 2]));
+    }
 
     /// The cache keeps descriptors only as far as its fixed lease holds them,
     /// and hands back what it kept, byte for byte.

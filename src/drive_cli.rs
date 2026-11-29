@@ -1615,6 +1615,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             Some(super::boot::GeometryDecision::Shrink { shrink_bytes, .. }) => Some(shrink_bytes),
             _ => None,
         };
+        let mut observed_handles = None;
         if !args.windows_boot_volume {
             // A data volume's objects with a feature ReFS does not have are
             // counted and listed, and made plain only once agreed below.
@@ -1651,6 +1652,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         println!("Note: {note}");
                     }
                     if let Some(estimate) = &report.estimate {
+                        observed_handles = Some(estimate.projected_handles()?);
                         println!("Nothing was found that refuses it. What this run takes:");
                         for line in super::precheck::describe(estimate, target_cluster) {
                             println!("  {line}");
@@ -1726,6 +1728,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             mode,
             boot_geometry,
             listing_root,
+            observed_handles,
         )
     }
     /// What a run says, before it asks, of the partitions that share the
@@ -2232,6 +2235,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         boot_geometry: Option<super::boot::GeometryDecision>,
         // The drive root to list before and after, for --compare-listing.
         compare_listing: Option<String>,
+        observed_handles: Option<u64>,
     ) -> Result<u8> {
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
@@ -2402,6 +2406,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             0,
             staged.staging_allocation_meter(),
             mode,
+            observed_handles,
         );
         let output = run.join("conversion");
         match result {

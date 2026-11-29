@@ -29,6 +29,7 @@ pub struct SourcePagePin {
 }
 struct Ledger {
     budget: SourceMetadataBudget,
+    elastic_wire: bool,
     wire: u64,
     ram: u64,
     poisoned: bool,
@@ -57,6 +58,7 @@ impl SourceScratch {
         budget.validate()?;
         Ok(Self(Rc::new(RefCell::new(Ledger {
             budget,
+            elastic_wire: false,
             wire: 0,
             ram: 0,
             poisoned: false,
@@ -74,11 +76,12 @@ impl SourceScratch {
     ) -> Result<Self> {
         ensure!(
             permit.group() == crate::artifact_arena::ArtifactGroup::Source
-                && budget.scratch_bytes <= permit.maximum_bytes()?,
+                && budget.scratch_bytes <= permit.declared_bytes()?,
             "source scratch requires its actual source group permit"
         );
         let scratch = Self::new(budget)?;
         scratch.0.borrow_mut().arena = Some(permit);
+        scratch.0.borrow_mut().elastic_wire = true;
         Ok(scratch)
     }
     pub fn artifact_group(&self) -> Option<crate::artifact_arena::ArtifactGroupPermit> {
@@ -97,9 +100,10 @@ impl SourceScratch {
             ),
             "non-source scratch requires an auxiliary/capture/recovery group"
         );
-        budget.scratch_bytes = permit.maximum_bytes()?;
+        budget.scratch_bytes = permit.declared_bytes()?;
         let scratch = Self::new(budget)?;
         scratch.0.borrow_mut().arena = Some(permit);
+        scratch.0.borrow_mut().elastic_wire = true;
         Ok(scratch)
     }
     /// Keep a canonical sub-stage page budget while every file/RAM lease is
@@ -115,7 +119,7 @@ impl SourceScratch {
                 crate::artifact_arena::ArtifactGroup::Auxiliary
                     | crate::artifact_arena::ArtifactGroup::Capture
                     | crate::artifact_arena::ArtifactGroup::RecoveryCopy
-            ) && budget.scratch_bytes <= permit.maximum_bytes()?,
+            ) && budget.scratch_bytes <= permit.declared_bytes()?,
             "bounded non-source scratch requires its actual auxiliary/capture/recovery group"
         );
         let scratch = Self::new(budget)?;
@@ -145,7 +149,39 @@ impl SourceScratch {
     }
     pub fn remaining_bytes(&self) -> u64 {
         let ledger = self.0.borrow();
-        ledger.budget.scratch_bytes - ledger.wire
+        Self::wire_limit(&ledger)
+            .unwrap_or(0)
+            .saturating_sub(ledger.wire)
+    }
+    fn wire_limit(ledger: &Ledger) -> Result<u64> {
+        let original = ledger.budget.scratch_bytes;
+        if !ledger.elastic_wire {
+            return Ok(original);
+        }
+        ledger
+            .arena
+            .as_ref()
+            .map_or(Ok(original), |group| group.source_wire_limit(original))
+    }
+    pub(super) fn within_wire_limit(&self) -> Result<bool> {
+        let ledger = self.0.borrow();
+        Ok(ledger.wire <= Self::wire_limit(&ledger)?)
+    }
+    pub(super) fn can_fund_merge(&self, bytes: u64) -> Result<bool> {
+        let ledger = self.0.borrow();
+        ensure!(
+            !ledger.poisoned && !ledger.sealed,
+            "merge requires a live source ledger"
+        );
+        if (!ledger.elastic_wire || ledger.arena.is_none())
+            && bytes > ledger.budget.scratch_bytes.saturating_sub(ledger.wire)
+        {
+            return Ok(false);
+        }
+        ledger
+            .arena
+            .as_ref()
+            .map_or(Ok(true), |group| group.can_fund_growth(bytes))
     }
     pub fn budget(&self) -> SourceMetadataBudget {
         self.0.borrow().budget
@@ -404,7 +440,7 @@ impl SourceScratch {
             .checked_add(bytes)
             .context("source scratch byte overflow")?;
         ensure!(
-            used <= ledger.budget.scratch_bytes,
+            used <= ledger.budget.scratch_bytes || used <= Self::wire_limit(&ledger)?,
             "source metadata scratch exhausted"
         );
         ledger.wire = used;
@@ -601,6 +637,29 @@ impl SourceScratch {
             _arena_ram: Some(arena_ram),
         })
     }
+    #[track_caller]
+    pub(crate) fn try_lease_temporary_ram(&self, bytes: u64) -> Result<Option<SourceRamLease>> {
+        ensure!(!self.is_poisoned(), "source scratch is poisoned");
+        let permit = self
+            .artifact_group()
+            .context("temporary RAM backing requires an arena")?;
+        let lease = match permit.arena().reserve_temporary_ram(bytes) {
+            Ok(lease) => lease,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::OutOfMemory) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(SourceRamLease {
+            scratch: self.clone(),
+            bytes: 0,
+            _arena_ram: Some(lease),
+        }))
+    }
     /// Whether this ledger and the run's both have room for `bytes` more
     /// beside everything they hold now, caches included: a reservation of
     /// that much would not give up a cache. Nothing is reserved. Without
@@ -695,7 +754,7 @@ impl SourceScratch {
         );
         let artifact = self
             .artifact_group()
-            .map(|group| group.reserve_file(path, 1024))
+            .map(|group| group.reserve_preparation_metadata(path, 1024))
             .transpose()?;
         let path = artifact
             .as_ref()
@@ -1089,7 +1148,7 @@ impl SourceRangeWriter {
         }
         let additional = bytes - self.reserved;
         if let Some(permit) = self.artifact.as_mut() {
-            permit.extend(additional)?;
+            permit.extend_preparation_metadata(additional)?;
         }
         self.scratch.reserve_wire(additional)?;
         self.reserved = bytes;
@@ -1795,6 +1854,7 @@ impl PagedMetadataRange {
                         None
                     };
                 }
+                let _timed = n2r_win32::perf::scope(n2r_win32::perf::Point::StoreChunkDecode);
                 let chunk = self
                     .reader
                     .borrow_mut()
@@ -1811,6 +1871,11 @@ impl PagedMetadataRange {
                     chunk.len() as u64 == remaining.min(u64::from(self.pin.chunk_bytes)),
                     "held source range chunk length differs"
                 );
+                n2r_win32::perf::add_bytes(
+                    n2r_win32::perf::Point::StoreChunkDecode,
+                    chunk.len() as u64,
+                );
+                drop(_timed);
                 self.decoded.borrow_mut().recent = Some((ordinal, chunk));
                 self.decodes.set(self.decodes.get().saturating_add(1));
                 if keep_chunks {

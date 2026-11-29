@@ -522,6 +522,17 @@ the native extent map and at most 96 MiB free on the source.
 process's handle count, working set, private bytes and cumulative process I/O,
 along with guest committed memory, the guest commit limit, working-file
 lengths, and free space and capacity on the guest working volume.
+
+For a timed memory-pressure attempt, pass `-TakeMemoryMB`, `-TakeMemoryAt`
+and `-ReleaseTakenMemoryAfterSeconds` to `Invoke-DataVolumeAttempt.ps1`. The
+verdict includes the release time and guest memory sample. Use `-InterruptAt`
+and `-RecoveryMemoryLimitMiB` to check fresh-process recovery at the same cap.
+
+`Invoke-CapturePressureAttempt.ps1` exercises scratch pressure during capture
+on a prepared disposable guest. Supply its VM ID, credential path, frozen
+converter and listing binaries, a fresh case name and the host records directory.
+It verifies the scratch VHDX attachment, temporarily occupies space on it, and
+checks the worker's response, space reclaimed, exact listing and cleanup.
 The executable path, process ID and start time distinguish a conversion from
 its recovery. `sampled_workers` gives each observed worker's own sampled peaks
 and whether the trace observed a separate recovery process. The I/O counters

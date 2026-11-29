@@ -245,6 +245,14 @@ pub struct CaptureProgress {
     pub source_free_bytes: Option<u64>,
 }
 impl CaptureProgress {
+    pub(crate) fn require_available(&self, root: &str, available: u64, slack: u64) -> Result<()> {
+        let required = self.required_available_bytes(slack)?;
+        if available < required {
+            return Err(std::io::Error::new(std::io::ErrorKind::StorageFull,
+                format!("capture does not have its remaining journal and reserve capacity: {root} has {available} bytes free, the capture needs {required} (of which {} kept free)", self.minimum_free_bytes)).into());
+        }
+        Ok(())
+    }
     /// Already written backing is reflected in current filesystem free space;
     /// charge only the pending append, future journal with allocation
     /// rounding, and working reserve.

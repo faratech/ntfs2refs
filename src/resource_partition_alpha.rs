@@ -720,10 +720,12 @@ fn run_inner(
     // Full native intent quota and lifecycle/owner RAM were subtracted ABOVE.
     // Mutable intent/log/provider files are deliberately outside this root.
     let arena_root = output.join("arena");
-    let arena = ArtifactArena::new(
+    let arena = ArtifactArena::new_with_reserve(
         &arena_root,
         resources,
         &[binding.storage.clone(), shadow.binding.clone()],
+        remaining_independent,
+        None,
     )?;
     let pair = GeneralSourceShadowBinding {
         source: binding.storage.clone(),

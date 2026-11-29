@@ -291,6 +291,9 @@ pub(crate) struct PreShadow<'a> {
     pub projection_wire_bytes: u64,
 }
 pub(crate) trait PreparationObserver {
+    fn capped_arena_ram(&self) -> Option<u64> {
+        None
+    }
     /// Cleanup policy only. Actual unchanged-source or ABT proofs must still
     /// be issued by the live owning context; this flag grants no device access.
     fn restore_source_on_pre_ap_failure(&self) -> bool {
@@ -607,7 +610,15 @@ where
         );
         saved.arena.clone()
     } else {
-        ArtifactArena::new(output, request.resources, &excluded)?
+        ArtifactArena::new_with_reserve(
+            output,
+            request.resources,
+            &excluded,
+            request.minimum_free_bytes,
+            observer.capped_arena_ram().map(|limit| {
+                limit.saturating_sub(original_resources.ram_bytes - request.resources.ram_bytes)
+            }),
+        )?
     };
     if request.pair.source.layout_profile
         == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
@@ -1618,13 +1629,7 @@ where
                         )?.with_closing_bytes(closing);
                         let mut guard = |p: CaptureProgress| -> Result<()> {
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
-                            let required = p.required_available_bytes(arena.allocation_slack_bytes())?;
-                            ensure!(
-                                space.available_bytes_to_caller >= required,
-                                "capture does not have its remaining journal and reserve capacity: {journal_root} has {} bytes free, the capture needs {required} (of which {} kept free); free space there or use a larger working volume",
-                                space.available_bytes_to_caller,
-                                p.minimum_free_bytes
-                            );
+                            p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())?;
                             capture_progress.report(n2r_win32::progress::Update::new(
                                 n2r_win32::progress::Phase::TargetCapture,
                                 n2r_win32::progress::Unit::Bytes,p.literal_backing_bytes,None,
@@ -1754,9 +1759,10 @@ where
             "metadata_queries_only":true,"peak_or_physical_usage_measured":false,
             "AP_or_source_write_authority_granted":false
         });
-        accounting["capture_literal_disk_logical_bytes"] = serde_json::json!(
-            proof.captured().literal().len() - proof.captured().literal().memory_prefix_bytes()
-        );
+        accounting["capture_literal_memory_segment_bytes"] =
+            proof.captured().literal().memory_segment_bytes().into();
+        accounting["capture_literal_disk_logical_bytes"] =
+            serde_json::json!(proof.captured().literal().logical_disk_bytes());
         accounting["capture_index_allocation_observation_error"] =
             serde_json::json!(index_allocation.as_ref().err().map(ToString::to_string));
         accounting["capture_index_allocation_basis"] =

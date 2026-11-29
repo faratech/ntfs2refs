@@ -3,6 +3,7 @@
 //! conversion into the legacy DeltaLayout/SelectedPlan exists here.
 use super::{
     capture_index::{CaptureBatchRange, CaptureIndexRange, ClosedCaptureIndex, OwnedCaptureIndex},
+    capture_memory::CaptureMemory,
     literal_pack::LiteralPack,
     paged_candidate::PagedSourceBackedCandidateWithScope,
     source_backed::{CaptureBudget, CaptureProgress, ChangedClassCounters, ReadCounts},
@@ -29,6 +30,29 @@ use std::{
 const CHUNK: usize = crate::ntfs_inspect::SESSION_READ_BYTES;
 const GRANULE: usize = 4096;
 const SELECTED_DIGEST: &str = "sha256-over-frames-and-xxh3-128-per-compared-chunk";
+
+// Capture has not published or applied any source writes. Its normal
+// cancellation records are already durable throughout this safe boundary.
+fn wait_for_capacity<T>(attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    retry_capacity(
+        attempt,
+        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(1),
+    )
+}
+fn retry_capacity<T>(
+    attempt: impl FnMut() -> Result<T>,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+) -> Result<T> {
+    crate::artifact_arena::retry_capacity(
+        "capture batch",
+        crate::artifact_arena::is_scratch_capacity_error,
+        attempt,
+        timeout,
+        interval,
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +287,7 @@ pub(crate) struct ClosedCaptureLiteral {
     logical_disk_bytes: u64,
     pin: LiteralCapturePin,
     memory_prefix: Vec<u8>,
+    memory_segments: CaptureMemory,
     prefix_digest: [u8; 32],
     _prefix_ram: Option<SourceRamLease>,
     limit: u64,
@@ -276,7 +301,13 @@ impl ClosedCaptureLiteral {
     pub(crate) fn len(&self) -> u64 {
         // Both stores together were checked against the maximum literal length
         // before the writer was sealed.
-        self.logical_disk_bytes + self.memory_prefix_bytes()
+        self.logical_disk_bytes + self.memory_prefix_bytes() + self.memory_segments.len()
+    }
+    pub(crate) fn logical_disk_bytes(&self) -> u64 {
+        self.logical_disk_bytes
+    }
+    pub(crate) fn memory_segment_bytes(&self) -> u64 {
+        self.memory_segments.len()
     }
 
     pub(crate) fn memory_prefix_bytes(&self) -> u64 {
@@ -311,15 +342,17 @@ impl ClosedCaptureLiteral {
             "literal capture read escapes closed backing"
         );
         read_literal(&self.memory_prefix, offset, output, |offset, bytes| {
-            let mut file = self.file.borrow_mut();
-            if let Some(pack) = &self.disk_pack {
-                return pack
-                    .borrow_mut()
-                    .read_at(&mut *file, offset, bytes)
-                    .map_err(std::io::Error::other);
-            }
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(bytes)
+            self.memory_segments.read(offset, bytes, |offset, bytes| {
+                let mut file = self.file.borrow_mut();
+                if let Some(pack) = &self.disk_pack {
+                    return pack
+                        .borrow_mut()
+                        .read_at(&mut *file, offset, bytes)
+                        .map_err(std::io::Error::other);
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(bytes)
+            })
         })?;
         Ok(())
     }
@@ -339,6 +372,7 @@ impl ClosedCaptureLiteral {
         if let Some(pack) = &self.disk_pack {
             pack.borrow_mut().invalidate_read_cache();
         }
+        self.memory_segments.verify(self.pin.digest)?;
         if !self.memory_prefix.is_empty() {
             let mut digest = n2r_win32::bulk_digest::Hasher::new(self.pin.digest)?;
             digest.update(&self.memory_prefix)?;
@@ -567,17 +601,24 @@ fn progress(
         .checked_add(disk_literal)
         .and_then(|n| n.checked_add(index))
         .context("combined projection overflow")?;
-    ensure!(
-        changed <= budget.max_changed_bytes
-            && disk_literal <= budget.max_literal_backing_bytes
-            && journal <= budget.max_journal_bytes
-            && combined <= budget.max_combined_backing_and_journal_bytes,
+    if changed > budget.max_changed_bytes
+        || disk_literal > budget.max_literal_backing_bytes
+        || journal > budget.max_journal_bytes
+        || combined > budget.max_combined_backing_and_journal_bytes
+    {
+        let kind = if changed > budget.max_changed_bytes || journal > budget.max_journal_bytes {
+            std::io::ErrorKind::InvalidInput
+        } else {
+            std::io::ErrorKind::StorageFull
+        };
+        return Err(std::io::Error::new(kind, format!(
         "paged capture capacity exhausted before accepting changed bytes: projected_changed_bytes={changed}, max_changed_bytes={}, logical_literal_bytes={next_literal}, projected_literal_backing_bytes={disk_literal}, max_literal_backing_bytes={}, projected_copy_bytes={copy_bytes}, projected_new_zero_bytes={new_zero_bytes}, projected_old_zero_bytes={old_zero}, projected_source_free_bytes={source_free}, projected_journal_bytes={journal}, max_journal_bytes={}, projected_combined_bytes={combined}, max_combined_bytes={}; these are measured so far, not final requirements",
         budget.max_changed_bytes,
         budget.max_literal_backing_bytes,
         budget.max_journal_bytes,
         budget.max_combined_backing_and_journal_bytes
-    );
+        )).into());
+    }
     Ok(CaptureProgress {
         changed_bytes: changed,
         literal_backing_bytes: stored,
@@ -729,19 +770,25 @@ fn capture_selected_inner(
         crate::ntfs_inspect::allocation_domain::AllocationCursor<'_>,
     >() as u64)?;
     let mut allocation = candidate.allocation_cursor()?;
-    guard(progress(budget, 0, 0, 0, 0, 0, 0, 0, 0, 256, (0, 0))?)?;
-    let mut capacity_guard_calls = 1u64;
+    let initial = progress(budget, 0, 0, 0, 0, 0, 0, 0, 0, 256, (0, 0))?;
+    let mut capacity_guard_calls = 0u64;
+    let mut check_capacity = |plan| {
+        capacity_guard_calls = capacity_guard_calls.saturating_add(1);
+        guard(plan)
+    };
+    wait_for_capacity(|| check_capacity(initial))?;
     let mut capacity_batches = 0u64;
     let mut literal_growth_admissions = 0u64;
     let mut index_growth_admissions = 0u64;
     let mut index = OwnedCaptureIndex::create(index_path, image, &scratch, &capture_group)?;
-    let mut literal_permit = capture_group.reserve_file(literal_path, 0)?;
+    let mut literal_permit = capture_group.reserve_preparation_metadata(literal_path, 0)?;
     let literal_path = literal_permit.path().to_path_buf();
     let mut literal = literal_file(&literal_path, index_path, budget.max_literal_backing_bytes)?;
     let prefix_limit =
         (capture_group.arena().budget().ram_bytes / 64).min(budget.max_literal_backing_bytes);
     let prefix_limit = usize::try_from(prefix_limit / GRANULE as u64 * GRANULE as u64)?;
     let mut memory_prefix = Vec::new();
+    let mut memory_segments = CaptureMemory::default();
     let mut prefix_ram = None;
     let mut disk_pack = None;
     let mut try_disk_pack = budget.selected_capacity_policy.allows_source_free();
@@ -1045,7 +1092,7 @@ fn capture_selected_inner(
                     disk_pack = LiteralPack::try_new(CHUNK, &scratch);
                     try_disk_pack = false;
                 }
-                let staged = if let Some(pack) = &mut disk_pack {
+                let mut staged = if let Some(pack) = &mut disk_pack {
                     ensure!(
                         prefix_append.is_multiple_of(GRANULE),
                         "literal memory split is not granule aligned"
@@ -1062,32 +1109,90 @@ fn capture_selected_inner(
                 } else {
                     None
                 };
-                let disk_append = staged
+                let mut disk_append = staged
                     .as_ref()
                     .map_or(disk_logical, |frame| frame.disk_bytes);
-                let packed_on_disk = staged.as_ref().is_some_and(|frame| frame.is_packed());
                 // Reserve exact classified growth, not a worst-case chunk.
                 // Tight volumes therefore need only the bytes this batch will
                 // append to disk. The journal still needs all literal bytes.
-                guard(progress(
-                    budget,
-                    changed,
-                    old_zero,
-                    source_free,
-                    packed_before,
-                    literal_append,
-                    copied,
-                    new_zero_total,
-                    planned_ranges,
-                    index_append,
-                    (stored_literals, disk_append),
-                )?)?;
-                capacity_guard_calls = capacity_guard_calls.saturating_add(1);
+                let project = |append| {
+                    progress(
+                        budget,
+                        changed,
+                        old_zero,
+                        source_free,
+                        packed_before,
+                        literal_append,
+                        copied,
+                        new_zero_total,
+                        planned_ranges,
+                        index_append,
+                        (stored_literals, append),
+                    )
+                };
+                // Even an entirely RAM-backed batch needs durable journal
+                // bytes. Refuse impossible format/aggregate limits immediately.
+                let ram_plan = project(0)?;
+                let mut index_funded = false;
+                let mut fund_index = || -> Result<()> {
+                    if !index_funded {
+                        index.reserve_batch_rows(additional_rows)?;
+                        index_funded = true;
+                    }
+                    Ok(())
+                };
+                let ram_batch = wait_for_capacity(|| {
+                    let attempt =
+                        project(disk_append)
+                            .and_then(&mut check_capacity)
+                            .and_then(|()| {
+                                fund_index()?;
+                                if disk_append != 0 {
+                                    literal_permit.extend(disk_append)?;
+                                }
+                                Ok(())
+                            });
+                    let error = match attempt {
+                        Ok(()) => return Ok(false),
+                        Err(error)
+                            if disk_append > 0
+                                && crate::artifact_arena::is_scratch_capacity_error(&error) =>
+                        {
+                            error
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    check_capacity(ram_plan)?;
+                    fund_index()?;
+                    let parts = batch
+                        .iter()
+                        .filter(|row| is_literal(row))
+                        .skip(prefix_append / GRANULE)
+                        .map(|row| {
+                            let local = (row.range.offset - at) as usize;
+                            &chunk.bytes()[local..local + GRANULE]
+                        });
+                    if memory_segments.try_append(
+                        packed_before - memory_prefix.len() as u64,
+                        usize::try_from(disk_logical)?,
+                        parts,
+                        &scratch,
+                        literal_digest,
+                    )? {
+                        return Ok(true);
+                    }
+                    Err(error.context(format!(
+                        "capture batch also needs {disk_logical} bytes of spare RAM"
+                    )))
+                })?;
+                if ram_batch {
+                    disk_append = 0;
+                    staged = None;
+                }
+                let packed_on_disk = staged.as_ref().is_some_and(|frame| frame.is_packed());
                 if disk_append != 0 {
-                    literal_permit.extend(disk_append)?;
                     literal_growth_admissions = literal_growth_admissions.saturating_add(1);
                 }
-                index.reserve_batch_rows(additional_rows)?;
                 if additional_rows != 0 {
                     index_growth_admissions = index_growth_admissions.saturating_add(1);
                 }
@@ -1142,7 +1247,7 @@ fn capture_selected_inner(
                             prefix_digest.update(ram)?;
                             prefix_left -= ram.len();
                         }
-                        if !packed_on_disk && !disk.is_empty() {
+                        if !ram_batch && !packed_on_disk && !disk.is_empty() {
                             literal.write_all(disk)?;
                             packed_digest.update(disk)?;
                         }
@@ -1177,6 +1282,7 @@ fn capture_selected_inner(
     );
     let disk_literal_bytes = packed
         .checked_sub(memory_prefix.len() as u64)
+        .and_then(|n| n.checked_sub(memory_segments.len()))
         .context("capture literal memory prefix exceeds logical length")?;
     if let Some(pack) = &disk_pack {
         pack.validate_tail(disk_literal_bytes, stored_literals)?;
@@ -1229,6 +1335,7 @@ fn capture_selected_inner(
             snapshot,
         },
         memory_prefix,
+        memory_segments,
         prefix_digest: prefix_digest.finish()?,
         _prefix_ram: prefix_ram,
         limit: budget.max_literal_backing_bytes,
@@ -1255,6 +1362,7 @@ fn capture_selected_inner(
         "candidate_selected_sha256":hex::encode(candidate_digest.finalize()),"source_raw_sha256":raw_sha,
         "index":index.pin(),"literal":literal.pin(),"selection":selection.pin(),"read_counts":counts,"changed_classes":classes,
         "literal_memory_prefix_bytes":literal.memory_prefix_bytes(),
+        "literal_memory_segment_bytes":literal.memory_segments.len(),
         "literal_disk_logical_bytes":disk_literal_bytes,"literal_disk_file_bytes":stored_literals,
         "capacity_admission":{"batches":capacity_batches,"guard_calls":capacity_guard_calls,
             "literal_growth_checks":literal_growth_admissions,"index_growth_checks":index_growth_admissions},
@@ -1313,6 +1421,34 @@ mod tests {
     }
 
     #[test]
+    fn capture_wait_retries_only_capacity_and_stops_at_deadline() {
+        use std::time::Duration;
+        let short =
+            || std::io::Error::new(std::io::ErrorKind::StorageFull, "insufficient scratch").into();
+        let mut attempts = 0;
+        retry_capacity(
+            || {
+                attempts += 1;
+                if attempts == 1 { Err(short()) } else { Ok(()) }
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        let timeout =
+            retry_capacity::<()>(|| Err(short()), Duration::ZERO, Duration::ZERO).unwrap_err();
+        assert!(format!("{timeout:#}").contains("timed out"));
+        let integrity = retry_capacity::<()>(
+            || anyhow::bail!("hash differs"),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(integrity.to_string(), "hash differs");
+    }
+
+    #[test]
     fn capture_prefix_grows_with_spare_ram_and_spills_on_refusal() {
         use crate::artifact_arena::{ArtifactArena, ArtifactGroup};
         use crate::ntfs_inspect::SourceMetadataBudget;
@@ -1338,6 +1474,34 @@ mod tests {
         )
         .unwrap();
         let before = arena.usage().unwrap().leased_ram_bytes;
+        let mut segments = CaptureMemory::default();
+        let algorithm = n2r_win32::bulk_digest::Algorithm::WRITTEN;
+        assert!(
+            segments
+                .try_append(2, 2, [b"cd".as_slice()].into_iter(), &scratch, algorithm)
+                .unwrap()
+        );
+        assert!(
+            segments
+                .try_append(5, 2, [b"fg".as_slice()].into_iter(), &scratch, algorithm)
+                .unwrap()
+        );
+        segments.verify(algorithm).unwrap();
+        for start in 0..8 {
+            for end in start..=8 {
+                let mut out = vec![0; end - start];
+                segments
+                    .read(start as u64, &mut out, |disk_offset, buf| {
+                        let i = disk_offset as usize;
+                        buf.copy_from_slice(&b"abeh"[i..i + buf.len()]);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(out, b"abcdefgh"[start..end]);
+            }
+        }
+        drop(segments);
+        assert_eq!(arena.usage().unwrap().leased_ram_bytes, before);
         let mut prefix = Vec::new();
         let mut lease = None;
         let first = GRANULE;

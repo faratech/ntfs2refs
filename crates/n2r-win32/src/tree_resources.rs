@@ -240,10 +240,14 @@ impl SourceResourceAdmission {
             .ok_or_else(|| io::Error::other("source object count overflow"))
     }
     pub fn projected_handles(self) -> io::Result<u64> {
-        self.data_streams
+        Self::handles_for(self.files, self.directories, self.data_streams)
+    }
+    /// Count every projected object/stream owner before a new budget is pinned.
+    pub fn handles_for(files: u64, directories: u64, streams: u64) -> io::Result<u64> {
+        streams
             .checked_mul(2)
-            .and_then(|n| n.checked_add(self.files))
-            .and_then(|n| n.checked_add(self.directories))
+            .and_then(|n| n.checked_add(files))
+            .and_then(|n| n.checked_add(directories))
             .and_then(|n| n.checked_add(8))
             .ok_or_else(|| io::Error::other("source owned handle count overflow"))
     }

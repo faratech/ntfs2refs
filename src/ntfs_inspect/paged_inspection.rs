@@ -13,6 +13,9 @@ use super::{
 };
 use std::{fs, path::Path};
 
+mod file_row;
+use file_row::FileRow;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceInspectionPin {
@@ -570,7 +573,7 @@ impl PagedInspection {
                 && self.files.header().inventory_complete
                 && !self.pin.serialized_facts_grant_source_admission
                 && !self.scratch.is_poisoned()
-                && self.scratch.used_bytes() <= self.budget().scratch_bytes
+                && self.scratch.within_wire_limit()?
                 && semantic_bytes == self.budget().scratch_bytes / 2
                 && actual.max_page_bytes == expected.max_page_bytes
                 && actual.max_records_per_page == expected.max_records_per_page
@@ -914,7 +917,7 @@ impl RowsAhead {
                             limit: estimate,
                             over: false,
                         };
-                        let made = match serde_json::to_writer(&mut json, &inventory) {
+                        let made = match serde_json::to_writer(&mut json, &FileRow(&inventory)) {
                             // The row stays paid by its lease in flight
                             // until it is written and kept.
                             Ok(()) => {
@@ -1007,7 +1010,7 @@ impl RowsAhead {
             }
             _ => {
                 self.write_ready(writer, true)?;
-                writer.push(file_key(number), &inventory)?;
+                writer.push(file_key(number), &FileRow(&inventory))?;
                 self.keep_written(writer, inventory);
                 Ok(())
             }
@@ -1048,7 +1051,7 @@ impl RowsAhead {
                 // worker finishes the rows it holds, and the scan writes
                 // this one and every one after them.
                 self.jobs = None;
-                writer.push(file_key(row.number), &inventory)?;
+                writer.push(file_key(row.number), &FileRow(&inventory))?;
                 self.keep_written(writer, *inventory);
             }
             Serialized::Failed(error) => anyhow::bail!(error),

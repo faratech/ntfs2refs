@@ -297,6 +297,8 @@ param(
     # and convert; it must not stop for memory.
     [int]$TakeMemoryMB = 0,
     [string]$TakeMemoryAt = 'payload_supply',
+    # Return the helper's memory during this worker and require an observed return.
+    [ValidateRange(0, 7200)][int]$ReleaseTakenMemoryAfterSeconds = 0,
     [switch]$SourceMbr,
     [switch]$MbrBeside,
     # The working directory is on an MBR disk of its own (M:\runs, a virtual
@@ -595,6 +597,7 @@ function Invoke-UseTest([string]$Root) {
     $use
 }
 
+if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $TakeMemoryMB -le 0) { throw 'A timed memory release requires -TakeMemoryMB' }
 $vm = Get-VM -Id $VmId
 if ($vm.State -ne 'Running') { throw "VM $($vm.Name) is $($vm.State). Start its control OS first: Invoke-BootConversionAttempt.ps1 -Name <n> -NoConvert -KeepScratch -VmId $VmId" }
 if (-not $CredentialPath) { $CredentialPath = Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml' }
@@ -1491,8 +1494,8 @@ public static class SiblingRaw {
                     } else { $false } }
                 if ($closed) { Say 'the converter''s downloads are done; the lab provider is stopped, so that the volume can be taken offline'; $script:cloudStopOnDownloads = $null }
             }
-            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources -ScriptBlock {
-                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources)
+            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources, $ReleaseTakenMemoryAfterSeconds -ScriptBlock {
+                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources, $releaseSeconds)
                 $ended = (Test-Path "$root\native-terminal.json") -or (Test-Path "$root\worker-error.txt")
                 $atHold = $false; $inPhase = $false; $shown = ''; $taken = $null
                 if ($takeMB -gt 0 -and -not $ended -and -not (Test-Path "$root\memory-taken.txt") -and (Test-Path "$root\stdout.log") -and
@@ -1504,6 +1507,13 @@ public static class SiblingRaw {
                     $hog = "`$held = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt $takeMB; `$i += 64) { `$b = New-Object byte[] (64MB); for (`$j = 0; `$j -lt `$b.Length; `$j += 4096) { `$b[`$j] = 1 }; [void]`$held.Add(`$b) }; " +
                         "Set-Content -LiteralPath '$root\memory-held.txt' -Value (Get-Date -Format o); `$until = (Get-Date).AddHours(2); " +
                         "while ((Get-Date) -lt `$until -and -not (Test-Path '$root\native-terminal.json') -and -not (Test-Path '$root\worker-error.txt')) { Start-Sleep -Seconds 2; for (`$k = 0; `$k -lt `$held.Count; `$k++) { `$held[`$k][0] = 2 } }"
+                    if ($releaseSeconds -gt 0) {
+                        $observedWorker = @(Get-Process -Name ntfs2refs -ErrorAction Stop | Where-Object Path -EQ (Join-Path $root 'ntfs2refs.exe'))
+                        if ($observedWorker.Count -ne 1) { throw 'Could not bind the memory-return observation to one converter' }
+                        $hog = $hog.Replace('AddHours(2)', "AddSeconds($releaseSeconds)")
+                        $hog = "`$worker = Get-Process -Id $($observedWorker[0].Id) -ErrorAction Stop; `$null = `$worker.Handle; " + $hog
+                        $hog += "; `$held.Clear(); `$b = `$null; [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect(); if ((Get-Date) -ge `$until -and !`$worker.HasExited) { Set-Content -LiteralPath '$root\memory-returned.txt' -Value ([datetime]::UtcNow.ToString('o')) }"
+                    }
                     $process = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', $hog
                     Set-Content -LiteralPath "$root\memory-taken.txt" -Value "$($process.Id)"
                     $taken = [pscustomobject]@{ mib = $takeMB; at = $takeAt; free_before_bytes = $free; process = $process.Id }
@@ -1564,7 +1574,11 @@ public static class SiblingRaw {
                         }
                     }
                 }
-                [pscustomobject]@{ ended = $ended; at_hold = $atHold; in_phase = $inPhase; shown = $shown; taken = $taken
+                $returned = ''
+                if ($releaseSeconds -gt 0 -and !$ended -and $running.Count -and (Test-Path -LiteralPath "$root\memory-returned.txt")) {
+                    $returned = [IO.File]::ReadAllText("$root\memory-returned.txt").Trim()
+                }
+                [pscustomobject]@{ ended = $ended; at_hold = $atHold; in_phase = $inPhase; shown = $shown; taken = $taken; returned = $returned
                     resource_jsonl = $sampleLines -join [Environment]::NewLine
                     free_memory_bytes = & $sample { (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1KB }
                     peak_working_set = & $sample { ($running | Measure-Object PeakWorkingSet64 -Maximum).Maximum }
@@ -1583,6 +1597,12 @@ public static class SiblingRaw {
             if ($state.taken) {
                 $verdict.memory_taken = $state.taken
                 Say ("the converter reported the phase '{0}': another process takes {1} MiB of memory ({2:N0} MiB were free)" -f $state.taken.at, $state.taken.mib, ($state.taken.free_before_bytes / 1MB))
+            }
+            if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $verdict.Contains('memory_taken') -and
+                ![string]::IsNullOrWhiteSpace([string]$state.returned) -and !$verdict.Contains('memory_returned_utc')) {
+                $verdict.memory_returned_utc = ([datetimeoffset]::Parse([string]$state.returned)).UtcDateTime.ToString('o')
+                $verdict.free_after_memory_return_bytes = $state.free_memory_bytes
+                Say "the memory helper released its allocation while the converter was running"
             }
             if ($TakeMemoryMB -gt 0 -and $verdict.Contains('memory_taken') -and $state.free_memory_bytes -gt 0 -and
                 (-not $verdict.Contains('least_free_memory_bytes') -or $state.free_memory_bytes -lt $verdict.least_free_memory_bytes)) { $verdict.least_free_memory_bytes = $state.free_memory_bytes }
@@ -3147,6 +3167,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $verdict.outcome = "$conversionOutcome-but-use-failed"
         $use = Invoke-UseTest $guestRoot
         if ($use.passed) { $verdict.outcome = $conversionOutcome }
+    }
+    if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $verdict.outcome -in 'converted','resumed','rolled-back' -and
+        (!$verdict.Contains('memory_taken') -or !$verdict.Contains('memory_returned_utc'))) {
+        $verdict.outcome = "$($verdict.outcome)-without-memory-transition"
     }
 } catch {
     $verdict.error = "$($_.Exception.Message)"

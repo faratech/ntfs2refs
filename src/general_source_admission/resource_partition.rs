@@ -320,14 +320,12 @@ impl ResourceSourceContext {
                         .context("case-match count overflow")?;
                 }
             }
-            rows_writer.push(
-                key(file.record_number),
-                &ObjectRow {
-                    native: row,
-                    user_issues: issues,
-                    independent_internal_state_checks_passed: role.is_some() && internal_bound,
-                },
-            )?;
+            ObjectRow {
+                native: row,
+                user_issues: issues,
+                independent_internal_state_checks_passed: role.is_some() && internal_bound,
+            }
+            .write_to(&mut rows_writer, &raw, &file)?;
             row_count = row_count
                 .checked_add(1)
                 .context("comparison row count overflow")?;

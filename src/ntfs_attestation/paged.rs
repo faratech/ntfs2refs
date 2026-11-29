@@ -14,6 +14,8 @@ use n2r_win32::{
 use serde::Serialize;
 use std::{borrow::Cow, io};
 
+mod comparison_rows;
+
 pub struct PagedObservationRequest<'a> {
     source: &'a PagedInspection,
     request: Request,
@@ -446,16 +448,36 @@ impl NativeRequestDomain for PagedObservationRequest<'_> {
 pub struct PagedFileComparison {
     pub record_number: u64,
     pub sequence_number: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub internal_replacement_role: Option<String>,
+    #[serde(serialize_with = "comparison_rows::check")]
     pub metadata: crate::ntfs_stream_attestation::Check,
+    #[serde(serialize_with = "comparison_rows::check")]
     pub streams: crate::ntfs_stream_attestation::Check,
+    #[serde(serialize_with = "comparison_rows::check")]
     pub logical_data: crate::ntfs_stream_attestation::Check,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::optional_check"
+    )]
     pub namespace: Option<crate::ntfs_stream_attestation::Check>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::optional_check"
+    )]
     pub directory_case: Option<crate::ntfs_stream_attestation::Check>,
     /// The directory is marked case-sensitive. The mark is not set on the
     /// target; the directory is recorded.
     pub case_sensitive_mark: bool,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::timestamps"
+    )]
     pub timestamps: Option<crate::ntfs_source_view::TimestampView>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::security"
+    )]
     pub security: Option<crate::ntfs_source_view::SecurityView>,
     pub complete_logical_bytes: u64,
     pub extent_identity_streams: u64,

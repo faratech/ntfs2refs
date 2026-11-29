@@ -1754,17 +1754,20 @@ impl CompareWorkers {
 
     fn send(&mut self, job: CompareJob) -> Result<()> {
         let (jobs, _) = &self.lanes[self.sent % self.lanes.len()];
-        jobs.send(job)
-            .map_err(|_| anyhow::anyhow!("capture comparison worker stopped"))?;
+        n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureCompareSendWait, || {
+            jobs.send(job)
+        })
+        .map_err(|_| anyhow::anyhow!("capture comparison worker stopped"))?;
         self.sent += 1;
         Ok(())
     }
 
     fn take(&mut self) -> Result<Compared> {
         let (_, results) = &self.lanes[self.taken % self.lanes.len()];
-        let compared = results
-            .recv()
-            .map_err(|_| anyhow::anyhow!("capture comparison worker stopped early"))?;
+        let compared = n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureCompareWait, || {
+            results.recv()
+        })
+        .map_err(|_| anyhow::anyhow!("capture comparison worker stopped early"))?;
         self.taken += 1;
         Ok(compared)
     }

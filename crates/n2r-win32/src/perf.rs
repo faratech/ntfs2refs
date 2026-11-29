@@ -117,6 +117,10 @@ points! {
     // what they read, and the comparison waiting for a lane's next chunk.
     CaptureLaneSendWait => "capture lane send wait",
     CaptureTakeWait => "capture take wait",
+    // The capture waiting for a comparison worker's answer for the next
+    // chunk, and for room to hand a worker the next one.
+    CaptureCompareWait => "capture compare wait",
+    CaptureCompareSendWait => "capture compare send wait",
     // The journal's source reads: its lanes waiting for room, and the
     // journal waiting for the source bytes of its next rows.
     JournalSourceLaneWait => "journal source lane send wait",
@@ -137,9 +141,11 @@ points! {
 const COUNT: usize = LABELS.len();
 
 /// The points of the `threads:` line, in its order.
-const THREAD_POINTS: [Point; 9] = [
+const THREAD_POINTS: [Point; 11] = [
     Point::CaptureLaneSendWait,
     Point::CaptureTakeWait,
+    Point::CaptureCompareWait,
+    Point::CaptureCompareSendWait,
     Point::JournalSourceLaneWait,
     Point::JournalSourceWait,
     Point::JournalDigestWait,

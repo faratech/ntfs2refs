@@ -55,11 +55,70 @@ fn reads_metadata_back(recovering: bool, verifies_once: bool) -> bool {
     recovering || !verifies_once
 }
 
-/// The file identity recorded for an object when its handle was first read.
-fn identity_of(identities: &BTreeMap<usize, Vec<u8>>, index: usize) -> io::Result<&Vec<u8>> {
-    identities.get(&index).ok_or_else(|| {
+/// The file identity recorded for an object when its handle was first read:
+/// what its held handle answers, or what a window recorded when it took it
+/// (`object_handles::HandleSource::recorded_identity`). A map of every
+/// object's identity was kept here for the whole of completion.
+fn identity_of(
+    handles: &dyn super::private_tree::object_handles::HandleSource,
+    index: usize,
+) -> io::Result<Vec<u8>> {
+    handles.recorded_identity(index)?.ok_or_else(|| {
         io::Error::other(format!("no file identity was recorded for object {index}"))
     })
+}
+
+/// A check that no two objects share a key, without a set of every key:
+/// the keys are put in order through the payer's working storage
+/// ([`super::spill_sort::SpillSort`], in memory while they fit its batch)
+/// and repeats found when they are read back. A payer without working
+/// storage keeps the set, as before.
+enum Repeats<'a> {
+    Sorted(super::spill_sort::SpillSort<'a>),
+    Held(BTreeSet<Vec<u8>>, Option<usize>),
+}
+impl<'a> Repeats<'a> {
+    fn new(payer: Option<&'a dyn report_memory::ReportMemoryAccountant>) -> io::Result<Self> {
+        if let Some(payer) = payer
+            && let Some(source) = payer.spill_source()
+        {
+            return Ok(Self::Sorted(super::spill_sort::SpillSort::new(payer, source)?));
+        }
+        Ok(Self::Held(BTreeSet::new(), None))
+    }
+    fn push(&mut self, index: usize, key: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Sorted(sort) => sort.push(key, &index),
+            Self::Held(set, first) => {
+                if !set.insert(key.to_vec()) && first.is_none() {
+                    *first = Some(index);
+                }
+                Ok(())
+            }
+        }
+    }
+    /// The first object, in object order, whose key an object before it
+    /// had: where the check made object by object stopped.
+    fn first_repeat(self) -> io::Result<Option<usize>> {
+        match self {
+            Self::Held(_, first) => Ok(first),
+            Self::Sorted(sort) => {
+                let mut previous: Option<Vec<u8>> = None;
+                let mut first: Option<usize> = None;
+                sort.visit(|key, payload| {
+                    let index: usize = serde_json::from_slice(payload).map_err(io::Error::other)?;
+                    // Records of one key come in the order they were added.
+                    if previous.as_deref() == Some(key) {
+                        first = Some(first.map_or(index, |first| first.min(index)));
+                    } else {
+                        previous = Some(key.to_vec());
+                    }
+                    Ok(())
+                })?;
+                Ok(first)
+            }
+        }
+    }
 }
 
 enum OwnedName {
@@ -125,7 +184,7 @@ impl OwnedNamespace {
         &mut self,
         components: &[String],
         listing: DirectoryListing<'_>,
-        identities: &BTreeMap<usize, Vec<u8>>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         aliases: Option<&super::windows_aliases::StagedWindowsAliases>,
         points_installed: bool,
         recovering: bool,
@@ -167,7 +226,7 @@ impl OwnedNamespace {
                         } else {
                             is_reparse != (points_installed && *reparse)
                         })
-                        || entry.file_id.as_slice() != &identity_of(identities, *index)?[8..24],
+                        || entry.file_id.as_slice() != &identity_of(handles, *index)?[8..24],
                     "owned metadata",
                 ),
                 OwnedName::Alias { observed } => {
@@ -834,10 +893,16 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             "owning metadata source exclusion or target route differs",
         ));
     }
-    let mut identities: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-    let mut unique = BTreeSet::new();
-    let mut mappings = BTreeMap::new();
-    let mut paths = BTreeSet::new();
+    // Each object's identity is the handle source's (`identity_of`); the
+    // root's volume serial is kept to hold every other object to it.
+    let mut root_identity: Option<Vec<u8>> = None;
+    // No two objects may share a file identity or a path (as a conservative
+    // key): both checked through sorted working storage.
+    let mut unique = Repeats::new(enumeration_payer)?;
+    let mut paths = Repeats::new(enumeration_payer)?;
+    // A file's mapping as the read-back holds it to: its length and digest,
+    // in object order (they are taken in it), looked up by a binary search.
+    let mut mappings: Vec<(usize, (usize, sha2::digest::Output<Sha256>))> = Vec::new();
     // Only namespace scalars remain resident. Looking up a child must not
     // decode every paged object for every native directory entry.
     let mut owned_namespace = OwnedNamespace::default();
@@ -986,13 +1051,16 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     .components
                     .iter()
                     .any(|part| !crate::shadow_names::valid_unicode_component(part))
-                    || !paths.insert(crate::shadow_names::conservative_path_key(item.components))
                     || !basic_input_allowed(item)
                 {
                     return Err(invalid(
                         "owning metadata input outside bounded source profile",
                     ));
                 }
+                paths.push(
+                    index,
+                    crate::shadow_names::conservative_path_key(item.components).as_bytes(),
+                )?;
                 if let Some(a) = resource_admission {
                     descriptor_with_limit(item.security, a.budget.max_row_bytes)?;
                 } else {
@@ -1017,17 +1085,17 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     )?;
                 }
                 let (id, mapping) = shape?;
-                if !unique.insert(id.clone()) {
-                    return Err(invalid("owned metadata identities alias"));
-                }
-                if let Some(root) = identities.get(&0usize) {
+                unique.push(index, &id)?;
+                if let Some(root) = &root_identity {
                     if id[..8] != root[..8] {
                         return Err(invalid("owned metadata objects escape bound volume"));
                     }
                 }
-                identities.insert(index, id);
+                if index == 0 {
+                    root_identity = Some(id);
+                }
                 if let Some(mapping) = mapping? {
-                    mappings.insert(index, mapping);
+                    mappings.push((index, mapping));
                 }
                 Ok(())
             })()
@@ -1036,6 +1104,30 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         next = end;
     }
     metadata_progress(0, input.len() as u64);
+    // The objects that repeat a path or an identity of an object before
+    // them, reported for the first in object order, the path first, as the
+    // check made object by object reported them.
+    let repeated_path = paths.first_repeat()?;
+    let repeated_identity = unique.first_repeat()?;
+    match (repeated_path, repeated_identity) {
+        (Some(path), identity) if identity.is_none_or(|identity| path <= identity) => {
+            return Err(at_object(
+                input,
+                "metadata shape",
+                path,
+                invalid("owning metadata input outside bounded source profile"),
+            ));
+        }
+        (_, Some(identity)) => {
+            return Err(at_object(
+                input,
+                "metadata shape",
+                identity,
+                invalid("owned metadata identities alias"),
+            ));
+        }
+        _ => {}
+    }
     if let Some(aliases) = aliases.as_deref() {
         for path in aliases.paths() {
             owned_namespace.insert(path, OwnedName::Alias { observed: 0 })?;
@@ -1050,7 +1142,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                 .compare(
                     components,
                     listing,
-                    &identities,
+                    handles,
                     aliases,
                     points_installed,
                     recovering,
@@ -1306,7 +1398,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     let handle_held = held(handles, *index)?;
                     let handle: &File = &handle_held;
                     if (!fresh_fast_security || !crate::verify_policy::checks_once())
-                        && info(handle, 18, 24)? != *identity_of(&identities, *index)?
+                        && info(handle, 18, 24)? != identity_of(handles, *index)?
                     {
                         return Err(invalid(
                             "owned identity changed before security restoration",
@@ -1437,7 +1529,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             };
             let handle_held = held(handles, index)?;
             let handle: &File = &handle_held;
-            if info(handle, 18, 24)? != *identity_of(&identities, index)? {
+            if info(handle, 18, 24)? != identity_of(handles, index)? {
                 return Err(invalid("owned identity changed before EA restoration"));
             }
             let current = if recovering {
@@ -1499,7 +1591,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             };
             let handle_held = held(handles, index)?;
             let handle: &File = &handle_held;
-            if info(handle, 18, 24)? != *identity_of(&identities, index)? {
+            if info(handle, 18, 24)? != identity_of(handles, index)? {
                 return Err(invalid(
                     "owned identity changed before reparse installation",
                 ));
@@ -1584,7 +1676,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     .share_mode(7)
                     .custom_flags(0x0220_0000)
                     .open(format!("{resource_root}{}", name.join("\\")))?;
-                if info(&link, 18, 24)? != *identity_of(&identities, index)? {
+                if info(&link, 18, 24)? != identity_of(handles, index)? {
                     return Err(invalid("a hard-link name opens a different object"));
                 }
                 basic(&link, view)?;
@@ -1629,7 +1721,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             if (recovering
                 || !crate::verify_policy::checks_once()
                 || !crate::verify_policy::verifies_once())
-                && info(handle, 18, 24)? != *identity_of(&identities, index)?
+                && info(handle, 18, 24)? != identity_of(handles, index)?
             {
                 return Err(invalid("owned identity changed before basic restoration"));
             }
@@ -1680,7 +1772,11 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     let rest_of = |item: &Input<'_>, index: usize, actual: &Snapshot| -> io::Result<()> {
         let handle_held = held(handles, index)?;
         let handle: &File = &handle_held;
-        if let Some(mapping) = mappings.get(&index) {
+        if let Some(mapping) = mappings
+            .binary_search_by_key(&index, |(object, _)| *object)
+            .ok()
+            .map(|at| &mappings[at].1)
+        {
             let canonical = crate::stream_native::retrieval_capture(handle)?.canonical;
             if canonical.len() != mapping.0 || Sha256::digest(&canonical) != mapping.1 {
                 return Err(invalid(
@@ -1747,7 +1843,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // Report which facet differs; one combined refusal cannot be acted on.
     let compare = |item: &Input<'_>, index: usize, actual: &Snapshot| -> io::Result<()> {
         let identity_same =
-            query_bytes(actual, 18, 24)? == identity_of(&identities, index)?.as_slice();
+            query_bytes(actual, 18, 24)? == identity_of(handles, index)?.as_slice();
         let basic_same = basic_matches(item, query_bytes(actual, 0, 40)?);
         let security_same = security_matches(item, actual, &same_security)?;
         let ea_same = extended_attributes_match(item, actual)?;
@@ -2315,7 +2411,30 @@ mod tests {
             attributes: 0,
             file_id: [42; 16],
         };
-        let identities = BTreeMap::from([(1, vec![42; 24])]);
+        // A handle source that answers object 1's identity, as a window
+        // answers what it recorded.
+        struct Identities;
+        impl super::super::private_tree::object_handles::HandleSource for Identities {
+            fn len(&self) -> usize {
+                1
+            }
+            fn contains_key(&self, index: &usize) -> bool {
+                *index == 1
+            }
+            fn held(
+                &self,
+                _: usize,
+            ) -> io::Result<Option<super::super::private_tree::object_handles::HandleRef<'_>>> {
+                Ok(None)
+            }
+            fn anchor(&self, _: usize) -> Option<&File> {
+                None
+            }
+            fn recorded_identity(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
+                Ok((index == 1).then(|| vec![42; 24]))
+            }
+        }
+        let identities = Identities;
         let compare = |namespace: &mut OwnedNamespace, entries, after| {
             namespace.compare(
                 &[],

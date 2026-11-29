@@ -58,6 +58,15 @@ pub(in crate::shadow_native) trait HandleSource: Sync {
     fn held_writable(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
         self.held(index)
     }
+    /// The volume serial and file ID of object `index` as its handle was
+    /// taken (`FILE_ID_INFO`): a held handle is asked, which cannot have
+    /// changed; a window answers what it recorded, without opening it.
+    fn recorded_identity(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
+        match self.held(index)? {
+            Some(handle) => Ok(Some(info(&handle, 18, 24)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 impl HandleSource for BTreeMap<usize, File> {
@@ -101,6 +110,12 @@ impl HandleSource for MetadataHandles<'_> {
             return Ok(Some(HandleRef::Borrowed(file)));
         }
         self.files.held_writable(index)
+    }
+    fn recorded_identity(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
+        if let Some(file) = self.anchors.get(&index) {
+            return Ok(Some(info(file, 18, 24)?));
+        }
+        Ok(self.files.identity(index))
     }
 }
 
@@ -170,6 +185,11 @@ impl WindowedHandles {
     }
     pub(in crate::shadow_native) fn contains(&self, index: usize) -> bool {
         self.position(index).is_some()
+    }
+    /// The identity recorded for object `index` when its handle was taken.
+    pub(in crate::shadow_native) fn identity(&self, index: usize) -> Option<Vec<u8>> {
+        self.position(index)
+            .map(|position| self.entries[position].identity.to_vec())
     }
 
     /// Adds the handle of object `index`, taken with metadata rights; the
@@ -475,6 +495,9 @@ impl HandleSource for WindowedHandles {
     }
     fn held_writable(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
         WindowedHandles::held_writable(self, index)
+    }
+    fn recorded_identity(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.identity(index))
     }
 }
 

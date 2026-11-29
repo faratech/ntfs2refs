@@ -57,8 +57,51 @@ pub(super) fn candidate_span_workspace_bytes() -> Result<u64> {
 
 impl<'buf> CandidateChunk<'buf> {
     pub(super) fn from_actual_reads(bytes: &'buf [u8], reads: CandidateReadSpans) -> Self {
-        Self { bytes, reads }
+        Self {
+            bytes: ChunkBytes::Borrowed(bytes),
+            reads,
+        }
     }
+}
+
+impl CandidateChunk<'static> {
+    /// The first `length` bytes of `bytes`, which the reads just composed
+    /// and which nobody may change while they are shared: a comparison
+    /// worker reads them while the capture holds the chunk.
+    pub(super) fn from_shared_reads(
+        bytes: std::sync::Arc<Vec<u8>>,
+        length: usize,
+        reads: CandidateReadSpans,
+    ) -> Self {
+        let length = length.min(bytes.len());
+        Self {
+            bytes: ChunkBytes::Shared(bytes, length),
+            reads,
+        }
+    }
+
+    /// The shared buffer, for a comparison worker to read.
+    pub(super) fn shared(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        match &self.bytes {
+            ChunkBytes::Shared(bytes, _) => Some(std::sync::Arc::clone(bytes)),
+            ChunkBytes::Borrowed(_) => None,
+        }
+    }
+
+    /// The shared buffer back, where nobody else holds it any more.
+    pub(super) fn into_buffer(self) -> Option<Vec<u8>> {
+        match self.bytes {
+            ChunkBytes::Shared(bytes, _) => std::sync::Arc::try_unwrap(bytes).ok(),
+            ChunkBytes::Borrowed(_) => None,
+        }
+    }
+}
+
+/// The bytes of a [`CandidateChunk`]: the caller's buffer, or one shared
+/// with the workers that compare it, of which the chunk is the first bytes.
+enum ChunkBytes<'buf> {
+    Borrowed(&'buf [u8]),
+    Shared(std::sync::Arc<Vec<u8>>, usize),
 }
 
 pub(super) struct CandidateReadSpans {
@@ -136,13 +179,16 @@ impl CandidateReadSpans {
 /// The receipt cannot outlive or be detached from these immutable actual
 /// candidate bytes. Neither it nor the session receipt is serializable.
 pub(super) struct CandidateChunk<'buf> {
-    bytes: &'buf [u8],
+    bytes: ChunkBytes<'buf>,
     reads: CandidateReadSpans,
 }
 
 impl CandidateChunk<'_> {
     pub(super) fn bytes(&self) -> &[u8] {
-        self.bytes
+        match &self.bytes {
+            ChunkBytes::Borrowed(bytes) => bytes,
+            ChunkBytes::Shared(bytes, length) => &bytes[..*length],
+        }
     }
 
     pub(super) fn copy_source(&self, offset: usize, length: usize) -> Option<u64> {
@@ -170,7 +216,7 @@ impl CandidateChunk<'_> {
         }
         let Some(finish) = output_offset
             .checked_add(length)
-            .filter(|end| *end <= self.bytes.len())
+            .filter(|end| *end <= self.bytes().len())
         else {
             return false;
         };
@@ -2828,10 +2874,7 @@ impl<'a> SourceBackedShadow<'a> {
                 .checked_add(count)
                 .context("candidate chunk byte total overflow")?;
         }
-        Ok(CandidateChunk {
-            bytes: output,
-            reads,
-        })
+        Ok(CandidateChunk::from_actual_reads(output, reads))
     }
 
     fn read_inner(&mut self, output: &mut [u8]) -> Result<usize> {

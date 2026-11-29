@@ -830,8 +830,8 @@ fn capture_selected_inner(
     } else {
         None
     };
-    let mut original = vec![0; CHUNK];
-    let mut new_bytes = vec![0; CHUNK];
+    let original = vec![0; CHUNK];
+    let new_bytes = vec![0; CHUNK];
     let mut copy_check = [0; GRANULE];
     // One plan retains only this already-read comparison chunk. Pay its actual
     // bounded vector before allocation and retain the payment through drop.
@@ -855,68 +855,91 @@ fn capture_selected_inner(
     // the comparison, on a lane of their own; the same chunks, in this order.
     candidate.read_originals_ahead(selection.store.len(), |ordinal| selection.range(ordinal))?;
     candidate.set_shadow_read_ahead(true);
-    for ordinal in 0..selection.store.len() {
-        let selected = selection.range(ordinal)?;
-        candidate.set_shadow_read_ahead_reach(
-            selected
-                .offset
-                .checked_add(selected.length)
-                .context("capture shadow reach overflow")?,
-        );
-        source_digest.update(selected.offset.to_le_bytes());
-        source_digest.update(selected.length.to_le_bytes());
-        candidate_digest.update(selected.offset.to_le_bytes());
-        candidate_digest.update(selected.length.to_le_bytes());
-        let mut done = 0;
-        while done < selected.length {
-            let count = (selected.length - done).min(CHUNK as u64) as usize;
-            let at = selected
-                .offset
-                .checked_add(done)
-                .context("capture selected offset overflow")?;
-            // Read the frozen source chunk first (from the multi-lane original
-            // prefetcher when active) so that under `checks_once()`, in-place
-            // routed spans in `read_capture_chunk_reusing_original` can reuse
-            // those already-read bytes without reading the same source offset
-            // a second time.
-            let original_xxh3 = candidate.read_original_exact(at, &mut original, count)?;
-            let orig_reuse = n2r_win32::verify_policy::checks_once().then_some(&original[..count]);
-            let chunk = candidate.read_capture_chunk_reusing_original(
-                at,
-                &mut new_bytes[..count],
-                true,
-                orig_reuse,
-            )?;
-            source_digest.update(original_xxh3);
-            let chunk_identical = &original[..count] == chunk.bytes();
-            let candidate_xxh3 = if chunk_identical {
-                original_xxh3
-            } else {
-                crate::parallel_digest::xxh3_128(chunk.bytes())
+    // The chunks are composed on this thread, in their order, a window
+    // ahead of the rest; where spare memory pays for them, workers compare
+    // each composed chunk with its source chunk and hash it meanwhile
+    // (`compare_chunk`, the one comparison either way). Everything that
+    // depends on the order of the chunks stays here, in their order: the
+    // digests, the classification of the changed granules, the COPY
+    // lookups, the index and the literal bytes.
+    let (mut workers, mut slots) = compare_workers(capture_group.arena(), original, new_bytes);
+    let window = workers.as_ref().map_or(1, CompareWorkers::window);
+    let mut chunks = SelectionChunks::new(selection.store.len());
+    let mut pending: std::collections::VecDeque<ComposedChunk> =
+        std::collections::VecDeque::with_capacity(window);
+    // A chunk that could not be composed is reported when the chunks before
+    // it have been taken, as the comparison reported it on one thread.
+    let mut deferred: Option<anyhow::Error> = None;
+    loop {
+        while deferred.is_none() && pending.len() < window {
+            let planned = match chunks.next(|ordinal| selection.range(ordinal)) {
+                Ok(Some(planned)) => planned,
+                Ok(None) => break,
+                Err(error) => {
+                    deferred = Some(error);
+                    break;
+                }
             };
-            candidate_digest.update(candidate_xxh3);
-            if let Some(hash) = &mut raw_digest {
-                hash.update(&original[..count])?;
+            let slot = slots.pop().unwrap_or_default();
+            match compose_next(&mut candidate, planned, slot, workers.as_mut()) {
+                Ok(composed) => pending.push_back(composed),
+                Err(error) => deferred = Some(error),
             }
-            if chunk_identical {
+        }
+        let Some(mut item) = pending.pop_front() else {
+            break;
+        };
+        if let Some(selected) = item.frame {
+            source_digest.update(selected.offset.to_le_bytes());
+            source_digest.update(selected.length.to_le_bytes());
+            candidate_digest.update(selected.offset.to_le_bytes());
+            candidate_digest.update(selected.length.to_le_bytes());
+        }
+        if matches!(item.compared, Compare::Waiting) {
+            let outcome = match workers.as_mut() {
+                Some(workers) => workers.take(),
+                None => Err(anyhow::anyhow!(
+                    "capture chunk was handed to a comparison worker that does not exist"
+                )),
+            };
+            match outcome {
+                Ok(outcome) => item.compared = Compare::Done(outcome),
+                Err(error) => return Err(deferred.take().unwrap_or(error)),
+            }
+        }
+        let consumed = (|| -> Result<()> {
+            let (Some(chunk), Compare::Done(outcome)) = (item.chunk.as_ref(), &item.compared)
+            else {
+                return Ok(());
+            };
+            let (at, count) = (item.at, item.count);
+            let original: &[u8] = &item.original[..count];
+            ensure!(
+                outcome.granules.len() == count.div_ceil(GRANULE) || outcome.identical,
+                "capture chunk comparison differs from its chunk"
+            );
+            source_digest.update(item.original_xxh3);
+            candidate_digest.update(outcome.candidate_xxh3);
+            if let Some(hash) = &mut raw_digest {
+                hash.update(original)?;
+            }
+            if outcome.identical {
                 add(&mut compared, count as u64)?;
-                done += count as u64;
-                continue;
+                return Ok(());
             }
             batch.clear();
             let packed_before = packed;
             let ranges_before = index.len();
             let mut planned_ranges = ranges_before;
             let mut planned_tail = index.last_range();
-            for local in (0..count).step_by(GRANULE) {
-                let old = &original[local..local + GRANULE];
-                let new = &chunk.bytes()[local..local + GRANULE];
-                if old == new {
+            for (local, &flags) in (0..count).step_by(GRANULE).zip(&outcome.granules) {
+                if flags & GRANULE_DIFFERS == 0 {
                     continue;
                 }
+                let new = &chunk.bytes()[local..local + GRANULE];
                 let destination = at + local as u64;
-                let new_zero = is_all_zero(new);
-                let was_zero = is_all_zero(old);
+                let new_zero = flags & GRANULE_NEW_ZERO != 0;
+                let was_zero = flags & GRANULE_OLD_ZERO != 0;
                 let ownership = allocation.granule(destination)?;
                 let free = budget.selected_capacity_policy.allows_source_free()
                     && ownership.is_source_free;
@@ -1274,10 +1297,25 @@ fn capture_selected_inner(
                 }
                 capacity_batches = capacity_batches.saturating_add(1);
             }
-            done += count as u64;
             add(&mut compared, count as u64)?;
+            Ok(())
+        })();
+        if let Err(error) = consumed {
+            // A chunk composed after this one that failed poisons the
+            // candidate, and this one's COPY lookups then fail for it.
+            return Err(match deferred.take() {
+                Some(cause) => cause.context(format!(
+                    "the capture stopped at an earlier chunk as well: {error:#}"
+                )),
+                None => error,
+            });
         }
+        slots.push(item.into_slot());
     }
+    if let Some(error) = deferred {
+        return Err(error);
+    }
+    drop(workers);
     ensure!(
         compared == selection.bytes && index.packed_bytes() == packed,
         "capture comparison/index/backing accounting differs"
@@ -1378,6 +1416,411 @@ fn capture_selected_inner(
         summary,
         scope_identity: scope.map(|scope| scope.capture_identity()),
     })
+}
+
+/// One granule of a compared chunk differs from the source's.
+const GRANULE_DIFFERS: u8 = 1;
+/// Its new bytes are all zero.
+const GRANULE_NEW_ZERO: u8 = 2;
+/// Its old bytes are all zero.
+const GRANULE_OLD_ZERO: u8 = 4;
+/// The most workers that compare a capture's chunks.
+const MOST_COMPARE_WORKERS: usize = 4;
+/// The chunks each of them may have in hand or queued.
+const COMPARE_DEPTH: usize = 2;
+/// A comparison worker's stack: it holds no buffer of its own.
+const COMPARE_STACK: usize = 256 * 1024;
+
+/// What comparing a source chunk with its candidate chunk found: whether
+/// they are identical, the candidate's XXH3-128 (the source's where they
+/// are), and, where they are not, a flag byte for each granule.
+struct Compared {
+    identical: bool,
+    candidate_xxh3: [u8; 16],
+    granules: Vec<u8>,
+}
+
+/// The comparison of one chunk, made by a worker or by the capturing
+/// thread alike: the bytes compared, the hash and the flags are the ones
+/// the capture computed for each chunk on its one thread.
+fn compare_chunk(
+    original: &[u8],
+    candidate: &[u8],
+    original_xxh3: [u8; 16],
+    mut granules: Vec<u8>,
+) -> Compared {
+    granules.clear();
+    if original == candidate {
+        return Compared {
+            identical: true,
+            candidate_xxh3: original_xxh3,
+            granules,
+        };
+    }
+    let candidate_xxh3 = crate::parallel_digest::xxh3_128(candidate);
+    for (old, new) in original.chunks(GRANULE).zip(candidate.chunks(GRANULE)) {
+        let mut flags = 0;
+        if old != new {
+            flags = GRANULE_DIFFERS;
+            if is_all_zero(new) {
+                flags |= GRANULE_NEW_ZERO;
+            }
+            if is_all_zero(old) {
+                flags |= GRANULE_OLD_ZERO;
+            }
+        }
+        granules.push(flags);
+    }
+    Compared {
+        identical: false,
+        candidate_xxh3,
+        granules,
+    }
+}
+
+/// The buffers of one chunk in the window: the source's bytes, the
+/// candidate's and the granule flags.
+#[derive(Default)]
+struct CaptureSlot {
+    original: Vec<u8>,
+    new: Vec<u8>,
+    granules: Vec<u8>,
+}
+
+impl CaptureSlot {
+    /// A slot of whole chunks, or `None` where Windows has not the memory.
+    fn allocate() -> Option<Self> {
+        let whole = || {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(CHUNK).ok()?;
+            buffer.resize(CHUNK, 0);
+            Some(buffer)
+        };
+        let mut granules = Vec::new();
+        granules.try_reserve_exact(CHUNK / GRANULE).ok()?;
+        Some(Self {
+            original: whole()?,
+            new: whole()?,
+            granules,
+        })
+    }
+
+    /// What one slot beyond the first costs: its two chunks, its flags and
+    /// the span workspace its composed chunk leases while it waits.
+    fn bytes() -> Option<u64> {
+        (2 * CHUNK as u64 + (CHUNK / GRANULE) as u64)
+            .checked_add(super::source_backed::candidate_span_workspace_bytes().ok()?)
+    }
+}
+
+/// Where a composed chunk's comparison is.
+enum Compare {
+    /// With the next worker in turn.
+    Waiting,
+    Done(Compared),
+    /// A range of no bytes: only its frame. The flags' buffer rides along.
+    Nothing(Vec<u8>),
+}
+
+/// A chunk composed and waiting for the capture to take it, in order.
+struct ComposedChunk {
+    /// The range this chunk begins, whose frame goes to the digests first.
+    frame: Option<ByteRange>,
+    at: u64,
+    count: usize,
+    original: std::sync::Arc<Vec<u8>>,
+    original_xxh3: [u8; 16],
+    chunk: Option<super::paged_candidate::PagedCandidateChunk<'static>>,
+    compared: Compare,
+}
+
+impl ComposedChunk {
+    /// The buffers back, for the next chunk. The workers let go of theirs
+    /// before they answer; a buffer still held elsewhere is made again.
+    fn into_slot(self) -> CaptureSlot {
+        let original = std::sync::Arc::try_unwrap(self.original).unwrap_or_default();
+        let new = self
+            .chunk
+            .and_then(super::paged_candidate::PagedCandidateChunk::into_buffer)
+            .unwrap_or_default();
+        let granules = match self.compared {
+            Compare::Done(compared) => compared.granules,
+            Compare::Nothing(granules) => granules,
+            Compare::Waiting => Vec::new(),
+        };
+        CaptureSlot {
+            original,
+            new,
+            granules,
+        }
+    }
+}
+
+/// The next chunk of a selection, in its order: where it begins a range,
+/// that range for its frame.
+struct Planned {
+    frame: Option<ByteRange>,
+    chunk: Option<(u64, usize)>,
+}
+
+/// The chunks of a selection's ranges, each of at most [`CHUNK`] bytes from
+/// its range's start, as the capture always cut them.
+struct SelectionChunks {
+    ordinal: u64,
+    ranges: u64,
+    current: Option<(ByteRange, u64)>,
+}
+
+impl SelectionChunks {
+    fn new(ranges: u64) -> Self {
+        Self {
+            ordinal: 0,
+            ranges,
+            current: None,
+        }
+    }
+
+    fn next(&mut self, range: impl Fn(u64) -> Result<ByteRange>) -> Result<Option<Planned>> {
+        let mut frame = None;
+        let (selected, done) = match self.current {
+            Some(current) => current,
+            None => {
+                if self.ordinal == self.ranges {
+                    return Ok(None);
+                }
+                let selected = range(self.ordinal)?;
+                self.ordinal += 1;
+                frame = Some(selected);
+                if selected.length == 0 {
+                    return Ok(Some(Planned { frame, chunk: None }));
+                }
+                (selected, 0)
+            }
+        };
+        let count = (selected.length - done).min(CHUNK as u64) as usize;
+        let at = selected
+            .offset
+            .checked_add(done)
+            .context("capture selected offset overflow")?;
+        let done = done + count as u64;
+        self.current = (done < selected.length).then_some((selected, done));
+        Ok(Some(Planned {
+            frame,
+            chunk: Some((at, count)),
+        }))
+    }
+}
+
+/// Reads the source chunk and composes the candidate chunk of `planned`,
+/// in the order of the chunks, and hands them to the next worker, or
+/// compares them here where there is none.
+fn compose_next(
+    candidate: &mut PagedSourceBackedCandidateWithScope<'_, '_, '_>,
+    planned: Planned,
+    mut slot: CaptureSlot,
+    workers: Option<&mut CompareWorkers>,
+) -> Result<ComposedChunk> {
+    if let Some(selected) = planned.frame {
+        candidate.set_shadow_read_ahead_reach(
+            selected
+                .offset
+                .checked_add(selected.length)
+                .context("capture shadow reach overflow")?,
+        );
+    }
+    let Some((at, count)) = planned.chunk else {
+        return Ok(ComposedChunk {
+            frame: planned.frame,
+            at: 0,
+            count: 0,
+            original: std::sync::Arc::new(slot.original),
+            original_xxh3: [0; 16],
+            chunk: None,
+            compared: Compare::Nothing(slot.granules),
+        });
+    };
+    // Read the frozen source chunk first (from the multi-lane original
+    // prefetcher when active) so that under `checks_once()`, in-place
+    // routed spans in `read_capture_chunk_reusing_original` can reuse
+    // those already-read bytes without reading the same source offset
+    // a second time.
+    let original_xxh3 = candidate.read_original_exact(at, &mut slot.original, count)?;
+    let orig_reuse = n2r_win32::verify_policy::checks_once().then_some(&slot.original[..count]);
+    let chunk = candidate.read_capture_chunk_shared(at, slot.new, count, true, orig_reuse)?;
+    let original = std::sync::Arc::new(slot.original);
+    let compared = match workers {
+        Some(workers) => {
+            workers.send(CompareJob {
+                original: std::sync::Arc::clone(&original),
+                candidate: chunk
+                    .shared()
+                    .context("composed capture chunk is not shared")?,
+                count,
+                original_xxh3,
+                granules: slot.granules,
+            })?;
+            Compare::Waiting
+        }
+        None => Compare::Done(compare_chunk(
+            &original[..count],
+            chunk.bytes(),
+            original_xxh3,
+            slot.granules,
+        )),
+    };
+    Ok(ComposedChunk {
+        frame: planned.frame,
+        at,
+        count,
+        original,
+        original_xxh3,
+        chunk: Some(chunk),
+        compared,
+    })
+}
+
+/// One chunk for a worker to compare.
+struct CompareJob {
+    original: std::sync::Arc<Vec<u8>>,
+    candidate: std::sync::Arc<Vec<u8>>,
+    count: usize,
+    original_xxh3: [u8; 16],
+    granules: Vec<u8>,
+}
+
+/// The workers that compare a capture's chunks. Chunks are dealt to them in
+/// turn and taken back in the same turn, so they come back in their order.
+struct CompareWorkers {
+    lanes: Vec<(
+        std::sync::mpsc::SyncSender<CompareJob>,
+        std::sync::mpsc::Receiver<Compared>,
+    )>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    sent: usize,
+    taken: usize,
+    _paid: crate::artifact_arena::ArenaRamLease,
+}
+
+impl CompareWorkers {
+    fn start(count: usize, paid: crate::artifact_arena::ArenaRamLease) -> std::io::Result<Self> {
+        let mut started = Self {
+            lanes: Vec::with_capacity(count),
+            workers: Vec::with_capacity(count),
+            sent: 0,
+            taken: 0,
+            _paid: paid,
+        };
+        for _ in 0..count {
+            let (jobs, queue) = std::sync::mpsc::sync_channel::<CompareJob>(COMPARE_DEPTH);
+            let (answers, results) = std::sync::mpsc::sync_channel::<Compared>(COMPARE_DEPTH);
+            // `started` ends the workers already running if this one
+            // cannot be.
+            let worker = std::thread::Builder::new()
+                .name("n2r-capture-compare".into())
+                .stack_size(COMPARE_STACK)
+                .spawn(move || {
+                    let _sampled = n2r_win32::stack_sampler::helper();
+                    for job in queue {
+                        let CompareJob {
+                            original,
+                            candidate,
+                            count,
+                            original_xxh3,
+                            granules,
+                        } = job;
+                        let compared = compare_chunk(
+                            &original[..count],
+                            &candidate[..count],
+                            original_xxh3,
+                            granules,
+                        );
+                        // The buffers go back to the capture with the answer.
+                        drop((original, candidate));
+                        if answers.send(compared).is_err() {
+                            return;
+                        }
+                    }
+                })?;
+            started.lanes.push((jobs, results));
+            started.workers.push(worker);
+        }
+        Ok(started)
+    }
+
+    /// The chunks that may be composed ahead of the capture.
+    fn window(&self) -> usize {
+        self.lanes.len() * COMPARE_DEPTH
+    }
+
+    fn send(&mut self, job: CompareJob) -> Result<()> {
+        let (jobs, _) = &self.lanes[self.sent % self.lanes.len()];
+        jobs.send(job)
+            .map_err(|_| anyhow::anyhow!("capture comparison worker stopped"))?;
+        self.sent += 1;
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<Compared> {
+        let (_, results) = &self.lanes[self.taken % self.lanes.len()];
+        let compared = results
+            .recv()
+            .map_err(|_| anyhow::anyhow!("capture comparison worker stopped early"))?;
+        self.taken += 1;
+        Ok(compared)
+    }
+}
+
+impl Drop for CompareWorkers {
+    fn drop(&mut self) {
+        self.lanes.clear();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The comparison workers a capture may have, and the window of slots they
+/// need: as many workers as the processors allow, stepping down while the
+/// ledger refuses their spare memory, and none where it refuses even one's.
+/// The first slot holds the capture's own two chunks, as before.
+fn compare_workers(
+    arena: &crate::artifact_arena::ArtifactArena,
+    original: Vec<u8>,
+    new_bytes: Vec<u8>,
+) -> (Option<CompareWorkers>, Vec<CaptureSlot>) {
+    let mut slots = vec![CaptureSlot {
+        original,
+        new: new_bytes,
+        granules: Vec::with_capacity(CHUNK / GRANULE),
+    }];
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let wanted = (cores / 2).saturating_sub(1).min(MOST_COMPARE_WORKERS);
+    let Some(slot_bytes) = CaptureSlot::bytes() else {
+        return (None, slots);
+    };
+    for count in (1..=wanted).rev() {
+        let window = count * COMPARE_DEPTH;
+        let Some(bytes) = slot_bytes
+            .checked_mul((window - 1) as u64)
+            .and_then(|bytes| bytes.checked_add((count * COMPARE_STACK) as u64))
+        else {
+            continue;
+        };
+        let Ok(paid) = arena.reserve_spare_ram(bytes) else {
+            continue;
+        };
+        let Some(extra) = (1..window)
+            .map(|_| CaptureSlot::allocate())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if let Ok(workers) = CompareWorkers::start(count, paid) {
+            slots.extend(extra);
+            return (Some(workers), slots);
+        }
+    }
+    (None, slots)
 }
 
 #[inline]

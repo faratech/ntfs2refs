@@ -978,6 +978,25 @@ The lab runs a frozen copy of a build, made before the commit exists.
 byte for byte apart from the stamps the linker puts into every link (its
 time, the checksum, the PDB's signature), and the notes then say so.
 
+## Build experiments
+
+These builds are for measuring a speed experiment against a release build of
+the same commit; nothing in CI or a release uses them.
+
+- `cargo build --locked --profile release-max --bin ntfs2refs` builds with one
+  code generation unit and fat LTO (`[profile.release-max]` in `Cargo.toml`),
+  otherwise as the release profile.
+- `lab\New-PgoBuild.ps1 -Stage instrument -Output <dir>` builds an
+  instrumented executable (`-Cprofile-generate`). Run a training conversion
+  with `<dir>\instrumented` (in a guest, set `LLVM_PROFILE_FILE` to a file
+  pattern there, such as `C:\n2r-profraw\ntfs2refs-%p-%m.profraw`) and copy
+  its `.profraw` files into `<dir>\profraw`; then
+  `-Stage optimize -Output <dir>` merges them with `llvm-profdata` from the
+  rustup component `llvm-tools` and builds `<dir>\optimized` with
+  `-Cprofile-use`. `-BuildProfile release-max` combines the two.
+
+Adopt one only if `timing: TOTAL` moves by more than 2 % over three runs.
+
 ## The reference VM and the fixtures
 
 `Provision-IsolatedReference.ps1` built the reference VM, and

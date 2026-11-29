@@ -33,6 +33,14 @@ debug = "line-tables-only"
 # generation units, so that a build still uses every core.
 lto = "thin"
 
+# For measuring only (lab/New-PgoBuild.ps1, lab/README.md): one code generation
+# unit and fat LTO, otherwise the release profile. Nothing ships from it and CI
+# does not build it; a build takes several times as long as a release build.
+[profile.release-max]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+
 # Keep native-lab development builds from exhausting the image reserve.
 [profile.dev]
 debug = 1

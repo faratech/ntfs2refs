@@ -889,14 +889,14 @@ fn barrier_snapshot(
     }))
 }
 
-/// First-fit scratch over one phase snapshot: free in both native views,
+/// Last-fit scratch over one phase snapshot: free in both native views,
 /// outside every desired run and both margins, and not granted earlier in
 /// this phase. Each grant is still rechecked by the mover's live capture.
 struct Scratch {
     free: Vec<(u64, u64)>,
     /// Maximum remaining span length in each subtree. Leaves retain physical
-    /// free-span order, so descending left first preserves exact first-fit
-    /// choices without rescanning earlier too-small spans for every request.
+    /// free-span order, so descending right first gives the highest span
+    /// that fits without rescanning later too-small spans for every request.
     longest: Vec<u64>,
     leaves: usize,
     _memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
@@ -1009,24 +1009,29 @@ impl Scratch {
         })
     }
 
-    /// One contiguous span of at least `length`, lowest offset first. Spans
-    /// too small for this request stay available to later, smaller ones.
+    /// One contiguous span of at least `length`, highest offset first, taken
+    /// from the span's end. ReFS places the metadata it allocates while
+    /// files are created and moved at the lowest free clusters (the 50k and
+    /// 100k runs on 8 GiB found each planned destination taken there, one
+    /// cluster a file above its metadata zone): scratch planned from the top
+    /// of the volume stays out of its way. Spans too small for this request
+    /// stay available to later, smaller ones.
     fn take(&mut self, length: u64) -> Option<u64> {
         if length == 0 || self.longest[1] < length {
             return None;
         }
         let mut node = 1;
         while node < self.leaves {
-            let left = node * 2;
-            node = if self.longest[left] >= length {
-                left
+            let right = node * 2 + 1;
+            node = if self.longest[right] >= length {
+                right
             } else {
-                left + 1
+                right - 1
             };
         }
         let span = self.free.get_mut(node - self.leaves)?;
-        let at = span.0;
-        span.0 += length;
+        span.1 -= length;
+        let at = span.1;
         self.longest[node] = span.1 - span.0;
         while node > 1 {
             node /= 2;
@@ -1379,6 +1384,9 @@ fn allocate_deferred(
         Err(message) => return Err(refuse(tree, counters, message)),
     };
     let mut next_step = 0;
+    // Fresh plans since the last step that moved: the bound is on plans that
+    // make no progress, not on how many steps the phase has.
+    let mut drifts_since_progress = 0usize;
     while let Some(&step) = deferred.get(next_step) {
         progress(
             tree,
@@ -1418,18 +1426,25 @@ fn allocate_deferred(
         let proof = match attempt {
             Err(error) if destination_drifted(&error) => {
                 uncharge_move(tree, move_bytes, step.length);
-                if counters.deferred_drift_replans == MAX_DRIFT_REPLANS {
+                note_drift("deferred", step.index, next_step, &error);
+                if drifts_since_progress == MAX_DRIFT_REPLANS {
                     return Err(refuse(
                         tree,
                         counters,
                         format!(
                             "deferred allocation destination allocated after {MAX_DRIFT_REPLANS} \
-                             fresh-snapshot re-plans: {error}; preserve shadow without retry"
+                             fresh-snapshot re-plans in a row ({} in the phase): {error}; preserve \
+                             shadow without retry",
+                            counters.deferred_drift_replans
                         ),
                     ));
                 }
                 counters.deferred_drift_replans += 1;
+                drifts_since_progress += 1;
                 let remaining = remaining_holes(&deferred[next_step..]);
+                // ReFS frees and allocates its own metadata at checkpoints:
+                // let the next views see the volume as it is now.
+                crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
                 let (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
                 let planned = match plan_deferred(
@@ -1484,9 +1499,23 @@ fn allocate_deferred(
         if next_step + 1 >= deferred.len() {
             progress(tree, step.phase, *move_bytes, &evidence, None, counters);
         }
+        drifts_since_progress = 0;
         next_step += 1;
     }
     Ok(())
+}
+
+/// Says on the run's error stream where a planned destination was found
+/// allocated, and whether that was seen before the move was submitted or
+/// only once it failed: what tells ReFS taking a cluster after the snapshot
+/// from ReFS taking it during the move.
+fn note_drift(phase: &str, slot: usize, step: usize, error: &io::Error) {
+    let when = match unwritten::OccupiedDestination::from_error(error) {
+        Some(drift) if drift.before_submission() => "seen before the move",
+        Some(_) => "seen after the move failed",
+        None => "seen by a placement check",
+    };
+    eprintln!("placement-drift: {phase} step {step} slot {slot}, {when}: {error}");
 }
 
 pub(super) fn run(
@@ -2493,6 +2522,10 @@ fn run_domain_inner(
             None,
         )?;
     }
+    // Fresh evacuation plans since the last piece that moved.
+    let mut evacuation_stalls = 0usize;
+    // The same for the final original-coordinate moves.
+    let mut final_stalls = 0usize;
     'evacuation: loop {
         let _owned_memory = if limits.resource {
             let tracked = tree.files.values().try_fold(0usize, |n, file| {
@@ -2710,24 +2743,27 @@ fn run_domain_inner(
                 tree.placement_progress["counters"]["move_evidence_reservation_bytes"] =
                     counters.move_evidence_reservation_bytes.into();
                 let proof = match attempt {
-                    Err(error)
-                        if unwritten::OccupiedDestination::from_error(&error)
-                            .is_some_and(|drift| drift.before_submission()) =>
-                    {
+                    // A destination found allocated before the move, or once the
+                    // move failed (a run that verifies once reads it only then):
+                    // the mover left nothing moved and the file unpoisoned.
+                    Err(error) if destination_drifted(&error) => {
                         uncharge_move(tree, &mut move_bytes, length);
-                        if counters.evacuation_drift_replans == MAX_DRIFT_REPLANS {
+                        note_drift("evacuation", movement.file_index as usize, moved, &error);
+                        if evacuation_stalls == MAX_DRIFT_REPLANS {
                             return Err(refuse(
                                 tree,
                                 &counters,
                                 format!(
-                                    "evacuate blocker for slot {} after {MAX_DRIFT_REPLANS} fresh plans: {error}",
-                                    movement.file_index
+                                    "evacuate blocker for slot {} after {MAX_DRIFT_REPLANS} fresh plans in a row ({} in the phase): {error}",
+                                    movement.file_index, counters.evacuation_drift_replans
                                 ),
                             ));
                         }
                         // Previous moves remain charged and recorded. Rebuild ownership from
                         // their verified mappings and choose destinations from both fresh views.
                         counters.evacuation_drift_replans += 1;
+                        evacuation_stalls += 1;
+                        crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
                         continue 'evacuation;
                     }
                     result => result?,
@@ -2752,6 +2788,7 @@ fn run_domain_inner(
                     return Err(invalid(&refusal));
                 }
                 counters.evacuation_submissions += 1;
+                evacuation_stalls = 0;
                 count_proof_form(&mut counters, &proof);
                 let recorded = evidence.push_move_proof(
                     u64::from(movement.file_index),
@@ -3028,6 +3065,7 @@ fn run_domain_inner(
                                 return Err(invalid(&message));
                             }
                             counters.final_submissions += 1;
+                            final_stalls = 0;
                             count_proof_form(&mut counters, &proof);
                             let recorded = evidence.push_move_proof(
                                 index as u64,
@@ -3045,18 +3083,22 @@ fn run_domain_inner(
                     let Some(error) = drifted else {
                         break;
                     };
-                    if counters.final_drift_replans == MAX_DRIFT_REPLANS {
+                    note_drift("original-coordinate", index, 0, &error);
+                    if final_stalls == MAX_DRIFT_REPLANS {
                         return Err(refuse(
                             tree,
                             &counters,
                             format!(
                                 "original-coordinate destination allocated after {MAX_DRIFT_REPLANS} \
-                             fresh-snapshot re-plans: {error}; preserve shadow without retry"
+                             fresh-snapshot re-plans in a row ({} in the phase): {error}; preserve shadow without retry",
+                                counters.final_drift_replans
                             ),
                         ));
                     }
                     counters.final_drift_replans += 1;
+                    final_stalls += 1;
                     drop(planner);
+                    crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
                     (legacy, metadata) = views(tree, limits)?;
                     planner =
                         resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;

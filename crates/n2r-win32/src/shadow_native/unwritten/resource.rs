@@ -22,7 +22,9 @@ pub(super) struct ResourcePlacement {
     // this field when its owner is destroyed. Replacements reserve the new
     // owner before releasing the previous one.
     placed: Option<Lease>,
-    _state: Lease,
+    // Held while the placeholder's file is open; a closed placeholder keeps
+    // its limits and no lease ([`Self::detach`], [`Self::attach`]).
+    _state: Option<Lease>,
 }
 
 /// See [`ResourcePlacement::retrieval_bytes_for`]: of a row of `row` bytes,
@@ -71,18 +73,65 @@ impl ResourcePlacement {
         // The inline Option/state and Arc pointer already belong to the
         // prepaid placeholder BTree node. Only the actual lease adapter and
         // a small fixed allocation/control allowance are added on enablement.
-        let state_bytes = 256u64
-            .checked_add(payer.lease_heap_bytes())
-            .ok_or_else(|| invalid("resource placement state RAM overflow"))?;
-        let state = payer.reserve(state_bytes)?;
+        let state = payer.reserve(Self::state_bytes(&*payer)?)?;
         Ok(Self {
             max_tracked_slots,
             max_moves: requested_moves,
             retrieval_bytes,
             payer,
             placed: None,
-            _state: state,
+            _state: Some(state),
         })
+    }
+
+    fn state_bytes(payer: &dyn ReportMemoryAccountant) -> io::Result<u64> {
+        256u64
+            .checked_add(payer.lease_heap_bytes())
+            .ok_or_else(|| invalid("resource placement state RAM overflow"))
+    }
+
+    /// The limits a closed placeholder's record keeps: tracked slots,
+    /// moves and the mapping query's row ([`Self::restore`]).
+    pub(super) fn limits(&self) -> (usize, usize, usize) {
+        (self.max_tracked_slots, self.max_moves, self.retrieval_bytes)
+    }
+
+    /// The placement of a closed placeholder, from the limits its record
+    /// kept ([`Self::limits`]), which were validated when it was made. It
+    /// holds no lease until [`Self::attach`].
+    pub(super) fn restore(
+        max_tracked_slots: usize,
+        max_moves: usize,
+        retrieval_bytes: usize,
+        payer: Arc<dyn ReportMemoryAccountant>,
+    ) -> Self {
+        Self {
+            max_tracked_slots,
+            max_moves,
+            retrieval_bytes,
+            payer,
+            placed: None,
+            _state: None,
+        }
+    }
+
+    /// The placeholder's file is closed: what is reserved for its open
+    /// state and its tracked map in memory is given back.
+    pub(super) fn detach(&mut self) {
+        self.placed = None;
+        self._state = None;
+    }
+
+    /// The placeholder's file is open again with a tracked map of
+    /// `length` entries in a vector of `capacity`: both are reserved.
+    pub(super) fn attach(&mut self, length: usize, capacity: usize) -> io::Result<()> {
+        if self._state.is_none() {
+            self._state = Some(self.payer.reserve(Self::state_bytes(&*self.payer)?)?);
+        }
+        if self.placed.is_none() && capacity != 0 {
+            self.placed = Some(self.reserve_placed(length, capacity)?);
+        }
+        Ok(())
     }
 
     /// The caller holds `workspace` through every native query and resulting

@@ -363,8 +363,19 @@ impl Placement {
     }
 }
 
+/// A private placeholder with its file open: the handle, and the state that
+/// [`PlaceholderState`] keeps of it whether the file is open or not. The
+/// constructor may close a placeholder's file and open it again by its file
+/// ID ([`Self::into_state`], [`Self::reopen_by_id`]); everything but the
+/// handle is in the state, and goes with it.
 pub(super) struct PrivatePlaceholder {
     file: File,
+    state: PlaceholderState,
+}
+
+/// Everything a placeholder is but its handle. Its leases (those of its
+/// resource placement) are held only while the file is open.
+pub(super) struct PlaceholderState {
     pub path: String,
     bytes: u64,
     partition: u64,
@@ -381,10 +392,39 @@ pub(super) struct PrivatePlaceholder {
     retire_identity: Option<Vec<u8>>,
     resource: Option<resource::ResourcePlacement>,
     recovered_origin: bool,
+    // FILE_ID_INFO as the file was made or reopened: the volume serial
+    // number and the 128-bit file ID. A reopen by ID is held to it.
+    identity: [u8; 24],
+    // The access and the file flags the file was opened with, which a
+    // reopen asks again.
+    access: u32,
+    flags: u32,
 }
 
-impl PrivatePlaceholder {
-    pub(super) fn enable_resource_placement(
+impl std::ops::Deref for PrivatePlaceholder {
+    type Target = PlaceholderState;
+    fn deref(&self) -> &PlaceholderState {
+        &self.state
+    }
+}
+
+/// The version of [`PlaceholderState::encode`].
+const STATE_RECORD_VERSION: u8 = 1;
+
+impl PlaceholderState {
+    fn fresh_for_resource(&self) -> bool {
+        self.resource.is_none()
+            && !self.poisoned
+            && self.valid_prefix == 0
+            && !self.valid_data_submitted
+            && !self.initial_mapping_tracked
+            && self.move_submissions == 0
+            && self.placed.is_empty()
+    }
+    /// [`PrivatePlaceholder::enable_resource_placement`] for a placeholder
+    /// whose file is closed: the same checks and limits, and no lease is
+    /// held until the file is opened again.
+    pub(super) fn enable_resource_placement_closed(
         &mut self,
         admission: crate::tree_resources::SourceResourceAdmission,
         tracked: usize,
@@ -392,21 +432,16 @@ impl PrivatePlaceholder {
         move_bytes: u64,
         payer: std::sync::Arc<dyn super::report_memory::ReportMemoryAccountant>,
     ) -> io::Result<()> {
-        if self.resource.is_some()
-            || self.poisoned
-            || self.valid_prefix != 0
-            || self.valid_data_submitted
-            || self.initial_mapping_tracked
-            || self.move_submissions != 0
-            || !self.placed.is_empty()
-        {
-            return Err(invalid(
-                "fresh zero-VDL placeholder required for resource placement",
-            ));
+        if !self.fresh_for_resource() {
+            return Err(invalid(&format!(
+                "fresh zero-VDL placeholder required for resource placement: {}",
+                self.path
+            )));
         }
-        self.resource = Some(resource::ResourcePlacement::new(
-            admission, tracked, moves, move_bytes, payer,
-        )?);
+        let mut resource =
+            resource::ResourcePlacement::new(admission, tracked, moves, move_bytes, payer)?;
+        resource.detach();
+        self.resource = Some(resource);
         Ok(())
     }
     pub(super) fn resource_placement_enabled(&self) -> bool {
@@ -427,6 +462,373 @@ impl PrivatePlaceholder {
                 )
             })
             .ok_or_else(|| invalid("private placeholder RAM overflow"))
+    }
+    /// What an open placeholder of this state holds in memory beside its
+    /// handle: the structure, its path and mappings, and its resource
+    /// placement's leases.
+    pub(super) fn open_memory_bytes(&self) -> io::Result<u64> {
+        self.retained_memory_bytes()?
+            .checked_add(mem::size_of::<PrivatePlaceholder>() as u64)
+            .and_then(|n| n.checked_add(if self.resource.is_some() { 1024 } else { 0 }))
+            .ok_or_else(|| invalid("private placeholder RAM overflow"))
+    }
+    /// The volume serial number and 128-bit file ID the file was made with.
+    pub(super) fn file_identity(&self) -> &[u8; 24] {
+        &self.identity
+    }
+    /// A carrier made to be retired, which is opened with DELETE access.
+    pub(super) fn is_carrier(&self) -> bool {
+        self.retire_identity.is_some()
+    }
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+    pub(super) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+    pub fn logical_length(&self) -> u64 {
+        self.bytes
+    }
+    pub fn materialized_bytes(&self) -> u64 {
+        self.materialized_bytes
+    }
+    pub fn readback_bytes(&self) -> u64 {
+        self.readback_bytes
+    }
+    pub fn valid_prefix(&self) -> u64 {
+        self.valid_prefix
+    }
+    pub fn verification_read_bytes(&self) -> u64 {
+        self.verification_read_bytes
+    }
+    pub fn tracked_mappings(&self) -> &[(u64, u64, u32)] {
+        &self.placed
+    }
+    /// Canonical extents in this file's latest complete retrieval capture
+    /// (tracking or the last move that read the complete mapping), for
+    /// bounding the next move's proof. A move held to the mapping of its
+    /// range does not change it; the resource route, the only one that
+    /// makes such moves, bounds a proof by the most extents its queries
+    /// admit and uses this count only to check it against that.
+    pub(super) fn retrieval_extents(&self) -> usize {
+        self.retrieval_extents
+    }
+    /// What one comparison of this file's complete mapping with its tracked
+    /// pieces reserves ([`PrivatePlaceholder::check_placements`] and
+    /// [`PrivatePlaceholder::readonly_supply_mapping_fingerprint`] reserve
+    /// the same), or `None` where it reserves nothing: no piece is tracked,
+    /// so there is no query, or the file has no resource owner to reserve
+    /// from.
+    pub(in crate::shadow_native) fn mapping_workspace_bytes(&self) -> io::Result<Option<u64>> {
+        if self.placed.is_empty() {
+            return Ok(None);
+        }
+        self.resource
+            .as_ref()
+            .map(|resource| resource.tracking_workspace_bytes(self.bytes))
+            .transpose()
+    }
+    /// What the mapping query of
+    /// [`PrivatePlaceholder::track_current_prefix_resource`] reserves while
+    /// it is made, or `None` where it makes none: the file has no whole
+    /// target cluster, or no resource owner.
+    pub(super) fn tracking_query_bytes(&self) -> Option<io::Result<u64>> {
+        if self.bytes / crate::target_cluster::bytes() == 0 {
+            return None;
+        }
+        let resource = self.resource.as_ref()?;
+        Some(resource.tracking_workspace_bytes(self.bytes))
+    }
+
+    /// The state as a record of working storage: every field, the leases
+    /// of its resource placement aside (they are reserved again when the
+    /// file is opened). [`Self::decode`] reads it back.
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        let u32_of = |n: usize, what: &str| {
+            u32::try_from(n).map_err(|_| invalid(&format!("placeholder record {what} overflow")))
+        };
+        out.push(STATE_RECORD_VERSION);
+        out.extend_from_slice(&self.identity);
+        out.extend_from_slice(&self.access.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        let flags = u8::from(self.valid_data_submitted)
+            | u8::from(self.poisoned) << 1
+            | u8::from(self.initial_mapping_tracked) << 2
+            | u8::from(self.recovered_origin) << 3
+            | u8::from(self.retire_identity.is_some()) << 4
+            | u8::from(self.resource.is_some()) << 5;
+        out.push(flags);
+        for n in [
+            self.bytes,
+            self.partition,
+            self.valid_prefix,
+            self.materialized_bytes,
+            self.readback_bytes,
+            self.verification_read_bytes,
+            self.move_submissions as u64,
+            self.retrieval_extents as u64,
+        ] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out.extend_from_slice(&u32_of(self.path.len(), "path")?.to_le_bytes());
+        out.extend_from_slice(self.path.as_bytes());
+        out.extend_from_slice(&u32_of(self.placed.len(), "mapping")?.to_le_bytes());
+        for &(vcn, lcn, clusters) in &self.placed {
+            out.extend_from_slice(&vcn.to_le_bytes());
+            out.extend_from_slice(&lcn.to_le_bytes());
+            out.extend_from_slice(&clusters.to_le_bytes());
+        }
+        if let Some(identity) = &self.retire_identity {
+            out.extend_from_slice(&u32_of(identity.len(), "identity")?.to_le_bytes());
+            out.extend_from_slice(identity);
+        }
+        if let Some(resource) = &self.resource {
+            let (tracked, moves, retrieval) = resource.limits();
+            for n in [tracked, moves, retrieval] {
+                out.extend_from_slice(&(n as u64).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// The state [`Self::encode`] wrote. Its resource placement, where it
+    /// has one, pays with `payer` once the file is opened again.
+    pub(super) fn decode(
+        record: &[u8],
+        payer: Option<&std::sync::Arc<dyn super::report_memory::ReportMemoryAccountant>>,
+    ) -> io::Result<Self> {
+        let damaged = || invalid("placeholder record in working storage is damaged");
+        let mut at = 0usize;
+        let mut take = |n: usize| -> io::Result<&[u8]> {
+            let end = at.checked_add(n).filter(|end| *end <= record.len());
+            let end = end.ok_or_else(damaged)?;
+            let bytes = &record[at..end];
+            at = end;
+            Ok(bytes)
+        };
+        let u64_of = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+        let u32_of = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+        if take(1)?[0] != STATE_RECORD_VERSION {
+            return Err(damaged());
+        }
+        let identity: [u8; 24] = take(24)?.try_into().unwrap();
+        let access = u32_of(take(4)?);
+        let file_flags = u32_of(take(4)?);
+        let flags = take(1)?[0];
+        let mut numbers = [0u64; 8];
+        for n in &mut numbers {
+            *n = u64_of(take(8)?);
+        }
+        let path_len = u32_of(take(4)?) as usize;
+        let path = String::from_utf8(take(path_len)?.to_vec()).map_err(|_| damaged())?;
+        let placed_len = u32_of(take(4)?) as usize;
+        let mut placed = Vec::new();
+        placed.try_reserve_exact(placed_len).map_err(io::Error::other)?;
+        for _ in 0..placed_len {
+            let vcn = u64_of(take(8)?);
+            let lcn = u64_of(take(8)?);
+            let clusters = u32_of(take(4)?);
+            placed.push((vcn, lcn, clusters));
+        }
+        let retire_identity = if flags & 1 << 4 != 0 {
+            let len = u32_of(take(4)?) as usize;
+            Some(take(len)?.to_vec())
+        } else {
+            None
+        };
+        let resource = if flags & 1 << 5 != 0 {
+            let tracked = usize::try_from(u64_of(take(8)?)).map_err(|_| damaged())?;
+            let moves = usize::try_from(u64_of(take(8)?)).map_err(|_| damaged())?;
+            let retrieval = usize::try_from(u64_of(take(8)?)).map_err(|_| damaged())?;
+            let payer = payer.ok_or_else(|| {
+                invalid("placeholder record has a resource placement but the tree no payer")
+            })?;
+            Some(resource::ResourcePlacement::restore(
+                tracked,
+                moves,
+                retrieval,
+                std::sync::Arc::clone(payer),
+            ))
+        } else {
+            None
+        };
+        if at != record.len() || flags >> 6 != 0 {
+            return Err(damaged());
+        }
+        Ok(Self {
+            path,
+            bytes: numbers[0],
+            partition: numbers[1],
+            placed,
+            valid_data_submitted: flags & 1 != 0,
+            valid_prefix: numbers[2],
+            materialized_bytes: numbers[3],
+            readback_bytes: numbers[4],
+            verification_read_bytes: numbers[5],
+            poisoned: flags & 1 << 1 != 0,
+            move_submissions: usize::try_from(numbers[6]).map_err(|_| damaged())?,
+            initial_mapping_tracked: flags & 1 << 2 != 0,
+            retrieval_extents: usize::try_from(numbers[7]).map_err(|_| damaged())?,
+            retire_identity,
+            resource,
+            recovered_origin: flags & 1 << 3 != 0,
+            identity,
+            access,
+            flags: file_flags,
+        })
+    }
+}
+
+/// The file flags every private placeholder is made and opened with.
+fn placeholder_flags() -> u32 {
+    crate::verify_policy::shadow_file_flags(0x80200080 | crate::shadow_native::BACKUP_INTENT)
+}
+
+impl PrivatePlaceholder {
+    pub(super) fn enable_resource_placement(
+        &mut self,
+        admission: crate::tree_resources::SourceResourceAdmission,
+        tracked: usize,
+        moves: usize,
+        move_bytes: u64,
+        payer: std::sync::Arc<dyn super::report_memory::ReportMemoryAccountant>,
+    ) -> io::Result<()> {
+        if !self.state.fresh_for_resource() {
+            return Err(invalid(
+                "fresh zero-VDL placeholder required for resource placement",
+            ));
+        }
+        self.state.resource = Some(resource::ResourcePlacement::new(
+            admission, tracked, moves, move_bytes, payer,
+        )?);
+        Ok(())
+    }
+    pub(super) fn state_mut(&mut self) -> &mut PlaceholderState {
+        &mut self.state
+    }
+
+    /// Closes the file and keeps what the placeholder is: its state, with
+    /// the leases of its resource placement given back. A file between a
+    /// submitted move and the record of its result is never closed: a move
+    /// is made and recorded inside one call on the open placeholder.
+    pub(super) fn into_state(self) -> PlaceholderState {
+        let Self { file, mut state } = self;
+        drop(file);
+        if let Some(resource) = state.resource.as_mut() {
+            resource.detach();
+        }
+        state
+    }
+
+    /// Opens the file of `state` again by its 128-bit file ID, relative to
+    /// `volume` (a handle on the shadow volume), with the access and the
+    /// sharing it was made with, and holds it to what `state` recorded: the
+    /// same volume serial number and file ID, the same path under the
+    /// held shadow root, and the same length. The leases of its resource
+    /// placement are reserved again. `object` names the placeholder in an
+    /// error, with its path, the phase and the identities.
+    pub(super) fn reopen_by_id(
+        mut state: PlaceholderState,
+        volume: &File,
+        root: &crate::file_storage::HeldVolumeRoot,
+        object: usize,
+    ) -> io::Result<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{
+                ExtendedFileIdType, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+                OpenFileById,
+            },
+        };
+        let expected = state.identity;
+        let failed = |phase: &str, detail: String, kind: io::ErrorKind| {
+            io::Error::new(
+                kind,
+                format!(
+                    "shadow placeholder of object {object}, path {:?}, {phase}: expected volume \
+                     serial {} and file ID {}: {detail}",
+                    state.path,
+                    hex::encode(&expected[..8]),
+                    hex::encode(&expected[8..24]),
+                ),
+            )
+        };
+        let mut identifier = [0u8; 16];
+        identifier.copy_from_slice(&expected[8..24]);
+        let descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: ExtendedFileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                ExtendedFileId: FILE_ID_128 {
+                    Identifier: identifier,
+                },
+            },
+        };
+        // SAFETY: an initialized descriptor and a live handle on the shadow
+        // volume; the access and flags the placeholder was made with, and no
+        // sharing, as at its creation.
+        let handle = unsafe {
+            OpenFileById(
+                volume.as_raw_handle(),
+                &descriptor,
+                state.access,
+                0,
+                ptr::null(),
+                state.flags,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            let error = io::Error::last_os_error();
+            return Err(failed(
+                "reopen by file ID",
+                format!("OpenFileById failed: {error}"),
+                error.kind(),
+            ));
+        }
+        // SAFETY: sole ownership of the handle just opened.
+        let file = unsafe { File::from_raw_handle(handle) };
+        let actual = super::info(&file, 18, 24)
+            .map_err(|error| failed("identity query after reopen", error.to_string(), error.kind()))?;
+        if actual.as_slice() != expected.as_slice() {
+            return Err(failed(
+                "identity check after reopen",
+                format!(
+                    "the file opened has volume serial {} and file ID {}",
+                    hex::encode(&actual[..8]),
+                    hex::encode(&actual[8..24.min(actual.len())]),
+                ),
+                io::ErrorKind::InvalidData,
+            ));
+        }
+        let held = root
+            .held_at_guid_path(&file, &state.path)
+            .map_err(|error| failed("path check after reopen", error.to_string(), error.kind()))?;
+        if !held {
+            return Err(failed(
+                "path check after reopen",
+                "the file opened by its ID is not at its recorded path".into(),
+                io::ErrorKind::InvalidData,
+            ));
+        }
+        let standard = super::info(&file, 1, 24)
+            .map_err(|error| failed("length query after reopen", error.to_string(), error.kind()))?;
+        if crate::layout::u64_at(&standard, 8)? != state.bytes || standard[20] != 0 {
+            return Err(failed(
+                "length check after reopen",
+                format!(
+                    "end of file {} where {} was recorded, delete pending {}",
+                    crate::layout::u64_at(&standard, 8)?,
+                    state.bytes,
+                    standard[20]
+                ),
+                io::ErrorKind::InvalidData,
+            ));
+        }
+        if let Some(resource) = state.resource.as_mut() {
+            resource.attach(state.placed.len(), state.placed.capacity())?;
+        }
+        Ok(Self { file, state })
     }
     /// Caller binds the independent writable ReFS shadow and enables volume
     /// privilege before this call. Security is applied atomically at creation.
@@ -525,14 +927,14 @@ impl PrivatePlaceholder {
         let name = wide(&path);
         // Caller-bound volume root, validated components, a fresh object only,
         // sharing disabled and SYSTEM-only protected security descriptor.
+        let access = 0xc0020000 | if retire { 0x10000 } else { 0 };
+        let flags = placeholder_flags();
         let file = crate::shadow_native::create_fresh(
             &name,
             !stream_name.is_empty(),
-            0xc0020000 | if retire { 0x10000 } else { 0 },
+            access,
             &sa,
-            crate::verify_policy::shadow_file_flags(
-                0x80200080 | crate::shadow_native::BACKUP_INTENT,
-            ),
+            flags,
         )?;
         ctl(&file, 0x9c280, &[0; 8], 0)?;
         if bytes >= crate::target_cluster::bytes() {
@@ -552,29 +954,37 @@ impl PrivatePlaceholder {
             }
         }
         file.set_len(bytes)?;
+        let identity: [u8; 24] = super::info(&file, 18, 24)?
+            .try_into()
+            .map_err(|_| invalid("private placeholder file identity has another length"))?;
         let retire_identity = if retire {
-            Some(super::info(&file, 18, 24)?)
+            Some(identity.to_vec())
         } else {
             None
         };
         Ok(Self {
             file,
-            path,
-            bytes,
-            partition,
-            placed: vec![],
-            valid_data_submitted: false,
-            valid_prefix: 0,
-            materialized_bytes: 0,
-            readback_bytes: 0,
-            verification_read_bytes: 0,
-            poisoned: false,
-            move_submissions: 0,
-            initial_mapping_tracked: false,
-            retrieval_extents: 0,
-            retire_identity,
-            resource: None,
-            recovered_origin: false,
+            state: PlaceholderState {
+                path,
+                bytes,
+                partition,
+                placed: vec![],
+                valid_data_submitted: false,
+                valid_prefix: 0,
+                materialized_bytes: 0,
+                readback_bytes: 0,
+                verification_read_bytes: 0,
+                poisoned: false,
+                move_submissions: 0,
+                initial_mapping_tracked: false,
+                retrieval_extents: 0,
+                retire_identity,
+                resource: None,
+                recovered_origin: false,
+                identity,
+                access,
+                flags,
+            },
         })
     }
     pub(super) fn allocate_carrier(
@@ -587,6 +997,7 @@ impl PrivatePlaceholder {
     }
     pub(super) fn retire(self) -> io::Result<()> {
         let expected = self
+            .state
             .retire_identity
             .as_ref()
             .ok_or_else(|| invalid("only constructor-owned carrier may be retired"))?;
@@ -620,34 +1031,18 @@ impl PrivatePlaceholder {
         &self.file
     }
 
-    pub fn logical_length(&self) -> u64 {
-        self.bytes
-    }
-    pub fn materialized_bytes(&self) -> u64 {
-        self.materialized_bytes
-    }
-    pub fn readback_bytes(&self) -> u64 {
-        self.readback_bytes
-    }
-    pub fn valid_prefix(&self) -> u64 {
-        self.valid_prefix
-    }
-    pub fn verification_read_bytes(&self) -> u64 {
-        self.verification_read_bytes
-    }
-
     /// Bounded initialized-data read for logical hybrid verification. Native
     /// map/shape/exclusion bracketing is performed by the owning tree/session.
     pub fn read_initialized_at(&mut self, offset: u64, output: &mut [u8]) -> io::Result<()> {
         let end = offset
             .checked_add(output.len() as u64)
             .ok_or_else(|| invalid("private verify read overflow"))?;
-        if self.poisoned || output.len() > 65536 || end > self.bytes || end > self.valid_prefix {
+        if self.state.poisoned || output.len() > 65536 || end > self.state.bytes || end > self.state.valid_prefix {
             return Err(invalid(
                 "private verification read escapes initialized bytes",
             ));
         }
-        self.verification_read_bytes
+        self.state.verification_read_bytes
             .checked_add(output.len() as u64)
             .ok_or_else(|| invalid("private verification read accounting overflow"))?;
         self.file.seek(SeekFrom::Start(offset))?;
@@ -661,7 +1056,7 @@ impl PrivatePlaceholder {
                 ));
             }
             read += n;
-            self.verification_read_bytes += n as u64;
+            self.state.verification_read_bytes += n as u64;
         }
         Ok(())
     }
@@ -694,18 +1089,18 @@ impl PrivatePlaceholder {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("private write overflow"))?;
-        if self.poisoned || data.len() > 65536 || end > self.bytes || offset > self.valid_prefix {
+        if self.state.poisoned || data.len() > 65536 || end > self.state.bytes || offset > self.state.valid_prefix {
             return Err(invalid(
                 "private exception write state, bounds or initialization gap differs",
             ));
         }
-        self.materialized_bytes
+        self.state.materialized_bytes
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("private write accounting overflow"))?;
-        self.readback_bytes
+        self.state.readback_bytes
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("private readback accounting overflow"))?;
-        self.poisoned = true;
+        self.state.poisoned = true;
         self.file.seek(SeekFrom::Start(offset))?;
         let mut written = 0;
         while written < data.len() {
@@ -717,8 +1112,8 @@ impl PrivatePlaceholder {
                 ));
             }
             written += n;
-            self.materialized_bytes += n as u64;
-            self.valid_prefix = self.valid_prefix.max(offset + written as u64);
+            self.state.materialized_bytes += n as u64;
+            self.state.valid_prefix = self.state.valid_prefix.max(offset + written as u64);
         }
         crate::verify_policy::flush_working_file(&self.file)?;
         // Under verify-once on the unhashed path, the closing shadow walk reads
@@ -739,13 +1134,13 @@ impl PrivatePlaceholder {
                     ));
                 }
                 read += n;
-                self.readback_bytes += n as u64;
+                self.state.readback_bytes += n as u64;
             }
             if &check[..data.len()] != data {
                 return Err(invalid("private exception readback differs"));
             }
             let standard = super::info(&self.file, 1, 24)?;
-            if crate::layout::u64_at(&standard, 8)? != self.bytes
+            if crate::layout::u64_at(&standard, 8)? != self.state.bytes
                 || crate::layout::u32_at(&standard, 16)? != 1
                 || standard[20] != 0
                 || standard[21] != 0
@@ -759,16 +1154,16 @@ impl PrivatePlaceholder {
         if !crate::verify_policy::verifies_once() {
             self.verify_placements()?;
         }
-        self.poisoned = false;
+        self.state.poisoned = false;
         if !digest {
             return Ok(serde_json::json!({"offset":offset,"bytes":data.len(),
                 "readback_verified":true,
-                "valid_prefix_bytes":self.valid_prefix,"conversion_qualified":false}));
+                "valid_prefix_bytes":self.state.valid_prefix,"conversion_qualified":false}));
         }
         let sha256 = hex::encode(crate::content_digest::sha256(data)?);
         Ok(serde_json::json!({"offset":offset,"bytes":data.len(),
             "sha256":sha256,"readback_verified":true,
-            "valid_prefix_bytes":self.valid_prefix,"conversion_qualified":false}))
+            "valid_prefix_bytes":self.state.valid_prefix,"conversion_qualified":false}))
     }
 
     /// Place one unwritten logical range. A native refusal/partial completion
@@ -836,11 +1231,11 @@ impl PrivatePlaceholder {
         mut guard: impl FnMut(&DestinationWindows) -> io::Result<()>,
     ) -> io::Result<Placement> {
         let fast_skip_bitmap = crate::verify_policy::verifies_once();
-        let limits = destination_limits(clusters, self.partition / crate::target_cluster::bytes())?;
+        let limits = destination_limits(clusters, self.state.partition / crate::target_cluster::bytes())?;
         let resource_memory = self
             .resource
             .as_ref()
-            .map(|r| r.move_workspace(self.bytes, limits, self.placed.len(), !fast_skip_bitmap))
+            .map(|r| r.move_workspace(self.state.bytes, limits, self.state.placed.len(), !fast_skip_bitmap))
             .transpose()?;
         let max_submissions = self
             .resource
@@ -853,17 +1248,17 @@ impl PrivatePlaceholder {
         let logical_end = starting_vcn.checked_add(u64::from(clusters));
         let physical_end = destination_lcn.checked_add(u64::from(clusters));
         let cluster = crate::target_cluster::bytes();
-        if self.poisoned
-            || self.valid_data_submitted
-            || self.valid_prefix != 0
-            || self.move_submissions >= max_submissions
+        if self.state.poisoned
+            || self.state.valid_data_submitted
+            || self.state.valid_prefix != 0
+            || self.state.move_submissions >= max_submissions
             || clusters == 0
-            || !self.partition.is_multiple_of(cluster)
+            || !self.state.partition.is_multiple_of(cluster)
             // The first mebibyte of the volume is never a destination.
             || destination_lcn < (1 << 20) / cluster
-            || logical_end.is_none_or(|v| v > self.bytes / cluster)
-            || physical_end.is_none_or(|v| v > self.partition / cluster)
-            || self.placed.iter().any(|(v, l, n)| {
+            || logical_end.is_none_or(|v| v > self.state.bytes / cluster)
+            || physical_end.is_none_or(|v| v > self.state.partition / cluster)
+            || self.state.placed.iter().any(|(v, l, n)| {
                 (!reposition && starting_vcn < *v + u64::from(*n) && *v < logical_end.unwrap_or(0))
                     || destination_lcn < *l + u64::from(*n) && *l < physical_end.unwrap_or(0)
             })
@@ -872,9 +1267,9 @@ impl PrivatePlaceholder {
                 "private unwritten placement state, overlap or bounds differ for {}: \
                  {clusters} clusters from VCN {starting_vcn} to LCN {destination_lcn} \
                  (reposition {reposition}, {} placements, {} submissions)",
-                self.path,
-                self.placed.len(),
-                self.move_submissions
+                self.state.path,
+                self.state.placed.len(),
+                self.state.move_submissions
             )));
         }
         // Before a move the file's whole mapping is read and every tracked
@@ -898,20 +1293,20 @@ impl PrivatePlaceholder {
         // from the tracked pieces), and again whenever the file's validity
         // is advanced or its payload supplied.
         let compared_by_last_move =
-            self.move_submissions > 0 && crate::verify_policy::checks_once();
+            self.state.move_submissions > 0 && crate::verify_policy::checks_once();
         if !compared_by_last_move
-            && let Err(error) = self.verify_placements_prepaid(self.resource.is_some())
+            && let Err(error) = self.verify_placements_prepaid(self.state.resource.is_some())
         {
-            self.poisoned = true;
+            self.state.poisoned = true;
             return Err(error);
         }
         let end = logical_end.unwrap();
-        let mut next = Vec::with_capacity(self.placed.len() + 2);
-        if !self.placed.windows(2).all(|w| w[0].0 <= w[1].0) {
-            self.placed.sort_by_key(|r| r.0);
+        let mut next = Vec::with_capacity(self.state.placed.len() + 2);
+        if !self.state.placed.windows(2).all(|w| w[0].0 <= w[1].0) {
+            self.state.placed.sort_by_key(|r| r.0);
         }
         let mut covered = starting_vcn;
-        for &(v, l, n) in &self.placed {
+        for &(v, l, n) in &self.state.placed {
             let old_end = v + u64::from(n);
             if old_end <= starting_vcn || v >= end {
                 next.push((v, l, n));
@@ -964,7 +1359,7 @@ impl PrivatePlaceholder {
             .map(|r| r.reserve_placed(next.len(), next.capacity()))
             .transpose()?;
         let request = bitmap_window::Request {
-            volume_clusters: self.partition / cluster,
+            volume_clusters: self.state.partition / cluster,
             starting_lcn: destination_lcn,
             clusters: u64::from(clusters),
         };
@@ -988,7 +1383,7 @@ impl PrivatePlaceholder {
                     return Err(io::Error::new(
                         io::ErrorKind::ResourceBusy,
                         OccupiedDestination {
-                            path: self.path.clone(),
+                            path: self.state.path.clone(),
                             vcn: starting_vcn,
                             request,
                             legacy_allocated: legacy.allocated_clusters(),
@@ -1022,8 +1417,8 @@ impl PrivatePlaceholder {
         input[8..16].copy_from_slice(&starting_vcn.to_le_bytes());
         input[16..24].copy_from_slice(&destination_lcn.to_le_bytes());
         input[24..28].copy_from_slice(&clusters.to_le_bytes());
-        self.poisoned = true; // Any missing post-I/O evidence must fail closed.
-        self.move_submissions += 1;
+        self.state.poisoned = true; // Any missing post-I/O evidence must fail closed.
+        self.state.move_submissions += 1;
         let moved = ctl(volume, 0x90074, &input, 0);
         if let (true, Err(move_error)) = (fast_skip_bitmap, &moved) {
             // If FSCTL_MOVE_FILE was rejected because the destination clusters
@@ -1031,7 +1426,7 @@ impl PrivatePlaceholder {
             // ResourceBusy so the planner re-snapshots and re-plans.
             if let Err(err) = capture_destination_windows(Some(move_error)) {
                 if OccupiedDestination::from_error(&err).is_some() {
-                    self.poisoned = false;
+                    self.state.poisoned = false;
                     return Err(err);
                 }
             }
@@ -1046,7 +1441,7 @@ impl PrivatePlaceholder {
         // proof records `retrieval_paging::DEFERRED_ENCODING`. Any move
         // the system refused is still held to the complete mapping, and
         // recorded with it, as before.
-        let narrowed = match (&moved, &self.resource) {
+        let narrowed = match (&moved, &self.state.resource) {
             (Ok(_), Some(_)) if crate::verify_policy::verifies_once() => Some((
                 Vec::new(),
                 crate::retrieval_paging::Proof {
@@ -1066,13 +1461,13 @@ impl PrivatePlaceholder {
                 // compared: the moved range, which is where it was sent.
                 (true, true, canonical, proof)
             } else {
-                let capture = if let Some(resource) = &self.resource {
+                let capture = if let Some(resource) = &self.state.resource {
                     resource.capture(&self.file)?
                 } else {
                     crate::stream_native::retrieval_capture(&self.file)?
                 };
-                self.retrieval_extents = capture.runs.len();
-                let mapping = if self.resource.is_some() {
+                self.state.retrieval_extents = capture.runs.len();
+                let mapping = if self.state.resource.is_some() {
                     PreparedMapping::from_runs(capture.runs)?
                 } else {
                     PreparedMapping::parse(&capture.canonical)?
@@ -1090,13 +1485,13 @@ impl PrivatePlaceholder {
                 )
             };
         if native_error.is_none() && mapped && all_placements_match {
-            self.placed = next;
-            if let Some(resource) = self.resource.as_mut() {
+            self.state.placed = next;
+            if let Some(resource) = self.state.resource.as_mut() {
                 resource.replace_placed_lease(
                     placed_memory.ok_or_else(|| invalid("actual tracked map memory absent"))?,
                 );
             }
-            self.poisoned = false;
+            self.state.poisoned = false;
         }
         Ok(Placement {
             destination_lcn,
@@ -1118,11 +1513,11 @@ impl PrivatePlaceholder {
     /// Advance once. Construction requires complete placed-prefix coverage;
     /// the old standalone allocation probe can explicitly omit that policy.
     pub fn advance_valid_data(&mut self, bytes: u64, require_placed: bool) -> io::Result<()> {
-        if self.poisoned
-            || self.valid_data_submitted
-            || self.valid_prefix != 0
+        if self.state.poisoned
+            || self.state.valid_data_submitted
+            || self.state.valid_prefix != 0
             || bytes == 0
-            || bytes > self.bytes
+            || bytes > self.state.bytes
             || !crate::target_cluster::aligned(bytes)
         {
             return Err(invalid("private validity state or length differs"));
@@ -1131,9 +1526,9 @@ impl PrivatePlaceholder {
             let _coverage = self
                 .resource
                 .as_ref()
-                .map(|r| r.coverage_workspace(self.placed.capacity()))
+                .map(|r| r.coverage_workspace(self.state.placed.capacity()))
                 .transpose()?;
-            let mut runs = self.placed.clone();
+            let mut runs = self.state.placed.clone();
             runs.sort_by_key(|r| r.0);
             let mut cursor = 0;
             let prefix_clusters = bytes / crate::target_cluster::bytes();
@@ -1150,8 +1545,8 @@ impl PrivatePlaceholder {
                 return Err(invalid("private placed prefix is incomplete"));
             }
         }
-        self.valid_data_submitted = true;
-        self.poisoned = true;
+        self.state.valid_data_submitted = true;
+        self.state.poisoned = true;
         // SAFETY: caller enabled manage-volume privilege before creating this
         // private file; aligned positive VDL is no greater than admitted EOF.
         if unsafe { SetFileValidData(self.file.as_raw_handle(), bytes as i64) } == 0 {
@@ -1159,15 +1554,15 @@ impl PrivatePlaceholder {
         }
         crate::verify_policy::flush_working_file(&self.file)?;
         self.verify_placements()?;
-        self.valid_prefix = bytes;
-        self.poisoned = false;
+        self.state.valid_prefix = bytes;
+        self.state.poisoned = false;
         Ok(())
     }
 
     /// Private scratch preparation only. No original physical ownership or
     /// source contents are authenticated by making this prefix storage-valid.
     pub fn prepare_unplaced_prefix(&mut self, bytes: u64) -> io::Result<()> {
-        if !self.placed.is_empty() {
+        if !self.state.placed.is_empty() {
             return Err(invalid(
                 "unplaced preparation cannot bypass placed-prefix coverage",
             ));
@@ -1179,28 +1574,28 @@ impl PrivatePlaceholder {
         self.verify_placements_prepaid(false)
     }
     fn verify_placements_prepaid(&self, prepaid: bool) -> io::Result<()> {
-        if self.placed.is_empty() {
+        if self.state.placed.is_empty() {
             return Ok(());
         }
         let _memory = if prepaid {
             None
         } else {
-            self.resource
+            self.state.resource
                 .as_ref()
-                .map(|r| r.tracking_workspace(self.bytes))
+                .map(|r| r.tracking_workspace(self.state.bytes))
                 .transpose()?
         };
-        let capture = if let Some(resource) = &self.resource {
+        let capture = if let Some(resource) = &self.state.resource {
             resource.capture(&self.file)?
         } else {
             crate::stream_native::retrieval_capture(&self.file)?
         };
-        let mapping = if self.resource.is_some() {
+        let mapping = if self.state.resource.is_some() {
             PreparedMapping::from_runs(capture.runs)?
         } else {
             PreparedMapping::parse(&capture.canonical)?
         };
-        for &(vcn, lcn, clusters) in &self.placed {
+        for &(vcn, lcn, clusters) in &self.state.placed {
             if !mapping.matches(vcn, lcn, clusters)? {
                 // In a run that verifies each thing once, the comparison
                 // when placement ends (whose caller adds that phase) is
@@ -1211,8 +1606,8 @@ impl PrivatePlaceholder {
                     "the complete mapping of {} differs from a piece tracked for it \
                      ({} pieces): {clusters} clusters from VCN {vcn} were placed at LCN \
                      {lcn}; VCN {vcn} now maps to {}",
-                    self.path,
-                    self.placed.len(),
+                    self.state.path,
+                    self.state.placed.len(),
                     mapping.describe(vcn)
                 )));
             }
@@ -1221,7 +1616,7 @@ impl PrivatePlaceholder {
     }
 
     pub fn check_placements(&self) -> io::Result<()> {
-        if self.poisoned {
+        if self.state.poisoned {
             return Err(invalid("poisoned private placement cannot supply data"));
         }
         self.verify_placements()
@@ -1232,25 +1627,10 @@ impl PrivatePlaceholder {
     /// reserved for it ([`Self::mapping_workspace_bytes`]). A helper never
     /// makes a reservation the pass cannot do without.
     pub(in crate::shadow_native) fn check_placements_prepaid(&self) -> io::Result<()> {
-        if self.poisoned {
+        if self.state.poisoned {
             return Err(invalid("poisoned private placement cannot supply data"));
         }
         self.verify_placements_prepaid(true)
-    }
-
-    /// What one comparison of this file's complete mapping with its tracked
-    /// pieces reserves ([`Self::check_placements`] and
-    /// [`Self::readonly_supply_mapping_fingerprint`] reserve the same), or
-    /// `None` where it reserves nothing: no piece is tracked, so there is no
-    /// query, or the file has no resource owner to reserve from.
-    pub(in crate::shadow_native) fn mapping_workspace_bytes(&self) -> io::Result<Option<u64>> {
-        if self.placed.is_empty() {
-            return Ok(None);
-        }
-        self.resource
-            .as_ref()
-            .map(|resource| resource.tracking_workspace_bytes(self.bytes))
-            .transpose()
     }
 
     /// Same-FileObject readonly batch evidence. The complete native mapping
@@ -1265,7 +1645,7 @@ impl PrivatePlaceholder {
         readonly: &File,
         prepaid: bool,
     ) -> io::Result<Option<[u8; 32]>> {
-        if self.poisoned {
+        if self.state.poisoned {
             return Err(invalid("poisoned private supply mapping"));
         }
         if super::info(readonly, 18, 24)? != super::info(&self.file, 18, 24)? {
@@ -1273,7 +1653,7 @@ impl PrivatePlaceholder {
                 "readonly supply query differs from actual private file",
             ));
         }
-        if self.placed.is_empty() {
+        if self.state.placed.is_empty() {
             return Ok(None);
         }
         let resource = self
@@ -1283,11 +1663,11 @@ impl PrivatePlaceholder {
         let _memory = if prepaid {
             None
         } else {
-            Some(resource.tracking_workspace(self.bytes)?)
+            Some(resource.tracking_workspace(self.state.bytes)?)
         };
         let capture = resource.capture(readonly)?;
         let mapping = PreparedMapping::from_runs(capture.runs)?;
-        for &(v, l, n) in &self.placed {
+        for &(v, l, n) in &self.state.placed {
             if !mapping.matches(v, l, n)? {
                 return Err(invalid("private supply complete mapping changed"));
             }
@@ -1300,7 +1680,7 @@ impl PrivatePlaceholder {
     /// Deferred holes are returned for explicit allocation, never invented as
     /// physical ownership or accepted as source references.
     pub fn track_current_prefix(&mut self) -> io::Result<Vec<(u64, u32)>> {
-        if self.resource.is_some() {
+        if self.state.resource.is_some() {
             return Err(invalid(
                 "resource tracking requires its lease-owning holes owner",
             ));
@@ -1311,17 +1691,6 @@ impl PrivatePlaceholder {
         self.track_current_prefix_resource_with(None)
     }
 
-    /// What the mapping query of [`Self::track_current_prefix_resource`]
-    /// reserves while it is made, or `None` where it makes none: the file
-    /// has no whole target cluster, or no resource owner.
-    pub(super) fn tracking_query_bytes(&self) -> Option<io::Result<u64>> {
-        if self.bytes / crate::target_cluster::bytes() == 0 {
-            return None;
-        }
-        let resource = self.resource.as_ref()?;
-        Some(resource.tracking_workspace_bytes(self.bytes))
-    }
-
     /// The mapping query of [`Self::track_current_prefix_resource`], for a
     /// helper thread: the runs of the file's complete mapping, as that query
     /// returns them, under a workspace the helper holds
@@ -1329,10 +1698,10 @@ impl PrivatePlaceholder {
     /// tracked from them by [`Self::track_current_prefix_resource_queried`].
     /// `None` where the query is not made.
     pub(super) fn tracking_runs(&self) -> Option<io::Result<Vec<crate::stream_layout::Run>>> {
-        if self.bytes / crate::target_cluster::bytes() == 0 {
+        if self.state.bytes / crate::target_cluster::bytes() == 0 {
             return None;
         }
-        let resource = self.resource.as_ref()?;
+        let resource = self.state.resource.as_ref()?;
         Some(resource.capture(&self.file).map(|capture| capture.runs))
     }
 
@@ -1355,7 +1724,7 @@ impl PrivatePlaceholder {
             .resource
             .as_ref()
             .ok_or_else(|| invalid("resource tracking state absent"))?
-            .tracking_workspace(self.bytes)?;
+            .tracking_workspace(self.state.bytes)?;
         let holes = self.track_current_prefix_inner(queried)?;
         match self
             .resource
@@ -1365,7 +1734,7 @@ impl PrivatePlaceholder {
         {
             Ok(holes) => Ok(holes),
             Err(error) => {
-                self.poisoned = true;
+                self.state.poisoned = true;
                 Err(error)
             }
         }
@@ -1376,21 +1745,21 @@ impl PrivatePlaceholder {
         &mut self,
         queried: Option<io::Result<Vec<crate::stream_layout::Run>>>,
     ) -> io::Result<Vec<(u64, u32)>> {
-        if self.poisoned
-            || self.valid_prefix != 0
-            || self.valid_data_submitted
-            || self.initial_mapping_tracked
-            || self.move_submissions != 0
-            || !self.placed.is_empty()
+        if self.state.poisoned
+            || self.state.valid_prefix != 0
+            || self.state.valid_data_submitted
+            || self.state.initial_mapping_tracked
+            || self.state.move_submissions != 0
+            || !self.state.placed.is_empty()
         {
             return Err(invalid("fresh zero-VDL mapping required for tracking"));
         }
-        let clusters = self.bytes / crate::target_cluster::bytes();
-        self.initial_mapping_tracked = true;
+        let clusters = self.state.bytes / crate::target_cluster::bytes();
+        self.state.initial_mapping_tracked = true;
         if clusters == 0 {
             return Ok(vec![]);
         }
-        self.poisoned = true;
+        self.state.poisoned = true;
         let max_placements = self
             .resource
             .as_ref()
@@ -1398,14 +1767,14 @@ impl PrivatePlaceholder {
         let runs = match queried {
             Some(runs) => runs?,
             None => {
-                if let Some(resource) = &self.resource {
+                if let Some(resource) = &self.state.resource {
                     resource.capture(&self.file)?.runs
                 } else {
                     crate::stream_native::retrieval_capture(&self.file)?.runs
                 }
             }
         };
-        self.retrieval_extents = runs.len();
+        self.state.retrieval_extents = runs.len();
         let mut tracked: Vec<(u64, u64, u32)> = Vec::new();
         let mut holes = Vec::new();
         let mut cursor = 0;
@@ -1426,7 +1795,7 @@ impl PrivatePlaceholder {
                         .ok_or_else(|| invalid("tracked LCN overflow"))?;
                     if physical
                         .checked_add(u64::from(count))
-                        .is_none_or(|v| v > self.partition / crate::target_cluster::bytes())
+                        .is_none_or(|v| v > self.state.partition / crate::target_cluster::bytes())
                     {
                         return Err(invalid("tracked private mapping escapes partition"));
                     }
@@ -1462,28 +1831,14 @@ impl PrivatePlaceholder {
             .as_ref()
             .map(|r| r.reserve_placed(tracked.len(), tracked.capacity()))
             .transpose()?;
-        self.placed = tracked;
-        if let Some(resource) = self.resource.as_mut() {
+        self.state.placed = tracked;
+        if let Some(resource) = self.state.resource.as_mut() {
             resource.replace_placed_lease(
                 placed_memory.ok_or_else(|| invalid("resource tracked memory absent"))?,
             );
         }
-        self.poisoned = false;
+        self.state.poisoned = false;
         Ok(holes)
-    }
-
-    pub fn tracked_mappings(&self) -> &[(u64, u64, u32)] {
-        &self.placed
-    }
-
-    /// Canonical extents in this file's latest complete retrieval capture
-    /// (tracking or the last move that read the complete mapping), for
-    /// bounding the next move's proof. A move held to the mapping of its
-    /// range does not change it; the resource route, the only one that
-    /// makes such moves, bounds a proof by the most extents its queries
-    /// admit and uses this count only to check it against that.
-    pub(super) fn retrieval_extents(&self) -> usize {
-        self.retrieval_extents
     }
 }
 

@@ -21,7 +21,9 @@ pub use hard_links::Observation as HardLinkObservation;
 pub use streams::{Report as NamedStreamReport, StreamKey};
 mod evacuation;
 pub(super) mod initialized_regions;
+pub mod open_cost_probe;
 pub mod private_tree;
+pub(crate) mod relative_open;
 pub mod sparse_carrier_probe;
 mod unwritten;
 mod unwritten_regions;
@@ -3419,6 +3421,98 @@ fn create_directory_held(
         return Err(invalid("a new directory was opened, not created"));
     }
     Ok(Some(file))
+}
+
+/// An existing object named by one `component` of the directory `parent`
+/// is open, opened relative to the parent's handle (`RootDirectory`), with
+/// `access`, shared for reading and writing, and with the `CreateFile`
+/// `flags` the walk uses (FILE_FLAG_BACKUP_SEMANTICS and
+/// FILE_FLAG_OPEN_REPARSE_POINT are the ones honoured): what
+/// [`open_protected_unchecked`] opens by the full path, without Windows
+/// resolving every ancestor of the object again. As `CreateFileW` does, the
+/// handle is synchronous and asks for SYNCHRONIZE and FILE_READ_ATTRIBUTES
+/// besides `access`, and is opened case-insensitively.
+///
+/// A component that is empty or holds a separator or a stream's colon is
+/// refused: it is opened by its full path instead.
+pub(crate) fn open_child(
+    parent: &File,
+    component: &str,
+    access: u32,
+    flags: u32,
+) -> io::Result<File> {
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const FILE_OPEN: u32 = 1;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // FILE_SYNCHRONOUS_IO_NONALERT; with backup semantics
+    // FILE_OPEN_FOR_BACKUP_INTENT, otherwise FILE_NON_DIRECTORY_FILE, as
+    // `CreateFileW` maps them; FILE_OPEN_REPARSE_POINT.
+    let mut options = 0x20;
+    if flags & FILE_FLAG_BACKUP_SEMANTICS != 0 {
+        options |= 0x4000;
+    } else {
+        options |= 0x40;
+    }
+    if flags & FILE_FLAG_OPEN_REPARSE_POINT != 0 {
+        options |= 0x0020_0000;
+    }
+    if component.is_empty() || component.contains(['\\', '/', ':']) {
+        return Err(invalid("a relative open names one plain component"));
+    }
+    let name: Vec<u16> = component.encode_utf16().collect();
+    let bytes = name
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .ok_or_else(|| invalid("a relative open's component exceeds a native name"))?;
+    let object_name = windows_sys::Win32::Foundation::UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = ObjectAttributes {
+        length: mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle(),
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = windows_sys::Win32::System::IO::IO_STATUS_BLOCK::default();
+    crate::perf::add_call(crate::perf::Point::Opens);
+    // SAFETY: the name, its counted string and the attributes are live for
+    // the synchronous call; the parent's handle is borrowed for it; the
+    // handle is written only on success.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            3,
+            FILE_OPEN,
+            options,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: a pure status translation.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(invalid("a relative open returned no handle"));
+    }
+    // SAFETY: unique ownership of the handle just returned.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 fn open(path: &str, directory: bool, write: bool) -> io::Result<File> {

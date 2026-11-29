@@ -59,7 +59,7 @@ pub use way_back::{
     CANCELLED_RECORD, CancelledRun, PreparedOfflineOutcome, WayBackReport,
     after_failure_in_windows, apply_forbidden, before_restart_lines, cancel_command,
     cancel_unapplied_run_in_windows, cancellation_of, cancelled_lines, describe_run_in_windows,
-    recognise_run, working_files_line,
+    recognise_run, utc_text, working_files_line,
 };
 
 /// Fixed reservation for the experimental owning-machine worker. This is a

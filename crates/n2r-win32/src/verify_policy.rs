@@ -20,6 +20,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 static ONCE: AtomicBool = AtomicBool::new(false);
 static GATE: AtomicU64 = AtomicU64::new(0);
 static NEXT_GATE: AtomicU64 = AtomicU64::new(1);
+// How many phases and steps of the run have begun (`perf::phase`,
+// `perf::step`), for checks repeated once per step.
+static STEP: AtomicU64 = AtomicU64::new(0);
+
+/// A phase or a step of the run began. Called where the run's timing
+/// starts one (through `stack_sampler::note_phase` and `note_step`).
+pub fn step_began() {
+    STEP.fetch_add(1, SeqCst);
+}
 
 /// Selects the "once, at the gate" behaviour for the rest of the process.
 pub fn check_once() {
@@ -266,10 +275,10 @@ pub fn may_reuse_frozen_reads() -> bool {
 /// that costs dozens of device calls. Under [`check_once`] it is repeated at
 /// most once per interval, not several times for every file.
 #[derive(Debug, Default)]
-pub struct Paced(AtomicU64);
+pub struct Paced(AtomicU64, AtomicU64);
 impl Paced {
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self(AtomicU64::new(0), AtomicU64::new(0))
     }
     fn now() -> u64 {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -305,9 +314,33 @@ impl Paced {
             last => Self::now().saturating_sub(last) >= interval_ms,
         }
     }
+    /// Whether the check should be made now, for a check of state that is
+    /// frozen while the run holds it: once in each phase or step of the run
+    /// ([`step_began`]) and, as [`Self::due_once_per_gate`], once inside
+    /// each open [`Gate`]. Without [`check_once`], on every call.
+    pub fn due_once_per_step(&self, last_full: &LastFull) -> bool {
+        if !ONCE.load(SeqCst) {
+            return true;
+        }
+        if GATE.load(SeqCst) != 0 {
+            return decide(true, GATE.load(SeqCst), last_full);
+        }
+        // Never zero, which means "has not passed yet".
+        self.1.load(SeqCst) != STEP.load(SeqCst) + 1
+    }
+    /// As [`Self::due`], once in each phase or step of the run in place of
+    /// once per interval: on every call inside a [`Gate`] and without
+    /// [`check_once`].
+    pub fn due_each_step(&self) -> bool {
+        if !ONCE.load(SeqCst) || GATE.load(SeqCst) != 0 {
+            return true;
+        }
+        self.1.load(SeqCst) != STEP.load(SeqCst) + 1
+    }
     /// Records that the check just passed.
     pub fn passed(&self) {
         self.0.store(Self::now(), SeqCst);
+        self.1.store(STEP.load(SeqCst) + 1, SeqCst);
     }
 }
 

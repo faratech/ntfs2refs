@@ -233,8 +233,24 @@ impl BackingResourceGuard {
         // A free-space sample of the volume behind the shadow, against a
         // floor of gigabytes. A few samples a second cannot let that floor be
         // crossed; one before every small write cost more than the writes.
+        // Where free space is far above the floor the samples are further
+        // apart: every two seconds at the floor, up to every thirty while
+        // the headroom is fifteen floors or more. Whatever the time, the
+        // next sample is taken once the operations since the last one come
+        // to half the headroom it found, so the run's own writes cannot use
+        // it up between samples. (Every call samples without `check_once`
+        // and inside the gate.)
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        const EVERY_MS: u64 = 2000;
+        const MOST_FLOORS: u64 = 15;
         static PACED: crate::verify_policy::Paced = crate::verify_policy::Paced::new();
-        if !PACED.due(2000) {
+        static INTERVAL_MS: AtomicU64 = AtomicU64::new(EVERY_MS);
+        static ALLOWANCE: AtomicU64 = AtomicU64::new(0);
+        static SINCE: AtomicU64 = AtomicU64::new(0);
+        let since = SINCE
+            .fetch_add(operation_bytes, SeqCst)
+            .saturating_add(operation_bytes);
+        if !PACED.due(INTERVAL_MS.load(SeqCst)) && since < ALLOWANCE.load(SeqCst) {
             return Ok(());
         }
         let observed = self.observe(operation_bytes)?;
@@ -243,6 +259,11 @@ impl BackingResourceGuard {
             .minimum_free_bytes
             .checked_add(observed.pending_growth_bytes)
             .ok_or_else(|| invalid("backing free-space allowance overflow"))?;
+        let headroom = observed.available_bytes.saturating_sub(required);
+        let floors = (headroom / observed.minimum_free_bytes.max(1)).clamp(1, MOST_FLOORS);
+        INTERVAL_MS.store(EVERY_MS * floors, SeqCst);
+        ALLOWANCE.store(headroom / 2, SeqCst);
+        SINCE.store(0, SeqCst);
         if observed.available_bytes < required {
             return Err(io::Error::other(format!(
                 "native shadow backing capacity refused before operation: volume {}, available {}, required {}, floor {}, next growth {}; actual allocation {}; sampled allowance is not an OS reservation",

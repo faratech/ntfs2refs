@@ -1187,12 +1187,13 @@ pub(crate) fn general_disk_state(
     if binding.layout_profile.has_sibling_volumes() {
         // Whether the running Windows keeps a page file, dump file or boot
         // role on this disk, on the source or on a volume beside it. The
-        // disk is offline, so none can be added; the
-        // answer (four WMI queries) is refreshed every two seconds rather
-        // than on every state query.
+        // disk is offline, so none can be added; the answer (four WMI
+        // queries) is asked once in each step of the run and once inside
+        // the gate, rather than on every state query (it was every fifteen
+        // seconds). Without `check_once`, on every query.
         static PACED: crate::verify_policy::Paced = crate::verify_policy::Paced::new();
         static LAST_FULL: crate::verify_policy::LastFull = crate::verify_policy::LastFull::new();
-        if PACED.due_once_per_gate(15_000, &LAST_FULL) {
+        if PACED.due_once_per_step(&LAST_FULL) {
             let _timed = crate::perf::scope(crate::perf::Point::DetachedRoles);
             offline_windows::require_detached_roles(disk, binding, events)?;
             PACED.passed();

@@ -248,8 +248,21 @@ impl CaptureProgress {
     pub(crate) fn require_available(&self, root: &str, available: u64, slack: u64) -> Result<()> {
         let required = self.required_available_bytes(slack)?;
         if available < required {
-            return Err(std::io::Error::new(std::io::ErrorKind::StorageFull,
-                format!("capture does not have its remaining journal and reserve capacity: {root} has {available} bytes free, the capture needs {required} (of which {} kept free)", self.minimum_free_bytes)).into());
+            // A shortage of actual free space, which another program can give
+            // back: the capture waits for it like any required writer.
+            let shortfall = crate::artifact_arena::LiveScratchShortfall {
+                root: root.into(),
+                available,
+                required,
+            };
+            return Err(anyhow::Error::from(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                shortfall,
+            ))
+            .context(format!(
+                "capture does not have its remaining journal and reserve capacity: {root} has {available} bytes free, the capture needs {required} (of which {} kept free)",
+                self.minimum_free_bytes
+            )));
         }
         Ok(())
     }

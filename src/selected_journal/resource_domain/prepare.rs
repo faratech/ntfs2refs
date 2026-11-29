@@ -1014,7 +1014,7 @@ pub(crate) fn prepare_diagnostic<'domain, 'capture, R: ReadSeek, S: ReadSeek>(
         "diagnostic source/candidate length differs"
     );
     let (memory, read_back_buffers) = lease_preparation(domain)?;
-    let permit = group.reserve_file(path, f.journal_length)?;
+    let permit = group.reserve_required_file(path, f.journal_length)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)

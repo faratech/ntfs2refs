@@ -55,10 +55,10 @@ impl std::fmt::Display for ArtifactScratchLimit {
 impl std::error::Error for ArtifactScratchLimit {}
 
 #[derive(Debug)]
-struct LiveScratchShortfall {
-    root: PathBuf,
-    available: u64,
-    required: u64,
+pub(crate) struct LiveScratchShortfall {
+    pub(crate) root: PathBuf,
+    pub(crate) available: u64,
+    pub(crate) required: u64,
 }
 impl std::fmt::Display for LiveScratchShortfall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,26 +105,55 @@ pub(crate) fn retry_capacity<T>(
         std::thread::sleep(left.min(interval));
     }
 }
+/// The longest one wait for working storage lasts.
+const WAIT_EACH: std::time::Duration = std::time::Duration::from_secs(300);
+/// What one ledger's required writers may wait in all.
+const WAIT_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Whether `error` is a shortage of actual free space on the working
+/// volume: what another program can give back. A share or a quota of the
+/// run's own cannot clear while the writer waits, and is not waited for.
+pub(crate) fn is_live_scratch_shortfall(error: &anyhow::Error) -> bool {
+    fn contains(error: &(dyn std::error::Error + 'static)) -> bool {
+        if error.is::<LiveScratchShortfall>() {
+            return true;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            // `io::Error::source` skips the immediate payload of `Other`.
+            if io.get_ref().is_some_and(|inner| contains(inner)) {
+                return true;
+            }
+        }
+        error.source().is_some_and(contains)
+    }
+    error.chain().any(contains)
+}
+
+/// `attempt`, again once a second while it finds too little free space on
+/// the working volume, for at most what is left of `arena`'s allowance.
 fn wait_for_metadata_space<T>(
-    fresh: bool,
-    path: &Path,
+    arena: &ArtifactArena,
+    phase: impl std::fmt::Display,
     mut attempt: impl FnMut() -> Result<T>,
 ) -> Result<T> {
-    if !fresh {
-        return attempt();
-    }
-    retry_capacity(
-        path.display(),
-        |error| {
-            error
-                .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<LiveScratchShortfall>())
-        },
-        attempt,
-        std::time::Duration::from_secs(300),
+    use std::sync::atomic::Ordering::Relaxed;
+    let left = std::time::Duration::from_millis(arena.0.wait_left_ms.load(Relaxed));
+    let started = std::time::Instant::now();
+    let result = retry_capacity(
+        phase,
+        is_live_scratch_shortfall,
+        &mut attempt,
+        left.min(WAIT_EACH),
         std::time::Duration::from_secs(1),
-    )
+    );
+    let waited = started.elapsed().as_millis() as u64;
+    if waited >= 1000 {
+        let _ = arena
+            .0
+            .wait_left_ms
+            .fetch_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(waited)));
+    }
+    result
 }
 
 fn require_group_room(
@@ -292,6 +321,10 @@ struct Inner {
     made: std::time::Instant,
     fitted_ceiling: std::sync::atomic::AtomicU64,
     fitted_at_ms: std::sync::atomic::AtomicU64,
+    // What is left of the time this ledger's required writers may wait, in
+    // all, for working storage another program took: one allowance for the
+    // ledger, not five minutes for every write.
+    wait_left_ms: std::sync::atomic::AtomicU64,
     root: PathBuf,
     root_guid: String,
     allocation_slack: u64,
@@ -1387,6 +1420,7 @@ impl ArtifactArena {
             made: std::time::Instant::now(),
             fitted_ceiling: std::sync::atomic::AtomicU64::new(0),
             fitted_at_ms: std::sync::atomic::AtomicU64::new(0),
+            wait_left_ms: std::sync::atomic::AtomicU64::new(WAIT_ALLOWANCE.as_millis() as u64),
             root: fs::canonicalize(root)?,
             root_guid,
             allocation_slack,
@@ -2480,6 +2514,17 @@ impl ArtifactArena {
             .try_fold(0, |sum, (_, group)| add(sum, group.maximum))?;
         Ok(pool.saturating_sub(other))
     }
+    /// [`Self::reserve_group`] for a group a phase cannot do without: waits
+    /// while another program holds the working volume's free space.
+    pub(crate) fn reserve_required_group(
+        &self,
+        group: ArtifactGroup,
+        maximum: u64,
+    ) -> Result<ArtifactGroupPermit> {
+        wait_for_metadata_space(self, format_args!("{group:?} working files"), || {
+            self.reserve_group(group, maximum)
+        })
+    }
     pub fn reserve_group(&self, group: ArtifactGroup, maximum: u64) -> Result<ArtifactGroupPermit> {
         let mut state = self
             .0
@@ -2941,19 +2986,26 @@ impl ArtifactGroupPermit {
     pub fn reserve_file(&self, path: &Path, maximum: u64) -> Result<ArtifactPathPermit> {
         self.reserve_path(path, maximum, false)
     }
-    /// For required preparation files, before their first write. Optional
-    /// spill writers use reserve_file directly so they can switch to RAM.
+    /// For a required file, before its first write: waits while another
+    /// program holds the working volume's free space. Optional spill
+    /// writers use reserve_file directly so they can switch to RAM.
     pub(crate) fn reserve_preparation_metadata(
         &self,
         path: &Path,
         bytes: u64,
     ) -> Result<ArtifactPathPermit> {
-        wait_for_metadata_space(
-            matches!(self.group, ArtifactGroup::Source | ArtifactGroup::Capture)
-                && self.arena.0.borrowing_reserve.is_some(),
-            path,
-            || self.reserve_file(path, bytes),
-        )
+        wait_for_metadata_space(&self.arena, path.display(), || {
+            self.reserve_file(path, bytes)
+        })
+    }
+    /// [`Self::reserve_preparation_metadata`] under its usual name for a
+    /// required working file of any phase.
+    pub(crate) fn reserve_required_file(
+        &self,
+        path: &Path,
+        bytes: u64,
+    ) -> Result<ArtifactPathPermit> {
+        self.reserve_preparation_metadata(path, bytes)
     }
     /// Reopen and account an existing ordinary immutable artifact in place.
     /// The resulting lease owns a freshly hashed, deny-writer handle. It is
@@ -3249,25 +3301,14 @@ impl Drop for ArenaRamLease {
 }
 impl ArtifactPathPermit {
     pub(crate) fn extend_preparation_metadata(&mut self, bytes: u64) -> Result<()> {
-        if !matches!(
-            self.group.group,
-            ArtifactGroup::Source | ArtifactGroup::Capture
-        ) || self.group.arena.0.borrowing_reserve.is_none()
-        {
-            return self.extend(bytes);
-        }
         // The fast path borrows the owned path without cloning it. Retry only
         // after a fresh sample refused the reservation before the file write.
         match self.extend(bytes) {
             Ok(()) => Ok(()),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(std::io::Error::get_ref)
-                    .is_some_and(|inner| inner.is::<LiveScratchShortfall>()) =>
-            {
+            Err(error) if is_live_scratch_shortfall(&error) => {
                 let path = self.path.clone();
-                wait_for_metadata_space(true, &path, || self.extend(bytes))
+                let arena = self.group.arena.clone();
+                wait_for_metadata_space(&arena, path.display(), || self.extend(bytes))
             }
             Err(error) => Err(error),
         }

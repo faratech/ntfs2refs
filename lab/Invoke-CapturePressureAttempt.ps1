@@ -75,7 +75,7 @@ try {
         if ([guid](Get-Partition -DriveLetter S).Guid -ne [guid]$guid) { throw 'Scratch partition changed' }
         $space = [IO.DriveInfo]::new('S:\')
         $before = $space.AvailableFreeSpace
-        $waitPattern = 'Waiting for resources before accepting '
+        $waitPattern = 'Waiting for working storage before accepting '
         $priorWaits = if (Test-Path -LiteralPath $err) {
             @(Select-String -LiteralPath $err -SimpleMatch $waitPattern).Count
         } else { 0 }

@@ -704,7 +704,7 @@ impl<'a> JournalObservation<'a> {
                 },
             "recovery journal header differs from its ticket"
         );
-        let permit = group.reserve_file(path, bytes)?;
+        let permit = group.reserve_required_file(path, bytes)?;
         let mut builder = n2r_win32::PagedPolicyIndexBuilder::create_new(permit.path())?;
         let mut output = BufWriter::with_capacity(256 * 1024, &mut builder);
         let index_head = index_header(ticket, fmt);

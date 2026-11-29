@@ -45,9 +45,11 @@ fn retry_capacity<T>(
     timeout: std::time::Duration,
     interval: std::time::Duration,
 ) -> Result<T> {
+    // Only a shortage of actual free space is waited for: the run's own
+    // shares and quotas cannot clear while the capture sleeps.
     crate::artifact_arena::retry_capacity(
         "capture batch",
-        crate::artifact_arena::is_scratch_capacity_error,
+        crate::artifact_arena::is_live_scratch_shortfall,
         attempt,
         timeout,
         interval,
@@ -1423,8 +1425,17 @@ mod tests {
     #[test]
     fn capture_wait_retries_only_capacity_and_stops_at_deadline() {
         use std::time::Duration;
-        let short =
-            || std::io::Error::new(std::io::ErrorKind::StorageFull, "insufficient scratch").into();
+        let short = || {
+            std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                crate::artifact_arena::LiveScratchShortfall {
+                    root: "S:\\".into(),
+                    available: 1,
+                    required: 2,
+                },
+            )
+            .into()
+        };
         let mut attempts = 0;
         retry_capacity(
             || {

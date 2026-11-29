@@ -462,7 +462,7 @@ impl V4RecoveryMaps {
             "V4 map complete projected capacity exceeds the admitted budget"
         );
         group.resize_reservation(reserved)?;
-        let permit = group.reserve_file(path, reserved)?;
+        let permit = group.reserve_required_file(path, reserved)?;
         let mut writer =
             metadata_pages::Writer::new_with_file_limit(permit.path(), PURPOSE, budget, reserved)?;
         writer.push(&[], &encoded_header)?;

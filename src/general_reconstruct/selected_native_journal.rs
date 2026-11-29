@@ -879,7 +879,7 @@ impl BoundNativeCreationJournal {
         let quota_bytes = expected_journal_length
             .checked_add(arena.allocation_slack_bytes())
             .ok_or_else(|| anyhow::anyhow!("native journal quota overflow"))?;
-        let journal_quota = arena.reserve_group(
+        let journal_quota = arena.reserve_required_group(
             crate::artifact_arena::ArtifactGroup::NativeJournal,
             quota_bytes,
         )?;

@@ -1869,7 +1869,8 @@ impl PagedExpectedTree {
             .and_then(|n| row.checked_mul(8).and_then(|bytes| n.checked_add(bytes)))
             .context("expected writer RAM overflow")?;
         let _ram = group.arena().reserve_ram(working)?;
-        let permit = group.reserve_file(path, admission.expected_page_budget()?.max_file_bytes)?;
+        let permit =
+            group.reserve_required_file(path, admission.expected_page_budget()?.max_file_bytes)?;
         let decode_back = decoded.map(|cache| DecodeBackTo {
             cache,
             arena: group.arena(),

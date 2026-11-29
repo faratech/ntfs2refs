@@ -898,7 +898,7 @@ fn save_publication(
     maximum: u64,
 ) -> Result<(ArtifactLease, ArtifactLease)> {
     let (bytes, digest) = serialization_pin(value, maximum)?;
-    let permit = group.reserve_file(path, bytes)?;
+    let permit = group.reserve_required_file(path, bytes)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -919,7 +919,8 @@ fn save_publication(
         .context("Unicode publication filename required")?;
     let checksum_path = path.with_file_name(format!("{leaf}.sha256"));
     let checksum_bytes = format!("{}\n", artifact.sha256());
-    let checksum_permit = group.reserve_file(&checksum_path, checksum_bytes.len() as u64)?;
+    let checksum_permit =
+        group.reserve_required_file(&checksum_path, checksum_bytes.len() as u64)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

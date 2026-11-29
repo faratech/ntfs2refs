@@ -282,7 +282,10 @@ pub(crate) fn snapshot(file: &File) -> Snapshot {
 /// was opened with OPEN_REPARSE_POINT, so this never resolves a link target.
 pub(crate) fn snapshot_with_ea(file: &File) -> Snapshot {
     let mut observation = snapshot(file);
-    match crate::extended_attributes_native::capture(file) {
+    match crate::extended_attributes_native::capture_identified(
+        file,
+        snapshot_identity(&observation.queries),
+    ) {
         Ok(set) => observation.extended_attributes = Some(set),
         Err(error) => observation.extended_attributes_error = Some(error.to_string()),
     }
@@ -376,7 +379,10 @@ pub(crate) fn source_snapshot_paged_scoped(
         directory_case_sensitivity: None,
     };
     if extended_attributes {
-        match crate::extended_attributes_native::capture(file) {
+        match crate::extended_attributes_native::capture_identified(
+            file,
+            snapshot_identity(&snapshot.queries),
+        ) {
             Ok(set) => snapshot.extended_attributes = Some(set),
             Err(error) => snapshot.extended_attributes_error = Some(error.to_string()),
         }
@@ -401,6 +407,19 @@ pub(crate) fn source_snapshot_paged_scoped(
         snapshot.directory_case_sensitivity = source_directory_case(file, &snapshot.queries);
     }
     snapshot
+}
+
+/// The FILE_ID_INFO a snapshot's queries read (`queries[2]`), where it was
+/// answered in full: the extended attributes asked for just after, through
+/// the same handle with only queries between, take it as their identity
+/// before the enumeration instead of asking for it again.
+fn snapshot_identity(queries: &[Query]) -> Option<&[u8]> {
+    queries
+        .get(2)
+        .filter(|query| {
+            query.class == 18 && query.native_error.is_none() && query.bytes.len() == 24
+        })
+        .map(|query| query.bytes.as_slice())
 }
 
 /// Layout-only metadata snapshot (skips both `BackupRead` and
@@ -429,7 +448,10 @@ pub(crate) fn source_snapshot_paged_layout_only(
         directory_case_sensitivity: None,
     };
     if extended_attributes {
-        match crate::extended_attributes_native::capture(file) {
+        match crate::extended_attributes_native::capture_identified(
+            file,
+            snapshot_identity(&snapshot.queries),
+        ) {
             Ok(set) => snapshot.extended_attributes = Some(set),
             Err(error) => snapshot.extended_attributes_error = Some(error.to_string()),
         }
@@ -879,8 +901,19 @@ struct SourceObjects<'a> {
     /// row says that its content read was skipped. One Windows does not say
     /// that of is read as before.
     skip_plain_reads: bool,
+    /// The source volume's root, opened when the first object is observed
+    /// and held for the rest of the observation: each named stream opened and
+    /// closed it to find the volume's device. `None` inside where it could
+    /// not be opened: each named stream then opens it, as before, and reports
+    /// what fails.
+    volume_root: std::sync::OnceLock<Option<crate::file_storage::HeldVolumeRoot>>,
 }
 impl SourceObjects<'_> {
+    fn volume_root(&self) -> Option<&crate::file_storage::HeldVolumeRoot> {
+        self.volume_root
+            .get_or_init(|| crate::file_storage::HeldVolumeRoot::open(&self.request.volume).ok())
+            .as_ref()
+    }
     /// Paged rows release their buffers after each write. Only a report
     /// that retains all its rows has to subtract their held memory here.
     fn row_stream_budget(&self, stream_bytes: usize) -> usize {
@@ -965,6 +998,23 @@ impl SourceObjects<'_> {
             None => source_snapshot(file, request.requires_directory_case_sensitivity()),
         };
         obs.before = Some(snapshot(&file));
+        // The identity the snapshot read is the one its extended attributes
+        // were held to after their enumeration, through this handle, where
+        // that enumeration succeeded; only queries follow it (the reparse
+        // point, the case mark, the stream list). The default stream's
+        // identity before its observation is that answer, not asked again.
+        let known_identity = obs
+            .before
+            .as_ref()
+            .filter(|before| {
+                before.extended_attributes.is_some()
+                    && before
+                        .reparse
+                        .as_ref()
+                        .is_none_or(|reparse| reparse.error.is_none())
+            })
+            .and_then(|before| before.queries.get(2))
+            .filter(|query| query.class == 18);
         let (capture, hashes) = crate::stream_native::capture(
             &file,
             request,
@@ -974,6 +1024,8 @@ impl SourceObjects<'_> {
             row_stream_budget,
             self.extent_context,
             plain,
+            known_identity,
+            self.volume_root(),
         );
         obs.streams_before = Some(capture);
         logical.before = hashes;
@@ -996,6 +1048,8 @@ impl SourceObjects<'_> {
                     .saturating_sub(hash_retained_bytes(&logical.before)),
                 self.extent_context,
                 plain,
+                None,
+                self.volume_root(),
             );
             obs.streams_after = Some(capture);
             logical.after = hashes;
@@ -1304,6 +1358,7 @@ pub(crate) fn collect_file_metadata_with_routes(
         paged_security_limit,
         limits,
         skip_plain_reads,
+        volume_root: std::sync::OnceLock::new(),
     };
     // Objects ahead of the one being taken are observed on helper threads
     // where the collection's memory is accounted (each helper's workspace and
@@ -1882,6 +1937,7 @@ mod helper_observation_tests {
             paged_security_limit: Some(1 << 20),
             limits: request.limits(),
             skip_plain_reads: false,
+            volume_root: std::sync::OnceLock::new(),
         };
         let unbounded = || {
             crate::logical_hash::Budget::with_limits(u64::MAX, i64::MAX as u64, u64::MAX).unwrap()

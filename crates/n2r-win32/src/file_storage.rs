@@ -326,6 +326,31 @@ impl HeldVolumeRoot {
         })
     }
 
+    /// What [`device_path_on_volume`] answers, from this held root where
+    /// `volume_root` is its own; another root is answered as there.
+    pub fn device_path_on_volume(
+        &self,
+        file: &std::fs::File,
+        volume_root: &str,
+    ) -> io::Result<String> {
+        let (root, rest) = split_guid_path(volume_root)?;
+        if !rest.is_empty() {
+            return Err(io::Error::other(
+                "a volume root is expected, not a path on it",
+            ));
+        }
+        if !root.eq_ignore_ascii_case(&self.guid_root) {
+            return device_path_on_volume(file, volume_root);
+        }
+        let path = final_path_device(file)?;
+        if path.len() < self.device.len()
+            || !path.as_bytes()[..self.device.len()].eq_ignore_ascii_case(self.device.as_bytes())
+        {
+            return Err(io::Error::other("held object is outside the pinned volume"));
+        }
+        Ok(path)
+    }
+
     /// What [`held_at_guid_path`] answers, from this held root for a path on
     /// its volume; a path on another volume is answered as there.
     pub fn held_at_guid_path(&self, file: &std::fs::File, guid_path: &str) -> io::Result<bool> {

@@ -332,8 +332,13 @@ fn binding(q: &Query, r: &Request, id: &FileIdentity) -> io::Result<()> {
     }
     Ok(())
 }
-fn named(file: &File, r: &Request, name: &[u16]) -> io::Result<File> {
-    named_on_volume(file, &r.volume, name)
+fn named(
+    file: &File,
+    r: &Request,
+    name: &[u16],
+    root: Option<&crate::file_storage::HeldVolumeRoot>,
+) -> io::Result<File> {
+    named_on_volume_held(file, &r.volume, name, root)
 }
 
 /// Opens the named stream of a held file. The file is named by its path
@@ -341,14 +346,30 @@ fn named(file: &File, r: &Request, name: &[u16]) -> io::Result<File> {
 /// which is checked to lie on the pinned volume: the volume-GUID form of the
 /// same question goes to the mount manager for every stream, and its
 /// answers stall unpredictably.
+#[cfg(test)]
 fn named_on_volume(file: &File, volume_root: &str, name: &[u16]) -> io::Result<File> {
-    let device_path =
-        crate::file_storage::device_path_on_volume(file, volume_root).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("source path is outside pinned volume: {error}"),
-            )
-        })?;
+    named_on_volume_held(file, volume_root, name, None)
+}
+
+/// [`named_on_volume`], with the volume's device taken from `root`, held by
+/// the caller, where it is given: the root is then not opened and closed
+/// again for every stream.
+fn named_on_volume_held(
+    file: &File,
+    volume_root: &str,
+    name: &[u16],
+    root: Option<&crate::file_storage::HeldVolumeRoot>,
+) -> io::Result<File> {
+    let device_path = match root {
+        Some(root) => root.device_path_on_volume(file, volume_root),
+        None => crate::file_storage::device_path_on_volume(file, volume_root),
+    }
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("source path is outside pinned volume: {error}"),
+        )
+    })?;
     // The same object by its device path, through the global root of the
     // object namespace.
     let mut path: Vec<u16> = r"\\?\GLOBALROOT"
@@ -637,6 +658,12 @@ fn hash_stream(
 /// `extent_identity_streams` are the selectors that prove this object's
 /// streams by their extents: the request's own, or with paged selectors the
 /// object's row of them (borrowed, where a request was once cloned per object).
+///
+/// `known_identity`: the FILE_ID_INFO the caller has just read through
+/// `file`, with only queries since. Where the first stream listed is the
+/// default one, it is that stream's identity before its observation, not
+/// asked for again. `root`: the volume's root held by the caller, through
+/// which each named stream's device path is found.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture(
     file: &File,
@@ -647,7 +674,10 @@ pub(crate) fn capture(
     evidence_limit: usize,
     extent_context: Option<ExtentContext>,
     plain: &[Vec<u16>],
+    known_identity: Option<&Query>,
+    root: Option<&crate::file_storage::HeldVolumeRoot>,
 ) -> (StreamCapture, Vec<StreamHash>) {
+    let mut known_identity = known_identity;
     let mut hashes = vec![];
     let resource = match request_resource_bytes(r) {
         Ok(resource) => resource,
@@ -712,10 +742,13 @@ pub(crate) fn capture(
             retrieval: None,
             retrieval_continuation: vec![],
         };
+        // Only the first stream's observation follows the caller's query
+        // with nothing but queries between.
+        let known = known_identity.take();
         let owned = if entry.name.is_empty() {
             None
         } else {
-            match named(file, r, &entry.name) {
+            match named(file, r, &entry.name, root) {
                 Ok(f) => Some(f),
                 Err(e) => {
                     q.open_error = Some(e.raw_os_error().unwrap_or(13));
@@ -726,7 +759,10 @@ pub(crate) fn capture(
             }
         };
         let f = owned.as_ref().unwrap_or(file);
-        let before = info(f, 18, 24);
+        let before = match known {
+            Some(known) if owned.is_none() => known.clone(),
+            _ => info(f, 18, 24),
+        };
         if let Err(e) = binding(&before, r, id) {
             q.binding_error = Some(e.to_string());
             q.identity_before = Some(before);

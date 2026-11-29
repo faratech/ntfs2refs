@@ -9,6 +9,7 @@ mod enrollment;
 mod memory;
 pub(super) mod metadata;
 mod placeholders;
+use placeholders::StreamSlots;
 mod placement;
 pub mod recovery;
 mod routed_prefix;
@@ -179,7 +180,7 @@ pub struct PrivateTree {
     // Files close before the volume and privilege lease on drop. No drop path
     // restores public permissions over uninitialized scratch contents.
     files: placeholders::Placeholders,
-    stream_slots: BTreeMap<usize, StreamKey>,
+    stream_slots: StreamSlots,
     sparse_targets: BTreeMap<StreamKey, sparse_stream::Target>,
     carrier_directory: Option<sparse_stream::CarrierDirectory>,
     // The shadow's root, held open from the first observation of a routed
@@ -457,23 +458,33 @@ impl PrivateTree {
         }
         Ok((result, tails))
     }
+    /// The stream of a placement slot.
+    fn slot_key(&self, slot: usize) -> Option<StreamKey> {
+        self.stream_slots.key(slot, &self.files)
+    }
+    /// Every placement slot with its stream, in slot order.
+    fn slot_keys(&self) -> impl Iterator<Item = (usize, StreamKey)> + '_ {
+        self.stream_slots.iter(&self.files)
+    }
+    /// How many placement slots there are.
+    fn slot_count(&self) -> usize {
+        self.stream_slots.len(&self.files)
+    }
     /// The open placeholder of a placement slot; it is not closed while held.
     fn file_by_slot(&self, slot: usize) -> io::Result<placeholders::Held> {
         let key = self
-            .stream_slots
-            .get(&slot)
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.files
-            .get(key)?
+            .get(&key)?
             .ok_or_else(|| invalid("stream placement slot absent"))
     }
     fn file_by_slot_mut(&mut self, slot: usize) -> io::Result<&mut unwritten::PrivatePlaceholder> {
         let key = self
-            .stream_slots
-            .get(&slot)
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.files
-            .get_mut(key)?
+            .get_mut(&key)?
             .ok_or_else(|| invalid("stream placement file absent"))
     }
     fn place_slot_with_evidence(
@@ -485,9 +496,7 @@ impl PrivateTree {
         guard: impl FnMut(&unwritten::DestinationWindows) -> io::Result<()>,
     ) -> io::Result<serde_json::Value> {
         let key = self
-            .stream_slots
-            .get(&slot)
-            .cloned()
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.place_named_with_evidence(key.object_index, &key.name_utf16, vcn, lcn, clusters, guard)
     }
@@ -500,9 +509,7 @@ impl PrivateTree {
         guard: impl FnMut(&unwritten::DestinationWindows) -> io::Result<()>,
     ) -> io::Result<serde_json::Value> {
         let key = self
-            .stream_slots
-            .get(&slot)
-            .cloned()
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.reposition_named_with_evidence(
             key.object_index,
@@ -531,12 +538,11 @@ impl PrivateTree {
         self.placement_complete = false;
         self.original_coordinates.clear();
         let key = self
-            .stream_slots
-            .get(&slot)
+            .slot_key(slot)
             .ok_or_else(|| invalid("resource stream slot absent"))?;
         let file = self
             .files
-            .get_mut(key)?
+            .get_mut(&key)?
             .ok_or_else(|| invalid("resource placeholder absent"))?;
         if !file.resource_placement_enabled() {
             return Err(invalid("resource placeholder not enrolled"));
@@ -3055,25 +3061,9 @@ fn allocate_domain_with_memory(
         input.before_mutation(0)?;
         crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
     }
-    let mut stream_slots = BTreeMap::new();
-    let mut next = input.len();
-    for key in files.keys() {
-        let key = &key;
-        let slot = if key.name_utf16.is_empty() {
-            key.object_index
-        } else {
-            let n = next;
-            next += 1;
-            n
-        };
-        let slot_memory = memory
-            .as_ref()
-            .map(|m| memory::slot_bytes(key).and_then(|n| m.working(n)))
-            .transpose()?;
-        stream_slots.insert(slot, key.clone());
-        if let (Some(memory), Some(guard)) = (&memory, slot_memory) {
-            memory.retain(guard, memory::slot_bytes(key)?)?;
-        }
+    let stream_slots = StreamSlots::new(input.len(), &files);
+    if let Some(memory) = &memory {
+        stream_slots.retain(memory)?;
     }
     let metadata_input_sha256 = {
         let _digest_memory = memory.as_ref().map(|m| m.metadata_digest()).transpose()?;

@@ -212,13 +212,14 @@ fn placement_path(tree: &PrivateTree, key: &StreamKey, item: &Input<'_>) -> io::
 /// object index; every named stream has a distinct synthetic slot. No two
 /// slots may reach the same placeholder or discard a placeholder entirely.
 fn validate_stream_slots(tree: &PrivateTree, input: &impl InputDomain) -> io::Result<()> {
-    if tree.stream_slots.len() != tree.files.len() {
+    if tree.slot_count() != tree.files.len() {
         return Err(invalid(
             "stream placement slot/placeholder coverage differs",
         ));
     }
     let mut keys = BTreeSet::new();
-    for (&slot, key) in &tree.stream_slots {
+    for (slot, key) in tree.slot_keys() {
+        let key = &key;
         if u32::try_from(slot).is_err()
             || key.object_index >= input.len()
             || (key.name_utf16.is_empty() && slot != key.object_index)
@@ -292,7 +293,7 @@ fn progress(
         && let Some(slot) = row["object_index"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
-        && let Some(key) = tree.stream_slots.get(&slot)
+        && let Some(key) = tree.slot_key(slot)
         && !key.name_utf16.is_empty()
     {
         row["canonical_object_index"] = key.object_index.into();
@@ -1722,7 +1723,8 @@ pub(super) fn rehydrate_recovered_resource_domain(
     let mut retained_streams = BTreeMap::new();
     let mut retained_bytes = 0u64;
     let mut retained_ranges = 0usize;
-    for (&slot, key) in &tree.stream_slots {
+    for (slot, key) in tree.slot_keys() {
+        let key = &key;
         let file = tree.file_by_slot(slot)?;
         let owner = input.object(key.object_index)?;
         let object = owner.input();
@@ -2244,7 +2246,8 @@ fn run_domain_inner(
         let mut ranges = 0usize;
         let mut named = 0usize;
         let mut name_units = 0usize;
-        for key in tree.stream_slots.values() {
+        for (_, key) in tree.slot_keys() {
+            let key = &key;
             let owner = input.object(key.object_index)?;
             let object = owner.input();
             let item = tree.placement_view_object(&object, key)?;
@@ -2270,7 +2273,7 @@ fn run_domain_inner(
                 .ok_or_else(|| invalid("resource stream name count overflow"))?;
         }
         let bytes = memory::placement_index_bytes(&memory::PlacementIndex {
-            streams: tree.stream_slots.len().max(tree.files.len()),
+            streams: tree.slot_count().max(tree.files.len()),
             ranges,
             map_rows,
             map_name_units: name_units,
@@ -2359,7 +2362,8 @@ fn run_domain_inner(
     let mut desired = BTreeMap::new();
     let mut avoid = Vec::new();
 
-    for (&index, key) in &tree.stream_slots {
+    for (index, key) in tree.slot_keys() {
+        let key = &key;
         let file = tree
             .files
             .get(key)?
@@ -2439,7 +2443,7 @@ fn run_domain_inner(
     if counters.named_streams != 0 {
         let mapping = serde_json::json!({
             "strategy":"named-stream-slot-map",
-            "streams":tree.stream_slots.iter().filter(|(_, key)| !key.name_utf16.is_empty())
+            "streams":tree.slot_keys().filter(|(_, key)| !key.name_utf16.is_empty())
                 .map(|(slot,key)|serde_json::json!({"placement_slot":slot,
                     "canonical_object_index":key.object_index,"stream_name_utf16":key.name_utf16}))
                 .collect::<Vec<_>>()
@@ -2456,7 +2460,7 @@ fn run_domain_inner(
     }
     tree.placement_started = true;
     progress(tree, "track-zero-vdl", 0, &evidence, None, &counters);
-    let indexes: Vec<_> = tree.stream_slots.keys().copied().collect();
+    let indexes: Vec<_> = tree.slot_keys().map(|(slot, _)| slot).collect();
     // Bind existing allocated ownership of every file before any native move.
     // Tracking only reads a placeholder's own live retrieval map, a move never
     // changes another placeholder's mapping, and a file's complete tracked
@@ -3146,8 +3150,7 @@ fn run_domain_inner(
                 .ok_or_else(|| invalid("coordinate piece count overflow"))?;
             name_units = name_units
                 .checked_add(
-                    tree.stream_slots
-                        .get(&index)
+                    tree.slot_key(index)
                         .map_or(0, |key| key.name_utf16.len()),
                 )
                 .ok_or_else(|| invalid("coordinate name count overflow"))?;
@@ -3312,9 +3315,7 @@ fn run_domain_inner(
     let mut retained_streams = BTreeMap::new();
     for (slot, ranges) in original_coordinates {
         let key = tree
-            .stream_slots
-            .get(&slot)
-            .cloned()
+            .slot_key(slot)
             .ok_or_else(|| invalid("retained stream slot missing"))?;
         if retained_streams.insert(key, ranges).is_some() {
             return Err(invalid("retained streams collide after slot translation"));

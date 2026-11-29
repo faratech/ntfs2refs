@@ -1178,3 +1178,59 @@ impl Drop for Placeholders {
         let _ = close_log(&mut window.log);
     }
 }
+
+/// The placement slots of the tree's streams: a stream's unnamed data has
+/// its object's index, and each named stream a slot of its own after the
+/// objects', in key order. They were a map of every slot to its stream,
+/// some 300 bytes a stream; the unnamed streams' slots now follow from the
+/// placeholders, and only the named streams, which are few, are listed.
+pub(super) struct StreamSlots {
+    base: usize,
+    named: Vec<StreamKey>,
+}
+impl StreamSlots {
+    /// The slots of the streams of `files`, the named ones from `base` on.
+    pub(super) fn new(base: usize, files: &Placeholders) -> Self {
+        Self {
+            base,
+            named: files
+                .keys()
+                .filter(|key| !key.name_utf16.is_empty())
+                .collect(),
+        }
+    }
+    /// Keeps what the named streams' slots hold for as long as the tree.
+    pub(super) fn retain(&self, memory: &super::memory::Owner) -> io::Result<()> {
+        for key in &self.named {
+            let bytes = super::memory::slot_bytes(key)?;
+            memory.retain(memory.working(bytes)?, bytes)?;
+        }
+        Ok(())
+    }
+    pub(super) fn key(&self, slot: usize, files: &Placeholders) -> Option<StreamKey> {
+        if slot < self.base {
+            let key = StreamKey::unnamed(slot);
+            files.contains_key(&key).then_some(key)
+        } else {
+            self.named.get(slot - self.base).cloned()
+        }
+    }
+    pub(super) fn iter<'a>(
+        &'a self,
+        files: &'a Placeholders,
+    ) -> impl Iterator<Item = (usize, StreamKey)> + 'a {
+        files
+            .keys()
+            .filter(|key| key.name_utf16.is_empty())
+            .map(|key| (key.object_index, key))
+            .chain(
+                self.named
+                    .iter()
+                    .enumerate()
+                    .map(|(n, key)| (self.base + n, key.clone())),
+            )
+    }
+    pub(super) fn len(&self, files: &Placeholders) -> usize {
+        files.keys().filter(|key| key.name_utf16.is_empty()).count() + self.named.len()
+    }
+}

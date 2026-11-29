@@ -803,21 +803,8 @@ fn adopt_recovery_domain(
             payer.as_ref(),
         )?;
     }
-    let mut stream_slots = BTreeMap::new();
-    let mut next = input.len();
-    for key in files.keys() {
-        let key = &key;
-        let slot = if key.name_utf16.is_empty() {
-            key.object_index
-        } else {
-            let slot = next;
-            next += 1;
-            slot
-        };
-        let guard = memory.working(memory::slot_bytes(key)?)?;
-        stream_slots.insert(slot, key.clone());
-        memory.retain(guard, memory::slot_bytes(key)?)?;
-    }
+    let stream_slots = StreamSlots::new(input.len(), &files);
+    stream_slots.retain(&memory)?;
     let digest = {
         let _guard = memory.metadata_digest()?;
         metadata::input_digest_domain(input)?

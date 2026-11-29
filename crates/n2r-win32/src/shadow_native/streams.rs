@@ -290,7 +290,41 @@ pub(super) fn observe(
     clusters: u64,
     region_bytes: Option<usize>,
 ) -> io::Result<Vec<Report>> {
+    observe_with_tails(
+        root,
+        item,
+        canonical,
+        protected,
+        hash,
+        clusters,
+        region_bytes,
+        &[],
+    )
+    .map(|(reports, _)| reports)
+}
+
+/// A named stream's name and the digest of its residual tail.
+pub(super) type NamedTail = (Vec<u16>, String);
+
+/// [`observe`], which also reads the residual tail of each named stream that
+/// `residuals` names (the object's expectations; its default stream's are
+/// left to the caller) through the stream's own handle, after its other
+/// queries and before its closing snapshot, and returns its digest beside
+/// the stream's name. The tail was read through a handle of its own, opened
+/// again by path and held to the identity this observation had just read.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn observe_with_tails(
+    root: &str,
+    item: &Input<'_>,
+    canonical: &Snapshot,
+    protected: bool,
+    hash: bool,
+    clusters: u64,
+    region_bytes: Option<usize>,
+    residuals: &[LayoutResidualExpectation],
+) -> io::Result<(Vec<Report>, Vec<NamedTail>)> {
     let mut reports = Vec::with_capacity(item.named_streams.len());
+    let mut tails = Vec::new();
     for named in &item.named_streams {
         let path = path(root, item.components, named.name_utf16)?;
         // On a volume held read-only, in a run that verifies once, the
@@ -422,6 +456,14 @@ pub(super) fn observe(
         } else {
             None
         };
+        for residual in residuals
+            .iter()
+            .filter(|residual| residual.stream_name_utf16 == named.name_utf16)
+        {
+            let sha =
+                read_residual_sha(&mut file, residual.logical_offset, residual.length as usize)?;
+            tails.push((residual.stream_name_utf16.clone(), sha));
+        }
         let after = snapshot(&file);
         if before != after {
             return Err(invalid("named stream metadata changed during observation"));
@@ -446,7 +488,7 @@ pub(super) fn observe(
             integrity,
         });
     }
-    Ok(reports)
+    Ok((reports, tails))
 }
 
 pub(super) fn verify(item: &Input<'_>, object: &ObjectReport, hash: bool) -> io::Result<()> {

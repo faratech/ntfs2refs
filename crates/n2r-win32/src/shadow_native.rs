@@ -3517,6 +3517,47 @@ fn validate_bound_type(file: &File, item: &Input<'_>) -> io::Result<()> {
     }
     Ok(())
 }
+/// The digest of a stream's residual tail, `length` bytes at `offset`, with
+/// its end proved: `length + 1` bytes are asked for into a thread-local
+/// scratch buffer, and getting exactly `length` proves EOF without a second
+/// `ReadFile` per tail or a heap allocation per file.
+fn read_residual_sha(file: &mut File, offset: u64, length: usize) -> io::Result<String> {
+    thread_local! {
+        static RESIDUAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RESIDUAL_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let want = length + 1;
+        if scratch.len() < want {
+            scratch.resize(want, 0);
+        }
+        let mut got = 0usize;
+        // Positional reads: the offset travels with each call, and the read
+        // that returns nothing at the end is kept.
+        while got < want {
+            let n = std::os::windows::fs::FileExt::seek_read(
+                &*file,
+                &mut scratch[got..want],
+                offset + got as u64,
+            )?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got < length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "paged residual truncated before expected length",
+            ));
+        }
+        if got > length {
+            return Err(invalid("paged residual expected EOF absent"));
+        }
+        Ok(hex::encode(Sha256::digest(&scratch[..length])))
+    })
+}
 fn open_input(path: &str, item: &Input<'_>, protected: bool) -> io::Result<File> {
     open_input_with(path, item, protected, PROTECTED_READ_ACCESS)
 }
@@ -7282,7 +7323,9 @@ fn run_role_content_domain_accounted(
             }
             b
         };
-        let named_streams = streams::observe(
+        // Each named stream's residual tail is read through the handle the
+        // stream is observed through, between its snapshots.
+        let (named_streams, mut named_tails) = streams::observe_with_tails(
             &root,
             i,
             &before,
@@ -7290,50 +7333,9 @@ fn run_role_content_domain_accounted(
             verify_file_contents,
             clusters,
             initialized_region_bytes,
+            residuals,
         )?;
         let mut residual_results = Vec::with_capacity(residuals.len());
-        // Read `expected.length + 1` bytes into a thread-local scratch buffer
-        // in one `ReadFile` call: getting exactly `expected.length` bytes
-        // simultaneously proves EOF without a second `ReadFile` syscall or
-        // per-file heap allocation.
-        let read_residual_sha =
-            |file: &mut File, offset: u64, length: usize| -> io::Result<String> {
-                thread_local! {
-                    static RESIDUAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                        const { std::cell::RefCell::new(Vec::new()) };
-                }
-                RESIDUAL_SCRATCH.with(|cell| {
-                    let mut scratch = cell.borrow_mut();
-                    let want = length + 1;
-                    if scratch.len() < want {
-                        scratch.resize(want, 0);
-                    }
-                    let mut got = 0usize;
-                    // Positional reads: the offset travels with each call,
-                    // and the read that returns nothing at the end is kept.
-                    while got < want {
-                        let n = std::os::windows::fs::FileExt::seek_read(
-                            &*file,
-                            &mut scratch[got..want],
-                            offset + got as u64,
-                        )?;
-                        if n == 0 {
-                            break;
-                        }
-                        got += n;
-                    }
-                    if got < length {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "paged residual truncated before expected length",
-                        ));
-                    }
-                    if got > length {
-                        return Err(invalid("paged residual expected EOF absent"));
-                    }
-                    Ok(hex::encode(Sha256::digest(&scratch[..length])))
-                })
-            };
         for expected in residuals {
             if expected.stream_name_utf16.is_empty() {
                 let id: [u8; 16] = query_bytes(&before, 18, 24)?[8..24]
@@ -7353,18 +7355,12 @@ fn run_role_content_domain_accounted(
                 let id: [u8; 16] = query_bytes(&stream.before, 18, 24)?[8..24]
                     .try_into()
                     .map_err(|_| invalid("paged residual file identity length differs"))?;
-                let stream_path = streams::path(&root, i.components, &expected.stream_name_utf16)?;
-                let mut file = open_protected_readonly(&stream_path, false)?;
-                if info(&file, 18, 24)? != query_bytes(&stream.before, 18, 24)? {
-                    return Err(invalid(
-                        "paged residual identity/metadata changed before read",
-                    ));
-                }
-                let sha = read_residual_sha(
-                    &mut file,
-                    expected.logical_offset,
-                    expected.length as usize,
-                )?;
+                // The tails come in the expectations' order for each stream.
+                let at = named_tails
+                    .iter()
+                    .position(|(name, _)| *name == expected.stream_name_utf16)
+                    .ok_or_else(|| invalid("paged residual named stream absent"))?;
+                let (_, sha) = named_tails.remove(at);
                 if sha != expected.sha256 {
                     return Err(invalid("paged residual content/metadata differs"));
                 }

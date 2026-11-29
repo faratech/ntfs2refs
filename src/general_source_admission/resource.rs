@@ -2755,6 +2755,7 @@ impl ResourceSourceContext {
             body,
             self.admission,
         )?;
+        let storage = self.cached_equality_storage(body)?;
         crate::shadow_tree::source_pages::SourceExpectedDomain::verify_cached_body(
             &self.raw,
             self.native.domain(),
@@ -2762,11 +2763,34 @@ impl ResourceSourceContext {
             aliases,
             body,
             &self.scratch,
+            storage.as_ref().map(|(scratch, directory)| (scratch, directory.as_path())),
         )?;
         Ok(CachedExpectedRebind {
             facts,
             source_owner: self.source_owner_identity(),
         })
+    }
+    /// Working storage for the equality index of a cached expected body
+    /// that its memory lease does not hold: the cache's auxiliary group,
+    /// in a fresh directory beside the body.
+    fn cached_equality_storage(
+        &self,
+        body: &crate::shadow_tree::PagedExpectedTree,
+    ) -> Result<Option<(SourceScratch, PathBuf)>> {
+        let Some(group) = self.cached_auxiliary_group() else {
+            return Ok(None);
+        };
+        let body_path = PathBuf::from(body.final_path());
+        let parent = body_path
+            .parent()
+            .context("cached expected body has no parent directory")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let directory =
+            parent.join(format!("cached-expected-equality-{}-{stamp}", std::process::id()));
+        let scratch = SourceScratch::new_auxiliary_in_arena(self.scratch.budget(), group)?;
+        Ok(Some((scratch, directory)))
     }
     pub(crate) fn cached_auxiliary_group(&self) -> Option<ArtifactGroupPermit> {
         self._cache_artifacts
@@ -2792,6 +2816,7 @@ impl ResourceSourceContext {
             .windows_aliases
             .as_ref()
             .context("current Windows aliases absent")?;
+        let storage = self.cached_equality_storage(body)?;
         crate::shadow_tree::source_pages::SourceExpectedDomain::verify_cached_body(
             &self.raw,
             self.native.domain(),
@@ -2799,6 +2824,7 @@ impl ResourceSourceContext {
             aliases,
             body,
             &self.scratch,
+            storage.as_ref().map(|(scratch, directory)| (scratch, directory.as_path())),
         )?;
         let mut hash = Sha256::new();
         hash.update(b"n2r-exact-current-source-and-current-projection-v1\0");

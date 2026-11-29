@@ -1615,6 +1615,7 @@ impl SourceExpectedDomain {
         aliases: &crate::boot_alias::WindowsAliasDomain,
         expected: &crate::shadow_tree::PagedExpectedTree,
         scratch: &SourceScratch,
+        spill: Option<(&SourceScratch, &Path)>,
     ) -> Result<()> {
         aliases.require_source(source)?;
         source.require_paged_source(admission.source_pages, admission.semantic_byte_budget())?;
@@ -1635,7 +1636,36 @@ impl SourceExpectedDomain {
             .checked_mul(256)
             .and_then(|n| n.checked_add(65536))
             .context("cached expected equality index RAM overflow")?;
-        let _index = scratch.lease_ram(index_bytes)?;
+        // The index of every expected object's digest is held in memory
+        // where its lease is granted. Where it is not and the caller gave
+        // working storage, both sides are sorted there by record number and
+        // compared by a merge, with the same refusals.
+        let _index = match spill {
+            None => Some(scratch.lease_ram(index_bytes)?),
+            Some(_) => scratch.lease_ram(index_bytes).ok(),
+        };
+        let mut sorted = match (&_index, spill) {
+            (Some(_), _) => None,
+            (None, Some((spill_scratch, directory))) => {
+                std::fs::create_dir(directory).with_context(|| {
+                    format!(
+                        "creating the working directory {} for the cached expected equality index",
+                        directory.display()
+                    )
+                })?;
+                Some((
+                    ExternalSort::new(&directory.join("expected"), *b"N2RCEQE1", spill_scratch)?,
+                    ExternalSort::new(&directory.join("current"), *b"N2RCEQC1", spill_scratch)?,
+                ))
+            }
+            (None, None) => anyhow::bail!("cached expected equality index has no lease"),
+        };
+        let equality_key = |record: u64, ordinal: u64| {
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&record.to_be_bytes());
+            key[8..].copy_from_slice(&ordinal.to_be_bytes());
+            key
+        };
         let _row = scratch.lease_ram(
             admission
                 .budget
@@ -1648,6 +1678,13 @@ impl SourceExpectedDomain {
         for index in 0..expected.len() {
             let object = expected.object_leased(index)?;
             let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&*object)?).into();
+            if let Some((expected_sort, _)) = &mut sorted {
+                expected_sort.push(
+                    equality_key(object.record_number, index as u64),
+                    &hex::encode(hash),
+                )?;
+                continue;
+            }
             ensure!(
                 hashes.insert(object.record_number, hash).is_none(),
                 "cached expected repeats a source identity"
@@ -1679,11 +1716,18 @@ impl SourceExpectedDomain {
                 false,
             )?;
             let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&object)?).into();
-            ensure!(
-                hashes.remove(&object.record_number) == Some(hash),
-                "cached expected differs from current typed projection at FILE {}",
-                object.record_number
-            );
+            if let Some((_, current_sort)) = &mut sorted {
+                current_sort.push(
+                    equality_key(object.record_number, ordinal),
+                    &hex::encode(hash),
+                )?;
+            } else {
+                ensure!(
+                    hashes.remove(&object.record_number) == Some(hash),
+                    "cached expected differs from current typed projection at FILE {}",
+                    object.record_number
+                );
+            }
             for stream in object.data_streams() {
                 logical = logical
                     .checked_add(stream.length)
@@ -1698,8 +1742,24 @@ impl SourceExpectedDomain {
                 roles.push("root:$TXF_DATA (not yet admitted for replacement)".to_owned());
             }
         }
+        let mut uncovered = !hashes.is_empty();
+        if let Some((expected_sort, current_sort)) = sorted.take() {
+            let (spill_scratch, directory) =
+                spill.context("cached expected equality working storage absent")?;
+            uncovered = Self::merge_cached_equality(
+                spill_scratch,
+                expected_sort.finish()?,
+                current_sort.finish()?,
+            )?;
+            std::fs::remove_dir(directory).with_context(|| {
+                format!(
+                    "removing the working directory {} of the cached expected equality index",
+                    directory.display()
+                )
+            })?;
+        }
         ensure!(
-            hashes.is_empty()
+            !uncovered
                 && logical == expected.logical_bytes()
                 && roles.as_slice() == expected.internal_replacement_pending(),
             "cached expected user coverage/logical total/roles differ"
@@ -1708,6 +1768,63 @@ impl SourceExpectedDomain {
         native.revalidate()?;
         expected.revalidate()?;
         Ok(())
+    }
+    /// The merge of the expected objects' digests with the current
+    /// projection's, both sorted by record number: refused where the
+    /// expected tree repeats a record ("cached expected repeats a source
+    /// identity", checked over all of them first, as the index made in
+    /// memory checks it before anything is projected) or where a projected
+    /// object is not the one expected of its record ("differs ... at FILE",
+    /// at the first such record, which is the first in source order).
+    /// Returns whether expected objects were left that nothing projected.
+    fn merge_cached_equality(
+        scratch: &SourceScratch,
+        expected_pin: RecordStorePin,
+        current_pin: RecordStorePin,
+    ) -> Result<bool> {
+        let record = |key: [u8; 16]| -> Result<u64> { Ok(u64::from_be_bytes(key[..8].try_into()?)) };
+        let left = {
+            let expected = SortedRecordStore::open(&expected_pin, scratch)?;
+            let current = SortedRecordStore::open(&current_pin, scratch)?;
+            let mut previous = None;
+            for ordinal in 0..expected.len() {
+                let number = record(expected.key(ordinal)?)?;
+                ensure!(
+                    previous != Some(number),
+                    "cached expected repeats a source identity"
+                );
+                previous = Some(number);
+            }
+            let mut next = 0u64;
+            for ordinal in 0..current.len() {
+                let number = record(current.key(ordinal)?)?;
+                let hash: String = current.get(ordinal)?;
+                // Expected objects of lower records stay unmatched.
+                while next < expected.len() && record(expected.key(next)?)? < number {
+                    next += 1;
+                }
+                let matched = next < expected.len()
+                    && record(expected.key(next)?)? == number
+                    && expected.get::<String>(next)? == hash;
+                ensure!(
+                    matched,
+                    "cached expected differs from current typed projection at FILE {}",
+                    number
+                );
+                // Taken: a second object of the same record finds none.
+                next += 1;
+            }
+            expected.revalidate()?;
+            current.revalidate()?;
+            // Every expected object was taken in order where as many were
+            // projected as are expected, each matched once.
+            current.len() != expected.len()
+        };
+        for pin in [&expected_pin, &current_pin] {
+            scratch.retire_created(&pin.data)?;
+            scratch.retire_created(&pin.directory)?;
+        }
+        Ok(left)
     }
     /// What a projection reserves at the most in one reservation it cannot
     /// do without: its row working allowance.

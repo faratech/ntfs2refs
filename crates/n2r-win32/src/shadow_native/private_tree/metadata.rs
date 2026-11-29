@@ -366,34 +366,109 @@ fn complete_domain_body(
             .with_pass(pass),
         )
     };
-    for (ordinal, key) in tree.files.keys().enumerate() {
-        let key = &key;
-        stream_progress(0, ordinal as u64, tree.files.len() as u64);
-        let file = tree
-            .files
-            .get(key)?
-            .ok_or_else(|| invalid("private placeholder vanished while visited"))?;
-        let owner = input.object(key.object_index)?;
-        let object = owner.input();
-        let item = streams::view_object(&object, &key.name_utf16)?;
-        let expected = tree
-            .sparse_targets
-            .get(key)
-            .map_or(item.logical_length(), |s| s.dense_length);
-        if item.directory || file.valid_prefix() != expected {
-            return Err(invalid("private storage-valid stream completion required"));
+    // The comparison of a placeholder's complete mapping with its tracked
+    // pieces is one query through that stream's own handle, which one
+    // thread made for one stream after another. On a tree this run built,
+    // with a payer for the helpers, the comparisons of a batch are made on
+    // the available cores (`each_at_once`) under workspaces paid here; the
+    // checks are then made on this thread in the streams' order, each with
+    // its comparison, so a failure is reported for the same stream and
+    // with the same message as before. Nothing in this pass changes the
+    // shadow. A stream whose workspace the ledger refuses, and every stream
+    // of a recovered tree or of one without a payer, is compared on this
+    // thread when its turn comes, as before.
+    let check_payer = if tree.recovery_origin.is_none() {
+        tree.memory.as_ref().map(|memory| memory.payer())
+    } else {
+        None
+    };
+    let check_batch = if check_payer.is_some() {
+        super::super::PARALLEL_BATCH.min(tree.files.round_limit().max(1))
+    } else {
+        1
+    };
+    let stream_total = tree.files.len();
+    let mut ordinal = 0usize;
+    while ordinal < stream_total {
+        let end = (ordinal + check_batch).min(stream_total);
+        // The batch's placeholders, up to and with the first that cannot
+        // be had: its failure is reported when its turn comes.
+        let mut batch: Vec<(StreamKey, io::Result<super::placeholders::Held>)> =
+            Vec::with_capacity(end - ordinal);
+        for position in ordinal..end {
+            let Some(key) = tree.files.key_at(position) else {
+                break;
+            };
+            let file = tree.files.get(&key).and_then(|file| {
+                file.ok_or_else(|| invalid("private placeholder vanished while visited"))
+            });
+            let failed = file.is_err();
+            batch.push((key, file));
+            if failed {
+                break;
+            }
         }
-        tree.validate_stream_shape_named(
-            key.object_index,
-            &key.name_utf16,
-            item.components,
-            item.logical_length(),
-        )?;
-        if let Some(proof) = tree.require_materialized_tail(key, &item)? {
-            extent_only_tails.push(proof);
+        if batch.is_empty() {
+            return Err(invalid("private placeholder vanished while visited"));
         }
+        // A workspace for each comparison a helper makes, in order, up to
+        // the first the ledger refuses.
+        let mut paid = Vec::new();
+        if let Some(payer) = check_payer.as_deref() {
+            for (_, file) in &batch {
+                let Ok(file) = file else { break };
+                let Ok(bytes) = file.mapping_workspace_bytes() else {
+                    break;
+                };
+                match payer.reserve_spare(bytes.unwrap_or(0)) {
+                    Ok(lease) => paid.push(lease),
+                    Err(_) => {
+                        crate::perf::add_call(crate::perf::Point::BatchCut);
+                        break;
+                    }
+                }
+            }
+        }
+        let compared = super::super::each_at_once(
+            check_payer.as_deref(),
+            &batch[..paid.len()],
+            |_| Some(0),
+            |(_, file)| match file {
+                Ok(file) => file.check_placements_prepaid(),
+                Err(_) => Ok(()),
+            },
+        );
+        let mut compared = compared.into_iter();
+        for (key, file) in batch {
+            let key = &key;
+            stream_progress(0, ordinal as u64, stream_total as u64);
+            ordinal += 1;
+            let file = file?;
+            let placements = compared.next();
+            let owner = input.object(key.object_index)?;
+            let object = owner.input();
+            let item = streams::view_object(&object, &key.name_utf16)?;
+            let expected = tree
+                .sparse_targets
+                .get(key)
+                .map_or(item.logical_length(), |s| s.dense_length);
+            if item.directory || file.valid_prefix() != expected {
+                return Err(invalid("private storage-valid stream completion required"));
+            }
+            tree.validate_stream_shape_observed(
+                key.object_index,
+                &key.name_utf16,
+                item.components,
+                item.logical_length(),
+                placements,
+            )?;
+            if let Some(proof) = tree.require_materialized_tail(key, &item)? {
+                extent_only_tails.push(proof);
+            }
+        }
+        drop(paid);
     }
-    stream_progress(0, tree.files.len() as u64, tree.files.len() as u64);
+    stream_progress(0, stream_total as u64, stream_total as u64);
     let (sparse_files, sparse_tails) = tree.finish_sparse_streams()?;
     for proof in &extent_only_tails {
         let key = StreamKey::named(proof.object_index, &proof.stream_name_utf16);

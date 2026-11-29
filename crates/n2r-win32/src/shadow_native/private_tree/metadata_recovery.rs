@@ -7,7 +7,7 @@ use crate::shadow_native::windows_aliases::{
     VerifiedWindowsAliases, WindowsAliasInput, WindowsAliasInputDomain,
 };
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Name {
     object: usize,
     directory: bool,
@@ -42,7 +42,13 @@ pub struct PendingMetadataRecovery {
     // The root's identity; every other object's is the handle source's
     // (`Self::identity_of`).
     root_identity: [u8; 24],
+    // Every expected name, where the ledger had room for the map; empty
+    // where the namespace is checked through sorted working storage
+    // (`sorted_names`, `audit_namespace_sorted`).
     names: BTreeMap<Vec<String>, Name>,
+    sorted_names: bool,
+    _names_memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
+    // A directory's number of expected names: one entry a directory.
     child_counts: BTreeMap<Vec<String>, usize>,
     streams: Vec<StreamState>,
     verified_complete_bytes: u64,
@@ -738,12 +744,43 @@ pub fn adopt_domain(
         payer.as_ref(),
         &mut Vec::new(),
     )?;
+    // The map of every expected name is kept where the ledger has room for
+    // it now. Otherwise, on a payer with working storage, the names are
+    // checked for collisions through sorted working storage here, and each
+    // namespace audit puts them in order there and compares each directory
+    // against its own names alone (`audit_namespace_sorted`).
+    let names_memory = payer.reserve_if_room(names_count.saturating_mul(320)).ok();
+    let sorted_names = names_memory.is_none() && payer.spill_source().is_some();
+    let mut collisions = match (sorted_names, payer.spill_source()) {
+        (true, Some(source)) => Some(crate::shadow_native::spill_sort::SpillSort::new(
+            payer.as_ref(),
+            source,
+        )?),
+        _ => None,
+    };
     let mut names = BTreeMap::new();
     let mut folded = BTreeSet::new();
     let mut order = Vec::new();
+    // A canonical directory's object by its path, and every directory's
+    // number of expected names: an entry a directory.
+    let mut directory_objects: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    let mut child_counts: BTreeMap<Vec<String>, usize> = BTreeMap::new();
     input.for_each(|index, item| {
         order.push((item.components.len(), index));
+        if item.directory {
+            directory_objects.insert(item.components.to_vec(), index);
+        }
         for (position, path) in super::super::hard_links::paths(item).enumerate() {
+            if let Some((_, parent)) = path.split_last() {
+                *child_counts.entry(parent.to_vec()).or_insert(0usize) += 1;
+            }
+            if let Some(sort) = collisions.as_mut() {
+                sort.push(
+                    crate::shadow_names::conservative_path_key(path).as_bytes(),
+                    &false,
+                )?;
+                continue;
+            }
             if !folded.insert(crate::shadow_names::conservative_path_key(path))
                 || names
                     .insert(
@@ -768,6 +805,16 @@ pub fn adopt_domain(
         let owner = aliases.alias(index)?;
         let row = owner.input();
         let directory = super::super::windows_aliases::validate_row(input, &row, &root)?;
+        if let Some((_, parent)) = row.components.split_last() {
+            *child_counts.entry(parent.to_vec()).or_insert(0usize) += 1;
+        }
+        if let Some(sort) = collisions.as_mut() {
+            sort.push(
+                crate::shadow_names::conservative_path_key(row.components).as_bytes(),
+                &true,
+            )?;
+            continue;
+        }
         if !folded.insert(crate::shadow_names::conservative_path_key(row.components))
             || names
                 .insert(
@@ -787,6 +834,23 @@ pub fn adopt_domain(
                 "metadata recovery alias collides with canonical namespace",
             ));
         }
+    }
+    if let Some(sort) = collisions {
+        // A name repeated (as a conservative key): refused as the map
+        // refused it, for the alias where the repeat is an alias's.
+        let mut previous: Option<Vec<u8>> = None;
+        sort.visit(|key, payload| {
+            if previous.as_deref() == Some(key) {
+                let alias: bool = serde_json::from_slice(payload).map_err(io::Error::other)?;
+                return Err(invalid(if alias {
+                    "metadata recovery alias collides with canonical namespace"
+                } else {
+                    "metadata recovery namespace paths collide"
+                }));
+            }
+            previous = Some(key.to_vec());
+            Ok(())
+        })?;
     }
     order.sort_unstable();
     let mut handles = BTreeMap::new();
@@ -818,11 +882,9 @@ pub fn adopt_domain(
         let mut opened_file = None;
         if !item.components.is_empty() {
             let parent = &item.components[..item.components.len() - 1];
-            let parent_index = names
+            let parent_index = *directory_objects
                 .get(parent)
-                .filter(|name| !name.alias && name.directory)
-                .ok_or_else(|| invalid("metadata recovery canonical parent absent"))?
-                .object;
+                .ok_or_else(|| invalid("metadata recovery canonical parent absent"))?;
             let parent_handle = handles
                 .get(&parent_index)
                 .ok_or_else(|| invalid("metadata recovery parent was not opened first"))?;
@@ -901,12 +963,7 @@ pub fn adopt_domain(
     }
     let root_identity =
         root_identity.ok_or_else(|| invalid("metadata recovery canonical root differs"))?;
-    let mut child_counts = BTreeMap::new();
-    for path in names.keys().filter(|path| !path.is_empty()) {
-        *child_counts
-            .entry(path[..path.len() - 1].to_vec())
-            .or_insert(0usize) += 1;
-    }
+    drop(directory_objects);
     let mut result = PendingMetadataRecovery {
         pair: enrollment.pair,
         before: enrollment.source_before,
@@ -917,6 +974,8 @@ pub fn adopt_domain(
         alias_handles: BTreeMap::new(),
         root_identity,
         names,
+        sorted_names,
+        _names_memory: names_memory,
         child_counts,
         streams: Vec::new(),
         verified_complete_bytes: 0,
@@ -930,7 +989,7 @@ pub fn adopt_domain(
         payer,
         _memory: memory,
     };
-    result.audit_namespace(input, true)?;
+    result.audit_namespace(input, aliases, true)?;
     result.boundary()?;
     Ok(result)
 }
@@ -947,11 +1006,117 @@ impl PendingMetadataRecovery {
             self.pair.shadow.identity.partition_bytes,
         )
     }
+    /// One entry of a directory listing that names `name`: an alias checked
+    /// as an independent, empty file or directory that is or will be a
+    /// reparse point to its canonical object, or another name of a canonical
+    /// object, counted for its links.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_entry(
+        &mut self,
+        input: &impl InputDomain,
+        root: &str,
+        path: &[String],
+        entry: &crate::namespace_layout::Entry,
+        name: &Name,
+        bound: usize,
+        retain_aliases: bool,
+        alias_ids: &mut BTreeSet<[u8; 16]>,
+        observed_link: &mut dyn FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if name.alias {
+            // That no canonical object has it is checked once the
+            // walk is done, against the identities recorded.
+            if !alias_ids.insert(entry.file_id) {
+                return Err(invalid("recovered alias identity is not independent"));
+            }
+            let canonical = input.object(name.object)?;
+            let canonical = canonical.input();
+            let canonical_path = name
+                .canonical_path
+                .as_ref()
+                .ok_or_else(|| invalid("recovered alias canonical path absent"))?;
+            let relative: Vec<u16> = canonical_path
+                .last()
+                .ok_or_else(|| invalid("alias canonical leaf absent"))?
+                .encode_utf16()
+                .collect();
+            let point = crate::reparse_layout::Point::relative_component_alias(&relative)?;
+            let alias = open_transition(
+                &format!("{root}{}", path.join("\\")),
+                name.directory,
+                Some(&point),
+            )?;
+            crate::extended_attributes_native::validate_recovery_subset(&alias, None)
+                .map_err(io::Error::other)?;
+            if identity(&alias)?[8..24] != entry.file_id {
+                return Err(invalid("alias changed during recovery enumeration"));
+            }
+            let standard = info(&alias, 1, 24)?;
+            if layout::u32_at(&standard, 16)? != 1 || standard[20] != 0 {
+                return Err(invalid("recovered alias link/delete state differs"));
+            }
+            if !name.directory {
+                let raw = stream_info(&alias)?;
+                let (streams, _) = stream_layout::parse_streams(&raw)?;
+                if streams.len() != 1 || !streams[0].name.is_empty() || streams[0].logical_size != 0
+                {
+                    return Err(invalid("recovered alias has payload or named streams"));
+                }
+            }
+            if crate::reparse_native::capture(&alias)?.is_some() {
+                self.has_installed_points = true;
+                let target = open_transition(
+                    &format!("{root}{}", canonical_path.join("\\")),
+                    canonical.directory,
+                    canonical.reparse,
+                )?;
+                if identity(&target)? != self.identity_of(name.object)? {
+                    return Err(invalid("recovered alias canonical path changed identity"));
+                }
+                crate::windows_alias_native::verify_owned(
+                    &self.handles[&name.parent],
+                    &target,
+                    &alias,
+                    name.directory,
+                    &relative,
+                )?;
+            } else if name.directory
+                && enumerate_with_resource_budget(&alias, Some(bound))?
+                    .iter()
+                    .any(|child| child.name_utf16 != [46] && child.name_utf16 != [46, 46])
+            {
+                return Err(invalid("uninstalled alias directory is not empty"));
+            }
+            if let Some(held) = self.alias_handles.get(path) {
+                if identity(held)? != identity(&alias)? {
+                    return Err(invalid("held recovery alias identity changed"));
+                }
+            } else if retain_aliases {
+                self.alias_handles.insert(path.to_vec(), alias);
+            } else {
+                return Err(invalid(
+                    "metadata recovery gained an alias outside its retained native handles",
+                ));
+            }
+        } else {
+            if self.identity_of(name.object)?[8..24] != entry.file_id {
+                return Err(invalid(
+                    "recovered hard link names another canonical identity",
+                ));
+            }
+            observed_link(name.object)?;
+        }
+        Ok(())
+    }
     fn audit_namespace(
         &mut self,
         input: &impl InputDomain,
+        aliases: &impl WindowsAliasInputDomain,
         retain_aliases: bool,
     ) -> io::Result<()> {
+        if self.sorted_names {
+            return self.audit_namespace_sorted(input, aliases, retain_aliases);
+        }
         let root = format!("{}\\", self.pair.shadow.volume_path()?);
         let mut observed = BTreeSet::new();
         let mut alias_ids = BTreeSet::new();
@@ -1002,91 +1167,21 @@ impl PendingMetadataRecovery {
                 {
                     return Err(invalid("metadata recovery namespace type/count differs"));
                 }
-                if name.alias {
-                    // That no canonical object has it is checked once the
-                    // walk is done, against the identities recorded.
-                    if !alias_ids.insert(entry.file_id) {
-                        return Err(invalid("recovered alias identity is not independent"));
-                    }
-                    let canonical = input.object(name.object)?;
-                    let canonical = canonical.input();
-                    let canonical_path = name
-                        .canonical_path
-                        .as_ref()
-                        .ok_or_else(|| invalid("recovered alias canonical path absent"))?;
-                    let relative: Vec<u16> = canonical_path
-                        .last()
-                        .ok_or_else(|| invalid("alias canonical leaf absent"))?
-                        .encode_utf16()
-                        .collect();
-                    let point = crate::reparse_layout::Point::relative_component_alias(&relative)?;
-                    let alias = open_transition(
-                        &format!("{root}{}", path.join("\\")),
-                        name.directory,
-                        Some(&point),
-                    )?;
-                    crate::extended_attributes_native::validate_recovery_subset(&alias, None)
-                        .map_err(io::Error::other)?;
-                    if identity(&alias)?[8..24] != entry.file_id {
-                        return Err(invalid("alias changed during recovery enumeration"));
-                    }
-                    let standard = info(&alias, 1, 24)?;
-                    if layout::u32_at(&standard, 16)? != 1 || standard[20] != 0 {
-                        return Err(invalid("recovered alias link/delete state differs"));
-                    }
-                    if !name.directory {
-                        let raw = stream_info(&alias)?;
-                        let (streams, _) = stream_layout::parse_streams(&raw)?;
-                        if streams.len() != 1
-                            || !streams[0].name.is_empty()
-                            || streams[0].logical_size != 0
-                        {
-                            return Err(invalid("recovered alias has payload or named streams"));
-                        }
-                    }
-                    if crate::reparse_native::capture(&alias)?.is_some() {
-                        self.has_installed_points = true;
-                        let target = open_transition(
-                            &format!("{root}{}", canonical_path.join("\\")),
-                            canonical.directory,
-                            canonical.reparse,
-                        )?;
-                        if identity(&target)? != self.identity_of(name.object)? {
-                            return Err(invalid("recovered alias canonical path changed identity"));
-                        }
-                        crate::windows_alias_native::verify_owned(
-                            &self.handles[&name.parent],
-                            &target,
-                            &alias,
-                            name.directory,
-                            &relative,
-                        )?;
-                    } else if name.directory
-                        && enumerate_with_resource_budget(&alias, Some(bound))?
-                            .iter()
-                            .any(|child| child.name_utf16 != [46] && child.name_utf16 != [46, 46])
-                    {
-                        return Err(invalid("uninstalled alias directory is not empty"));
-                    }
-                    if let Some(held) = self.alias_handles.get(&path) {
-                        if identity(held)? != identity(&alias)? {
-                            return Err(invalid("held recovery alias identity changed"));
-                        }
-                    } else if retain_aliases {
-                        self.alias_handles.insert(path.clone(), alias);
-                    } else {
-                        return Err(invalid(
-                            "metadata recovery gained an alias outside its retained native handles",
-                        ));
-                    }
-                } else {
-                    if self.identity_of(name.object)?[8..24] != entry.file_id {
-                        return Err(invalid(
-                            "recovered hard link names another canonical identity",
-                        ));
-                    }
-                    *observed_links.entry(name.object).or_insert(0usize) += 1;
-                }
+                let name = name.clone();
+                self.observe_entry(
+                    input,
+                    &root,
+                    &path,
+                    &entry,
+                    &name,
+                    bound,
+                    retain_aliases,
+                    &mut alias_ids,
+                    &mut |object| {
+                        *observed_links.entry(object).or_insert(0usize) += 1;
+                        Ok(())
+                    },
+                )?;
             }
             input.progress(
                 Update::new(
@@ -1128,6 +1223,304 @@ impl PendingMetadataRecovery {
                 ));
             }
         }
+        Ok(())
+    }
+    /// [`Self::audit_namespace`] without a map of every expected name, for
+    /// a run whose ledger had no room for one: every object's identity is
+    /// checked, then the expected names are put in order by (parent path,
+    /// name) through the payer's working storage
+    /// ([`crate::shadow_native::spill_sort::SpillSort`]), each directory's
+    /// own record before its names, and again by their directory's object;
+    /// each directory is then listed, in object order, and held to its own
+    /// names alone, marked as seen while it is compared. The other names of
+    /// the files are counted through sorted storage too and held to their
+    /// files' link counts in object order. Every check and its text is the
+    /// map's; what changes is which error comes first (see the commit).
+    fn audit_namespace_sorted(
+        &mut self,
+        input: &impl InputDomain,
+        aliases: &impl WindowsAliasInputDomain,
+        retain_aliases: bool,
+    ) -> io::Result<()> {
+        let root = format!("{}\\", self.pair.shadow.volume_path()?);
+        let payer = Arc::clone(&self.payer);
+        let source = || {
+            payer
+                .spill_source()
+                .ok_or_else(|| invalid("sorted recovery namespace has no working storage"))
+        };
+        for index in 0..input.len() {
+            let file_held = self.handle(index)?;
+            let file: &File = &file_held;
+            if identity(file)? != self.identity_of(index)? {
+                return Err(invalid("metadata recovery canonical identity changed"));
+            }
+        }
+        let path_key = |path: &[String]| {
+            let mut key = Vec::new();
+            for part in path {
+                key.extend_from_slice(part.as_bytes());
+                key.push(0);
+            }
+            key
+        };
+        const DIRECTORY: u8 = 1;
+        const CHILD: u8 = 2;
+        // Phase one: by (parent path, name).
+        let mut by_path =
+            crate::shadow_native::spill_sort::SpillSort::new(payer.as_ref(), source()?)?;
+        for index in 0..input.len() {
+            let owner = input.object(index)?;
+            let item = owner.input();
+            if item.directory {
+                let mut key = path_key(item.components);
+                key.push(DIRECTORY);
+                by_path.push(&key, &(index, None::<Name>))?;
+            }
+            for (position, path) in super::super::hard_links::paths(&item).enumerate() {
+                let Some((child, parent)) = path.split_last() else {
+                    continue;
+                };
+                let mut key = path_key(parent);
+                key.push(CHILD);
+                key.extend_from_slice(child.as_bytes());
+                let name = Name {
+                    object: index,
+                    directory: item.directory,
+                    optional: position != 0,
+                    alias: false,
+                    parent: 0,
+                    canonical_path: None,
+                };
+                by_path.push(&key, &(index, Some(name)))?;
+            }
+        }
+        for index in 0..aliases.len() {
+            let owner = aliases.alias(index)?;
+            let row = owner.input();
+            let directory = super::super::windows_aliases::validate_row(input, &row, &root)?;
+            let Some((child, parent)) = row.components.split_last() else {
+                return Err(invalid(
+                    "metadata recovery alias collides with canonical namespace",
+                ));
+            };
+            let mut key = path_key(parent);
+            key.push(CHILD);
+            key.extend_from_slice(child.as_bytes());
+            let name = Name {
+                object: row.canonical_object_index,
+                directory,
+                optional: true,
+                alias: true,
+                parent: row.parent_object_index,
+                canonical_path: Some(row.canonical_components.to_vec()),
+            };
+            by_path.push(&key, &(row.canonical_object_index, Some(name)))?;
+        }
+        // Phase two: the names again, by the object of their directory.
+        let mut by_directory =
+            crate::shadow_native::spill_sort::SpillSort::new(payer.as_ref(), source()?)?;
+        let mut directory: Option<(Vec<u8>, usize)> = None;
+        by_path.visit(|key, payload| {
+            let (index, name): (usize, Option<Name>) =
+                serde_json::from_slice(payload).map_err(io::Error::other)?;
+            let marker = key
+                .iter()
+                .position(|byte| *byte == DIRECTORY || *byte == CHILD)
+                .ok_or_else(|| invalid("sorted recovery namespace record has no marker"))?;
+            let (parent, rest) = key.split_at(marker);
+            let Some(name) = name else {
+                directory = Some((parent.to_vec(), index));
+                let mut record = (index as u64).to_be_bytes().to_vec();
+                record.push(0);
+                return by_directory.push(&record, &None::<Name>);
+            };
+            match directory
+                .as_ref()
+                .filter(|(path, _)| path.as_slice() == parent)
+            {
+                Some((_, owner)) => {
+                    let mut record = (*owner as u64).to_be_bytes().to_vec();
+                    record.push(1);
+                    record.extend_from_slice(&rest[1..]);
+                    by_directory.push(&record, &Some(name))
+                }
+                // A name below no canonical directory is never listed.
+                None if !name.optional => Err(invalid(
+                    "metadata recovery canonical namespace coverage incomplete",
+                )),
+                None => Ok(()),
+            }
+        })?;
+        // Each directory in object order with its names: listed and held to
+        // them. The other names of files are counted by their object.
+        let mut alias_ids = BTreeSet::new();
+        let mut links =
+            crate::shadow_native::spill_sort::SpillSort::new(payer.as_ref(), source()?)?;
+        let mut current: Option<(usize, Vec<(String, Name)>)> = None;
+        let finish = |this: &mut Self,
+                      current: Option<(usize, Vec<(String, Name)>)>,
+                      alias_ids: &mut BTreeSet<[u8; 16]>,
+                      links: &mut crate::shadow_native::spill_sort::SpillSort<'_>|
+         -> io::Result<()> {
+            let Some((index, children)) = current else {
+                return Ok(());
+            };
+            let owner = input.object(index)?;
+            let item = owner.input();
+            let file_held = this.handle(index)?;
+            let file: &File = &file_held;
+            if crate::reparse_native::capture(file)?.is_some() {
+                this.has_installed_points = true;
+                if this.child_counts.get(item.components).copied().unwrap_or(0) != 0 {
+                    return Err(invalid(
+                        "recovered reparse directory has declared descendants",
+                    ));
+                }
+                return Ok(());
+            }
+            let count = this.child_counts.get(item.components).copied().unwrap_or(0);
+            let (bound, memory) = namespace_layout::listing_memory(count)
+                .ok_or_else(|| invalid("metadata recovery enumeration bound overflow"))?;
+            let _work = this.payer.reserve(memory)?;
+            let mut expected: BTreeMap<String, (Name, bool)> = children
+                .into_iter()
+                .map(|(name, entry)| (name, (entry, false)))
+                .collect();
+            for entry in enumerate_with_resource_budget(file, Some(bound))? {
+                if entry.name_utf16 == [46] || entry.name_utf16 == [46, 46] {
+                    continue;
+                }
+                let child = String::from_utf16(&entry.name_utf16)
+                    .map_err(|_| invalid("metadata recovery child UTF16 differs"))?;
+                let (name, seen) = expected.get_mut(&child).ok_or_else(|| {
+                    invalid(
+                        "metadata recovery found unknown or partial-carrier namespace; preserve it",
+                    )
+                })?;
+                if *seen || (entry.attributes & 16 != 0) != name.directory {
+                    return Err(invalid("metadata recovery namespace type/count differs"));
+                }
+                *seen = true;
+                let name = name.clone();
+                let mut path = item.components.to_vec();
+                path.push(child);
+                this.observe_entry(
+                    input,
+                    &root,
+                    &path,
+                    &entry,
+                    &name,
+                    bound,
+                    retain_aliases,
+                    alias_ids,
+                    &mut |object| links.push(&(object as u64).to_be_bytes(), &()),
+                )?;
+            }
+            if expected
+                .values()
+                .any(|(name, seen)| !name.optional && !seen)
+            {
+                return Err(invalid(
+                    "metadata recovery canonical namespace coverage incomplete",
+                ));
+            }
+            input.progress(
+                Update::new(
+                    Phase::MetadataRestoration,
+                    Unit::Objects,
+                    index as u64 + 1,
+                    Some(input.len() as u64),
+                )
+                .with_pass(22),
+            );
+            Ok(())
+        };
+        by_directory.visit(|key, payload| {
+            let name: Option<Name> = serde_json::from_slice(payload).map_err(io::Error::other)?;
+            let object = usize::try_from(u64::from_be_bytes(
+                key.get(..8)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| invalid("sorted recovery namespace key differs"))?,
+            ))
+            .map_err(io::Error::other)?;
+            match name {
+                None => {
+                    finish(self, current.take(), &mut alias_ids, &mut links)?;
+                    current = Some((object, Vec::new()));
+                }
+                Some(name) => {
+                    let child = String::from_utf8(key[9..].to_vec())
+                        .map_err(|_| invalid("metadata recovery child UTF16 differs"))?;
+                    current
+                        .as_mut()
+                        .ok_or_else(|| invalid("sorted recovery name precedes its directory"))?
+                        .1
+                        .push((child, name));
+                }
+            }
+            Ok(())
+        })?;
+        finish(self, current.take(), &mut alias_ids, &mut links)?;
+        // An alias is its own file: no canonical object has its identity.
+        if !alias_ids.is_empty() {
+            for index in 0..input.len() {
+                let id = self.identity_of(index)?;
+                if alias_ids.contains(&id[8..24]) {
+                    return Err(invalid("recovered alias identity is not independent"));
+                }
+            }
+        }
+        // Each file's link count against its names seen, in object order.
+        let mut next = 0usize;
+        let mut counted: Option<(usize, usize)> = None;
+        let check_until = |this: &Self,
+                           end: usize,
+                           counted: Option<(usize, usize)>,
+                           next: &mut usize|
+         -> io::Result<()> {
+            while *next < end {
+                let index = *next;
+                *next += 1;
+                let owner = input.object(index)?;
+                if owner.input().directory {
+                    continue;
+                }
+                let links = counted
+                    .filter(|(object, _)| *object == index)
+                    .map_or(0, |(_, count)| count);
+                if layout::u32_at(&info(&*this.handle(index)?, 1, 24)?, 16)? as usize != links {
+                    return Err(invalid(
+                        "metadata recovery has undeclared native hard links",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        links.visit(|key, _| {
+            let object = usize::try_from(u64::from_be_bytes(
+                key.try_into()
+                    .map_err(|_| invalid("sorted recovery link key differs"))?,
+            ))
+            .map_err(io::Error::other)?;
+            match counted {
+                Some((current, count)) if current == object => {
+                    counted = Some((current, count + 1));
+                }
+                previous => {
+                    if let Some((current, _)) = previous {
+                        check_until(self, current + 1, previous, &mut next)?;
+                    }
+                    check_until(self, object, None, &mut next)?;
+                    counted = Some((object, 1));
+                }
+            }
+            Ok(())
+        })?;
+        if let Some((current, _)) = counted {
+            check_until(self, current + 1, counted, &mut next)?;
+        }
+        check_until(self, input.len(), None, &mut next)?;
         Ok(())
     }
     pub fn verify_payloads(
@@ -1290,7 +1683,7 @@ impl PendingMetadataRecovery {
                 .with_pass(23),
             );
         }
-        self.audit_namespace(input, false)?;
+        self.audit_namespace(input, aliases, false)?;
         self.boundary()?;
         aliases.revalidate()?;
         Ok(VerifiedMetadataRecovery { inner: self })
@@ -1329,7 +1722,7 @@ impl VerifiedMetadataRecovery {
                 "verified metadata recovery inputs changed before mutation",
             ));
         }
-        state.audit_namespace(input, false)?;
+        state.audit_namespace(input, aliases, false)?;
         // Original construction installs points only AFTER all directory ACL
         // propagation closes. Never replay propagation over an installed
         // junction/symlink: require that completed directory security phase

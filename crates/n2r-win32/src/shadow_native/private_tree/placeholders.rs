@@ -47,6 +47,9 @@ type Lease = Box<dyn ReportMemoryLease>;
 /// A stream that has no record in working storage yet: its placeholder has
 /// been open since it was made.
 const NOT_WRITTEN: u64 = u64::MAX;
+/// A stream whose placeholder was closed for metadata completion
+/// ([`Placeholders::close_for_metadata`]): it is never opened again.
+const HANDED_TO_METADATA: u64 = u64::MAX - 1;
 /// What an open handle on the shadow takes beside the placeholder in this
 /// process's memory: the kernel's file object and context blocks and the
 /// handle table's entry. Charged with every open placeholder.
@@ -568,6 +571,12 @@ impl<'a> Parts<'a> {
         let reopen = self.reopen.ok_or_else(|| {
             invalid("a closed private placeholder cannot be opened without its shadow root")
         })?;
+        if offset == HANDED_TO_METADATA {
+            return Err(invalid(&format!(
+                "private placeholder of object {} was handed to metadata completion",
+                key.object_index
+            )));
+        }
         if offset == NOT_WRITTEN {
             return Err(invalid(&format!(
                 "private placeholder of object {} is neither open nor recorded",
@@ -945,6 +954,42 @@ impl Placeholders {
         };
         self.keys.remove(file.0);
         Ok(Some(file.1))
+    }
+
+    /// The stream at `position` in key order.
+    pub(super) fn key_at(&self, position: usize) -> Option<StreamKey> {
+        let view = self.view();
+        self.keys.get(position).map(|key| view.key_of(*key))
+    }
+
+    /// Closes the placeholder of `key` for good: its file goes to metadata
+    /// completion, which opens it with other rights while a guard holds it,
+    /// and the store never opens it again. Its state is written where it
+    /// changed. Named streams and carriers are closed so too.
+    pub(super) fn close_for_metadata(&mut self, key: &StreamKey) -> io::Result<()> {
+        let (parts, mut window) = self.locked()?;
+        let position = parts
+            .position(key)
+            .map_err(|_| invalid("placeholder closed for metadata has no stream"))?;
+        let Some(slot) = window.open.remove(key) else {
+            window.records[position] = HANDED_TO_METADATA;
+            return Ok(());
+        };
+        if slot.closable {
+            window.order.remove(&slot.used);
+        }
+        window.batch.retain(|batched| batched != key);
+        let Ok(file) = Arc::try_unwrap(slot.file) else {
+            return Err(invalid(&format!(
+                "private placeholder of object {} is held by an observation while it is handed \
+                 to metadata completion",
+                key.object_index
+            )));
+        };
+        drop(file.into_state());
+        drop(slot._lease);
+        window.records[position] = HANDED_TO_METADATA;
+        Ok(())
     }
 
     /// Closes and drops every placeholder, and gives the records' working

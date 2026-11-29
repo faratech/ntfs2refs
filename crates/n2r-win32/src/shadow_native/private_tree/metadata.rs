@@ -424,147 +424,170 @@ fn complete_domain_body(
     // What a helper holds for one stream beside its query buffer: a file
     // identity and the handle.
     const HANDLE_WORKSPACE: u64 = 65536;
-    let mut guards = BTreeMap::new();
-    {
-        let total = tree.files.len() as u64;
-        let mut files = tree.files.keys().enumerate().peekable();
-        // The batch's placeholders are held open while its helpers work.
-        while let Some(&(ordinal, _)) = files.peek() {
-            stream_progress(1, ordinal as u64, total);
-            let mut held: Vec<(StreamKey, super::placeholders::Held)> =
-                Vec::with_capacity(handle_batch);
-            for (_, key) in files.by_ref().take(handle_batch) {
-                let file = tree
+    // A stream's metadata handle is taken a batch of objects at a time: its
+    // zero-access guard first, which blocks delete and rename continuously
+    // across the transfer; then its placeholder's read/write handle closes
+    // (an exclusive placeholder cannot be reopened for metadata rights while
+    // it lives); then the guard is reopened with metadata rights, checked to
+    // be the same file, and closed. Every stream's guard was taken before
+    // the first was transferred: a handle a stream, all at once. Now a
+    // batch's guards and placeholders are open at a time, no more than the
+    // placeholders' window allows. The streams are taken in key order, the
+    // placeholders' and the finished sparse streams' together, an object's
+    // streams in one item of a batch, as before.
+    let mut named_guards = BTreeMap::new();
+    let total = (tree.files.len() + sparse_files.len()) as u64;
+    let most_streams = tree.files.round_limit().max(1);
+    let mut placeholder = 0usize;
+    let mut sparse = sparse_files.into_iter().peekable();
+    let mut done = 0u64;
+    loop {
+        // The streams of the batch: each with its placeholder, or the
+        // file of a finished sparse stream.
+        let mut batch: Vec<(StreamKey, Option<super::placeholders::Held>, Option<File>)> =
+            Vec::new();
+        let mut objects: Vec<std::ops::Range<usize>> = Vec::with_capacity(handle_batch);
+        while objects.len() < handle_batch && batch.len() < most_streams {
+            let next_placeholder = tree.files.key_at(placeholder);
+            let object = match (&next_placeholder, sparse.peek()) {
+                (Some(a), Some((b, _))) => a.object_index.min(b.object_index),
+                (Some(a), None) => a.object_index,
+                (None, Some((b, _))) => b.object_index,
+                (None, None) => break,
+            };
+            let start = batch.len();
+            loop {
+                let from_placeholder = tree
                     .files
-                    .get(&key)?
-                    .ok_or_else(|| invalid("private placeholder vanished while visited"))?;
-                held.push((key, file));
+                    .key_at(placeholder)
+                    .filter(|key| key.object_index == object);
+                let from_sparse = sparse
+                    .peek()
+                    .filter(|(key, _)| key.object_index == object)
+                    .map(|(key, _)| key.clone());
+                match (from_placeholder, from_sparse) {
+                    (Some(a), Some(b)) if b < a => {
+                        let (key, file) = sparse.next().expect("peeked sparse stream");
+                        batch.push((key, None, Some(file)));
+                    }
+                    (Some(a), _) => {
+                        let file = tree
+                            .files
+                            .get(&a)?
+                            .ok_or_else(|| invalid("private placeholder vanished while visited"))?;
+                        placeholder += 1;
+                        batch.push((a, Some(file), None));
+                    }
+                    (None, Some(_)) => {
+                        let (key, file) = sparse.next().expect("peeked sparse stream");
+                        batch.push((key, None, Some(file)));
+                    }
+                    (None, None) => break,
+                }
             }
-            let batch: Vec<(&StreamKey, &File)> = held
-                .iter()
-                .map(|(key, file)| (key, file.metadata_handle()))
-                .collect();
-            let guarded = super::super::each_at_once(
-                helper_payer.as_deref(),
-                &batch,
-                |_| Some(HANDLE_WORKSPACE),
-                |(_, file)| -> io::Result<(Vec<u8>, File)> {
-                    // Exclusive placeholders cannot be reopened for metadata
-                    // rights while their read/write handle lives. First hold
-                    // a zero-access identity guard, which blocks delete and
-                    // rename continuously across the transfer.
-                    let guard = reopen(file, 0)?;
-                    Ok((info(file, 18, 24)?, guard))
-                },
-            );
-            for ((key, _), guarded) in batch.iter().zip(guarded) {
-                guards.insert((*key).clone(), guarded?);
-            }
-            // Each stream stays protected by its guard; the batch's
-            // placeholders may be closed again by the window, and all of
-            // them are closed below. Only this batch needs both handles.
-            drop(batch);
-            drop(held);
+            objects.push(start..batch.len());
         }
-        stream_progress(1, total, total);
+        if batch.is_empty() {
+            break;
+        }
+        stream_progress(1, done, total);
+        let handles = batch
+            .iter()
+            .map(|(_, held, file)| {
+                held.as_ref()
+                    .map(|held| held.metadata_handle())
+                    .or(file.as_ref())
+                    .ok_or_else(|| invalid("metadata handles: a stream of a batch has no file"))
+            })
+            .collect::<io::Result<Vec<&File>>>()?;
+        let guarded = super::super::each_at_once(
+            helper_payer.as_deref(),
+            &handles,
+            |_| Some(HANDLE_WORKSPACE),
+            |file| -> io::Result<(Vec<u8>, File)> {
+                let guard = reopen(file, 0)?;
+                Ok((info(file, 18, 24)?, guard))
+            },
+        );
+        drop(handles);
+        let mut guards: Vec<(StreamKey, Vec<u8>, File)> = Vec::with_capacity(batch.len());
+        for ((key, held, file), guarded) in batch.drain(..).zip(guarded) {
+            let (identity, guard) = guarded?;
+            // The guard holds the stream; its read/write handle closes.
+            let placeholder_owned = held.is_some();
+            drop(held);
+            drop(file);
+            if placeholder_owned {
+                tree.files.close_for_metadata(&key)?;
+            }
+            guards.push((key, identity, guard));
+        }
+        let units: Vec<&[(StreamKey, Vec<u8>, File)]> = objects
+            .iter()
+            .map(|streams| &guards[streams.clone()])
+            .collect();
+        // One result for each stream of the object, up to and with the
+        // first that fails: the streams after it are not asked.
+        let opened = super::super::each_at_once(
+            helper_payer.as_deref(),
+            &units,
+            |_| Some(HANDLE_WORKSPACE),
+            |streams| -> Vec<io::Result<File>> {
+                let mut opened = Vec::with_capacity(streams.len());
+                for (_, identity, guard) in streams.iter() {
+                    let handle = (|| -> io::Result<File> {
+                        let handle = reopen(guard, crate::shadow_native::METADATA_WRITE_ACCESS)?;
+                        suppress_access(&handle)?;
+                        validate_open_type(&handle, false)?;
+                        if info(&handle, 18, 24)? != *identity {
+                            return Err(invalid("private metadata transfer identity differs"));
+                        }
+                        Ok(handle)
+                    })();
+                    let failed = handle.is_err();
+                    opened.push(handle);
+                    if failed {
+                        break;
+                    }
+                }
+                opened
+            },
+        );
+        drop(units);
+        // In the streams' order: a stream's guard goes once its handle is
+        // held, and the first failure ends the pass, so that no result is
+        // taken for a stream after it.
+        let count = guards.len() as u64;
+        let mut streams = guards.drain(..);
+        for handle in opened.into_iter().flatten() {
+            let (key, _identity, _guard) = streams.next().ok_or_else(|| {
+                invalid("metadata handles: a handle was taken for a stream outside its batch")
+            })?;
+            let handle = handle?;
+            if key.name_utf16.is_empty() {
+                if tree
+                    .metadata_targets
+                    .insert(key.object_index, handle)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate canonical metadata handle"));
+                }
+            } else {
+                named_guards.insert(key, handle);
+            }
+        }
+        if let Some((key, _, _)) = streams.next() {
+            return Err(invalid(&format!(
+                "metadata handles: no handle was taken for a stream of object {}",
+                key.object_index
+            )));
+        }
+        done += count;
+        stream_progress(3, done, total);
     }
     tree.files.clear()?;
-    let sparse_count = sparse_files.len() as u64;
-    for (ordinal, (key, file)) in sparse_files.into_iter().enumerate() {
-        stream_progress(2, ordinal as u64, sparse_count);
-        let guard = reopen(&file, 0)?;
-        guards.insert(key, (info(&file, 18, 24)?, guard));
-        drop(file);
-    }
-    stream_progress(2, sparse_count, sparse_count);
-    let mut named_guards = BTreeMap::new();
-    let guard_count = guards.len() as u64;
-    {
-        let mut guards = guards.into_iter().enumerate().peekable();
-        // The streams of a batch with their guards, and where each object's
-        // streams lie among them. An object's streams are one item: a
-        // helper takes them one after another, in their order, and no two
-        // helpers work on the same file.
-        let mut batch: Vec<(StreamKey, Vec<u8>, File)> = Vec::new();
-        let mut objects: Vec<std::ops::Range<usize>> = Vec::with_capacity(handle_batch);
-        while let Some(ordinal) = guards.peek().map(|(ordinal, _)| *ordinal) {
-            stream_progress(3, ordinal as u64, guard_count);
-            objects.clear();
-            while objects.len() < handle_batch {
-                let Some(object) = guards.peek().map(|(_, (key, _))| key.object_index) else {
-                    break;
-                };
-                let start = batch.len();
-                while let Some((_, (key, (identity, guard)))) =
-                    guards.next_if(|(_, (key, _))| key.object_index == object)
-                {
-                    batch.push((key, identity, guard));
-                }
-                objects.push(start..batch.len());
-            }
-            let units: Vec<&[(StreamKey, Vec<u8>, File)]> = objects
-                .iter()
-                .map(|streams| &batch[streams.clone()])
-                .collect();
-            // One result for each stream of the object, up to and with the
-            // first that fails: the streams after it are not asked.
-            let opened = super::super::each_at_once(
-                helper_payer.as_deref(),
-                &units,
-                |_| Some(HANDLE_WORKSPACE),
-                |streams| -> Vec<io::Result<File>> {
-                    let mut opened = Vec::with_capacity(streams.len());
-                    for (_, identity, guard) in streams.iter() {
-                        let handle = (|| -> io::Result<File> {
-                            let handle =
-                                reopen(guard, crate::shadow_native::METADATA_WRITE_ACCESS)?;
-                            suppress_access(&handle)?;
-                            validate_open_type(&handle, false)?;
-                            if info(&handle, 18, 24)? != *identity {
-                                return Err(invalid("private metadata transfer identity differs"));
-                            }
-                            Ok(handle)
-                        })();
-                        let failed = handle.is_err();
-                        opened.push(handle);
-                        if failed {
-                            break;
-                        }
-                    }
-                    opened
-                },
-            );
-            drop(units);
-            // In the streams' order: a stream's guard goes once its handle
-            // is held, and the first failure ends the pass, so that no
-            // result is taken for a stream after it.
-            let mut streams = batch.drain(..);
-            for handle in opened.into_iter().flatten() {
-                let (key, _identity, _guard) = streams.next().ok_or_else(|| {
-                    invalid("metadata handles: a handle was taken for a stream outside its batch")
-                })?;
-                let handle = handle?;
-                if key.name_utf16.is_empty() {
-                    if tree
-                        .metadata_targets
-                        .insert(key.object_index, handle)
-                        .is_some()
-                    {
-                        return Err(invalid("duplicate canonical metadata handle"));
-                    }
-                } else {
-                    named_guards.insert(key, handle);
-                }
-            }
-            if let Some((key, _, _)) = streams.next() {
-                return Err(invalid(&format!(
-                    "metadata handles: no handle was taken for a stream of object {}",
-                    key.object_index
-                )));
-            }
-        }
-    }
-    stream_progress(3, guard_count, guard_count);
+    stream_progress(1, total, total);
+    stream_progress(3, total, total);
     tree.require_source_excluded()?;
     let enumeration_payer = if tree.metadata_resource_admission.is_some() {
         Some(

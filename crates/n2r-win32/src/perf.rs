@@ -437,6 +437,14 @@ fn purpose_text(purpose: &[u8; 8]) -> String {
         .collect()
 }
 
+/// Forgets the page loads counted so far.
+fn clear_page_loads() {
+    PAGE_LOADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .used = 0;
+}
+
 /// The `page-loads:` line of a phase, from the loads since the last one,
 /// which it clears: the stores read the most bytes of first.
 fn page_loads_line(name: &str) -> Option<String> {
@@ -653,6 +661,7 @@ pub fn prephase(name: &str) -> Prephase {
     if !running && prephase.is_none() {
         crate::stack_sampler::note_phase(name);
         sample_os();
+        clear_page_loads();
         *prephase = Some(Current {
             name: name.to_owned(),
             started: Instant::now(),
@@ -691,6 +700,10 @@ pub fn phase(name: &str) {
     if let Some(previous) = current.take() {
         print_phase(&previous, &now);
         finish_steps(&previous.name, ops);
+    } else {
+        // Page loads count from the start of the first phase, as the other
+        // points do from its snapshot.
+        clear_page_loads();
     }
     *current = Some(Current {
         name: name.to_owned(),

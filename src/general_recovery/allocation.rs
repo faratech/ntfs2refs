@@ -270,6 +270,44 @@ fn open_bundle(bundle_path: &Path, bundle_sha256: &str) -> Result<(HeldInput, Bu
 
 /// The pinned source route, for display before the operator confirms. Recovery
 /// itself reopens and rechecks every input.
+/// The working storage and ledger of a recovery's resource-bounded map
+/// checks: an arena in the output, off both data volumes, held to the
+/// conversion's resource budget and the space the output's volume has.
+fn map_sorting(
+    output: &Path,
+    budget: n2r_win32::tree_resources::ResourceBudget,
+    pair: &n2r_win32::general_layout::GeneralSourceShadowBinding,
+) -> Result<protocol::fast_verification::MapSorting> {
+    let root = std::path::absolute(output.join("map-check-arena"))
+        .context("recovery map check directory")?;
+    std::fs::create_dir(&root).with_context(|| {
+        format!(
+            "creating the recovery map check directory {}",
+            root.display()
+        )
+    })?;
+    let mut budget = budget;
+    let available = n2r_win32::resource_native::observe_available_resources(&root)?;
+    budget.scratch_bytes = budget
+        .scratch_bytes
+        .min(available.scratch_available_bytes / 2);
+    available.validate_budget(budget)?;
+    let arena = crate::artifact_arena::ArtifactArena::new(
+        &root,
+        budget,
+        &[pair.source.clone(), pair.shadow.clone()],
+    )?;
+    let metadata =
+        crate::ntfs_inspect::source_domain::SourceMetadataBudget::from_resource_budget(budget)?;
+    let group = arena.reserve_required_group(
+        crate::artifact_arena::ArtifactGroup::RecoveryCopy,
+        metadata.scratch_bytes,
+    )?;
+    let scratch =
+        crate::ntfs_inspect::paged_storage::SourceScratch::new_auxiliary_in_arena(metadata, group)?;
+    Ok(protocol::fast_verification::MapSorting { scratch, root })
+}
+
 pub fn preview_allocation(bundle_path: &Path, bundle_sha256: &str) -> Result<GeneralDiskBinding> {
     Ok(open_bundle(bundle_path, bundle_sha256)?.1.source)
 }
@@ -488,8 +526,15 @@ fn recover_allocation_inner(
         "recovery payload manifest must match the fast hash-free expectation profile"
     );
     let mut recovery_payload_input: Option<HeldInput> = None;
-    let recovery_payload_proof = if let Some(pin) = &bundle.recovery_payload_manifest {
-        if n2r_win32::metadata_pages::has_magic(&pin.path)? {
+    // Resource-bounded paged maps are opened once the output exists: their
+    // indexes are leased from a ledger whose working storage is in it, and
+    // checked through sorted stores there when it has no room for them.
+    let mut resource_map_pin = None;
+    let mut recovery_payload_proof = if let Some(pin) = &bundle.recovery_payload_manifest {
+        if n2r_win32::metadata_pages::has_magic(&pin.path)? && resource_admission.is_some() {
+            resource_map_pin = Some(pin);
+            None
+        } else if n2r_win32::metadata_pages::has_magic(&pin.path)? {
             Some(
                 protocol::fast_verification::RecoveryPayloadProof::from_pinned_pages(
                     &pin.path,
@@ -499,6 +544,7 @@ fn recover_allocation_inner(
                     &plan,
                     &ticket,
                     request.source_resource_profile.unwrap_or_default(),
+                    None,
                 )?,
             )
         } else {
@@ -591,6 +637,31 @@ fn recover_allocation_inner(
         proof.revalidate_paged_manifest()?;
     }
     artifacts::create_output(output)?;
+    if let (Some(pin), Some(admission)) = (resource_map_pin, resource_admission) {
+        let sorting = map_sorting(output, admission.budget, &request.pair)?;
+        let proof = protocol::fast_verification::RecoveryPayloadProof::from_pinned_pages(
+            &pin.path,
+            &pin.sha256,
+            &request.pair.source,
+            &expectation,
+            &plan,
+            &ticket,
+            request.source_resource_profile.unwrap_or_default(),
+            Some(sorting),
+        )?;
+        if let Some(path) = proof.paged_final_path() {
+            for binding in [&request.pair.source, &request.pair.shadow] {
+                ensure!(
+                    !path
+                        .to_ascii_lowercase()
+                        .starts_with(&(binding.volume_path()?.to_ascii_lowercase() + "\\")),
+                    "paged recovery map input must be outside the two data volumes"
+                );
+            }
+        }
+        proof.revalidate_paged_manifest()?;
+        recovery_payload_proof = Some(proof);
+    }
     ensure!(
         (pause.is_none() && fault.is_none()) || native_marker_lab,
         "marker controls require the explicit native lab recovery route"

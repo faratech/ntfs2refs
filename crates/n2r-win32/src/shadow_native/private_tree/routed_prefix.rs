@@ -31,6 +31,9 @@ pub struct RoutedPrefixReady {
     row_bytes: usize,
     evidence: Evidence,
     payer: Arc<dyn ReportMemoryAccountant>,
+    // Keeps the placeholder open while `file`, a duplicate of its handle,
+    // lives (`placeholders::Placeholders::pin`).
+    _pin: Option<Arc<()>>,
     _memory: Box<dyn ReportMemoryLease>,
 }
 
@@ -589,6 +592,11 @@ pub(super) fn observe(
             (Some(duplicate), evidence, None)
         }
     };
+    let pin = if duplicate.is_some() {
+        tree.files.pin(&key)?
+    } else {
+        None
+    };
     tree.require_source_excluded()?;
     work.shrink_to(retained_bytes(&evidence, &path)?)?;
     Ok(RoutedPrefixReady {
@@ -602,6 +610,7 @@ pub(super) fn observe(
         row_bytes: row,
         evidence,
         payer,
+        _pin: pin,
         _memory: work,
     })
 }

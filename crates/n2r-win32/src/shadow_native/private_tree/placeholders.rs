@@ -63,6 +63,11 @@ struct Slot {
     closable: bool,
     // Held open for the batch the calling thread is making.
     batch: bool,
+    // Held by an owner of a duplicate of the handle, which outlives any
+    // `Held` and would keep the file object (made without sharing) open:
+    // the placeholder is not closed while it is held, and it does not keep
+    // the placeholder from being changed.
+    pins: Arc<()>,
     _lease: Option<Lease>,
 }
 
@@ -234,7 +239,10 @@ impl<'a> Parts<'a> {
         let mut chosen = None;
         for (&used, key) in &window.order {
             let slot = &window.open[key];
-            if !slot.batch && Arc::strong_count(&slot.file) == 1 {
+            if !slot.batch
+                && Arc::strong_count(&slot.file) == 1
+                && Arc::strong_count(&slot.pins) == 1
+            {
                 chosen = Some(used);
                 break;
             }
@@ -474,6 +482,7 @@ impl<'a> Parts<'a> {
                 used,
                 closable: true,
                 batch,
+                pins: Arc::new(()),
                 _lease: lease,
             },
         );
@@ -666,6 +675,7 @@ impl Placeholders {
                 used,
                 closable,
                 batch: false,
+                pins: Arc::new(()),
                 _lease: lease,
             },
         );
@@ -677,6 +687,16 @@ impl Placeholders {
     pub(super) fn get(&self, key: &StreamKey) -> io::Result<Option<Held>> {
         let (parts, mut window) = self.parts()?;
         parts.load(&mut window, key, false)
+    }
+
+    /// A pin that keeps the placeholder of `key` open while a duplicate of
+    /// its handle lives, without keeping it from being changed.
+    pub(super) fn pin(&self, key: &StreamKey) -> io::Result<Option<Arc<()>>> {
+        let (parts, mut window) = self.parts()?;
+        if parts.load(&mut window, key, false)?.is_none() {
+            return Ok(None);
+        }
+        Ok(window.open.get(key).map(|slot| Arc::clone(&slot.pins)))
     }
 
     /// The open placeholder of `key` to change, opened again where it was

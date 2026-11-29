@@ -53,6 +53,11 @@ pub(in crate::shadow_native) trait HandleSource: Sync {
     /// The handle of object `index` where it is one held open for the
     /// whole session (a directory, the root, a system object).
     fn anchor(&self, index: usize) -> Option<&File>;
+    /// [`Self::held`] with data-write rights where the source can give
+    /// them to a handle it opened without (`WindowedHandles::held_writable`).
+    fn held_writable(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        self.held(index)
+    }
 }
 
 impl HandleSource for BTreeMap<usize, File> {
@@ -91,6 +96,12 @@ impl HandleSource for MetadataHandles<'_> {
     fn anchor(&self, index: usize) -> Option<&File> {
         self.anchors.get(&index)
     }
+    fn held_writable(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        if let Some(file) = self.anchors.get(&index) {
+            return Ok(Some(HandleRef::Borrowed(file)));
+        }
+        self.files.held_writable(index)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +113,8 @@ struct Entry {
 #[derive(Default)]
 struct Window {
     open: BTreeMap<usize, (Arc<File>, u64)>,
+    // Open without data-write rights: READONLY when they were opened.
+    reduced: std::collections::BTreeSet<usize>,
     order: BTreeMap<u64, usize>,
     clock: u64,
 }
@@ -201,6 +214,7 @@ impl WindowedHandles {
             };
             window.order.remove(&used);
             window.open.remove(&closed);
+            window.reduced.remove(&closed);
         }
         window.clock += 1;
         let used = window.clock;
@@ -227,17 +241,107 @@ impl WindowedHandles {
             }
         }
         // Opened outside the lock: helpers of a pass open theirs at once.
-        let file = Arc::new(self.reopen(index, &self.entries[position].identity)?);
+        let (file, reduced) = self.reopen(index, &self.entries[position].identity)?;
+        let file = Arc::new(file);
         let mut window = self.window.lock().map_err(|_| poisoned())?;
         if let Some((open, _)) = window.open.get(&index) {
             // Another helper opened it meanwhile: its handle is kept.
             return Ok(Some(HandleRef::Shared(Arc::clone(open))));
         }
         Self::admit(&mut window, self.limit, index, Arc::clone(&file));
+        if reduced {
+            window.reduced.insert(index);
+        }
         Ok(Some(HandleRef::Shared(file)))
     }
 
-    fn reopen(&self, index: usize, identity: &[u8; 24]) -> io::Result<File> {
+    /// [`Self::held`] with data-write rights, for a pass that flushes the
+    /// file. A file opened again while READONLY has none: its READONLY
+    /// attribute is cleared through the handle it has (with the attribute
+    /// rights it keeps, the times left as they are), the handle is closed
+    /// and the file opened again with every right. The caller restores the
+    /// file's attributes and times (basic restoration sets all of them).
+    pub(in crate::shadow_native) fn held_writable(
+        &self,
+        index: usize,
+    ) -> io::Result<Option<HandleRef<'_>>> {
+        let Some(handle) = self.held(index)? else {
+            return Ok(None);
+        };
+        let reduced = self
+            .window
+            .lock()
+            .map_err(|_| poisoned())?
+            .reduced
+            .contains(&index);
+        if !reduced {
+            return Ok(Some(handle));
+        }
+        let failed = |phase: &str, error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("metadata handle of object {index}, {phase}: {error}"),
+            )
+        };
+        let basic = info(&handle, 0, 40)
+            .map_err(|error| failed("attribute query before write access", error))?;
+        let attributes = crate::layout::u32_at(&basic, 32)
+            .map_err(|error| failed("attribute query before write access", error))?;
+        let mut cleared = [0u64; 5];
+        cleared[4] = match u64::from(attributes & !1) {
+            0 => 0x80,
+            other => other,
+        };
+        // SAFETY: FILE_BASIC_INFO layout, aligned initialized forty-byte
+        // buffer; zero times leave the times as they are.
+        if unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                handle.as_raw_handle(),
+                0,
+                cleared.as_ptr().cast(),
+                40,
+            )
+        } == 0
+        {
+            return Err(failed(
+                "clearing READONLY for write access",
+                io::Error::last_os_error(),
+            ));
+        }
+        drop(handle);
+        {
+            let mut window = self.window.lock().map_err(|_| poisoned())?;
+            let held_elsewhere = window
+                .open
+                .get(&index)
+                .is_some_and(|(file, _)| Arc::strong_count(file) != 1);
+            if held_elsewhere {
+                return Err(invalid(&format!(
+                    "metadata handle of object {index} is held elsewhere while it is opened \
+                     again for write access"
+                )));
+            }
+            if let Some((_, used)) = window.open.remove(&index) {
+                window.order.remove(&used);
+            }
+            window.reduced.remove(&index);
+        }
+        let Some(position) = self.position(index) else {
+            return Ok(None);
+        };
+        let (file, reduced) = self.reopen(index, &self.entries[position].identity)?;
+        if reduced {
+            return Err(invalid(&format!(
+                "metadata handle of object {index} still lacks write access with READONLY cleared"
+            )));
+        }
+        let file = Arc::new(file);
+        let mut window = self.window.lock().map_err(|_| poisoned())?;
+        Self::admit(&mut window, self.limit, index, Arc::clone(&file));
+        Ok(Some(HandleRef::Shared(file)))
+    }
+
+    fn reopen(&self, index: usize, identity: &[u8; 24]) -> io::Result<(File, bool)> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{
             Foundation::INVALID_HANDLE_VALUE,
@@ -294,11 +398,13 @@ impl WindowedHandles {
                 Ok(unsafe { File::from_raw_handle(handle) })
             }
         };
+        let mut reduced = false;
         let file = match open(crate::shadow_native::METADATA_WRITE_ACCESS) {
             Ok(file) => file,
             // A file whose READONLY attribute completion restored refuses
             // data-write rights; its metadata rights are asked again alone.
             Err(error) if error.raw_os_error() == Some(5) => {
+                reduced = true;
                 open(crate::shadow_native::METADATA_WRITE_ACCESS & !0x6).map_err(|error| {
                     failed("reopen by file ID", error.to_string(), error.kind())
                 })?
@@ -324,7 +430,7 @@ impl WindowedHandles {
             .map_err(|error| failed("access suppression after reopen", error.to_string(), error.kind()))?;
         validate_open_type(&file, false)
             .map_err(|error| failed("type check after reopen", error.to_string(), error.kind()))?;
-        Ok(file)
+        Ok((file, reduced))
     }
 }
 
@@ -340,6 +446,9 @@ impl HandleSource for WindowedHandles {
     }
     fn anchor(&self, _index: usize) -> Option<&File> {
         None
+    }
+    fn held_writable(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        WindowedHandles::held_writable(self, index)
     }
 }
 

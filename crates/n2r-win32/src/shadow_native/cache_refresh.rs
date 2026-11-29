@@ -1613,7 +1613,18 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         |ordinal| metadata_progress(6, ordinal),
         |_| 1,
         |index, item, before_mutation| -> io::Result<()> {
-            let handle_held = held(handles, index)?;
+            // A file is flushed below where the run checks each thing more
+            // than once: that takes data-write rights, which a file opened
+            // again while READONLY lacks. Such a file is opened with them
+            // (its READONLY cleared first), and the basic restoration below
+            // sets its attributes and times again.
+            let handle_held = if !item.directory && !crate::verify_policy::checks_once() {
+                handles.held_writable(index)?.ok_or_else(|| {
+                    io::Error::other(format!("no handle is held for object {index}"))
+                })?
+            } else {
+                held(handles, index)?
+            };
             let handle: &File = &handle_held;
             if (recovering
                 || !crate::verify_policy::checks_once()

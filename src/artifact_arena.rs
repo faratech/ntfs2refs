@@ -2218,6 +2218,11 @@ impl ArtifactArena {
         let mut units = ideal.max(floor);
         loop {
             let bytes = (units as u64).checked_mul(unit)?.checked_add(fixed)?;
+            // Inside a batching pass, caches the pass has not used are
+            // given up for the larger batch before a smaller one is tried.
+            if !self.would_grant_spare(bytes) {
+                self.give_up_stale_caches_for_spare(bytes);
+            }
             if self.would_grant_spare(bytes) {
                 if let Ok(lease) = self.reserve_spare_ram(bytes) {
                     return Some((lease, units));

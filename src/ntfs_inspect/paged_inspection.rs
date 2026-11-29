@@ -384,8 +384,9 @@ impl PagedInspection {
     /// (`SourceScratch::has_room_beside_caches` of `working`, the pass's
     /// own scratch), so that no cache would be given up for them, and the
     /// spare memory would still be granted beside them and the rows
-    /// (`SourceScratch::spare_would_fit_beside`: spare memory gives no
-    /// cache up, and the pass is slower without it). Otherwise, and in
+    /// (`SourceScratch::spare_would_fit_beside`: outside a batching pass
+    /// spare memory gives no cache up, and the pass is slower without it).
+    /// Otherwise, and in
     /// every other run, they go, as before.
     pub(crate) fn release_inventory_resident_cache_before(
         &mut self,

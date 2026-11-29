@@ -92,6 +92,10 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 ///   the plan's and receipt's digests are the same;
 /// - a captured prefix of a stream revalidated immediately on the same
 ///   handle;
+/// - the identities of a shadow file's handle and of its read-only
+///   duplicate, and the duplicate's metadata, read around DuplicateHandle
+///   and compared again by the supply's mapping: a duplicate is the same
+///   file object, on a volume this process alone holds;
 /// - the complete mapping of a shadow file whose prefix a batch proves
 ///   ready, captured once for the comparison with its placed pieces and
 ///   again for the proof on a duplicate of the same handle: the first

@@ -48,6 +48,20 @@ impl Metadata {
         Ok(value)
     }
 }
+/// A read-only duplicate of the handle of a file of the shadow, which this
+/// process alone holds. In a run that verifies once it is made without the
+/// identity bracket around the duplication
+/// ([`crate::file_storage::duplicate_readonly_same_object`]): a duplicate is
+/// the same file object as its owner. A thorough run keeps the bracket.
+pub(super) fn readonly_duplicate(
+    file: &File,
+) -> io::Result<crate::file_storage::ReadonlyDuplicate> {
+    if crate::verify_policy::verifies_once() {
+        crate::file_storage::duplicate_readonly_same_object(file)
+    } else {
+        crate::file_storage::duplicate_readonly_observed(file)
+    }
+}
 struct NativeFile {
     file: File,
     metadata: Metadata,
@@ -61,15 +75,16 @@ impl NativeFile {
         placeholder: Option<&unwritten::PrivatePlaceholder>,
         prepaid: bool,
     ) -> io::Result<Self> {
-        // The duplicate's identity is read as it is made, and held there to
-        // its owner's: the snapshot and the mapping's comparison of the two
-        // take it from there.
+        // Where the duplicate's identity is read as it is made, and held
+        // there to its owner's, the snapshot takes it from there. Either way
+        // the duplicate is the owner's file object: the mapping's comparison
+        // of the two identities is not made again.
         let crate::file_storage::ReadonlyDuplicate {
             file: duplicate,
             identity,
-        } = crate::file_storage::duplicate_readonly_observed(file)?;
+        } = readonly_duplicate(file)?;
         crate::file_storage::require_readonly_access(&duplicate)?;
-        let metadata = Metadata::capture(&duplicate, Some(identity))?;
+        let metadata = Metadata::capture(&duplicate, identity)?;
         let mapping = placeholder
             .map(|p| p.readonly_supply_mapping_fingerprint(&duplicate, prepaid, true))
             .transpose()?

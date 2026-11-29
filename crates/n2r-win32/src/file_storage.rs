@@ -519,18 +519,39 @@ pub struct ReadonlyDuplicate {
     pub file: std::fs::File,
     /// The FILE_ID_INFO of the duplicate, which is that of its owner: both
     /// were asked for it after the duplicate was made, and answered the same.
-    pub identity: [u8; 24],
+    /// `None` where the duplicate was made without that bracket
+    /// ([`duplicate_readonly_same_object`]).
+    pub identity: Option<[u8; 24]>,
 }
 
 /// [`duplicate_readonly`], returning the identity it read of the duplicate,
 /// for a caller that would otherwise ask the same handle for it again.
 pub fn duplicate_readonly_observed(file: &std::fs::File) -> io::Result<ReadonlyDuplicate> {
+    duplicate_readonly_with(file, true)
+}
+
+/// [`duplicate_readonly`] without the identity bracket around the
+/// duplication: the owner is still held to be an ordinary file, not a
+/// reparse point, and the duplicate is still made with FILE_GENERIC_READ
+/// only, but neither handle is asked for its identity, nor the duplicate for
+/// its metadata, after it is made. A handle that DuplicateHandle returns
+/// refers to the same file object as the one it duplicates, so comparing
+/// the two compares that file object with itself.
+///
+/// For a caller whose volume is held by this process alone (the shadow), in
+/// a run that observes each thing once; every other caller keeps the
+/// bracket.
+pub fn duplicate_readonly_same_object(file: &std::fs::File) -> io::Result<ReadonlyDuplicate> {
+    duplicate_readonly_with(file, false)
+}
+
+fn duplicate_readonly_with(file: &std::fs::File, bracket: bool) -> io::Result<ReadonlyDuplicate> {
     use std::os::windows::io::FromRawHandle;
     let before = file.metadata()?;
     if !before.is_file() || before.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("ordinary live file owner required"));
     }
-    let id = file_id_bytes(file)?;
+    let id = bracket.then(|| file_id_bytes(file)).transpose()?;
     let mut duplicated = std::ptr::null_mut();
     crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: current-process pseudo handles, caller's live file handle, and an
@@ -552,6 +573,12 @@ pub fn duplicate_readonly_observed(file: &std::fs::File) -> io::Result<ReadonlyD
     }
     // SAFETY: successful DuplicateHandle transferred one new owned handle.
     let readonly = unsafe { std::fs::File::from_raw_handle(duplicated) };
+    let Some(id) = id else {
+        return Ok(ReadonlyDuplicate {
+            file: readonly,
+            identity: None,
+        });
+    };
     let after = readonly.metadata()?;
     if file_id_bytes(&readonly)? != id
         || file_id_bytes(file)? != id
@@ -566,7 +593,7 @@ pub fn duplicate_readonly_observed(file: &std::fs::File) -> io::Result<ReadonlyD
     }
     Ok(ReadonlyDuplicate {
         file: readonly,
-        identity: id,
+        identity: Some(id),
     })
 }
 

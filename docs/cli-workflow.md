@@ -1039,7 +1039,9 @@ plain").
     their metadata is restored. Where each stream lies on the source is
     checked when its copy is planned and not again when the copy is
     verified: the source stays offline and read-only, and its metadata is
-    read again at the gate before the first write.
+    read again at the gate before the first write. A read-only duplicate of
+    the handle of one of the new volume's files is not held to the
+    original's identity: a duplicate is the same open file.
   - **Placing the new volume's extents.** A move that Windows reports as
     done is not read back on its own. Each file's complete mapping is
     compared with every piece placed for it once, when placement ends, and

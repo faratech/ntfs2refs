@@ -1762,7 +1762,10 @@ impl PrivatePlaceholder {
     /// `duplicated`: `readonly` is a duplicate of this file's own handle made
     /// with only queries since, by [`crate::file_storage::duplicate_readonly_observed`],
     /// which asked both handles for their identity after making it and found
-    /// it the same. The two are then not asked for it again.
+    /// it the same, or, in a run that verifies once, by
+    /// [`crate::file_storage::duplicate_readonly_same_object`], which did not:
+    /// a duplicate is its owner's file object. The two are then not asked for
+    /// their identity again.
     pub(in crate::shadow_native) fn readonly_supply_mapping_fingerprint(
         &self,
         readonly: &File,

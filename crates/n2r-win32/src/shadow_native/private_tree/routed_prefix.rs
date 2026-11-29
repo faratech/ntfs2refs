@@ -498,7 +498,8 @@ impl Plan<'_> {
             };
         }
         let observed = (|| {
-            let duplicate = crate::file_storage::duplicate_readonly(self.file.metadata_handle())?;
+            let duplicate =
+                super::supply_snapshot::readonly_duplicate(self.file.metadata_handle())?.file;
             crate::file_storage::require_readonly_access(&duplicate)?;
             let evidence = capture(
                 &duplicate,
@@ -604,7 +605,8 @@ pub(super) fn observe(
             (None, evidence, Some(revalidated))
         }
         None => {
-            let duplicate = crate::file_storage::duplicate_readonly(file.metadata_handle())?;
+            let duplicate =
+                super::supply_snapshot::readonly_duplicate(file.metadata_handle())?.file;
             crate::file_storage::require_readonly_access(&duplicate)?;
             let evidence = capture(
                 &duplicate,

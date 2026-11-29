@@ -463,8 +463,12 @@ pub(super) fn object_bytes(
 }
 
 pub(super) fn original_coordinates_bytes(tree: &PrivateTree) -> io::Result<u64> {
-    coordinate_map_bytes(&tree.original_coordinates)
+    tree.original_coordinates.retained_bytes()
 }
+// What a map of coordinates by stream would hold; the tree keeps them in
+// `placeholders::Coordinates`, and the reservation test still holds the
+// placement's to it, which is more.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn coordinate_map_bytes(
     coordinates: &BTreeMap<StreamKey, Vec<(u64, u64, u64)>>,
 ) -> io::Result<u64> {

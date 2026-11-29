@@ -1720,7 +1720,7 @@ pub(super) fn rehydrate_recovered_resource_domain(
     let _fixed_memory = payer.reserve(4 * 1024 * 1024)?;
     let mut range_memory = StepMemory::new(&*payer, StepMemory::RECOVERED_RANGE);
     let report_memory = payer.reserve(2 * 1024 * 1024)?;
-    let mut retained_streams = BTreeMap::new();
+    let mut retained_streams = super::placeholders::Coordinates::new();
     let mut retained_bytes = 0u64;
     let mut retained_ranges = 0usize;
     for (slot, key) in tree.slot_keys() {
@@ -1810,8 +1810,10 @@ pub(super) fn rehydrate_recovered_resource_domain(
                 ranges.push(row);
             }
         }
-        if !ranges.is_empty() && retained_streams.insert(key.clone(), ranges).is_some() {
-            return Err(invalid("placed recovery stream coordinates collide"));
+        if !ranges.is_empty() {
+            retained_streams
+                .push(key, &ranges)
+                .map_err(|_| invalid("placed recovery stream coordinates collide"))?;
         }
     }
     // This is a fresh complete ownership audit, not an old placement verdict.
@@ -1819,7 +1821,10 @@ pub(super) fn rehydrate_recovered_resource_domain(
     tree.require_source_excluded()?;
     tree.require_dedicated_shadow_boundary()?;
     let receipt = sink.finish()?;
-    let retained = memory::coordinate_map_bytes(&retained_streams)?;
+    retained_streams
+        .finish()
+        .map_err(|_| invalid("placed recovery stream coordinates collide"))?;
+    let retained = retained_streams.retained_bytes()?;
     // What is kept is measured now: its reservation takes the place of
     // what the ranges paid while they were found.
     drop(range_memory);
@@ -3169,7 +3174,8 @@ fn run_domain_inner(
         None
     };
     let mut retained = Vec::new();
-    let mut original_coordinates: BTreeMap<usize, Vec<(u64, u64, u64)>> = BTreeMap::new();
+    // Kept by stream as the slots are taken, then put in key order.
+    let mut original_coordinates = super::placeholders::Coordinates::new();
     let mut retained_bytes = 0u64;
     // Every stream's complete mapping, read now and compared with every
     // piece tracked for it. For a run that verifies each thing once this
@@ -3285,10 +3291,10 @@ fn run_domain_inner(
                     let logical = start * cluster();
                     let physical = (l + start - v) * cluster();
                     let length = (end - start) * cluster();
-                    original_coordinates
-                        .entry(index)
-                        .or_default()
-                        .push((logical, physical, length));
+                    let key = tree
+                        .slot_key(index)
+                        .ok_or_else(|| invalid("retained stream slot missing"))?;
+                    original_coordinates.push_piece(&key, (logical, physical, length))?;
                     let row = serde_json::json!({"object_index":index,"logical_offset":logical,
                         "source_physical_offset":physical,"target_physical_offset":physical,"length":length,
                         "source_contents_verified":false});
@@ -3312,21 +3318,14 @@ fn run_domain_inner(
         }
     }
     tree.require_source_excluded()?;
-    let mut retained_streams = BTreeMap::new();
-    for (slot, ranges) in original_coordinates {
-        let key = tree
-            .slot_key(slot)
-            .ok_or_else(|| invalid("retained stream slot missing"))?;
-        if retained_streams.insert(key, ranges).is_some() {
-            return Err(invalid("retained streams collide after slot translation"));
-        }
-    }
+    original_coordinates.finish()?;
+    let retained_streams = original_coordinates;
     if limits.resource {
         let actual = tree
             .memory
             .as_ref()
             .ok_or_else(|| invalid("resource placement payer absent"))?;
-        let retained = memory::coordinate_map_bytes(&retained_streams)?;
+        let retained = retained_streams.retained_bytes()?;
         // All local planner indexes/JSON are gone before their guard is
         // narrowed to the state which remains inside the live PrivateTree.
         drop(planner);

@@ -830,7 +830,7 @@ fn adopt_recovery_domain(
         } else {
             None
         },
-        original_coordinates: BTreeMap::new(),
+        original_coordinates: placeholders::Coordinates::new(),
         materialized_tails: BTreeMap::new(),
         placement_started: true,
         placement_complete: false,

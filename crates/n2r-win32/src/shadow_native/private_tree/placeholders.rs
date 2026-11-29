@@ -1234,3 +1234,165 @@ impl StreamSlots {
         files.keys().filter(|key| key.name_utf16.is_empty()).count() + self.named.len()
     }
 }
+
+/// The source coordinates kept from a placement, by stream: the pieces of
+/// each stream's data that stay where they were on the source. They were a
+/// map node and a vector a stream (some 400 bytes); here a stream with
+/// pieces is sixteen bytes in an index sorted by key, and its pieces lie
+/// together in one vector.
+#[derive(Default)]
+pub(super) struct Coordinates {
+    entries: Vec<CoordinateEntry>,
+    names: Vec<Vec<u16>>,
+    pieces: Vec<(u64, u64, u64)>,
+    // The index is in key order (pieces added out of order are put in it
+    // by `finish`).
+    sorted: bool,
+}
+#[derive(Clone, Copy)]
+struct CoordinateEntry {
+    object: u32,
+    name: u32,
+    start: u32,
+    count: u32,
+}
+impl Coordinates {
+    fn name_of(&self, entry: &CoordinateEntry) -> &[u16] {
+        match entry.name {
+            0 => &[],
+            n => &self.names[n as usize - 1],
+        }
+    }
+    fn entry_key(&self, entry: &CoordinateEntry) -> StreamKey {
+        StreamKey {
+            object_index: entry.object as usize,
+            name_utf16: self.name_of(entry).to_vec(),
+        }
+    }
+    pub(super) fn new() -> Self {
+        Self {
+            sorted: true,
+            ..Self::default()
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        *self = Self::new();
+    }
+    /// Adds one piece of `key`'s coordinates. A stream's pieces are added
+    /// one after another, with no other stream's between them.
+    pub(super) fn push_piece(&mut self, key: &StreamKey, piece: (u64, u64, u64)) -> io::Result<()> {
+        let overflow = || invalid("retained coordinate index exceeds 32 bits");
+        let object = u32::try_from(key.object_index).map_err(|_| overflow())?;
+        let start = u32::try_from(self.pieces.len()).map_err(|_| overflow())?;
+        let same = self.entries.last().is_some_and(|last| {
+            last.object == object && self.name_of(last) == key.name_utf16.as_slice()
+        });
+        if same {
+            let last = self.entries.last_mut().expect("last coordinate entry");
+            last.count = last.count.checked_add(1).ok_or_else(overflow)?;
+        } else {
+            if let Some(last) = self.entries.last()
+                && (last.object, self.name_of(last)) >= (object, key.name_utf16.as_slice())
+            {
+                self.sorted = false;
+            }
+            let name = if key.name_utf16.is_empty() {
+                0
+            } else {
+                self.names.push(key.name_utf16.clone());
+                u32::try_from(self.names.len()).map_err(|_| overflow())?
+            };
+            self.entries.push(CoordinateEntry {
+                object,
+                name,
+                start,
+                count: 1,
+            });
+        }
+        self.pieces.push(piece);
+        Ok(())
+    }
+    /// Adds the pieces of a stream that has none yet.
+    pub(super) fn push(&mut self, key: &StreamKey, pieces: &[(u64, u64, u64)]) -> io::Result<()> {
+        if self.entries.last().is_some_and(|last| {
+            last.object as usize == key.object_index
+                && self.name_of(last) == key.name_utf16.as_slice()
+        }) {
+            return Err(invalid("retained stream coordinates collide"));
+        }
+        for &piece in pieces {
+            self.push_piece(key, piece)?;
+        }
+        Ok(())
+    }
+    /// Puts the index in key order; refuses a stream added twice.
+    pub(super) fn finish(&mut self) -> io::Result<()> {
+        if !self.sorted {
+            let mut entries = std::mem::take(&mut self.entries);
+            entries.sort_by(|a, b| (a.object, self.name_of(a)).cmp(&(b.object, self.name_of(b))));
+            self.entries = entries;
+            self.sorted = true;
+        }
+        if self.entries.windows(2).any(|pair| {
+            (pair[0].object, self.name_of(&pair[0])) == (pair[1].object, self.name_of(&pair[1]))
+        }) {
+            return Err(invalid("retained streams collide after slot translation"));
+        }
+        Ok(())
+    }
+    /// The pieces of `key`, where it has any.
+    pub(super) fn get(&self, key: &StreamKey) -> Option<&[(u64, u64, u64)]> {
+        if !self.sorted {
+            return self
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.object as usize == key.object_index
+                        && self.name_of(entry) == key.name_utf16.as_slice()
+                })
+                .map(|entry| {
+                    &self.pieces[entry.start as usize..entry.start as usize + entry.count as usize]
+                });
+        }
+        let object = u32::try_from(key.object_index).ok()?;
+        let at = self
+            .entries
+            .binary_search_by(|entry| {
+                (entry.object, self.name_of(entry)).cmp(&(object, key.name_utf16.as_slice()))
+            })
+            .ok()?;
+        let entry = self.entries[at];
+        self.pieces
+            .get(entry.start as usize..entry.start as usize + entry.count as usize)
+    }
+    /// Every stream with pieces and its pieces, in index order.
+    #[allow(dead_code)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (StreamKey, &[(u64, u64, u64)])> + '_ {
+        self.entries.iter().map(|entry| {
+            (
+                self.entry_key(entry),
+                &self.pieces[entry.start as usize..entry.start as usize + entry.count as usize],
+            )
+        })
+    }
+    /// What it holds in memory.
+    pub(super) fn retained_bytes(&self) -> io::Result<u64> {
+        let names = self.names.iter().try_fold(
+            (self.names.capacity() * std::mem::size_of::<Vec<u16>>()) as u64,
+            |n, name| n.checked_add(2 * name.capacity() as u64),
+        );
+        names
+            .and_then(|n| {
+                n.checked_add(
+                    (self.entries.capacity() * std::mem::size_of::<CoordinateEntry>()) as u64,
+                )
+            })
+            .and_then(|n| {
+                n.checked_add(
+                    (self.pieces.capacity() * std::mem::size_of::<(u64, u64, u64)>()) as u64,
+                )
+            })
+            .and_then(|n| n.checked_add(65536))
+            .ok_or_else(|| invalid("retained coordinate RAM overflow"))
+    }
+}

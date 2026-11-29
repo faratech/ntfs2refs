@@ -130,7 +130,7 @@ fn workspace_bytes_with(
         .as_ref()
         .or_else(|| sparse.map(|(key, _)| key))
         .ok_or_else(|| invalid("private supply stream absent"))?;
-    let references = tree.original_coordinates.get(key).map_or(0, Vec::len);
+    let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
     let file = match &file_key {
         Some(key) => tree.files.get(key)?,
         None => None,
@@ -222,7 +222,7 @@ fn visit_data_inner(
     let mut reference = tree
         .original_coordinates
         .get(key)
-        .cloned()
+        .map(<[_]>::to_vec)
         .unwrap_or_default();
     reference.sort_by_key(|r| r.0);
     for (logical, physical, bytes) in reference {
@@ -350,7 +350,7 @@ fn stream_inner(
         ));
     }
     if let Some(admission) = tree.metadata_resource_admission {
-        let references = tree.original_coordinates.get(key).map_or(0, Vec::len);
+        let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
         let bytes = (references as u64)
             .checked_mul(std::mem::size_of::<(u64, u64, u64)>() as u64)
             .ok_or_else(|| invalid("stream reference working RAM overflow"))?;

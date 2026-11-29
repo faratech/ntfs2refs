@@ -458,6 +458,7 @@ impl SourceScratch {
                 break;
             }
         }
+        let limit = self.ram_limit();
         let ledger = self.0.borrow();
         ensure!(!ledger.poisoned, "source scratch is poisoned");
         ensure!(
@@ -465,11 +466,11 @@ impl SourceScratch {
                 .ram
                 .checked_add(bytes)
                 .context("metadata RAM overflow")?
-                <= ledger.budget.ram_bytes,
+                <= limit,
             "source metadata working RAM exhausted: active={}, requested={}, limit={}",
             ledger.ram,
             bytes,
-            ledger.budget.ram_bytes
+            limit
         );
         let permit = ledger.arena.clone();
         drop(ledger);
@@ -577,12 +578,23 @@ impl SourceScratch {
         self.lease_ram(bytes)
     }
     fn has_room_for(&self, bytes: u64) -> Result<bool> {
+        let limit = self.ram_limit();
         let ledger = self.0.borrow();
         Ok(ledger
             .ram
             .checked_add(bytes)
             .context("metadata RAM overflow")?
-            <= ledger.budget.ram_bytes)
+            <= limit)
+    }
+    /// What this ledger may hold of what it cannot do without: the run's
+    /// live ceiling where it has the run's ledger (which grows to an explicit
+    /// limit and follows the machine), its own budget otherwise.
+    fn ram_limit(&self) -> u64 {
+        let ledger = self.0.borrow();
+        match &ledger.arena {
+            Some(permit) => permit.arena().required_ceiling().max(ledger.budget.ram_bytes),
+            None => ledger.budget.ram_bytes,
+        }
     }
     /// As [`Self::lease_ram`], for a cache the caller can do without. With
     /// an arena, see `ArtifactArena::reserve_optional_ram`; without one, the

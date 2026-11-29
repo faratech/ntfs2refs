@@ -1256,7 +1256,23 @@ impl ArtifactArena {
             _ram: collection_ram,
         })
     }
+    /// A ledger for a phase that runs on its own (finalization, recovery,
+    /// review, prealignment, a partition's recovery). Under `--memory-limit`
+    /// what the phase cannot do without may grow to the limit once optional
+    /// work is given up, as in preparation; the phase was otherwise held to
+    /// the share of free memory it sampled, below the limit the user set.
     pub fn new(
+        root: &Path,
+        budget: ResourceBudget,
+        excluded: &[GeneralDiskBinding],
+    ) -> Result<Self> {
+        let capped = n2r_win32::resource_native::memory_limit()
+            .filter(|limit| *limit > budget.ram_bytes);
+        Self::new_inner(root, budget, excluded, false, None, capped)
+    }
+    /// A ledger held to its own budget: one that runs beside another ledger
+    /// whose cap already leaves its share out (trust repair).
+    pub fn new_fixed(
         root: &Path,
         budget: ResourceBudget,
         excluded: &[GeneralDiskBinding],
@@ -2185,6 +2201,19 @@ impl ArtifactArena {
         }
         Err(refused)
     }
+    /// What the run may hold of what it cannot do without at this moment:
+    /// the budget, what was granted beyond it, or what the machine has now
+    /// where that is more, never above the cap. Takes only the ledger's lock.
+    pub fn required_ceiling(&self) -> u64 {
+        self.0
+            .state
+            .lock()
+            .map_or(self.0.budget.ram_bytes, |state| {
+                self.needed_ceiling(&state)
+                    .max(self.0.budget.ram_bytes)
+                    .max(self.0.capped_ram)
+            })
+    }
     /// Whether what the run cannot do without (not its caches, not what a
     /// batch holds from spare memory at the moment) is under half the
     /// ledger. The rows of a walk stay in memory while it is; beyond it
@@ -2211,7 +2240,7 @@ impl ArtifactArena {
                     .leased_ram_bytes
                     .checked_add(state.index_bytes)
                     .and_then(|held| held.checked_add(bytes))
-                    .is_some_and(|wanted| wanted <= self.0.budget.ram_bytes)
+                    .is_some_and(|wanted| wanted <= self.needed_ceiling(&state))
         })
     }
     /// Whether, once `needed` more is reserved beside everything held now

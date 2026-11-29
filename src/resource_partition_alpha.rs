@@ -725,7 +725,8 @@ fn run_inner(
         resources,
         &[binding.storage.clone(), shadow.binding.clone()],
         remaining_independent,
-        None,
+        // Required memory may grow to an explicit limit, as on the other routes.
+        n2r_win32::resource_native::memory_limit().filter(|limit| *limit > resources.ram_bytes),
     )?;
     let pair = GeneralSourceShadowBinding {
         source: binding.storage.clone(),

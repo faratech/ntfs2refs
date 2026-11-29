@@ -191,7 +191,7 @@ pub(crate) fn repair_constructor_shadow(
         let (source, _) = context.source_and_inspection()?;
         source.binding().clone()
     };
-    let repair_arena = ArtifactArena::new(
+    let repair_arena = ArtifactArena::new_fixed(
         output,
         allocation.repair,
         &[source_binding, shadow.binding().clone()],

@@ -472,7 +472,8 @@ fn read(
     let group = arena.reserve_group(ArtifactGroup::Source, budget.scratch_bytes)?;
     let scratch = SourceScratch::new_in_arena(budget, group)?;
     let mut reader = GeneralPartitionReader::open(binding.clone(), &mut events)?;
-    let raw = PagedInspection::inspect_preparation_with_scratch(
+    // The MFT scan's next reads are read ahead on read lanes of the disk.
+    let raw = PagedInspection::inspect_preparation_with_lanes(
         &mut reader,
         binding.identity.partition_bytes,
         resources,

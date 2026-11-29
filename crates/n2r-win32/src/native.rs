@@ -4641,6 +4641,58 @@ impl GeneralPartitionReader {
         }
         Ok(after)
     }
+
+    /// The most one read returns: a read is answered up to this many bytes
+    /// from the start of the granule it starts in (and not past the end of
+    /// the partition), as a read of a lane is.
+    pub const MAX_READ_BYTES: usize = MAX_IO;
+
+    /// `count` further read-only handles on the disk, so that several reads
+    /// of the inspection can be outstanding at once; `None` where one cannot
+    /// be opened, its disk asked or its buffer had (the caller then reads
+    /// through this one). Each must find the disk's route, geometry, layout
+    /// and attributes as this reader's first probe found them; one that does
+    /// not is an error. The volume stays in use: what a lane reads is read a
+    /// little earlier than the reader would have read it, which the
+    /// inspection of a volume in use admits (it admits nothing itself, and
+    /// its own consistency re-reads stand).
+    pub fn read_lanes_if_available(
+        &self,
+        count: usize,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<Option<Vec<GeneralFrozenLane>>> {
+        let path = format!("\\\\.\\PhysicalDrive{}", self.binding.disk_number);
+        let probe = &self.initial_probe;
+        let mut lanes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Ok(file) = device_file(&path, false, true) else {
+                return Ok(None);
+            };
+            // The disk is online: its roles are not asked here, as they are
+            // of a frozen disk; the probe asked them.
+            let Ok(state) = general_disk_state_held_geometry(&file, &self.binding, events) else {
+                return Ok(None);
+            };
+            if state.device != probe.device
+                || state.disk_length != probe.disk_length
+                || state.alignment != probe.alignment
+                || state.gpt_layout != probe.gpt_layout
+                || state.disk_attributes != probe.disk_attributes_after
+            {
+                return Err(invalid("general disk read lane route differs"));
+            }
+            let Ok(buffer) = AlignedBuffer::new() else {
+                return Ok(None);
+            };
+            lanes.push(GeneralFrozenLane {
+                file,
+                binding: self.binding.clone(),
+                position: 0,
+                buffer,
+            });
+        }
+        Ok(Some(lanes))
+    }
 }
 
 impl Read for GeneralPartitionReader {

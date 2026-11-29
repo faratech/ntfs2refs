@@ -336,6 +336,36 @@ impl PagedInspection {
             None,
         )
     }
+    /// As [`Self::inspect_preparation_with_scratch`], with the reads the MFT
+    /// scan makes next read ahead on read lanes of `reader` where it has
+    /// them (`LanePrefetch::open_for_preparation`). The volume is in use:
+    /// a lane's read is a little earlier than the scan's, which this
+    /// inspection admits; it reads the same bytes in the same order either
+    /// way, and its consistency checks stand.
+    pub(crate) fn inspect_preparation_with_lanes<R: Read + Seek + super::LaneSource>(
+        reader: &mut R,
+        length: u64,
+        resources: n2r_win32::tree_resources::ResourceBudget,
+        root: &Path,
+        scratch: &SourceScratch,
+    ) -> Result<Self> {
+        let prefetch = LanePrefetch::open_for_preparation(&*reader, length, scratch)?;
+        let mut source = super::PrefetchedSource::new(&mut *reader, length, prefetch.clone())?;
+        let inspected = inspect_paged_internal(
+            &mut source,
+            length,
+            resources,
+            crate::verification_policy::VerificationPolicy::ExtentIdentityV1,
+            root,
+            scratch,
+            InspectionPurpose::Preparation,
+            prefetch.as_ref(),
+        );
+        // The lanes end before the reader is used again.
+        drop(source);
+        drop(prefetch);
+        inspected
+    }
     pub fn pin(&self) -> &SourceInspectionPin {
         &self.pin
     }

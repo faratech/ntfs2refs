@@ -86,6 +86,15 @@ points! {
     // A batch that ended before its size because its next object could not
     // be paid for: one call per batch cut short.
     BatchCut => "batches cut short for memory",
+    // Windows' own counts for this process, written as running totals just
+    // before every snapshot taken at a phase or step boundary (`sample_os`),
+    // so that a phase's line prints what the phase added. Operations are
+    // calls and transfers bytes; "other" is every call that is neither a
+    // read nor a write (opens, queries, controls).
+    PageFaults => "page faults",
+    ProcessReads => "process reads",
+    ProcessWrites => "process writes",
+    ProcessOtherIo => "process other I/O",
 }
 const COUNT: usize = LABELS.len();
 
@@ -146,6 +155,76 @@ pub fn flush(point: Point, file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// What a 32-bit counter that may have wrapped added since `last`.
+fn wrapped_delta(last: u32, now: u32) -> u64 {
+    u64::from(now.wrapping_sub(last))
+}
+
+/// The page fault count last read from Windows: a 32-bit count that wraps,
+/// so its running total is kept here as the sum of what each reading added.
+/// The lock also makes the readings and the totals move together, so that a
+/// total never goes down between two snapshots.
+static OS_LAST_FAULTS: Mutex<u32> = Mutex::new(0);
+
+/// The process's page faults, from Windows.
+fn page_fault_count() -> Option<u32> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process and an initialized structure
+    // whose size is given in `cb`.
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.PageFaultCount)
+}
+
+/// Writes Windows' counts for this process into their points, as running
+/// totals, and returns the totals of reads, writes, other operations and
+/// page faults. Two system calls: for phase and step boundaries only. A
+/// count Windows does not give is left where it was.
+fn sample_os() -> [u64; 4] {
+    let mut last_faults = OS_LAST_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(faults) = page_fault_count() {
+        CALLS[Point::PageFaults as usize].fetch_add(wrapped_delta(*last_faults, faults), Relaxed);
+        *last_faults = faults;
+    }
+    if let Ok(process) = crate::process_io::snapshot() {
+        for (point, calls, bytes) in [
+            (
+                Point::ProcessReads,
+                process.read_operation_count,
+                process.read_transfer_bytes,
+            ),
+            (
+                Point::ProcessWrites,
+                process.write_operation_count,
+                process.write_transfer_bytes,
+            ),
+            (
+                Point::ProcessOtherIo,
+                process.other_operation_count,
+                process.other_transfer_bytes,
+            ),
+        ] {
+            CALLS[point as usize].fetch_max(calls, Relaxed);
+            BYTES[point as usize].fetch_max(bytes, Relaxed);
+        }
+    }
+    [
+        Point::ProcessReads,
+        Point::ProcessWrites,
+        Point::ProcessOtherIo,
+        Point::PageFaults,
+    ]
+    .map(|point| CALLS[point as usize].load(Relaxed))
+}
+
 fn snapshot() -> [Row; COUNT] {
     std::array::from_fn(|index| {
         (
@@ -162,9 +241,9 @@ fn line(name: &str, seconds: f64, from: &[Row; COUNT], to: &[Row; COUNT]) -> Str
             (
                 index,
                 (
-                    to[index].0 - from[index].0,
-                    to[index].1 - from[index].1,
-                    to[index].2 - from[index].2,
+                    to[index].0.saturating_sub(from[index].0),
+                    to[index].1.saturating_sub(from[index].1),
+                    to[index].2.saturating_sub(from[index].2),
                 ),
             )
         })
@@ -185,9 +264,22 @@ fn line(name: &str, seconds: f64, from: &[Row; COUNT], to: &[Row; COUNT]) -> Str
     text
 }
 
+/// Reads, writes, other operations and page faults: what `sample_os` gives.
+type Ops = [u64; 4];
+
+fn ops_between(from: Ops, to: Ops) -> Ops {
+    std::array::from_fn(|index| to[index].saturating_sub(from[index]))
+}
+
+fn ops_add(total: Ops, more: Ops) -> Ops {
+    std::array::from_fn(|index| total[index].saturating_add(more[index]))
+}
+
 struct Steps {
-    current: Option<(&'static str, Instant)>,
-    done: Vec<(&'static str, f64)>,
+    // The running step, when it started and the process's operation counts
+    // then.
+    current: Option<(&'static str, Instant, Ops)>,
+    done: Vec<(&'static str, f64, Ops)>,
     // What each step of the phase could not do without at its highest, and
     // what held it then.
     memory: Vec<(&'static str, u64, String)>,
@@ -237,41 +329,58 @@ fn file_step_memory(
 /// For the handful of large steps of a phase, not for anything per object.
 pub fn step(name: &'static str) {
     crate::stack_sampler::note_step(name);
+    let ops = sample_os();
     let mut steps = STEPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((previous, started)) = steps.current.take() {
+    end_step(&mut steps, ops);
+    steps.current = Some((name, Instant::now(), ops));
+}
+
+/// Ends the running step, if there is one, and adds its time and operations
+/// to those of earlier runs of a step of that name.
+fn end_step(steps: &mut Steps, ops: Ops) {
+    if let Some((previous, started, ops_at_start)) = steps.current.take() {
         let seconds = started.elapsed().as_secs_f64();
-        match steps.done.iter_mut().find(|(done, _)| *done == previous) {
-            Some((_, total)) => *total += seconds,
-            None => steps.done.push((previous, seconds)),
+        let added = ops_between(ops_at_start, ops);
+        match steps.done.iter_mut().find(|(done, _, _)| *done == previous) {
+            Some((_, total, total_ops)) => {
+                *total += seconds;
+                *total_ops = ops_add(*total_ops, added);
+            }
+            None => steps.done.push((previous, seconds, added)),
         }
-        end_step_memory(&mut steps, previous);
+        end_step_memory(steps, previous);
     }
-    steps.current = Some((name, Instant::now()));
+}
+
+/// The `ops-steps:` line: what each step had Windows do, read off the
+/// process's own counts at the step boundaries.
+fn ops_steps_line(phase: &str, done: &[(&'static str, f64, Ops)]) -> String {
+    let mut text = format!("ops-steps: {phase}");
+    for (name, _, [reads, writes, other, faults]) in done {
+        text.push_str(&format!(" | {name} r{reads} w{writes} o{other} pf{faults}"));
+    }
+    text
 }
 
 /// Ends the current step and prints every step of the phase that just ended.
-fn finish_steps(phase: &str) {
+/// `ops` are the process's operation counts at the phase's end.
+fn finish_steps(phase: &str, ops: Ops) {
     let mut steps = STEPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((previous, started)) = steps.current.take() {
-        let seconds = started.elapsed().as_secs_f64();
-        match steps.done.iter_mut().find(|(done, _)| *done == previous) {
-            Some((_, total)) => *total += seconds,
-            None => steps.done.push((previous, seconds)),
-        }
-        end_step_memory(&mut steps, previous);
-    }
+    end_step(&mut steps, ops);
     if steps.done.is_empty() {
         return;
     }
+    let done = std::mem::take(&mut steps.done);
     let mut text = format!("timing-steps: {phase}");
-    for (name, seconds) in steps.done.drain(..) {
+    for (name, seconds, _) in &done {
         text.push_str(&format!(" | {name} {seconds:.1}s"));
     }
     eprintln!("{text}");
+    eprintln!("{}", ops_steps_line(phase, &done));
     // What the steps could not do without, for those that held a sixteenth
     // of the ledger or more, each with its three largest reservations:
     // where a volume's memory goes, step by step, and not only at the one
@@ -311,6 +420,7 @@ fn finish_steps(phase: &str) {
 /// Starts a named phase and prints what the previous one cost.
 pub fn phase(name: &str) {
     crate::stack_sampler::note_phase(name);
+    let ops = sample_os();
     let now = snapshot();
     PROCESS_START
         .lock()
@@ -329,7 +439,7 @@ pub fn phase(name: &str) {
                 &now
             )
         );
-        finish_steps(&previous.name);
+        finish_steps(&previous.name, ops);
     }
     *current = Some(Current {
         name: name.to_owned(),
@@ -517,6 +627,7 @@ fn memory_line(
 /// Prints the last phase and the totals. Safe to call more than once.
 pub fn finish() {
     crate::stack_sampler::finish();
+    let ops = sample_os();
     let now = snapshot();
     let previous = CURRENT
         .lock()
@@ -532,7 +643,7 @@ pub fn finish() {
                 &now
             )
         );
-        finish_steps(&previous.name);
+        finish_steps(&previous.name, ops);
     }
     let started = PROCESS_START
         .lock()
@@ -678,6 +789,66 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("freeze check"), "{text}");
+    }
+
+    /// Windows' page fault count is 32 bits and wraps; what each reading
+    /// added is still right across the wrap.
+    #[test]
+    fn a_wrapped_page_fault_count_still_adds_what_it_counted() {
+        assert_eq!(wrapped_delta(0, 5), 5);
+        assert_eq!(wrapped_delta(100, 100), 0);
+        assert_eq!(wrapped_delta(u32::MAX - 1, 3), 5);
+        assert_eq!(wrapped_delta(0, u32::MAX), u64::from(u32::MAX));
+    }
+
+    /// The process's own counts are running totals that never go down, so
+    /// that the line of a phase prints what it added.
+    #[test]
+    fn the_process_counts_are_running_totals() {
+        let first = sample_os();
+        // A page fault and a read of this process's own: touch fresh memory
+        // and read a file.
+        let fresh = vec![1u8; 1 << 22];
+        assert!(fresh.iter().all(|byte| *byte == 1));
+        let _ = std::fs::read(std::env::current_exe().unwrap());
+        let second = sample_os();
+        for index in 0..4 {
+            assert!(second[index] >= first[index], "{first:?} {second:?}");
+        }
+        assert!(second[0] > 0 && second[3] > 0, "{second:?}");
+        let text = line("example", 1.0, &[(0, 0, 0); COUNT], &snapshot());
+        assert!(
+            text.contains(" | page faults ") && text.contains(" | process reads "),
+            "{text}"
+        );
+    }
+
+    /// A step that runs twice in a phase is one entry, with the time and the
+    /// operations of both runs.
+    #[test]
+    fn a_step_that_runs_again_adds_its_operations() {
+        let mut steps = Steps {
+            current: None,
+            done: Vec::new(),
+            memory: Vec::new(),
+        };
+        let at = Instant::now();
+        steps.current = Some(("walk", at, [1, 2, 3, 4]));
+        end_step(&mut steps, [11, 12, 13, 14]);
+        steps.current = Some(("place", at, [11, 12, 13, 14]));
+        end_step(&mut steps, [12, 12, 13, 20]);
+        steps.current = Some(("walk", at, [12, 12, 13, 20]));
+        end_step(&mut steps, [17, 13, 13, 20]);
+        let ops: Vec<_> = steps
+            .done
+            .iter()
+            .map(|(name, _, ops)| (*name, *ops))
+            .collect();
+        assert_eq!(ops, [("walk", [15, 11, 10, 10]), ("place", [1, 0, 0, 6])]);
+        assert_eq!(
+            ops_steps_line("apply", &steps.done),
+            "ops-steps: apply | walk r15 w11 o10 pf10 | place r1 w0 o0 pf6"
+        );
     }
 
     #[test]

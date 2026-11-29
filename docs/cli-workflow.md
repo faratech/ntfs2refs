@@ -1038,7 +1038,9 @@ plain").
   - **Placing the new volume's extents.** A move that Windows reports as
     done is not read back on its own. Each file's complete mapping is
     compared with every piece placed for it once, when placement ends, and
-    again whenever its validity is advanced or its payload supplied. Both
+    again whenever its validity is advanced or its payload supplied; where
+    its supplied prefix is then proven ready, that same reading of the
+    mapping is the one the proof records, not a second one. Both
     views of the destination's
     allocation are read when a move fails, to tell a destination that was
     taken in the meantime from any other refusal.

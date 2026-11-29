@@ -83,6 +83,11 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 ///   the plan's and receipt's digests are the same;
 /// - a captured prefix of a stream revalidated immediately on the same
 ///   handle;
+/// - the complete mapping of a shadow file whose prefix a batch proves
+///   ready, captured once for the comparison with its placed pieces and
+///   again for the proof on a duplicate of the same handle: the first
+///   capture is the proof's, and the proof's snapshot does not ask for the
+///   two security views that only a thorough run compares;
 /// - a hard link on a fresh shadow looked up before and after the link call:
 ///   the call refuses a name that exists, the file's complete link count and
 ///   identity are checked once its names are made, and the listings are

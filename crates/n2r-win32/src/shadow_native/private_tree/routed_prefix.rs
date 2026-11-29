@@ -176,6 +176,13 @@ impl PrivateTree {
             .flatten()
     }
 }
+/// `known`: in a run that verifies each thing once, the complete mapping the
+/// comparison with the file's tracked pieces has just captured of the same
+/// file object, with the row limit it was captured under. Nothing but
+/// queries and the duplicate's making lie between the two; the shadow is
+/// held by this process alone. It stands for the capture here where it was
+/// made under this capture's limit.
+#[allow(clippy::too_many_arguments)]
 fn capture(
     file: &File,
     path: &str,
@@ -184,8 +191,17 @@ fn capture(
     partition: u64,
     row: usize,
     root: Option<&crate::file_storage::HeldVolumeRoot>,
+    known: Option<(usize, crate::retrieval_paging::Capture)>,
 ) -> io::Result<Evidence> {
-    let before = snapshot(file);
+    // In a run that verifies each thing once, nothing reads the two
+    // security views of the snapshot: only a thorough run compares it with
+    // a second one, below. The private security that enters the digest is
+    // asked for by itself either way.
+    let before = if crate::verify_policy::verifies_once() {
+        crate::attestation_native::source_snapshot_paged_layout_only(file, false, false, false)
+    } else {
+        snapshot(file)
+    };
     for (class, length) in [(0, 40), (1, 24), (18, 24), (9, 8)] {
         query_bytes(&before, class, length)?;
     }
@@ -206,7 +222,10 @@ fn capture(
         ));
     }
     let sd = security(file)?;
-    let mapping = crate::stream_native::retrieval_capture_resource(file, row)?;
+    let mapping = match known {
+        Some((limit, mapping)) if limit == row && crate::verify_policy::verifies_once() => mapping,
+        _ => crate::stream_native::retrieval_capture_resource(file, row)?,
+    };
     let mut digest = Sha256::new();
     digest.update(b"n2r-private-routed-prefix-readiness-v1\0");
     digest.update(id);
@@ -389,7 +408,7 @@ fn revalidate(
     digest: &str,
     root: Option<&crate::file_storage::HeldVolumeRoot>,
 ) -> io::Result<()> {
-    let current = capture(file, path, logical, prefix, partition, row, root)?;
+    let current = capture(file, path, logical, prefix, partition, row, root, None)?;
     if current.digest != digest {
         return Err(bad(
             "private routed prefix identity/mapping/storage proof changed",
@@ -458,8 +477,20 @@ impl Plan<'_> {
     /// is compared with its tracked pieces when the capture begins, and the
     /// walk of the frozen shadow captures every stream's mapping, initialized
     /// regions and integrity again. A thorough run makes it as before.
+    ///
+    /// In a run that verifies each thing once, the complete mapping that the
+    /// comparison with the tracked pieces captures is the one the capture of
+    /// the prefix uses: the same file object, with only queries and the
+    /// duplicate's making between the two.
     pub(super) fn observe(&self) -> PrefixSeen {
-        let placements = self.file.check_placements_prepaid();
+        let (placements, known) = if crate::verify_policy::verifies_once() {
+            match self.file.check_placements_prepaid_kept() {
+                Ok(known) => (Ok(()), known),
+                Err(error) => (Err(error), None),
+            }
+        } else {
+            (self.file.check_placements_prepaid(), None)
+        };
         if placements.is_err() || !self.prepared {
             return PrefixSeen {
                 placements,
@@ -477,6 +508,7 @@ impl Plan<'_> {
                 self.partition,
                 self.row,
                 self.root,
+                known,
             )?;
             let revalidated = if crate::verify_policy::verifies_once() {
                 Ok(())
@@ -582,6 +614,7 @@ pub(super) fn observe(
                 tree.pair.shadow.identity.partition_bytes,
                 row,
                 tree.shadow_root_once(),
+                None,
             )?;
             (Some(duplicate), evidence, None)
         }

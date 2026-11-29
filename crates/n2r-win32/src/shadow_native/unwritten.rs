@@ -1655,8 +1655,17 @@ impl PrivatePlaceholder {
         self.verify_placements_prepaid(false)
     }
     fn verify_placements_prepaid(&self, prepaid: bool) -> io::Result<()> {
+        self.verify_placements_kept(prepaid).map(|_| ())
+    }
+    /// [`Self::verify_placements_prepaid`], returning the complete mapping it
+    /// compared where it asked the resource route for one, with the row
+    /// limit that capture was made under; `None` where it asked for none.
+    fn verify_placements_kept(
+        &self,
+        prepaid: bool,
+    ) -> io::Result<Option<(usize, crate::retrieval_paging::Capture)>> {
         if self.state.placed.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let _memory = if prepaid {
             None
@@ -1672,10 +1681,15 @@ impl PrivatePlaceholder {
         } else {
             crate::stream_native::retrieval_capture(&self.file)?
         };
+        let crate::retrieval_paging::Capture {
+            canonical,
+            runs,
+            proof,
+        } = capture;
         let mapping = if self.state.resource.is_some() {
-            PreparedMapping::from_runs(capture.runs)?
+            PreparedMapping::from_runs(runs)?
         } else {
-            PreparedMapping::parse(&capture.canonical)?
+            PreparedMapping::parse(&canonical)?
         };
         for &(vcn, lcn, clusters) in &self.state.placed {
             if !mapping.matches(vcn, lcn, clusters)? {
@@ -1694,7 +1708,16 @@ impl PrivatePlaceholder {
                 )));
             }
         }
-        Ok(())
+        Ok(self.state.resource.as_ref().map(|resource| {
+            (
+                resource.retrieval_bytes,
+                crate::retrieval_paging::Capture {
+                    canonical,
+                    runs: mapping.runs,
+                    proof,
+                },
+            )
+        }))
     }
 
     pub fn check_placements(&self) -> io::Result<()> {
@@ -1713,6 +1736,19 @@ impl PrivatePlaceholder {
             return Err(invalid("poisoned private placement cannot supply data"));
         }
         self.verify_placements_prepaid(true)
+    }
+
+    /// [`Self::check_placements_prepaid`], returning the complete mapping it
+    /// compared, where it asked for one on the resource route, and the row
+    /// limit it was captured under: for a caller that would ask the same file
+    /// object for it again with only queries between.
+    pub(in crate::shadow_native) fn check_placements_prepaid_kept(
+        &self,
+    ) -> io::Result<Option<(usize, crate::retrieval_paging::Capture)>> {
+        if self.state.poisoned {
+            return Err(invalid("poisoned private placement cannot supply data"));
+        }
+        self.verify_placements_kept(true)
     }
 
     /// Same-FileObject readonly batch evidence. The complete native mapping

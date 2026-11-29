@@ -99,6 +99,52 @@ pub(crate) fn open_cached(root: &str, components: &[String], access: u32) -> Opt
     .flatten()
 }
 
+/// Whether the walks open objects relative to their parents: in a run that
+/// verifies once ([`crate::verify_policy::verifies_once`]), where a child's
+/// ancestors, which the walk of the same frozen volume opens and observes
+/// as objects of their own, are not resolved again for every child.
+///
+/// `N2R_RELATIVE_OPENS=0` turns it off, so that a run can be compared with
+/// one that opens by full paths; `N2R_RELATIVE_OPENS=1` also turns it on for
+/// the recovery of such a run, which walks as it does
+/// ([`crate::verify_policy::repeats_once_as_verified`]). Neither turns it on
+/// in a run that keeps every check (`--verify thorough`,
+/// `--recheck-everything`, a diagnosis).
+pub(crate) fn enabled() -> bool {
+    static CHOSEN: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let chosen = *CHOSEN.get_or_init(|| match std::env::var("N2R_RELATIVE_OPENS").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    match chosen {
+        Some(false) => false,
+        Some(true) => {
+            crate::verify_policy::verifies_once()
+                || crate::verify_policy::repeats_once_as_verified()
+        }
+        None => crate::verify_policy::verifies_once(),
+    }
+}
+
+/// A walked object opened as [`super::open_protected_unchecked`] opens it by
+/// `path` (`root` and `components` joined): relative to its parent where
+/// [`enabled`], and by `path` where not, or where that does not open it.
+/// The error is the full path's.
+pub(super) fn open_protected_at(
+    root: &str,
+    components: &[String],
+    path: &str,
+    access: u32,
+) -> std::io::Result<File> {
+    if enabled()
+        && let Some(file) = open_cached(root, components, access)
+    {
+        return Ok(file);
+    }
+    super::open_protected_unchecked(path, access)
+}
+
 /// Closes the parents this thread holds.
 pub(crate) fn release_thread() {
     let _ = HELD.try_with(|cell| {

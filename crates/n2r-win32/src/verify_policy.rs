@@ -96,6 +96,11 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 ///   duplicate, and the duplicate's metadata, read around DuplicateHandle
 ///   and compared again by the supply's mapping: a duplicate is the same
 ///   file object, on a volume this process alone holds;
+/// - the ancestors of each object a walk of a frozen or converted volume
+///   opens, resolved again for every object: the object is opened by its
+///   last component relative to its parent directory, which the thread
+///   holds open (`shadow_native::relative_open`), and the walk opens and
+///   observes that parent as an object of its own;
 /// - the complete mapping of a shadow file whose prefix a batch proves
 ///   ready, captured once for the comparison with its placed pieces and
 ///   again for the proof on a duplicate of the same handle: the first

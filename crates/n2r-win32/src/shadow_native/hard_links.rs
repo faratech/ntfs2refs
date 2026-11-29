@@ -216,7 +216,7 @@ pub(super) fn observe(
         // the same attributes of the same handle, asked for once.
         let type_from_snapshot = protected && item.reparse.is_none() && observes_frozen_once();
         let file = if type_from_snapshot {
-            open_protected_unchecked(&name, PROTECTED_METADATA_ACCESS)?
+            super::relative_open::open_protected_at(root, path, &name, PROTECTED_METADATA_ACCESS)?
         } else {
             open_input_metadata(&name, item, protected)?
         };

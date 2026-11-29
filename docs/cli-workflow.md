@@ -1041,7 +1041,10 @@ plain").
     verified: the source stays offline and read-only, and its metadata is
     read again at the gate before the first write. A read-only duplicate of
     the handle of one of the new volume's files is not held to the
-    original's identity: a duplicate is the same open file.
+    original's identity: a duplicate is the same open file. The walks of
+    the new volume and of the converted one open each object by its name
+    in its parent directory, which they hold open, instead of by its full
+    path from the root (`N2R_RELATIVE_OPENS=0` opens by the full path).
   - **Placing the new volume's extents.** A move that Windows reports as
     done is not read back on its own. Each file's complete mapping is
     compared with every piece placed for it once, when placement ends, and

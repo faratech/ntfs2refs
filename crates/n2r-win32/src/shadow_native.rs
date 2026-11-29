@@ -628,6 +628,7 @@ fn observe_in_parallel<T: Sync, U: Send>(
                         *slot = Some(result);
                     }
                 }
+                relative_open::release_thread();
             });
         }
     });
@@ -7183,6 +7184,9 @@ fn run_role_content_domain_accounted(
     } else {
         None
     };
+    // The parent directories this thread opens objects relative to are
+    // closed when the walk ends (a helper's when its batch ends).
+    let relative_parents = relative_open::Scope::new();
     let observe_object = |i: &Input<'_>,
                           residuals: &[LayoutResidualExpectation]|
      -> io::Result<WalkedRow> {
@@ -7203,7 +7207,9 @@ fn run_role_content_domain_accounted(
         let type_from_snapshot =
             readonly_object_access && i.reparse.is_none() && observes_frozen_once();
         let mut h = if type_from_snapshot {
-            open_protected_unchecked(
+            relative_open::open_protected_at(
+                &root,
+                i.components,
                 &path,
                 if reads_data {
                     PROTECTED_READ_ACCESS
@@ -7737,6 +7743,7 @@ fn run_role_content_domain_accounted(
         }
         result
     };
+    drop(relative_parents);
     let post_mount_indexer_cache =
         if converted && resource_profile.is_some_and(|p| p.is_streaming()) {
             observe_post_mount_indexer_cache_domain(&root, input, &objects)?

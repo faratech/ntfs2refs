@@ -65,6 +65,9 @@ points! {
     InTurn => "objects in turn",
     SpareBudgetRefusal => "spare reservations refused by the RAM budget",
     SpareHeadroomRefusal => "spare reservations refused to retain mandatory headroom",
+    // Of those refused by the RAM budget, the ones that would have fitted
+    // had the caches the ledger held been given up: counted only.
+    SpareCacheCoveredRefusal => "spare refusals caches would have covered",
     // Calls only: one row of a sorted record store decoded from its text.
     // The rows of every store pass there, down to a few dozen bytes each,
     // and reading the clock at both ends of each would weigh on those: the

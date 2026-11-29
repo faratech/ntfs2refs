@@ -4180,6 +4180,9 @@ impl SpareMemory {
             } else {
                 Point::SpareBudgetRefusal
             });
+            if !within_budget && caches_would_cover(budget, held, caches, bytes) {
+                add_call(Point::SpareCacheCoveredRefusal);
+            }
         }
         granted
     }
@@ -4191,6 +4194,15 @@ impl SpareMemory {
         // pass, and forgetting it there let the next batch take the room a
         // stream taken by itself then needed (minq-50k-8g-s10, supply).
     }
+}
+
+/// Whether a request of `bytes` that a ledger of `budget` bytes holding
+/// `held` refused would have fitted had the `caches` among `held` been
+/// given up. For the run's counters only: it decides nothing.
+fn caches_would_cover(budget: u64, held: u64, caches: u64, bytes: u64) -> bool {
+    held.saturating_sub(caches)
+        .checked_add(bytes)
+        .is_some_and(|total| total <= budget)
 }
 
 /// Whether a spare reservation of `bytes` may be granted by a ledger of
@@ -4354,6 +4366,20 @@ mod ram_site_tests {
             !spare.asked_with_caches(BUDGET, BUDGET - WORKSPACE + 1, CACHES, WORKSPACE),
             "total RAM including caches must never exceed the budget"
         );
+    }
+
+    /// A spare request refused by the budget is counted as one the caches
+    /// would have covered only when giving them all up would have made room.
+    #[test]
+    fn a_budget_refusal_is_told_whether_caches_would_have_covered_it() {
+        const BUDGET: u64 = 1000;
+        assert!(caches_would_cover(BUDGET, 990, 100, 20));
+        assert!(caches_would_cover(BUDGET, 990, 10, 20));
+        assert!(!caches_would_cover(BUDGET, 990, 9, 20));
+        assert!(!caches_would_cover(BUDGET, 990, 0, 20));
+        // More caches than held, and a request at the limit of a u64.
+        assert!(caches_would_cover(BUDGET, 5, 10, BUDGET));
+        assert!(!caches_would_cover(BUDGET, 990, 100, u64::MAX));
     }
 
     #[test]

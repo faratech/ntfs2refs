@@ -68,6 +68,202 @@ fn identity_of(
     })
 }
 
+/// A path as a key of the sorted namespace: each component and a zero, so
+/// that a directory's records lie together and before any deeper one's.
+fn namespace_path_key(path: &[String]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(path.iter().map(|part| part.len() + 1).sum::<usize>() + 1);
+    for part in path {
+        key.extend_from_slice(part.as_bytes());
+        key.push(0);
+    }
+    key
+}
+/// What follows a directory's key: its own record, then its children's.
+const NAMESPACE_DIRECTORY: u8 = 1;
+const NAMESPACE_CHILD: u8 = 2;
+/// A record's kind in the sorted namespace.
+const NAMESPACE_OBJECT: u8 = 1;
+const NAMESPACE_ALIAS: u8 = 2;
+
+/// The directory-listing check of metadata completion without a map of
+/// every directory's expected children (`OwnedNamespace` over the whole
+/// volume), for a run whose ledger has no room for one: the expected names
+/// are put in order by (parent path, name) through the payer's working
+/// storage ([`super::spill_sort::SpillSort`]), where a name added twice is
+/// found, and the children of each directory are then put in the order of
+/// their directory's object, so that the directories are listed and
+/// compared in object order, each against an index of its own children
+/// alone, held while it is compared. The checks are those of the map, with
+/// their texts: a name added twice, an unexpected, a duplicate and a
+/// missing entry, an identity or type that differs.
+#[allow(clippy::too_many_arguments)]
+fn sorted_namespace_pass(
+    input: &impl InputDomain,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
+    aliases: Option<&super::windows_aliases::StagedWindowsAliases>,
+    points_installed: bool,
+    recovering: bool,
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    progress: &dyn Fn(u64),
+) -> io::Result<()> {
+    let source = || {
+        payer
+            .spill_source()
+            .ok_or_else(|| invalid("sorted namespace check has no working storage"))
+    };
+    // The expected names by (parent path, name), with every directory's own
+    // record before its children's.
+    let mut by_path = super::spill_sort::SpillSort::new(payer, source()?)?;
+    let mut has_root = false;
+    for index in 0..input.len() {
+        let owned = input.object(index)?;
+        let item = owned.input();
+        let reparse = item.reparse.is_some();
+        if item.directory {
+            let mut key = namespace_path_key(item.components);
+            key.push(NAMESPACE_DIRECTORY);
+            by_path.push(&key, &(NAMESPACE_OBJECT, index, true, reparse))?;
+        }
+        for path in super::hard_links::paths(&item) {
+            let Some((child, parent)) = path.split_last() else {
+                if std::mem::replace(&mut has_root, true) {
+                    return Err(at_object(
+                        input,
+                        "metadata shape",
+                        index,
+                        invalid("duplicate owned metadata namespace path"),
+                    ));
+                }
+                continue;
+            };
+            let mut key = namespace_path_key(parent);
+            key.push(NAMESPACE_CHILD);
+            key.extend_from_slice(child.as_bytes());
+            by_path.push(&key, &(NAMESPACE_OBJECT, index, item.directory, reparse))?;
+        }
+    }
+    if let Some(aliases) = aliases {
+        for path in aliases.paths() {
+            let Some((child, parent)) = path.split_last() else {
+                return Err(invalid("derived alias collides with a canonical source name"));
+            };
+            let mut key = namespace_path_key(parent);
+            key.push(NAMESPACE_CHILD);
+            key.extend_from_slice(child.as_bytes());
+            by_path.push(&key, &(NAMESPACE_ALIAS, 0usize, false, false))?;
+        }
+    }
+    // The children again, by the object of their directory.
+    let mut by_directory = super::spill_sort::SpillSort::new(payer, source()?)?;
+    let mut directory: Option<(Vec<u8>, usize)> = None;
+    let mut previous: Option<Vec<u8>> = None;
+    by_path.visit(|key, payload| {
+        let (kind, index, is_directory, reparse): (u8, usize, bool, bool) =
+            serde_json::from_slice(payload).map_err(io::Error::other)?;
+        // A path's own components hold neither marker, so the first marker
+        // ends the parent's key.
+        let marker = key
+            .iter()
+            .position(|byte| *byte == NAMESPACE_DIRECTORY || *byte == NAMESPACE_CHILD)
+            .ok_or_else(|| invalid("sorted namespace record has no marker"))?;
+        let (parent, rest) = key.split_at(marker);
+        if rest[0] == NAMESPACE_DIRECTORY {
+            directory = Some((parent.to_vec(), index));
+            let mut record = (index as u64).to_be_bytes().to_vec();
+            record.push(0);
+            return by_directory.push(&record, &(0u8, index, true, reparse));
+        }
+        if previous.as_deref() == Some(key) {
+            return Err(if kind == NAMESPACE_ALIAS {
+                invalid("derived alias collides with a canonical source name")
+            } else {
+                at_object(
+                    input,
+                    "metadata shape",
+                    index,
+                    invalid("duplicate owned metadata namespace path"),
+                )
+            });
+        }
+        previous = Some(key.to_vec());
+        // A name below what is not a directory of the input is never
+        // listed, as in the map.
+        let Some((_, owner)) = directory.as_ref().filter(|(path, _)| path.as_slice() == parent)
+        else {
+            return Ok(());
+        };
+        let mut record = (*owner as u64).to_be_bytes().to_vec();
+        record.push(1);
+        record.extend_from_slice(&rest[1..]);
+        by_directory.push(&record, &(kind, index, is_directory, reparse))
+    })?;
+    // Each directory in object order with its children: listed and compared.
+    let mut current: Option<(usize, bool, Vec<(String, OwnedName)>)> = None;
+    let finish = |current: Option<(usize, bool, Vec<(String, OwnedName)>)>| -> io::Result<()> {
+        let Some((index, reparse, children)) = current else {
+            return Ok(());
+        };
+        progress(index as u64);
+        if (points_installed && reparse)
+            || (recovering && crate::reparse_native::capture(&*held(handles, index)?)?.is_some())
+        {
+            return Ok(());
+        }
+        let owned = input.object(index)?;
+        let components = owned.input().components.to_vec();
+        let handle = anchor(handles, index)?;
+        let (evidence, _) = namespace_layout::listing_memory(children.len())
+            .ok_or_else(|| invalid("owned resource directory enumeration overflow"))?;
+        let _memory = payer.reserve(namespace_layout::LIVE_WORKSPACE_BYTES)?;
+        let mut namespace = OwnedNamespace {
+            directories: BTreeMap::from([(components.clone(), children.into_iter().collect())]),
+            has_root: true,
+        };
+        namespace
+            .compare(
+                &components,
+                DirectoryListing::Live(handle, evidence),
+                handles,
+                aliases,
+                points_installed,
+                recovering,
+            )
+            .map_err(|error| at_object(input, "metadata directory listing", index, error))
+    };
+    by_directory.visit(|key, payload| {
+        let (kind, index, is_directory, reparse): (u8, usize, bool, bool) =
+            serde_json::from_slice(payload).map_err(io::Error::other)?;
+        if key.get(8) == Some(&0) {
+            finish(current.take())?;
+            current = Some((index, reparse, Vec::new()));
+            return Ok(());
+        }
+        let name = String::from_utf8(key[9..].to_vec())
+            .map_err(|_| invalid("owned metadata namespace UTF-16 differs"))?;
+        let (_, _, children) = current
+            .as_mut()
+            .ok_or_else(|| invalid("sorted namespace child precedes its directory"))?;
+        children.try_reserve(1).map_err(io::Error::other)?;
+        children.push((
+            name,
+            if kind == NAMESPACE_ALIAS {
+                OwnedName::Alias { observed: 0 }
+            } else {
+                OwnedName::Object {
+                    index,
+                    directory: is_directory,
+                    reparse,
+                    observed: 0,
+                }
+            },
+        ));
+        Ok(())
+    })?;
+    finish(current.take())?;
+    progress(input.len() as u64);
+    Ok(())
+}
+
 /// The objects in the order the restoring passes take them: by depth, and
 /// in object order within a depth (a stable sort by depth). It was a vector
 /// of every object's index, depth and flags (24 bytes an object) and one of
@@ -979,6 +1175,22 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // Only namespace scalars remain resident. Looking up a child must not
     // decode every paged object for every native directory entry.
     let mut owned_namespace = OwnedNamespace::default();
+    // The map of every directory's expected children is held where the
+    // ledger has room for it now; otherwise, on a payer with working
+    // storage, each listing pass puts the names in order there and compares
+    // each directory against its own children alone (`sorted_namespace_pass`).
+    let namespace_payer = enumeration_payer.filter(|payer| payer.spill_source().is_some());
+    let mut _namespace_memory = None;
+    let sorted_namespace = match namespace_payer {
+        Some(payer) => match payer.reserve_if_room((input.len() as u64).saturating_mul(256)) {
+            Ok(lease) => {
+                _namespace_memory = Some(lease);
+                false
+            }
+            Err(_) => true,
+        },
+        None => false,
+    };
     const DIRECTORY: u8 = 1;
     const EXTENDED_ATTRIBUTES: u8 = 2;
     const REPARSE: u8 = 4;
@@ -1145,7 +1357,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                         descriptor(api)?;
                     }
                 }
-                for path in super::hard_links::paths(item) {
+                for path in super::hard_links::paths(item).filter(|_| !sorted_namespace) {
                     owned_namespace.insert(
                         path,
                         OwnedName::Object {
@@ -1200,7 +1412,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         }
         _ => {}
     }
-    if let Some(aliases) = aliases.as_deref() {
+    if let Some(aliases) = aliases.as_deref().filter(|_| !sorted_namespace) {
         for path in aliases.paths() {
             owned_namespace.insert(path, OwnedName::Alias { observed: 0 })?;
         }
@@ -1209,6 +1421,17 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                          aliases: Option<&super::windows_aliases::StagedWindowsAliases>|
      -> io::Result<()> {
         let pass = if points_installed { 7 } else { 1 };
+        if let (true, Some(payer)) = (sorted_namespace, namespace_payer) {
+            return sorted_namespace_pass(
+                input,
+                handles,
+                aliases,
+                points_installed,
+                recovering,
+                payer,
+                &|completed| metadata_progress(pass, completed),
+            );
+        }
         let compare = |namespace: &mut OwnedNamespace, index, components: &[String], listing| {
             namespace
                 .compare(

@@ -208,6 +208,11 @@ fn placement_path(tree: &PrivateTree, key: &StreamKey, item: &Input<'_>) -> io::
     }
 }
 
+/// The runs wanted of the stream of `slot`: none where it has none.
+fn desired_runs(desired: &BTreeMap<usize, Vec<SourceRun>>, slot: usize) -> &[SourceRun] {
+    desired.get(&slot).map_or(&[], Vec::as_slice)
+}
+
 /// Slots are temporary planner IDs. A default stream keeps its historical
 /// object index; every named stream has a distinct synthetic slot. No two
 /// slots may reach the same placeholder or discard a placeholder entirely.
@@ -1239,7 +1244,7 @@ fn plan_deferred(
         // Desired runs were validated once as a disjoint logical prefix.
         // Skip runs ending before this hole, then visit only its intersections.
         // The old full scan emitted these same pieces in this same order.
-        let runs = &desired[&index];
+        let runs = desired_runs(desired, index);
         let first = runs.partition_point(|run| run.logical_offset + run.length <= start);
         for run in &runs[first..] {
             if run.logical_offset >= end {
@@ -2403,7 +2408,12 @@ fn run_domain_inner(
         for run in &runs {
             avoid.push((run.physical_offset.unwrap(), run.length));
         }
-        desired.insert(index, runs);
+        // Only streams with runs are kept: the runs are admitted to a
+        // tree-wide ceiling, and a stream without one was an entry and an
+        // empty vector for every small file of the volume.
+        if !runs.is_empty() {
+            desired.insert(index, runs);
+        }
         if avoid.len() > limits.desired {
             break;
         }
@@ -2600,7 +2610,7 @@ fn run_domain_inner(
                     length: u64::from(n) * cluster(),
                 });
             }
-            for run in &desired[index] {
+            for run in desired_runs(&desired, *index) {
                 let remaining;
                 let runs = if recovered.is_some() {
                     remaining = unfinished_runs(&file, run, limits.tracked)?;
@@ -2990,7 +3000,7 @@ fn run_domain_inner(
     // Only actual post-flush/post-deferred views can make a destination eligible.
     let mut planner = resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
     for &index in &indexes {
-        for run in &desired[&index] {
+        for run in desired_runs(&desired, index) {
             // Current ownership, never old FSCTL records, identifies pieces
             // already at the exact desired logical/physical coordinates.
             let remaining;
@@ -3276,7 +3286,7 @@ fn run_domain_inner(
                 previous_end = end;
             }
             let mut first_tracked = 0;
-            for source in &desired[&index] {
+            for source in desired_runs(&desired, index) {
                 let wanted_vcn = source.logical_offset / cluster();
                 let wanted_lcn = source.physical_offset.unwrap() / cluster();
                 let wanted_end = wanted_vcn + source.length / cluster();

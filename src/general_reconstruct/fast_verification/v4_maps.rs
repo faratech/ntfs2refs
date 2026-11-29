@@ -398,20 +398,31 @@ impl V4RecoveryMaps {
         let source_views_sha256 = report.source_views_sha256.to_owned();
         let expected_sha256 = expected.semantic_sha256().to_owned();
         let ticket_sha256 = canonical_json_sha256(ticket)?;
-        let mut bindings = Some(0u64);
-        proof
-            .native()
-            .report()
-            .native()
-            .objects
-            .for_each(|_, object| {
-                bindings = bindings.and_then(|n| {
-                    n.checked_add(1)?
-                        .checked_add(object.named_streams.len() as u64)
-                });
-                Ok(())
-            })?;
-        let bindings = bindings.context("V4 native binding count overflow")?;
+        // The projection visits every native object and each of its named
+        // streams once, and counts them: the header's binding count. (A
+        // separate pass over the objects counted them before.)
+        let mut reserved = 192u64;
+        let mut projected_records = 1u64;
+        let mut semantic_bytes = 0u64;
+        let bindings = visit(proof, expected, |key, entry| {
+            let mut remaining = row_size(entry, admission.budget.max_row_bytes)?;
+            semantic_bytes = semantic_bytes
+                .checked_add(remaining)
+                .filter(|n| *n <= admission.semantic_byte_budget())
+                .context("V4 map semantic bytes exceed admission")?;
+            let chunk = chunk_capacity(budget, key.len())? as u64;
+            while remaining > 0 {
+                let n = remaining.min(chunk);
+                reserved = reserved
+                    .checked_add(projected_chunk_bytes(n, key.len() as u64)?)
+                    .context("V4 map projected size overflow")?;
+                projected_records = projected_records
+                    .checked_add(1)
+                    .context("V4 map record count overflow")?;
+                remaining -= n;
+            }
+            Ok(())
+        })?;
         let header = Header {
             schema_version: 4,
             kind: "protected-v4-ordinal-stream-maps",
@@ -431,34 +442,11 @@ impl V4RecoveryMaps {
             grants_write_authority: false,
         };
         let encoded_header = record_json(&header)?;
-        let mut reserved = 192u64
+        let reserved = reserved
             .checked_add(projected_record_bytes(encoded_header.len() as u64, 0)?)
             .context("V4 map projected header overflow")?;
-        let mut projected_records = 1u64;
-        let mut semantic_bytes = 0u64;
-        let projected = visit(proof, expected, |key, entry| {
-            let mut remaining = row_size(entry, admission.budget.max_row_bytes)?;
-            semantic_bytes = semantic_bytes
-                .checked_add(remaining)
-                .filter(|n| *n <= admission.semantic_byte_budget())
-                .context("V4 map semantic bytes exceed admission")?;
-            let chunk = chunk_capacity(budget, key.len())? as u64;
-            while remaining > 0 {
-                let n = remaining.min(chunk);
-                reserved = reserved
-                    .checked_add(projected_chunk_bytes(n, key.len() as u64)?)
-                    .context("V4 map projected size overflow")?;
-                projected_records = projected_records
-                    .checked_add(1)
-                    .context("V4 map record count overflow")?;
-                remaining -= n;
-            }
-            Ok(())
-        })?;
         ensure!(
-            projected == bindings
-                && projected_records <= budget.max_records
-                && reserved <= budget.max_file_bytes,
+            projected_records <= budget.max_records && reserved <= budget.max_file_bytes,
             "V4 map complete projected capacity exceeds the admitted budget"
         );
         group.resize_reservation(reserved)?;

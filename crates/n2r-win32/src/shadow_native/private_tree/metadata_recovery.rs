@@ -39,10 +39,11 @@ pub struct PendingMetadataRecovery {
     // (`object_handles::WindowedHandles`).
     files: super::object_handles::WindowedHandles,
     alias_handles: BTreeMap<Vec<String>, File>,
-    identities: BTreeMap<usize, [u8; 24]>,
+    // The root's identity; every other object's is the handle source's
+    // (`Self::identity_of`).
+    root_identity: [u8; 24],
     names: BTreeMap<Vec<String>, Name>,
     child_counts: BTreeMap<Vec<String>, usize>,
-    canonical_ids: BTreeSet<[u8; 16]>,
     streams: Vec<StreamState>,
     verified_complete_bytes: u64,
     verified_tail_bytes: u64,
@@ -56,6 +57,23 @@ pub struct PendingMetadataRecovery {
     _memory: Box<dyn report_memory::ReportMemoryLease>,
 }
 impl PendingMetadataRecovery {
+    /// The identity recorded for object `index`: the root's, a held
+    /// directory's, or what the file handles' window recorded when it took
+    /// the handle (a map of every object's identity was kept).
+    fn identity_of(&self, index: usize) -> io::Result<[u8; 24]> {
+        if index == 0 {
+            return Ok(self.root_identity);
+        }
+        let id = match self.handles.get(&index) {
+            Some(file) => identity(file)?.to_vec(),
+            None => self
+                .files
+                .identity(index)
+                .ok_or_else(|| invalid("metadata recovery canonical handle absent"))?,
+        };
+        id.try_into()
+            .map_err(|_| invalid("metadata recovery identity width differs"))
+    }
     /// The handle of object `index`: a held anchor, or a file object's from
     /// the window, opened again by its file ID where it was closed.
     fn handle(&self, index: usize) -> io::Result<super::object_handles::HandleRef<'_>> {
@@ -779,8 +797,17 @@ pub fn adopt_domain(
         file_window,
         Some(payer.as_ref()),
     )?;
-    let mut identities = BTreeMap::new();
+    // No two objects may share an identity: checked through sorted working
+    // storage where the payer offers it, by a set otherwise.
+    let mut unique_sorted = match payer.spill_source() {
+        Some(source) => Some(crate::shadow_native::spill_sort::SpillSort::new(
+            payer.as_ref(),
+            source,
+        )?),
+        None => None,
+    };
     let mut unique = BTreeSet::new();
+    let mut root_identity: Option<[u8; 24]> = None;
     let mut has_installed_points = false;
     handles.insert(0, enrollment.root);
     for (ordinal, (_, index)) in order.into_iter().enumerate() {
@@ -827,16 +854,21 @@ pub fn adopt_domain(
             .map_err(io::Error::other)?;
         has_installed_points |= crate::reparse_native::capture(file)?.is_some();
         let id = identity(file)?;
-        if !unique.insert(id)
-            || identities
-                .get(&0)
-                .is_some_and(|root: &[u8; 24]| root[..8] != id[..8])
-        {
+        let repeated = match unique_sorted.as_mut() {
+            Some(sort) => {
+                sort.push(&id, &index)?;
+                false
+            }
+            None => !unique.insert(id),
+        };
+        if repeated || root_identity.is_some_and(|root| root[..8] != id[..8]) {
             return Err(invalid(
                 "metadata recovery canonical identities collide or escape volume",
             ));
         }
-        identities.insert(index, id);
+        if index == 0 {
+            root_identity = Some(id);
+        }
         // A directory lists its named streams, if it has any.
         if !item.directory || !item.named_streams.is_empty() {
             super::super::streams::exact_list(&stream_info(file)?, &item)?;
@@ -855,10 +887,20 @@ pub fn adopt_domain(
         }
     }
     files.finish()?;
-    let canonical_ids = identities
-        .values()
-        .map(|id| id[8..24].try_into().unwrap())
-        .collect();
+    if let Some(sort) = unique_sorted {
+        let mut previous: Option<Vec<u8>> = None;
+        sort.visit(|key, _| {
+            if previous.as_deref() == Some(key) {
+                return Err(invalid(
+                    "metadata recovery canonical identities collide or escape volume",
+                ));
+            }
+            previous = Some(key.to_vec());
+            Ok(())
+        })?;
+    }
+    let root_identity =
+        root_identity.ok_or_else(|| invalid("metadata recovery canonical root differs"))?;
     let mut child_counts = BTreeMap::new();
     for path in names.keys().filter(|path| !path.is_empty()) {
         *child_counts
@@ -873,10 +915,9 @@ pub fn adopt_domain(
         handles,
         files,
         alias_handles: BTreeMap::new(),
-        identities,
+        root_identity,
         names,
         child_counts,
-        canonical_ids,
         streams: Vec::new(),
         verified_complete_bytes: 0,
         verified_tail_bytes: 0,
@@ -921,7 +962,7 @@ impl PendingMetadataRecovery {
             let item = owner.input();
             let file_held = self.handle(index)?;
             let file: &File = &file_held;
-            if identity(file)? != self.identities[&index] {
+            if identity(file)? != self.identity_of(index)? {
                 return Err(invalid("metadata recovery canonical identity changed"));
             }
             if !item.directory {
@@ -962,9 +1003,9 @@ impl PendingMetadataRecovery {
                     return Err(invalid("metadata recovery namespace type/count differs"));
                 }
                 if name.alias {
-                    if !alias_ids.insert(entry.file_id)
-                        || self.canonical_ids.contains(&entry.file_id)
-                    {
+                    // That no canonical object has it is checked once the
+                    // walk is done, against the identities recorded.
+                    if !alias_ids.insert(entry.file_id) {
                         return Err(invalid("recovered alias identity is not independent"));
                     }
                     let canonical = input.object(name.object)?;
@@ -1010,7 +1051,7 @@ impl PendingMetadataRecovery {
                             canonical.directory,
                             canonical.reparse,
                         )?;
-                        if identity(&target)? != self.identities[&name.object] {
+                        if identity(&target)? != self.identity_of(name.object)? {
                             return Err(invalid("recovered alias canonical path changed identity"));
                         }
                         crate::windows_alias_native::verify_owned(
@@ -1039,7 +1080,7 @@ impl PendingMetadataRecovery {
                         ));
                     }
                 } else {
-                    if self.identities[&name.object][8..24] != entry.file_id {
+                    if self.identity_of(name.object)?[8..24] != entry.file_id {
                         return Err(invalid(
                             "recovered hard link names another canonical identity",
                         ));
@@ -1056,6 +1097,16 @@ impl PendingMetadataRecovery {
                 )
                 .with_pass(22),
             );
+        }
+        // An alias is its own file: no canonical object has its identity.
+        // (A set of every canonical identity was kept for this.)
+        if !alias_ids.is_empty() {
+            for index in 0..input.len() {
+                let id = self.identity_of(index)?;
+                if alias_ids.contains(&id[8..24]) {
+                    return Err(invalid("recovered alias identity is not independent"));
+                }
+            }
         }
         for (path, name) in &self.names {
             if !name.optional && !observed.contains(path) {
@@ -1130,7 +1181,7 @@ impl PendingMetadataRecovery {
                     query,
                     Some(&mut mapping),
                 )?;
-                if state.identity != self.identities[&index] {
+                if state.identity != self.identity_of(index)? {
                     return Err(invalid("metadata recovery ADS native identity differs"));
                 }
                 if let Some(expected) = item.logical_sha256() {

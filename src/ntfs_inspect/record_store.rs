@@ -269,8 +269,40 @@ pub struct SortedRecordStore {
     // A cache: given up, with its reservation, when the run's memory is
     // short.
     directory_cache: Option<n2r_win32::evict::Evictable<DirectoryCache>>,
+    // Every `SPARSE_STRIDE`th key, for a lookup without the directory in
+    // memory: also a cache.
+    sparse_keys: Option<n2r_win32::evict::Evictable<SparseKeys>>,
     pin: RecordStorePin,
     maximum_record_bytes: u64,
+}
+
+/// One key in this many is kept by [`SparseKeys`]: a directory block of
+/// 4 KiB between two of them.
+const SPARSE_STRIDE: u64 = 128;
+
+/// The key of every [`SPARSE_STRIDE`]th record, taken as the directory is
+/// walked when the store opens. Where the directory itself cannot be held
+/// in memory (or was given up), a lookup searches these and then reads one
+/// directory block, instead of reading a directory entry (a page of the
+/// directory's file) at every step of a binary search over all of it.
+struct SparseKeys {
+    keys: Vec<[u8; 16]>,
+    // Declared after the keys so the allocation is dropped before its credit.
+    _ram: SourceRamLease,
+}
+impl SparseKeys {
+    /// Room for the sparse keys of `records` records, where the ledger has
+    /// it for a cache; `None` otherwise (lookups then search the directory).
+    fn try_reserve(records: u64, scratch: &SourceScratch) -> Option<Self> {
+        let count = usize::try_from(records.div_ceil(SPARSE_STRIDE)).ok()?;
+        let charge = u64::try_from(count.checked_mul(16)?)
+            .ok()?
+            .checked_add(std::mem::size_of::<Self>() as u64)?;
+        let ram = scratch.lease_cache_ram(charge).ok()?;
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count).ok()?;
+        Some(Self { keys, _ram: ram })
+    }
 }
 
 struct DirectoryCache {
@@ -347,12 +379,16 @@ impl SortedRecordStore {
                 PagedMetadataRange::open(&pin.directory, scratch)?,
             ),
         };
+        // The sparse keys first: a tiny cache, whose reservation should not
+        // be what gives up the directory's.
+        let mut sparse = SparseKeys::try_reserve(pin.records, scratch);
         let directory_cache =
             DirectoryCache::try_load(&directory, scratch)?.map(n2r_win32::evict::Evictable::new);
         let mut store = Self {
             data,
             directory,
             directory_cache,
+            sparse_keys: None,
             pin: pin.clone(),
             maximum_record_bytes: scratch.budget().record_bytes,
         };
@@ -380,9 +416,15 @@ impl SortedRecordStore {
                 })?;
             }
             previous = Some(key);
+            if ordinal % SPARSE_STRIDE == 0
+                && let Some(sparse) = &mut sparse
+            {
+                sparse.keys.push(key);
+            }
             offset = start.checked_add(length).context("record range overflow")?;
             largest = largest.max(length);
         }
+        store.sparse_keys = sparse.map(n2r_win32::evict::Evictable::new);
         ensure!(
             offset == store.data.byte_len(),
             "unindexed trailing metadata bytes"
@@ -403,12 +445,13 @@ impl SortedRecordStore {
     pub fn pin(&self) -> &RecordStorePin {
         &self.pin
     }
-    fn entry(&self, ordinal: u64) -> Result<([u8; 16], u64, u64)> {
+    /// Record `ordinal`'s key and the range of its bytes in the data.
+    pub(crate) fn entry(&self, ordinal: u64) -> Result<([u8; 16], u64, u64)> {
         ensure!(
             ordinal < self.len(),
             "record ordinal outside complete domain"
         );
-        let mut bytes = [0u8; 32];
+        let mut bytes = [0u8; DIRECTORY_BYTES as usize];
         let at = ordinal
             .checked_mul(DIRECTORY_BYTES)
             .context("record index overflow")?;
@@ -427,6 +470,11 @@ impl SortedRecordStore {
         } else {
             self.directory.read_exact_at(at, &mut bytes)?;
         }
+        self.decode_entry(&bytes)
+    }
+    /// A directory entry's key and record range, held to the data's length
+    /// and the largest record.
+    fn decode_entry(&self, bytes: &[u8; DIRECTORY_BYTES as usize]) -> Result<([u8; 16], u64, u64)> {
         let key = bytes[..16].try_into()?;
         let offset = u64::from_le_bytes(bytes[16..24].try_into()?);
         let length = u64::from_le_bytes(bytes[24..].try_into()?);
@@ -448,6 +496,25 @@ impl SortedRecordStore {
     }
     pub(crate) fn largest_record_bytes(&self) -> u64 {
         self.maximum_record_bytes
+    }
+    /// The bytes of the record at `offset` and `length` (from
+    /// [`Self::entry`]) into `bytes`, which already has room for them: a
+    /// reader of every row reuses one buffer.
+    pub(crate) fn read_record_into(
+        &self,
+        offset: u64,
+        length: u64,
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
+        let size = usize::try_from(length)?;
+        ensure!(
+            size <= bytes.capacity(),
+            "record exceeds its reader's buffer"
+        );
+        bytes.clear();
+        bytes.resize(size, 0);
+        self.data.read_exact_at(offset, bytes)?;
+        Ok(())
     }
     pub fn get_json(&self, ordinal: u64) -> Result<Vec<u8>> {
         let (_, offset, length) = self.entry(ordinal)?;
@@ -475,6 +542,14 @@ impl SortedRecordStore {
         })
     }
     pub fn find_ordinal(&self, key: [u8; 16]) -> Result<Option<u64>> {
+        if !self
+            .directory_cache
+            .as_ref()
+            .is_some_and(n2r_win32::evict::Evictable::is_held)
+            && let Some(found) = self.find_ordinal_sparse(key)?
+        {
+            return Ok(found);
+        }
         let mut low = 0;
         let mut high = self.len();
         while low < high {
@@ -486,6 +561,43 @@ impl SortedRecordStore {
             }
         }
         Ok(None)
+    }
+    /// [`Self::find_ordinal`] through the sparse keys: the block of
+    /// [`SPARSE_STRIDE`] records the key would lie in, read with one request
+    /// and searched in memory, each entry looked at held to the same checks
+    /// as [`Self::entry`]. `None` where the sparse keys are not held.
+    fn find_ordinal_sparse(&self, key: [u8; 16]) -> Result<Option<Option<u64>>> {
+        let block = {
+            let Some(sparse) = self.sparse_keys.as_ref().and_then(|sparse| sparse.get()) else {
+                return Ok(None);
+            };
+            // The last block whose first key is not past the one asked for.
+            match sparse
+                .keys
+                .partition_point(|first| *first <= key)
+                .checked_sub(1)
+            {
+                None => return Ok(Some(None)),
+                Some(block) => block as u64,
+            }
+        };
+        let first = block * SPARSE_STRIDE;
+        let count = (self.len() - first).min(SPARSE_STRIDE);
+        let mut bytes = [0u8; (SPARSE_STRIDE * DIRECTORY_BYTES) as usize];
+        let bytes = &mut bytes[..(count * DIRECTORY_BYTES) as usize];
+        self.directory
+            .read_exact_at(first * DIRECTORY_BYTES, bytes)?;
+        let (entries, _) = bytes.as_chunks::<{ DIRECTORY_BYTES as usize }>();
+        let (mut low, mut high) = (0, entries.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.decode_entry(&entries[middle])?.0.cmp(&key) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Ok(Some(Some(first + middle as u64))),
+            }
+        }
+        Ok(Some(None))
     }
     pub fn find<T: DeserializeOwned>(&self, key: [u8; 16]) -> Result<Option<T>> {
         self.find_ordinal(key)?

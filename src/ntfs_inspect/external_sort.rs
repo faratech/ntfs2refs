@@ -499,17 +499,32 @@ impl ExternalSort {
                 }
                 None => Input::File(store),
             };
+            // A run read from its file is read through one buffer, leased
+            // once at its largest record (each row had a lease and an
+            // allocation of its own).
+            let (json, ram) = match &input {
+                Input::File(store) if !store.is_empty() => {
+                    let largest = store.largest_record_bytes();
+                    let ram = self.scratch.lease_ram(largest)?;
+                    let mut json = Vec::new();
+                    json.try_reserve_exact(usize::try_from(largest)?)?;
+                    ensure!(
+                        json.capacity() as u64 <= largest,
+                        "source merge row capacity changed"
+                    );
+                    (json, Some(ram))
+                }
+                _ => (Vec::new(), None),
+            };
             heads.push(Head {
                 input,
                 ordinal: 0,
                 key: None,
-                json: Vec::new(),
-                ram: None,
+                json,
+                ram,
             });
         }
-        fn advance(head: &mut Head, scratch: &SourceScratch) -> Result<()> {
-            head.json = Vec::new();
-            head.ram = None;
+        fn advance(head: &mut Head) -> Result<()> {
             let store = match &head.input {
                 Input::Ram(segment) => {
                     head.key = if head.ordinal == segment.len() {
@@ -525,23 +540,26 @@ impl ExternalSort {
             };
             if head.ordinal == store.len() {
                 head.key = None;
+                // The run is done: its buffer and lease go now.
+                head.json = Vec::new();
+                head.ram = None;
                 return Ok(());
             }
-            let bytes = store.record_bytes(head.ordinal)?;
-            let ram = scratch.lease_ram(bytes)?;
-            let json = store.get_json(head.ordinal)?;
+            // One directory entry for the row's key and range, and its bytes
+            // into the head's buffer.
+            let (key, offset, length) = store.entry(head.ordinal)?;
+            let capacity = head.json.capacity();
+            store.read_record_into(offset, length, &mut head.json)?;
             ensure!(
-                json.capacity() as u64 <= bytes,
+                head.json.capacity() == capacity,
                 "source merge row capacity changed"
             );
-            head.key = Some(store.key(head.ordinal)?);
-            head.json = json;
-            head.ram = Some(ram);
+            head.key = Some(key);
             head.ordinal += 1;
             Ok(())
         }
         for head in &mut heads {
-            advance(head, &self.scratch)?;
+            advance(head)?;
         }
         let path = self.next_path()?;
         let mut writer = SortedRecordWriter::new(&path, self.purpose, &self.scratch)?;
@@ -558,7 +576,7 @@ impl ExternalSort {
                 Input::File(_) => &head.json,
             };
             writer.push_json(head.key.context("merge head absent")?, json)?;
-            advance(head, &self.scratch)?;
+            advance(head)?;
         }
         for (head, run) in heads.iter().zip(runs) {
             match &head.input {

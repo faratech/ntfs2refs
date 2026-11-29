@@ -16,6 +16,13 @@
 //! READONLY attribute) are opened again without the data-write rights,
 //! which Windows refuses for them; their metadata rights are the same.
 //!
+//! In a fresh completion of a run that checks and verifies once
+//! ([`narrows_file_handles`]) a file object's handle holds no data rights
+//! at all ([`crate::shadow_native::METADATA_FILE_ACCESS`]): no call that
+//! completion then makes through it reads, writes or flushes data. Where
+//! one needs the data-write rights (a reparse point set on a file), it asks
+//! [`WindowedHandles::held_writable`], which opens the file again with them.
+//!
 //! What a closed file object loses is the exclusion of delete and rename
 //! between the passes that use it: each use holds the handle, so a pass,
 //! and the batch of objects its helpers work on, keeps the guarantee for
@@ -134,10 +141,23 @@ struct Window {
     clock: u64,
 }
 
+/// Whether a fresh metadata completion holds its file objects' handles with
+/// metadata rights alone ([`crate::shadow_native::METADATA_FILE_ACCESS`]): a
+/// run that checks once and verifies once, which neither flushes a file
+/// (`verify_policy::flush_working_file`) nor reads one back through its
+/// handle (`cache_refresh`'s read-back runs in a recovery and where a run
+/// does not verify once). A recovery's handles are its own and keep theirs.
+pub(in crate::shadow_native) fn narrows_file_handles() -> bool {
+    crate::verify_policy::checks_once() && crate::verify_policy::verifies_once()
+}
+
 /// The handles of file objects with metadata rights, a window of them open.
 pub(in crate::shadow_native) struct WindowedHandles {
     // In object order: each object's identity.
     entries: Vec<Entry>,
+    // Handles taken and opened again with metadata rights alone
+    // (`METADATA_FILE_ACCESS`) rather than `METADATA_WRITE_ACCESS`.
+    narrow: bool,
     // A handle on the shadow volume to open closed ones again by ID, or
     // `None` where nothing is closed.
     volume: Option<File>,
@@ -149,12 +169,15 @@ pub(in crate::shadow_native) struct WindowedHandles {
 impl WindowedHandles {
     /// Room for `objects` file objects, of which at most `limit` are open
     /// at once where `volume` (a handle on the shadow volume) lets a closed
-    /// one be opened again; without it, every handle is kept.
+    /// one be opened again; without it, every handle is kept. With `narrow`
+    /// the handles are taken, and opened again, with metadata rights alone
+    /// ([`narrows_file_handles`]).
     pub(in crate::shadow_native) fn new(
         objects: usize,
         volume: Option<File>,
         limit: usize,
         payer: Option<&dyn report_memory::ReportMemoryAccountant>,
+        narrow: bool,
     ) -> io::Result<Self> {
         let bytes = (objects as u64)
             .checked_mul(std::mem::size_of::<Entry>() as u64)
@@ -167,6 +190,7 @@ impl WindowedHandles {
             .map_err(io::Error::other)?;
         Ok(Self {
             entries,
+            narrow,
             limit: if volume.is_some() {
                 limit.max(1)
             } else {
@@ -260,8 +284,13 @@ impl WindowedHandles {
             index: object,
             identity,
         });
+        let narrow = self.narrow;
         let window = self.window.get_mut().map_err(|_| poisoned())?;
         Self::admit(window, self.limit, index, Arc::new(handle));
+        if narrow {
+            // Taken with metadata rights alone: no data-write rights.
+            window.reduced.insert(index);
+        }
         Ok(())
     }
 
@@ -311,7 +340,7 @@ impl WindowedHandles {
             }
         }
         // Opened outside the lock: helpers of a pass open theirs at once.
-        let (file, reduced) = self.reopen(index, &self.entries[position].identity)?;
+        let (file, reduced) = self.reopen(index, &self.entries[position].identity, false)?;
         let file = Arc::new(file);
         let mut window = self.window.lock().map_err(|_| poisoned())?;
         if let Some((open, _)) = window.open.get(&index) {
@@ -326,11 +355,14 @@ impl WindowedHandles {
     }
 
     /// [`Self::held`] with data-write rights, for a pass that flushes the
-    /// file. A file opened again while READONLY has none: its READONLY
-    /// attribute is cleared through the handle it has (with the attribute
-    /// rights it keeps, the times left as they are), the handle is closed
-    /// and the file opened again with every right. The caller restores the
-    /// file's attributes and times (basic restoration sets all of them).
+    /// file or sets its reparse point. A file opened again while READONLY
+    /// has none: its READONLY attribute is cleared through the handle it
+    /// has (with the attribute rights it keeps, the times left as they
+    /// are), the handle is closed and the file opened again with every
+    /// right. The caller restores the file's attributes and times (basic
+    /// restoration sets all of them). A handle with metadata rights alone
+    /// ([`narrows_file_handles`]) is closed and the file opened again the
+    /// same way; a file that is not READONLY has nothing cleared.
     pub(in crate::shadow_native) fn held_writable(
         &self,
         index: usize,
@@ -362,22 +394,24 @@ impl WindowedHandles {
             0 => 0x80,
             other => other,
         };
-        crate::perf::add_call(crate::perf::Point::Sets);
-        // SAFETY: FILE_BASIC_INFO layout, aligned initialized forty-byte
-        // buffer; zero times leave the times as they are.
-        if unsafe {
-            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
-                handle.as_raw_handle(),
-                0,
-                cleared.as_ptr().cast(),
-                40,
-            )
-        } == 0
-        {
-            return Err(failed(
-                "clearing READONLY for write access",
-                io::Error::last_os_error(),
-            ));
+        if attributes & 1 != 0 {
+            crate::perf::add_call(crate::perf::Point::Sets);
+            // SAFETY: FILE_BASIC_INFO layout, aligned initialized forty-byte
+            // buffer; zero times leave the times as they are.
+            if unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                    handle.as_raw_handle(),
+                    0,
+                    cleared.as_ptr().cast(),
+                    40,
+                )
+            } == 0
+            {
+                return Err(failed(
+                    "clearing READONLY for write access",
+                    io::Error::last_os_error(),
+                ));
+            }
         }
         drop(handle);
         {
@@ -400,7 +434,7 @@ impl WindowedHandles {
         let Some(position) = self.position(index) else {
             return Ok(None);
         };
-        let (file, reduced) = self.reopen(index, &self.entries[position].identity)?;
+        let (file, reduced) = self.reopen(index, &self.entries[position].identity, true)?;
         if reduced {
             return Err(invalid(&format!(
                 "metadata handle of object {index} still lacks write access with READONLY cleared"
@@ -412,7 +446,15 @@ impl WindowedHandles {
         Ok(Some(HandleRef::Shared(file)))
     }
 
-    fn reopen(&self, index: usize, identity: &[u8; 24]) -> io::Result<(File, bool)> {
+    /// The file of object `index` opened again by its file ID and held to
+    /// `identity`; whether it lacks the data-write rights. With metadata
+    /// rights alone where the window is narrow and `writable` is not asked.
+    fn reopen(
+        &self,
+        index: usize,
+        identity: &[u8; 24],
+        writable: bool,
+    ) -> io::Result<(File, bool)> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{
             Foundation::INVALID_HANDLE_VALUE,
@@ -471,17 +513,24 @@ impl WindowedHandles {
             }
         };
         let mut reduced = false;
-        let file = match open(crate::shadow_native::METADATA_WRITE_ACCESS) {
-            Ok(file) => file,
-            // A file whose READONLY attribute completion restored refuses
-            // data-write rights; its metadata rights are asked again alone.
-            Err(error) if error.raw_os_error() == Some(5) => {
-                reduced = true;
-                open(crate::shadow_native::METADATA_WRITE_ACCESS & !0x6)
-                    .map_err(|error| failed("reopen by file ID", error.to_string(), error.kind()))?
-            }
-            Err(error) => {
-                return Err(failed("reopen by file ID", error.to_string(), error.kind()));
+        let file = if self.narrow && !writable {
+            reduced = true;
+            open(crate::shadow_native::METADATA_FILE_ACCESS)
+                .map_err(|error| failed("reopen by file ID", error.to_string(), error.kind()))?
+        } else {
+            match open(crate::shadow_native::METADATA_WRITE_ACCESS) {
+                Ok(file) => file,
+                // A file whose READONLY attribute completion restored refuses
+                // data-write rights; its metadata rights are asked again alone.
+                Err(error) if error.raw_os_error() == Some(5) => {
+                    reduced = true;
+                    open(crate::shadow_native::METADATA_WRITE_ACCESS & !0x6).map_err(|error| {
+                        failed("reopen by file ID", error.to_string(), error.kind())
+                    })?
+                }
+                Err(error) => {
+                    return Err(failed("reopen by file ID", error.to_string(), error.kind()));
+                }
             }
         };
         let actual = info(&file, 18, 24).map_err(|error| {

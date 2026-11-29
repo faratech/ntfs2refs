@@ -1893,7 +1893,18 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             let Some(point) = item.reparse else {
                 return Ok(false);
             };
-            let handle_held = held(handles, index)?;
+            // A point is set on a fresh file through a handle with its
+            // data-write rights, which a file object's handle with metadata
+            // rights alone lacks (`object_handles::narrows_file_handles`):
+            // it is opened again with them. A handle that has them is the
+            // one held; a recovery keeps the handles it opened.
+            let handle_held = if !recovering && !item.directory {
+                handles.held_writable(index)?.ok_or_else(|| {
+                    io::Error::other(format!("no handle is held for object {index}"))
+                })?
+            } else {
+                held(handles, index)?
+            };
             let handle: &File = &handle_held;
             if info(handle, 18, 24)? != identity_of(handles, index)? {
                 return Err(invalid(

@@ -184,6 +184,18 @@ fn reopen(file: &File, access: u32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// A stream's metadata handle, just opened from its placeholder or guard,
+/// held to the stream: its access-time updates suppressed, an ordinary
+/// file, with the identity the placeholder had.
+fn transfer_checked(handle: &File, identity: &[u8]) -> io::Result<()> {
+    suppress_access(handle)?;
+    validate_open_type(handle, false)?;
+    if info(handle, 18, 24)? != identity {
+        return Err(invalid("private metadata transfer identity differs"));
+    }
+    Ok(())
+}
+
 pub(super) fn complete(
     tree: PrivateTree,
     input: &[Input<'_>],
@@ -450,10 +462,26 @@ fn complete_domain_body(
             .keys()
             .filter(|key| key.name_utf16.is_empty())
             .count();
+    // In a run that checks and verifies once a file object's handle holds
+    // metadata rights alone (`object_handles::narrows_file_handles`). With
+    // no data rights it is outside Windows' sharing check, which considers
+    // only read, execute, write, append and delete access: it is opened
+    // from the placeholder while the placeholder is still open, checked,
+    // and then the placeholder closes, one reopen where there were two.
+    let narrow = super::object_handles::narrows_file_handles() && tree.recovery_origin.is_none();
+    let metadata_access = if narrow {
+        crate::shadow_native::METADATA_FILE_ACCESS
+    } else {
+        crate::shadow_native::METADATA_WRITE_ACCESS
+    };
     let handle_limit = tree.placeholder_handle_limit();
-    let reopen_volume = match handle_limit {
-        Some(_) => Some(tree.volume.try_clone()?),
-        None => None,
+    // A narrow window opens a file again with its data-write rights where a
+    // pass asks for them (`held_writable`), by its file ID, whether or not
+    // it ever closes one.
+    let reopen_volume = if handle_limit.is_some() || narrow {
+        Some(tree.volume.try_clone()?)
+    } else {
+        None
     };
     let handle_payer = tree.memory.as_ref().map(|memory| memory.payer());
     tree.metadata_files = Some(super::object_handles::WindowedHandles::new(
@@ -461,6 +489,7 @@ fn complete_domain_body(
         reopen_volume,
         handle_limit.unwrap_or(usize::MAX),
         handle_payer.as_deref(),
+        narrow,
     )?);
     let most_streams = tree.files.round_limit().max(1);
     let mut placeholder = 0usize;
@@ -525,59 +554,87 @@ fn complete_domain_body(
                     .ok_or_else(|| invalid("metadata handles: a stream of a batch has no file"))
             })
             .collect::<io::Result<Vec<&File>>>()?;
+        // Each stream's file is opened again from its placeholder: with
+        // metadata rights alone (`narrow`), the handle it keeps, checked
+        // here; otherwise, or where Windows still reports a sharing
+        // violation, a zero-access guard, opened again below once the
+        // placeholder is closed. `true` marks the handle kept.
         let guarded = super::super::each_at_once(
             helper_payer.as_deref(),
             &handles,
             |_| Some(HANDLE_WORKSPACE),
-            |file| -> io::Result<(Vec<u8>, File)> {
-                let guard = reopen(file, 0)?;
-                Ok((info(file, 18, 24)?, guard))
+            |file| -> io::Result<(Vec<u8>, File, bool)> {
+                const ERROR_SHARING_VIOLATION: i32 = 32;
+                let identity = info(file, 18, 24)?;
+                if narrow {
+                    match reopen(file, metadata_access) {
+                        Ok(handle) => {
+                            transfer_checked(&handle, &identity)?;
+                            return Ok((identity, handle, true));
+                        }
+                        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok((identity, reopen(file, 0)?, false))
             },
         );
         drop(handles);
-        let mut guards: Vec<(StreamKey, Vec<u8>, File)> = Vec::with_capacity(batch.len());
+        // A stream, its identity, its guard or kept handle, and whether
+        // the handle was kept.
+        type Transfer = (StreamKey, Vec<u8>, File, bool);
+        let mut guards: Vec<Transfer> = Vec::with_capacity(batch.len());
         for ((key, held, file), guarded) in batch.drain(..).zip(guarded) {
-            let (identity, guard) = guarded?;
-            // The guard holds the stream; its read/write handle closes.
+            let (identity, guard, kept) = guarded?;
+            // The guard, or the handle kept, holds the stream; its
+            // read/write handle closes.
             let placeholder_owned = held.is_some();
             drop(held);
             drop(file);
             if placeholder_owned {
                 tree.files.close_for_metadata(&key)?;
             }
-            guards.push((key, identity, guard));
+            guards.push((key, identity, guard, kept));
         }
-        let units: Vec<&[(StreamKey, Vec<u8>, File)]> = objects
+        let units: Vec<&[Transfer]> = objects
             .iter()
             .map(|streams| &guards[streams.clone()])
             .collect();
         // One result for each stream of the object, up to and with the
-        // first that fails: the streams after it are not asked.
-        let opened = super::super::each_at_once(
-            helper_payer.as_deref(),
-            &units,
-            |_| Some(HANDLE_WORKSPACE),
-            |streams| -> Vec<io::Result<File>> {
-                let mut opened = Vec::with_capacity(streams.len());
-                for (_, identity, guard) in streams.iter() {
-                    let handle = (|| -> io::Result<File> {
-                        let handle = reopen(guard, crate::shadow_native::METADATA_WRITE_ACCESS)?;
-                        suppress_access(&handle)?;
-                        validate_open_type(&handle, false)?;
-                        if info(&handle, 18, 24)? != *identity {
-                            return Err(invalid("private metadata transfer identity differs"));
+        // first that fails: the streams after it are not asked. `None` is
+        // a stream whose handle was kept above.
+        let opened = if guards.iter().all(|(_, _, _, kept)| *kept) {
+            units
+                .iter()
+                .map(|streams| streams.iter().map(|_| Ok(None)).collect())
+                .collect()
+        } else {
+            super::super::each_at_once(
+                helper_payer.as_deref(),
+                &units,
+                |_| Some(HANDLE_WORKSPACE),
+                |streams| -> Vec<io::Result<Option<File>>> {
+                    let mut opened = Vec::with_capacity(streams.len());
+                    for (_, identity, guard, kept) in streams.iter() {
+                        if *kept {
+                            opened.push(Ok(None));
+                            continue;
                         }
-                        Ok(handle)
-                    })();
-                    let failed = handle.is_err();
-                    opened.push(handle);
-                    if failed {
-                        break;
+                        let handle = (|| -> io::Result<File> {
+                            let handle = reopen(guard, metadata_access)?;
+                            transfer_checked(&handle, identity)?;
+                            Ok(handle)
+                        })();
+                        let failed = handle.is_err();
+                        opened.push(handle.map(Some));
+                        if failed {
+                            break;
+                        }
                     }
-                }
-                opened
-            },
-        );
+                    opened
+                },
+            )
+        };
         drop(units);
         // In the streams' order: a stream's guard goes once its handle is
         // held, and the first failure ends the pass, so that no result is
@@ -585,10 +642,16 @@ fn complete_domain_body(
         let count = guards.len() as u64;
         let mut streams = guards.drain(..);
         for handle in opened.into_iter().flatten() {
-            let (key, identity, _guard) = streams.next().ok_or_else(|| {
+            let (key, identity, guard, _) = streams.next().ok_or_else(|| {
                 invalid("metadata handles: a handle was taken for a stream outside its batch")
             })?;
-            let handle = handle?;
+            let handle = match handle? {
+                Some(handle) => {
+                    drop(guard);
+                    handle
+                }
+                None => guard,
+            };
             if key.name_utf16.is_empty() {
                 if tree.metadata_targets.contains_key(&key.object_index) {
                     return Err(invalid("duplicate canonical metadata handle"));
@@ -610,7 +673,7 @@ fn complete_domain_body(
                 drop((key, handle));
             }
         }
-        if let Some((key, _, _)) = streams.next() {
+        if let Some((key, _, _, _)) = streams.next() {
             return Err(invalid(&format!(
                 "metadata handles: no handle was taken for a stream of object {}",
                 key.object_index

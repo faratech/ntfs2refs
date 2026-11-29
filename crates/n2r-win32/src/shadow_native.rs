@@ -3252,6 +3252,24 @@ fn suppress_access(file: &File) -> io::Result<()> {
 /// never refused.
 pub(crate) const METADATA_WRITE_ACCESS: u32 = 0x011e_01bf;
 
+/// [`METADATA_WRITE_ACCESS`] without FILE_READ_DATA, FILE_WRITE_DATA,
+/// FILE_APPEND_DATA and FILE_EXECUTE (0x27): the rights of a file object's
+/// metadata handle in a fresh metadata completion of a run that checks and
+/// verifies once (`object_handles::narrows_file_handles`). Every call that
+/// completion makes through such a handle takes these: queries of its
+/// information, streams and mapping (any access), its security
+/// (READ_CONTROL, WRITE_DAC, WRITE_OWNER, ACCESS_SYSTEM_SECURITY, which
+/// BackupWrite of a security stream uses as well), its extended attributes
+/// (FILE_READ_EA, FILE_WRITE_EA), its basic information and the timestamp
+/// suppression (FILE_WRITE_ATTRIBUTES), a hard link made to it
+/// (FileLinkInformation asks no right of the file). A reparse point is set
+/// through a handle opened again with the data-write rights
+/// (`WindowedHandles::held_writable`), and a file is flushed only in a run
+/// that does not check once. Holding no data rights, such a handle is
+/// outside Windows' sharing check, which considers only read, execute,
+/// write, append and delete access.
+pub(crate) const METADATA_FILE_ACCESS: u32 = METADATA_WRITE_ACCESS & !0x27;
+
 /// FILE_FLAG_BACKUP_SEMANTICS on a file that is created in, or opened from, a
 /// private directory. Without it Windows decides by the directory's own
 /// descriptor whether a file may be added, and that descriptor admits SYSTEM
@@ -8581,6 +8599,7 @@ mod tests {
             METADATA_WRITE_ACCESS,
             METADATA_WRITE_ACCESS | DELETE,
             METADATA_WRITE_ACCESS & !0x6,
+            METADATA_FILE_ACCESS,
             PROTECTED_READ_ACCESS,
             PROTECTED_READ_ACCESS | 0x10100,
             0x0102_0189,
@@ -8592,6 +8611,11 @@ mod tests {
         // them, and metadata handles never ask for DELETE.
         assert_eq!(METADATA_WRITE_ACCESS | 0x40, 0x011e_01ff);
         assert_eq!(METADATA_WRITE_ACCESS & DELETE, 0);
+        // A file object's metadata handle in a fast completion holds no
+        // data right (read, write, append, execute) and so takes no part
+        // in Windows' sharing check.
+        assert_eq!(METADATA_FILE_ACCESS, 0x011e_0198);
+        assert_eq!(METADATA_FILE_ACCESS & (0x1 | 0x2 | 0x4 | 0x20 | DELETE), 0);
     }
 
     #[test]

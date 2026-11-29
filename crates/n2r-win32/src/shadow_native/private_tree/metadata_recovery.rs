@@ -860,6 +860,8 @@ pub fn adopt_domain(
         Some(enrollment.volume.try_clone()?),
         file_window,
         Some(payer.as_ref()),
+        // A recovery keeps the rights its handles were opened with.
+        false,
     )?;
     // No two objects may share an identity: checked through sorted working
     // storage where the payer offers it, by a set otherwise.

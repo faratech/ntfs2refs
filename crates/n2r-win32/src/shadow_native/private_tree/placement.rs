@@ -217,15 +217,24 @@ fn validate_stream_slots(tree: &PrivateTree, input: &impl InputDomain) -> io::Re
             "stream placement slot/placeholder coverage differs",
         ));
     }
-    let mut keys = BTreeSet::new();
+    // No set of every stream is built: the slots come in two runs, the
+    // unnamed streams' and the named streams', each in strictly increasing
+    // key order, so a stream reached twice is one that does not follow the
+    // one before it in its run (an unnamed and a named stream are never the
+    // same). Distinct slots that each reach a placeholder, as many as there
+    // are placeholders, reach every placeholder.
+    let mut previous: Option<StreamKey> = None;
     for (slot, key) in tree.slot_keys() {
         let key = &key;
+        let follows = previous.as_ref().is_none_or(|before| {
+            before < key || (before.name_utf16.is_empty() && !key.name_utf16.is_empty())
+        });
         if u32::try_from(slot).is_err()
             || key.object_index >= input.len()
             || (key.name_utf16.is_empty() && slot != key.object_index)
             || (!key.name_utf16.is_empty() && slot < input.len())
             || !tree.files.contains_key(key)
-            || !keys.insert(key.clone())
+            || !follows
         {
             return Err(invalid("stream placement slot is ambiguous or misbound"));
         }
@@ -241,9 +250,7 @@ fn validate_stream_slots(tree: &PrivateTree, input: &impl InputDomain) -> io::Re
         if stream.directory || stream.sparse.is_some() {
             return Err(invalid("directory carries a data placement slot"));
         }
-    }
-    if tree.files.keys().any(|key| !keys.contains(&key)) {
-        return Err(invalid("stream placement omits a placeholder"));
+        previous = Some(key.clone());
     }
     for (key, target) in &tree.sparse_targets {
         let owner = input.object(key.object_index)?;
@@ -272,8 +279,8 @@ fn validate_stream_slots(tree: &PrivateTree, input: &impl InputDomain) -> io::Re
                     &key.name_utf16,
                 )?
             || target.dense_length != target.layout.allocated_bytes()?
-            || (target.dense_length == 0 && (tree.files.contains_key(key) || keys.contains(key)))
-            || (target.dense_length != 0 && (!tree.files.contains_key(key) || !keys.contains(key)))
+            || (target.dense_length == 0 && tree.files.contains_key(key))
+            || (target.dense_length != 0 && !tree.files.contains_key(key))
         {
             return Err(invalid("sparse target or dense carrier coverage differs"));
         }

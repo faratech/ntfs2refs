@@ -1203,6 +1203,15 @@ pub trait NativeObservationDomain {
     fn check_deferred_row(&self, _index: usize, _row: &NativeObservationRow<'_>) -> io::Result<()> {
         Ok(())
     }
+    /// Whether every row this domain hands to the validation of its rows has
+    /// been held, before it is marked there, to the closure of its
+    /// identities over its request: its observation, logical and namespace
+    /// identities are its request's (`PagedNativeObservation`'s opening, or
+    /// [`Self::check_deferred_row`] where that was left to the
+    /// comparison). The default promises nothing.
+    fn closes_row_identities(&self) -> bool {
+        false
+    }
     /// Where the check of every row was left to the comparison
     /// ([`Self::validation_deferred`]), reserves now the working memory that
     /// check cannot do without, and holds it for it: called before the
@@ -1801,6 +1810,35 @@ fn validate_domain_resources_now(
     validate_domain_resources_irregular(domain)
 }
 
+/// Whether the validation of a regular paged `domain` needs no identity
+/// map: every row's four identities are its request's
+/// ([`NativeObservationDomain::closes_row_identities`]), and the request's
+/// record numbers strictly increase from row to row (paged selectors,
+/// checked on every row), each below 2^48 (`validate_request_row`), so no
+/// two rows share a reference. The map's three set equalities and its
+/// refusal of a repeated request then hold of every domain that passes
+/// those per-row checks, and it refuses no other: it was a map of every
+/// object of the volume, prepaid at 1.5 KiB each (3 GiB at two million
+/// files), for what each row's own checks already decide.
+fn identity_map_implied<D: NativeObservationDomain + ?Sized>(domain: &D) -> bool {
+    domain.closes_row_identities() && domain.header().request.has_paged_selectors()
+}
+
+/// The working memory the validation of the regular paged `domain` of
+/// `count` rows reserves for its identity map (`reserve_validation_working`):
+/// a page where the map is implied by each row's checks
+/// ([`identity_map_implied`]), else the map's bound.
+pub(crate) fn validation_identity_map_bytes<D: NativeObservationDomain + ?Sized>(
+    domain: &D,
+    count: usize,
+) -> io::Result<u64> {
+    if identity_map_implied(domain) {
+        Ok(4096)
+    } else {
+        validation_identity_bytes(count)
+    }
+}
+
 /// The working memory the validation of a regular paged domain of `count`
 /// rows reserves for its identity map (`reserve_validation_working`).
 pub(crate) fn validation_identity_bytes(count: usize) -> io::Result<u64> {
@@ -1933,7 +1971,11 @@ fn validate_regular_paged_resources(
                 )?,
             )?;
     }
-    let identity_bytes = validation_identity_bytes(count)?;
+    // Where each row's checks decide what the map would, no map is kept
+    // (`identity_map_implied`); each row's four identities are still held
+    // to its request's below.
+    let implied = identity_map_implied(domain);
+    let identity_bytes = validation_identity_map_bytes(domain, count)?;
     // Declared BEFORE the map so storage drops before its actual payment.
     let _identity_memory = domain.reserve_validation_working(identity_bytes)?;
     let mut identities = std::collections::BTreeMap::<u64, u8>::new();
@@ -1970,7 +2012,14 @@ fn validate_regular_paged_resources(
         }
         let row = owner.request();
         validate_request_row(&header.request, &row)?;
-        let flags = mark_native_identity(&mut identities, row.identity.reference(), 1, count)?;
+        // Implied: a reference repeated from an earlier row is a record
+        // number that does not increase, refused just below on this row,
+        // where the map refused it.
+        let flags = if implied {
+            0
+        } else {
+            mark_native_identity(&mut identities, row.identity.reference(), 1, count)?
+        };
         if flags & 1 != 0
             || (header.request.has_paged_selectors()
                 && previous.is_some_and(|n| n >= row.identity.record_number))
@@ -2189,7 +2238,15 @@ fn validate_regular_paged_resources(
             (owner.logical()?.identity.reference(), 4),
             (owner.namespace()?.identity.reference(), 8),
         ] {
-            mark_native_identity(&mut identities, identity, bit, count)?;
+            if implied {
+                // The domain's closure made each of them the request's
+                // before this row was marked; held to it here as well.
+                if identity != owner.request().identity.reference() {
+                    return Err(invalid());
+                }
+            } else {
+                mark_native_identity(&mut identities, identity, bit, count)?;
+            }
         }
         if deferred {
             // This row's own bounds, refused below for the domain, are
@@ -2226,8 +2283,8 @@ fn validate_regular_paged_resources(
                 a.native_semantic_byte_budget()
             })
         || a.namespace_evidence_bytes > limits.namespace_evidence_bytes as u64
-        || identities.len() != count
-        || identities.values().any(|flags| *flags != 15)
+        || (!implied
+            && (identities.len() != count || identities.values().any(|flags| *flags != 15)))
         || data.audit.limit_bytes != limits.logical_read_bytes
         || data.audit.reserved_bytes > limits.logical_read_bytes
         || data.audit.bytes_read > data.audit.reserved_bytes

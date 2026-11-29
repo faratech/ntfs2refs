@@ -1382,6 +1382,11 @@ impl NativeObservationDomain for PagedNativeObservation {
             Ok(())
         }
     }
+    fn closes_row_identities(&self) -> bool {
+        // Every row was held to `identity_closure` by the opening, or is
+        // held to it by `check_deferred_row` before the validation marks it.
+        true
+    }
     fn reserve_deferred_validation(&self) -> io::Result<()> {
         // The opening reserved this memory for its check and returned it
         // when the check ended. Left to the comparison, the check reserves
@@ -1398,7 +1403,7 @@ impl NativeObservationDomain for PagedNativeObservation {
         {
             return Ok(());
         }
-        let bytes = crate::attestation::validation_identity_bytes(self.files.len())?;
+        let bytes = crate::attestation::validation_identity_map_bytes(self, self.files.len())?;
         let lease = memory.accountant.reserve(bytes)?;
         *self.validation_working.borrow_mut() = Some((bytes, lease));
         Ok(())

@@ -1026,7 +1026,11 @@ plain").
     is held to Windows' map of it, Windows confirms, without reading it,
     that its valid data runs to its end (a stream it does not say that of
     is read through Windows like any other), and the checksum of its raw
-    reading is what the new volume is checked against.
+    reading is what the new volume is checked against. An object's extended
+    attributes are listed without asking its handle for its mode and its
+    identity before and after (as its reparse point already was): the
+    source is offline, read-only and held, and a handle names one object for
+    as long as it is open.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

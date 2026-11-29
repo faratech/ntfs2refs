@@ -327,6 +327,44 @@ fn source_snapshot(file: &File, require_case: bool) -> Snapshot {
     snapshot
 }
 
+/// [`source_snapshot`] or, with a row bound, [`source_snapshot_paged`] of an
+/// object of the frozen source, through a handle the observation opened
+/// itself without FILE_FLAG_OVERLAPPED on a volume held READ_ONLY, in a run
+/// that verifies once: the same queries, except that the extended attributes
+/// are enumerated by themselves
+/// ([`crate::extended_attributes_native::capture_held_readonly`]), without
+/// the handle's mode or an identity before and after, as its reparse point
+/// is read where it is asked for alone. They are asked for after the reparse
+/// point rather than before it; nothing else differs.
+fn source_snapshot_held_readonly(
+    file: &File,
+    require_case: bool,
+    maximum: Option<usize>,
+) -> Snapshot {
+    let mut snapshot = match maximum {
+        Some(maximum) => source_snapshot_paged_scoped(file, false, maximum, false, true),
+        None => {
+            let mut snapshot = snapshot(file);
+            snapshot.reparse = Some(match crate::reparse_native::capture(file) {
+                Ok(point) => ReparseObservation { point, error: None },
+                Err(error) => ReparseObservation {
+                    point: None,
+                    error: Some(error.to_string()),
+                },
+            });
+            snapshot
+        }
+    };
+    match crate::extended_attributes_native::capture_held_readonly(file) {
+        Ok(set) => snapshot.extended_attributes = Some(set),
+        Err(error) => snapshot.extended_attributes_error = Some(error.to_string()),
+    }
+    if require_case {
+        snapshot.directory_case_sensitivity = source_directory_case(file, &snapshot.queries);
+    }
+    snapshot
+}
+
 /// The new paged source path asks Windows for the complete required descriptor
 /// length. Its explicit row budget replaces the old fixed output buffer; both
 /// independent security APIs still run on the same held metadata handle.
@@ -991,18 +1029,28 @@ impl SourceObjects<'_> {
         }
         // SAFETY: transfer the newly acquired unique file-handle ownership.
         let file = unsafe { File::from_raw_handle(handle) };
+        // The handle was opened here without FILE_FLAG_OVERLAPPED, on the
+        // frozen source, which `route` holds to a read-only disk: in a run
+        // that verifies once its extended attributes are enumerated alone.
+        let held_readonly = crate::verify_policy::verifies_once();
         let snapshot = |file: &File| match self.paged_security_limit {
+            _ if held_readonly => source_snapshot_held_readonly(
+                file,
+                request.requires_directory_case_sensitivity(),
+                self.paged_security_limit,
+            ),
             Some(maximum) => {
                 source_snapshot_paged(file, request.requires_directory_case_sensitivity(), maximum)
             }
             None => source_snapshot(file, request.requires_directory_case_sensitivity()),
         };
         obs.before = Some(snapshot(&file));
-        // The identity the snapshot read is the one its extended attributes
-        // were held to after their enumeration, through this handle, where
-        // that enumeration succeeded; only queries follow it (the reparse
-        // point, the case mark, the stream list). The default stream's
-        // identity before its observation is that answer, not asked again.
+        // The identity the snapshot read, through this handle with only
+        // queries since (where they enumerated the extended attributes, the
+        // identity after that enumeration was held to it): the default
+        // stream's identity before its observation is that answer, not asked
+        // again. Only queries follow it (the reparse point, the case mark,
+        // the stream list).
         let known_identity = obs
             .before
             .as_ref()

@@ -51,6 +51,11 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 /// - Windows reading the contents of a plain stream and the raw reading of
 ///   it (Windows' map of the stream is still held to the raw run list, and
 ///   Windows still confirms that its valid data runs to its end);
+/// - the mode of a source object's handle and its identity before and after
+///   its extended attributes are listed: the handle was opened by the
+///   observation without FILE_FLAG_OVERLAPPED on the frozen source, and a
+///   handle names one object while it is open (its reparse point is read
+///   the same way);
 /// - the shadow's payloads and metadata (its short-name links' among them)
 ///   read back before the capture and again by the walk of the frozen
 ///   shadow, and its directories listed again after their metadata is

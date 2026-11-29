@@ -36,8 +36,13 @@ const BLOCK_ROWS: usize = 256;
 /// or at this many bytes of rows, whichever comes first.
 const BLOCK_BYTES: u64 = 2 * 1024 * 1024;
 /// What paged rows reserve for themselves: two blocks read back from the
-/// file, the file's page and chunk buffers, and the list of blocks.
+/// file, the file's page and chunk buffers, the list of blocks and the
+/// identities of the blocks read back last ([`IDENTITY_WINDOW`]).
 const STORE_BYTES: u64 = 16 * 1024 * 1024;
+/// The blocks whose identities are kept once read back from the file: at
+/// most 64 times 256 rows of 25 bytes, 400 KiB, inside [`STORE_BYTES`].
+const IDENTITY_WINDOW: usize = 64;
+type BlockIdentities = Arc<Vec<Option<[u8; 24]>>>;
 
 pub struct Rows {
     store: Store,
@@ -93,11 +98,13 @@ struct State {
     // A measured reservation for the first unwritten block, if it had to
     // wait for scratch. Blocks cannot overtake one another.
     next_spill_bound: Option<u64>,
-    // Every row's native file identity (24 bytes), or none where the row
-    // has none to give: asked for by index in no order (a link's parent
-    // and target), which rows in the file could answer only by reading a
-    // block back for each.
-    identities: Vec<Option<[u8; 24]>>,
+    // The identities of blocks in the file, read back from the block's
+    // identity records alone, the one read last at the end. Identities are
+    // asked for by index in no order (a link's parent and target, a
+    // directory's children), which the rows in the file could answer only
+    // by reading a block back for each. (They were all kept in memory, 64
+    // bytes a row charged: 128 MiB at two million objects.)
+    identity_window: Vec<(usize, BlockIdentities)>,
     // The block being filled, each row with the reservation it came with.
     tail: Vec<ObjectReport>,
     tail_leases: Vec<Lease>,
@@ -423,6 +430,76 @@ impl State {
         self.window.push((number, Arc::clone(&rows)));
         Ok(rows)
     }
+    /// The identity of the row at `index`, where it is at hand: from its
+    /// block in memory, or from the block's identity records in the file.
+    /// `None` where the row has none to give; its row says why.
+    fn identity(&mut self, index: usize) -> io::Result<Option<[u8; 24]>> {
+        self.check()?;
+        let number = self.block_of(index)?;
+        let at = index - self.blocks[number].first;
+        let rows = self.blocks[number]
+            .held
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| {
+                self.window
+                    .iter()
+                    .find(|(held, _)| *held == number)
+                    .map(|(_, rows)| Arc::clone(rows))
+            });
+        if let Some(rows) = rows {
+            return Ok(identity_of(&rows[at]).ok());
+        }
+        if let Some(place) = self
+            .identity_window
+            .iter()
+            .position(|(held, _)| *held == number)
+        {
+            let entry = self.identity_window.remove(place);
+            let identity = entry.1[at];
+            self.identity_window.push(entry);
+            return Ok(identity);
+        }
+        // Not kept as a failure: on its own thread the same block is there.
+        self.file.get()?;
+        if self.writing {
+            if !self.complete {
+                return Err(failed(
+                    "an identity was asked for while rows were still added",
+                ));
+            }
+            let written = self.write_held()?;
+            drop(self.release_written(written));
+            self.finish_file()?;
+        }
+        if number >= self.written_blocks {
+            return Err(failed("a block is in neither memory nor the file"));
+        }
+        let FileState::Reading(reader) = self.file.get()? else {
+            return Err(failed("a block is in neither memory nor the file"));
+        };
+        let identities = match {
+            let _timed = crate::perf::scope(crate::perf::Point::RowsSpillRead);
+            reader.read_identities(number as u64)
+        } {
+            Ok(identities) => identities,
+            Err(error) => {
+                self.failed = Some(error.to_string());
+                return Err(failed(error));
+            }
+        };
+        if identities.len() != self.blocks[number].rows {
+            let reason = "a block's identities came back with another number of rows";
+            self.failed = Some(reason.to_owned());
+            return Err(failed(reason));
+        }
+        let identity = identities[at];
+        if self.identity_window.len() >= IDENTITY_WINDOW {
+            self.identity_window.remove(0);
+        }
+        self.identity_window.push((number, Arc::new(identities)));
+        Ok(identity)
+    }
 }
 
 impl Paged {
@@ -493,10 +570,6 @@ impl Paged {
         if rows.is_empty() {
             return Ok(());
         }
-        // The rows' identities stay in memory: 25 bytes a row, and what the
-        // vector of them grows by.
-        let kept = payer.reserve((rows.len() as u64).saturating_mul(64))?;
-        self.lock()?._leases.push(kept);
         // The window holds two blocks read back: it has to cover this one.
         // The spill wire decodes separate snapshot owners. Include them
         // and the growing Vec, with room on both sides of a reallocation.
@@ -601,7 +674,7 @@ impl Rows {
                 blocks: Vec::new(),
                 written_blocks: 0,
                 next_spill_bound: None,
-                identities: Vec::new(),
+                identity_window: Vec::new(),
                 tail: Vec::new(),
                 tail_leases: Vec::new(),
                 tail_slots: None,
@@ -704,7 +777,6 @@ impl Rows {
             ));
         };
         let bytes = spill_row_bytes(&row)?;
-        let identity = identity_of(&row).ok();
         let capacity = {
             let state = paged.lock()?;
             state.check()?;
@@ -735,8 +807,6 @@ impl Rows {
                 }
                 state.tail_slots = slots;
             }
-            state.identities.try_reserve(1).map_err(io::Error::other)?;
-            state.identities.push(identity);
             state.tail.push(row);
             state.tail_leases.push(lease);
             state.tail_bytes = state.tail_bytes.saturating_add(bytes);
@@ -870,16 +940,18 @@ impl Rows {
     }
 
     /// The native file identity of the row at `index`: 24 bytes of its
-    /// first snapshot. Rows in blocks keep them in memory.
+    /// first snapshot. Rows in blocks answer from the block in memory, or
+    /// from the block's identity records in the file without its rows,
+    /// through a window of the blocks asked for last.
     pub(super) fn identity(&self, index: usize) -> io::Result<[u8; 24]> {
         if let Store::Paged(paged) = &self.store {
-            let state = paged.lock()?;
-            match state.identities.get(index) {
-                Some(Some(identity)) if state.complete => return Ok(*identity),
-                Some(_) => {}
-                None => return Err(absent(index, state.count)),
+            let found = paged.lock()?.identity(index)?;
+            paged.touch();
+            if let Some(identity) = found {
+                return Ok(identity);
             }
         }
+        // A row with no identity to give: its row says why.
         self.with(index, identity_of)
     }
 
@@ -1455,7 +1527,7 @@ mod tests {
         }
         /// What the rows hold whatever becomes of the blocks.
         fn own(&self) -> u64 {
-            STORE_BYTES + self.expected.len() as u64 * 64
+            STORE_BYTES
         }
     }
 

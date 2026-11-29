@@ -68,6 +68,79 @@ fn identity_of(
     })
 }
 
+/// The objects in the order the restoring passes take them: by depth, and
+/// in object order within a depth (a stable sort by depth). It was a vector
+/// of every object's index, depth and flags (24 bytes an object) and one of
+/// the files with other names; it is an object's index in depth order and
+/// its flags (five bytes an object), the depths as runs, and the files with
+/// other names a flag taken in object order.
+#[derive(Default)]
+struct DepthOrder {
+    // An object's depth, by object, until the order is made.
+    depths: Vec<u32>,
+    flags: Vec<u8>,
+    order: Vec<u32>,
+    // Each depth and the position in `order` where it ends.
+    runs: Vec<(usize, usize)>,
+}
+impl DepthOrder {
+    /// Notes object `index` (the objects come in order).
+    fn push(&mut self, index: usize, depth: usize, flags: u8) -> io::Result<()> {
+        if index != self.flags.len() {
+            return Err(invalid("restoration order objects are out of order"));
+        }
+        let depth = u32::try_from(depth).map_err(|_| invalid("object depth exceeds 32 bits"))?;
+        self.depths.try_reserve(1).map_err(io::Error::other)?;
+        self.flags.try_reserve(1).map_err(io::Error::other)?;
+        self.depths.push(depth);
+        self.flags.push(flags);
+        Ok(())
+    }
+    /// Puts the objects in depth order, object order within a depth.
+    fn finish(&mut self) -> io::Result<()> {
+        let mut counts = BTreeMap::<u32, usize>::new();
+        for &depth in &self.depths {
+            *counts.entry(depth).or_default() += 1;
+        }
+        let mut starts = BTreeMap::new();
+        let mut end = 0usize;
+        self.runs.clear();
+        for (&depth, &count) in &counts {
+            starts.insert(depth, end);
+            end += count;
+            self.runs.push((depth as usize, end));
+        }
+        let mut order = vec![0u32; self.depths.len()];
+        for (index, depth) in self.depths.iter().enumerate() {
+            let at = starts.get_mut(depth).expect("counted depth");
+            order[*at] = u32::try_from(index).map_err(|_| invalid("object index exceeds 32 bits"))?;
+            *at += 1;
+        }
+        self.order = order;
+        self.depths = Vec::new();
+        Ok(())
+    }
+    fn len(&self) -> usize {
+        self.flags.len()
+    }
+    /// Every object as (index, depth, flags), in depth order.
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (usize, usize, u8)> + '_ {
+        (0..self.order.len()).map(move |position| {
+            let index = self.order[position] as usize;
+            let run = self.runs.partition_point(|&(_, end)| end <= position);
+            (index, self.runs[run].0, self.flags[index])
+        })
+    }
+    /// The files with other names, in object order.
+    fn linked(&self) -> impl Iterator<Item = usize> + '_ {
+        self.flags
+            .iter()
+            .enumerate()
+            .filter(|(_, flags)| **flags & 8 != 0)
+            .map(|(index, _)| index)
+    }
+}
+
 /// A check that no two objects share a key, without a set of every key:
 /// the keys are put in order through the payer's working storage
 /// ([`super::spill_sort::SpillSort`], in memory while they fit its batch)
@@ -909,6 +982,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     const DIRECTORY: u8 = 1;
     const EXTENDED_ATTRIBUTES: u8 = 2;
     const REPARSE: u8 = 4;
+    const LINKED: u8 = 8;
     // Reuse the existing prepaid scalar slot; the feature flags add no index
     // allocation. The held InputDomain is immutable throughout completion.
     const _: () = assert!(
@@ -919,8 +993,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // name (see the listing refresh further down). Both are noted where the
     // objects are decoded for their shape, in the objects' order. A pass of
     // its own decoded every object once more for them.
-    let mut ordered = Vec::new();
-    let mut linked = Vec::new();
+    let mut ordered = DepthOrder::default();
     let metadata_progress = |pass, completed| {
         input.progress(
             crate::progress::Update::new(
@@ -1041,10 +1114,9 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                 let flags = (u8::from(item.directory) * DIRECTORY)
                     | (u8::from(item.extended_attributes.is_some()) * EXTENDED_ATTRIBUTES)
                     | (u8::from(item.reparse.is_some()) * REPARSE);
-                ordered.push((index, item.components.len(), flags));
-                if !item.directory && !item.additional_names.is_empty() {
-                    linked.push(index);
-                }
+                let flags = flags
+                    | (u8::from(!item.directory && !item.additional_names.is_empty()) * LINKED);
+                ordered.push(index, item.components.len(), flags)?;
                 if resource_admission.map_or(item.components.len() > 16, |_| {
                     !super::hard_links::resource_path_valid(&resource_root, item.components)
                 }) || item
@@ -1276,7 +1348,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // Pass 2 gathered `ordered` and `linked`; they come from the first pass
     // now, and this says that there is nothing left of it to wait for.
     metadata_progress(2, input.len() as u64);
-    ordered.sort_by_key(|(_, depth, _)| *depth);
+    ordered.finish()?;
     let mut dacl_protection_updates = 0usize;
     let mut sacl_protection_updates = 0usize;
     let mut provisional_security_objects = 0usize;
@@ -1300,12 +1372,12 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     let mut security_order = ordered
         .iter()
         .filter(|(_, _, flags)| *flags & DIRECTORY != 0)
-        .map(|&(index, depth, _)| (index, depth))
+        .map(|(index, depth, _)| (index, depth))
         .chain(
             ordered
                 .iter()
                 .filter(|(_, _, flags)| *flags & DIRECTORY == 0)
-                .map(|&(index, _, _)| (index, usize::MAX)),
+                .map(|(index, _, _)| (index, usize::MAX)),
         )
         .peekable();
     let mut security_done = 0u64;
@@ -1518,7 +1590,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             .iter()
             .enumerate()
             .filter(|(_, (_, _, flags))| flags & EXTENDED_ATTRIBUTES != 0)
-            .map(|(ordinal, &(index, _, _))| (ordinal, index, 0)),
+            .map(|(ordinal, (index, _, _))| (ordinal, index, 0)),
         // What is there and what is set, with their native forms.
         4 * crate::extended_attributes::MAX_EA_BYTES as u64,
         |ordinal| metadata_progress(4, ordinal),
@@ -1580,7 +1652,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             .iter()
             .enumerate()
             .filter(|(_, (_, _, flags))| flags & REPARSE != 0)
-            .map(|(ordinal, &(index, _, _))| (ordinal, index, 0)),
+            .map(|(ordinal, (index, _, _))| (ordinal, index, 0)),
         // A reparse buffer is at most 16 KiB; its native form and a copy.
         65536,
         |ordinal| metadata_progress(5, ordinal),
@@ -1658,10 +1730,10 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     super::change_objects(
         input,
         change_payer,
-        linked
-            .iter()
+        ordered
+            .linked()
             .enumerate()
-            .map(|(ordinal, &index)| (ordinal, index, 0)),
+            .map(|(ordinal, index)| (ordinal, index, 0)),
         // One name's path at a time, and the basic information set.
         1024 * 1024,
         |_| {},
@@ -1699,7 +1771,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             .iter()
             .rev()
             .enumerate()
-            .map(|(ordinal, &(index, depth, _))| (ordinal, index, depth)),
+            .map(|(ordinal, (index, depth, _))| (ordinal, index, depth)),
         // The basic information read and set.
         65536,
         |ordinal| metadata_progress(6, ordinal),

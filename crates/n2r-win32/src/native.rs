@@ -1864,6 +1864,26 @@ pub fn rediscover_general_volume_wait(
 struct AlignedBuffer {
     pointer: NonNull<u8>,
     layout: Layout,
+    // Given back to its thread's pool of idle buffers when dropped, rather
+    // than freed ([`Self::pooled`]).
+    pooled: bool,
+}
+/// An idle buffer of the pool ([`AlignedBuffer::pooled`]), and the cache
+/// payment that holds it: freed, with the payment, when the run's memory is
+/// short.
+struct IdleBuffer {
+    buffer: Option<AlignedBuffer>,
+    _paid: Box<dyn std::any::Any + Send>,
+}
+/// The most idle buffers a thread's pool keeps.
+const IDLE_BUFFERS: usize = 8;
+thread_local! {
+    // The thread's idle 4 MiB buffers, the most recently returned last. Each
+    // is a cache ([`crate::evict`]): held while the run's ledger pays for
+    // it and given up when memory is short. A buffer in use is paid for by
+    // its user's own lease, as a new one is.
+    static IDLE: std::cell::RefCell<Vec<crate::evict::Evictable<IdleBuffer>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 impl AlignedBuffer {
     fn new() -> io::Result<Self> {
@@ -1874,7 +1894,71 @@ impl AlignedBuffer {
         let pointer = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(|| {
             io::Error::new(io::ErrorKind::OutOfMemory, "aligned allocation failed")
         })?;
-        Ok(Self { pointer, layout })
+        Ok(Self {
+            pointer,
+            layout,
+            pooled: false,
+        })
+    }
+    /// A buffer from this thread's pool of idle ones where it holds one,
+    /// otherwise a new one; returned to the pool when dropped. Its bytes are
+    /// those it last held (initialized, not zeroed again): only for a user
+    /// that reads into it before it looks at it, as a read lane does.
+    fn pooled() -> io::Result<Self> {
+        let idle = IDLE
+            .try_with(|idle| {
+                let mut idle = idle.borrow_mut();
+                while let Some(held) = idle.pop() {
+                    let taken = held.get_mut().and_then(|mut held| held.buffer.take());
+                    if taken.is_some() {
+                        return taken;
+                    }
+                }
+                None
+            })
+            .ok()
+            .flatten();
+        let mut buffer = match idle {
+            Some(buffer) => buffer,
+            None => Self::new()?,
+        };
+        buffer.pooled = true;
+        Ok(buffer)
+    }
+    /// Keep the allocation of a pooled buffer that is being dropped in the
+    /// thread's pool, where the pool has room and the run's ledger pays for
+    /// it as a cache. False where it is to be freed.
+    fn keep_idle(&mut self) -> bool {
+        let room = IDLE
+            .try_with(|idle| {
+                let mut idle = idle.borrow_mut();
+                idle.retain(crate::evict::Evictable::is_held);
+                idle.len() < IDLE_BUFFERS
+            })
+            .unwrap_or(false);
+        if !room {
+            return false;
+        }
+        // Asked with the pool not borrowed: making room may give up caches
+        // of this thread, idle buffers among them.
+        let crate::evict::CachePayment::Paid(paid) = crate::evict::pay_for_cache(MAX_IO as u64)
+        else {
+            return false;
+        };
+        let idle = IdleBuffer {
+            buffer: Some(Self {
+                pointer: self.pointer,
+                layout: self.layout,
+                pooled: false,
+            }),
+            _paid: paid,
+        };
+        // The allocation is the idle buffer's from here on: where the pool
+        // is gone (the thread is ending) the idle buffer frees it as it is
+        // dropped, and it is not freed again.
+        let held = crate::evict::Evictable::new(idle);
+        let _ = IDLE.try_with(|idle| idle.borrow_mut().push(held));
+        true
     }
     fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: self uniquely owns MAX_IO initialized bytes at pointer.
@@ -1883,6 +1967,11 @@ impl AlignedBuffer {
 }
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
+        // A pooled buffer's allocation passes to the idle buffer made of it
+        // (`keep_idle`), which frees it in its turn: not here as well.
+        if self.pooled && self.keep_idle() {
+            return;
+        }
         // SAFETY: pointer/layout came from alloc_zeroed and are released once.
         unsafe {
             dealloc(self.pointer.as_ptr(), self.layout);
@@ -2047,6 +2136,9 @@ pub struct GeneralFrozenPartition {
     resource_budget: Option<crate::tree_resources::ResourceBudget>,
     freeze_observation: Option<GeneralFreezeObservation>,
     allocation_capture: Option<Arc<()>>,
+    // The storage profile, asked of Windows once (three queries) and kept:
+    // the disk is frozen and its passes ask for it many times.
+    io_profile: std::sync::OnceLock<crate::io_profile::IoProfile>,
 }
 
 /// Read-only view of an activated, persistently offline journal target. Unlike
@@ -2557,6 +2649,7 @@ impl GeneralExclusiveRecoveryTarget {
                     resource_budget: None,
                     freeze_observation: None,
                     allocation_capture: None,
+                    io_profile: Default::default(),
                     file,
                     binding,
                     frozen_state,
@@ -2799,6 +2892,7 @@ impl GeneralFrozenPartition {
             resource_budget: None,
             freeze_observation: None,
             allocation_capture: None,
+            io_profile: Default::default(),
         })
     }
 
@@ -2829,6 +2923,7 @@ impl GeneralFrozenPartition {
             resource_budget: None,
             freeze_observation: None,
             allocation_capture: None,
+            io_profile: Default::default(),
         })
     }
 
@@ -4169,6 +4264,7 @@ impl GeneralJournaledPartition {
                 resource_budget: None,
                 freeze_observation: None,
                 allocation_capture: None,
+                io_profile: Default::default(),
                 file,
                 binding,
                 frozen_state,
@@ -4845,7 +4941,9 @@ impl GeneralFrozenPartition {
 
     /// The storage transfer profile Windows reports for this frozen disk.
     pub fn io_profile(&self) -> crate::io_profile::IoProfile {
-        crate::io_profile::for_disk(&self.file)
+        self.io_profile
+            .get_or_init(|| crate::io_profile::for_disk(&self.file))
+            .clone()
     }
 
     /// Open `count` read lanes, each a fresh handle whose route must equal the
@@ -4866,7 +4964,9 @@ impl GeneralFrozenPartition {
                     file,
                     binding: self.binding.clone(),
                     position: 0,
-                    buffer: AlignedBuffer::new()?,
+                    // From the thread's idle buffers, and back to them when
+                    // the lane is dropped.
+                    buffer: AlignedBuffer::pooled()?,
                 })
             })
             .collect()
@@ -4893,7 +4993,7 @@ impl GeneralFrozenPartition {
             if state != self.frozen_state {
                 return Err(invalid("frozen read lane route differs"));
             }
-            let Ok(buffer) = AlignedBuffer::new() else {
+            let Ok(buffer) = AlignedBuffer::pooled() else {
                 return Ok(None);
             };
             lanes.push(GeneralFrozenLane {
@@ -5745,6 +5845,7 @@ mod tests {
             resource_budget: None,
             freeze_observation: None,
             allocation_capture: None,
+            io_profile: Default::default(),
         }
     }
 
@@ -6011,6 +6112,7 @@ mod tests {
             resource_budget: None,
             freeze_observation: None,
             allocation_capture: None,
+            io_profile: Default::default(),
             file,
             binding,
             frozen_state: GeneralDiskState {
@@ -6049,6 +6151,7 @@ mod tests {
                 resource_budget: None,
                 freeze_observation: None,
                 allocation_capture: None,
+                io_profile: Default::default(),
                 file,
                 binding: GeneralDiskBinding {
                     layout_profile: Default::default(),

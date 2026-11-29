@@ -74,6 +74,54 @@ pub(crate) fn digest_frozen_chunks_at_depth(
     digest_chunks_lanes(image, &mut lanes, chunks, None)
 }
 
+/// Read lanes of a frozen partition opened once for a caller that digests
+/// many batches ([`Self::digest`]), with each reader's span buffer, kept
+/// from one batch to the next. Opening a lane is a handle and the queries
+/// that hold it to the frozen state; a buffer is up to a few megabytes.
+pub(crate) struct FrozenLanes {
+    lanes: Vec<n2r_win32::GeneralFrozenLane>,
+    // One for the caller's thread, then one for each lane.
+    buffers: Vec<Vec<u8>>,
+}
+
+impl FrozenLanes {
+    /// `count` lanes of `image` (each checked to be in its frozen state).
+    pub(crate) fn open(image: &n2r_win32::GeneralFrozenPartition, count: usize) -> Result<Self> {
+        let mut events = Vec::new();
+        let lanes = if count == 0 {
+            Vec::new()
+        } else {
+            image.read_lanes(count, &mut events)?
+        };
+        let buffers = (0..=lanes.len()).map(|_| Vec::new()).collect();
+        Ok(Self { lanes, buffers })
+    }
+
+    /// As [`digest_frozen_chunks_at_depth`], through these lanes: up to
+    /// `depth` reads outstanding, at most one more than the lanes opened.
+    pub(crate) fn digest(
+        &mut self,
+        image: &mut n2r_win32::GeneralFrozenPartition,
+        chunks: &[Chunk],
+        depth: usize,
+    ) -> Result<Vec<[u8; 16]>> {
+        let depth = depth
+            .clamp(1, 8)
+            .min(chunks.len().max(1))
+            .min(self.lanes.len() + 1);
+        if depth <= 1 {
+            return digest_chunks(image, chunks);
+        }
+        digest_chunks_lanes_buffered(
+            image,
+            &mut self.lanes[..depth - 1],
+            chunks,
+            None,
+            &mut self.buffers[..depth],
+        )
+    }
+}
+
 /// The digests of `chunks`, read by `image` on this thread and by each of
 /// `lanes` on a thread of its own, in chunk order. Nearby ascending small
 /// chunks (gap ≤ 64 KiB, combined span ≤ 1 MiB) are coalesced into one read
@@ -86,7 +134,25 @@ pub(crate) fn digest_chunks_lanes<R: Read + Seek, L: Read + Seek + Send>(
     chunks: &[Chunk],
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<[u8; 16]>> {
+    let mut buffers: Vec<Vec<u8>> = (0..=lanes.len()).map(|_| Vec::new()).collect();
+    digest_chunks_lanes_buffered(image, lanes, chunks, cancel, &mut buffers)
+}
+
+/// [`digest_chunks_lanes`] with each reader's span buffer supplied (the
+/// caller's thread's first, then one per lane), grown where a span needs
+/// it and kept by the caller for its next batch.
+fn digest_chunks_lanes_buffered<R: Read + Seek, L: Read + Seek + Send>(
+    image: &mut R,
+    lanes: &mut [L],
+    chunks: &[Chunk],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    buffers: &mut [Vec<u8>],
+) -> Result<Vec<[u8; 16]>> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    ensure!(
+        buffers.len() == lanes.len() + 1,
+        "parallel digest needs one buffer per reader"
+    );
     ensure!(
         chunks
             .iter()
@@ -130,6 +196,7 @@ pub(crate) fn digest_chunks_lanes<R: Read + Seek, L: Read + Seek + Send>(
     let largest = spans.iter().map(|span| span.length).max().unwrap_or(0);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
+    #[allow(clippy::too_many_arguments)]
     fn lane<T: Read + Seek>(
         reader: &mut T,
         chunks: &[Chunk],
@@ -138,8 +205,11 @@ pub(crate) fn digest_chunks_lanes<R: Read + Seek, L: Read + Seek + Send>(
         next: &AtomicUsize,
         failed: &AtomicBool,
         cancel: Option<&AtomicBool>,
+        buffer: &mut Vec<u8>,
     ) -> Result<Vec<(usize, [u8; 16])>> {
-        let mut buffer = vec![0u8; largest];
+        if buffer.len() < largest {
+            buffer.resize(largest, 0);
+        }
         let mut digests = Vec::new();
         while !failed.load(Ordering::Acquire) {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -167,16 +237,21 @@ pub(crate) fn digest_chunks_lanes<R: Read + Seek, L: Read + Seek + Send>(
         Ok(digests)
     }
     let mut found = std::thread::scope(|scope| -> Result<Vec<(usize, [u8; 16])>> {
+        let (own, theirs) = buffers
+            .split_first_mut()
+            .ok_or_else(|| anyhow!("parallel digest buffer absent"))?;
         let others: Vec<_> = lanes
             .iter_mut()
-            .map(|reader| {
-                scope.spawn(|| {
+            .zip(theirs.iter_mut())
+            .map(|(reader, buffer)| {
+                let (spans, next, failed) = (&spans, &next, &failed);
+                scope.spawn(move || {
                     let _sampled = n2r_win32::stack_sampler::helper();
-                    lane(reader, chunks, &spans, largest, &next, &failed, cancel)
+                    lane(reader, chunks, spans, largest, next, failed, cancel, buffer)
                 })
             })
             .collect();
-        let mut found = lane(image, chunks, &spans, largest, &next, &failed, cancel)?;
+        let mut found = lane(image, chunks, &spans, largest, &next, &failed, cancel, own)?;
         for other in others {
             found.extend(
                 other

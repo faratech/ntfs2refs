@@ -386,6 +386,7 @@ impl GeneralFrozenPartition {
                 frozen_state,
             }),
             allocation_capture: None,
+            io_profile: Default::default(),
         })
     }
 }

@@ -3171,10 +3171,7 @@ fn run_domain_inner(
                 .checked_add(tree.file_by_slot(index)?.tracked_mappings().len())
                 .ok_or_else(|| invalid("coordinate piece count overflow"))?;
             name_units = name_units
-                .checked_add(
-                    tree.slot_key(index)
-                        .map_or(0, |key| key.name_utf16.len()),
-                )
+                .checked_add(tree.slot_key(index).map_or(0, |key| key.name_utf16.len()))
                 .ok_or_else(|| invalid("coordinate name count overflow"))?;
         }
         Some(

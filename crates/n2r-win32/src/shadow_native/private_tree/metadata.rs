@@ -649,8 +649,7 @@ fn complete_domain_body(
         )?
     } else {
         super::super::hard_links::MadeLinks::listed(super::super::hard_links::create_owned_domain(
-            input,
-            &handles,
+            input, &handles,
         )?)
     };
     tree.require_source_excluded()?;

@@ -6,8 +6,6 @@ pub mod pages;
 pub mod source_pages;
 #[cfg(windows)]
 mod spilled_validation;
-#[cfg(windows)]
-pub use spilled_validation::ValidationStorage;
 use crate::{ntfs_admission, ntfs_inspect as ntfs, ntfs_security, ntfs_stream_plan};
 use anyhow::{Context, Result, ensure};
 pub use n2r_win32::sparse_layout::{LogicalRange, SparseLayout};
@@ -21,6 +19,8 @@ pub use pages::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+#[cfg(windows)]
+pub use spilled_validation::ValidationStorage;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bytes in one cluster of the ReFS target, not of the NTFS source.

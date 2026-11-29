@@ -1304,8 +1304,8 @@ impl ArtifactArena {
         budget: ResourceBudget,
         excluded: &[GeneralDiskBinding],
     ) -> Result<Self> {
-        let capped = n2r_win32::resource_native::memory_limit()
-            .filter(|limit| *limit > budget.ram_bytes);
+        let capped =
+            n2r_win32::resource_native::memory_limit().filter(|limit| *limit > budget.ram_bytes);
         Self::new_inner(root, budget, excluded, false, None, capped)
     }
     /// A ledger held to its own budget: one that runs beside another ledger
@@ -2117,8 +2117,13 @@ impl ArtifactArena {
                     .0
                     .commit_ceiling
                     .load(std::sync::atomic::Ordering::Relaxed);
-                if commit <= self.0.budget.ram_bytes.saturating_add(state.beyond_budget_bytes)
-                    .max(self.speed_budget())
+                if commit
+                    <= self
+                        .0
+                        .budget
+                        .ram_bytes
+                        .saturating_add(state.beyond_budget_bytes)
+                        .max(self.speed_budget())
                 {
                     " (set by what Windows can still commit)"
                 } else {
@@ -2819,8 +2824,10 @@ impl ArtifactArena {
         let pending = add(held, additional)?
             .checked_sub(actual)
             .context("artifact physical accounting underflow")?;
-        let pending =
-            add(pending.saturating_sub(capture_written), state.capture_journal_demand)?;
+        let pending = add(
+            pending.saturating_sub(capture_written),
+            state.capture_journal_demand,
+        )?;
         let outstanding = borrowing
             || state.capture_journal_demand != 0
             || state
@@ -3681,7 +3688,10 @@ impl ArtifactPathPermit {
         // The capture's literal is now counted by its verified allocation:
         // its written bytes are no longer credited apart.
         if self.group.group == ArtifactGroup::Capture
-            && self.path.file_name().is_some_and(|name| name == "literal.bin")
+            && self
+                .path
+                .file_name()
+                .is_some_and(|name| name == "literal.bin")
         {
             state.capture_written = 0;
         }

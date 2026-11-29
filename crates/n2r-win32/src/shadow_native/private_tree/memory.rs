@@ -219,7 +219,9 @@ impl Owner {
             return Ok(());
         }
         let more = guards.capacity().max(64);
-        let lease = self.payer.reserve(Self::registry_bytes(&*self.payer, more)?)?;
+        let lease = self
+            .payer
+            .reserve(Self::registry_bytes(&*self.payer, more)?)?;
         guards.try_reserve_exact(more).map_err(io::Error::other)?;
         guards.push(lease);
         Ok(())

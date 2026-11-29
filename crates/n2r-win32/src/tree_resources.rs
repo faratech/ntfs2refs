@@ -323,7 +323,10 @@ impl SourceResourceAdmission {
     /// opens to the same slots as it opens it.
     pub fn held_handles(self) -> io::Result<u64> {
         let overflow = || io::Error::other("source owned handle count overflow");
-        let named = self.data_streams.checked_sub(self.files).ok_or_else(overflow)?;
+        let named = self
+            .data_streams
+            .checked_sub(self.files)
+            .ok_or_else(overflow)?;
         self.directories
             .checked_add(named)
             .and_then(|n| n.checked_add(self.data_stream_handle_window()))

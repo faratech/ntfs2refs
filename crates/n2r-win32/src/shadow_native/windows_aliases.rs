@@ -1464,9 +1464,10 @@ impl StagedWindowsAliases {
                     Some(&cached) => cached,
                     None => {
                         let parent_id: [u8; 24] = super::info(
-                            &*held(handles, entry.parent_object_index, "parent directory").map_err(
-                                |error| at_alias("alias creation", &entry.components, error),
-                            )?,
+                            &*held(handles, entry.parent_object_index, "parent directory")
+                                .map_err(|error| {
+                                    at_alias("alias creation", &entry.components, error)
+                                })?,
                             18,
                             24,
                         )

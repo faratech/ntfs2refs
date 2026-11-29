@@ -1782,7 +1782,8 @@ impl SourceExpectedDomain {
         expected_pin: RecordStorePin,
         current_pin: RecordStorePin,
     ) -> Result<bool> {
-        let record = |key: [u8; 16]| -> Result<u64> { Ok(u64::from_be_bytes(key[..8].try_into()?)) };
+        let record =
+            |key: [u8; 16]| -> Result<u64> { Ok(u64::from_be_bytes(key[..8].try_into()?)) };
         let left = {
             let expected = SortedRecordStore::open(&expected_pin, scratch)?;
             let current = SortedRecordStore::open(&current_pin, scratch)?;
@@ -2131,7 +2132,12 @@ impl SourceExpectedDomain {
                     2,
                 )
                 .map(|(workspace, units)| {
-                    (rows, once, workspace, units as u64 * (AT_ONCE_BATCH_BYTES / 16))
+                    (
+                        rows,
+                        once,
+                        workspace,
+                        units as u64 * (AT_ONCE_BATCH_BYTES / 16),
+                    )
                 }),
             _ => None,
         };
@@ -2309,9 +2315,11 @@ impl SourceExpectedDomain {
             let record_limit = scratch.budget().record_bytes;
             let at_once = (n2r_win32::verify_policy::verifies_once() && helpers >= 1)
                 .then(|| {
-                    scratch.lease_spare_units(0, ALIAS_SPARE_BYTES / 16, 16, 2).map(
-                        |(workspace, units)| (workspace, units as u64 * (ALIAS_BATCH_BYTES / 16)),
-                    )
+                    scratch
+                        .lease_spare_units(0, ALIAS_SPARE_BYTES / 16, 16, 2)
+                        .map(|(workspace, units)| {
+                            (workspace, units as u64 * (ALIAS_BATCH_BYTES / 16))
+                        })
                 })
                 .flatten();
             if let Some((_workspace, alias_batch_bytes)) = at_once {

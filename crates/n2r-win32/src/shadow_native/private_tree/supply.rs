@@ -363,7 +363,11 @@ fn stream_inner(
         .get(key)
         .map(|t| t.logical_length)
         .map_or_else(
-            || tree.files.get(key).map(|file| file.map(|f| f.logical_length())),
+            || {
+                tree.files
+                    .get(key)
+                    .map(|file| file.map(|f| f.logical_length()))
+            },
             |length| Ok(Some(length)),
         )?
         .ok_or_else(|| invalid("private supply stream absent"))?;

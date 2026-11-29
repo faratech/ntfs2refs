@@ -246,17 +246,16 @@ impl<'a> Spill<'a> {
             // The end of the previous offset's last range (None: past u64).
             let mut previous_end: Option<Option<u64>> = None;
             let mut group: Option<(u64, u64, u64)> = None; // offset, longest, longer than nothing
-            let mut close = |group: (u64, u64, u64),
-                             previous_end: &mut Option<Option<u64>>|
-             -> Result<()> {
-                let (offset, longest, nonempty) = group;
-                if let Some(end) = *previous_end {
-                    ensure!(end.is_some_and(|end| end <= offset), overlap);
-                }
-                ensure!(nonempty <= 1, overlap);
-                *previous_end = Some(offset.checked_add(longest));
-                Ok(())
-            };
+            let mut close =
+                |group: (u64, u64, u64), previous_end: &mut Option<Option<u64>>| -> Result<()> {
+                    let (offset, longest, nonempty) = group;
+                    if let Some(end) = *previous_end {
+                        ensure!(end.is_some_and(|end| end <= offset), overlap);
+                    }
+                    ensure!(nonempty <= 1, overlap);
+                    *previous_end = Some(offset.checked_add(longest));
+                    Ok(())
+                };
             for ordinal in 0..store.len() {
                 let key = store.key(ordinal)?;
                 let offset = u64::from_be_bytes(key[..8].try_into()?);
@@ -320,7 +319,10 @@ fn check_bucket(bucket: &mut Vec<(u64, NameFact)>) -> Result<()> {
                     "expected tree parent is missing, is not a directory, or follows its child"
                 );
             } else {
-                ensure!(!reparse, "additional name descends through a reparse object");
+                ensure!(
+                    !reparse,
+                    "additional name descends through a reparse object"
+                );
                 ensure!(
                     definition.is_some_and(|(_, fact)| fact.p && fact.d),
                     "expected additional file name has no directory parent"

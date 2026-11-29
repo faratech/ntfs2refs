@@ -2774,7 +2774,9 @@ impl ResourceSourceContext {
             aliases,
             body,
             &self.scratch,
-            storage.as_ref().map(|(scratch, directory)| (scratch, directory.as_path())),
+            storage
+                .as_ref()
+                .map(|(scratch, directory)| (scratch, directory.as_path())),
         )?;
         Ok(CachedExpectedRebind {
             facts,
@@ -2798,8 +2800,10 @@ impl ResourceSourceContext {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let directory =
-            parent.join(format!("cached-expected-equality-{}-{stamp}", std::process::id()));
+        let directory = parent.join(format!(
+            "cached-expected-equality-{}-{stamp}",
+            std::process::id()
+        ));
         let scratch = SourceScratch::new_auxiliary_in_arena(self.scratch.budget(), group)?;
         Ok(Some((scratch, directory)))
     }
@@ -2835,7 +2839,9 @@ impl ResourceSourceContext {
             aliases,
             body,
             &self.scratch,
-            storage.as_ref().map(|(scratch, directory)| (scratch, directory.as_path())),
+            storage
+                .as_ref()
+                .map(|(scratch, directory)| (scratch, directory.as_path())),
         )?;
         let mut hash = Sha256::new();
         hash.update(b"n2r-exact-current-source-and-current-projection-v1\0");

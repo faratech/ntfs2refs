@@ -592,7 +592,10 @@ impl SourceScratch {
     fn ram_limit(&self) -> u64 {
         let ledger = self.0.borrow();
         match &ledger.arena {
-            Some(permit) => permit.arena().required_ceiling().max(ledger.budget.ram_bytes),
+            Some(permit) => permit
+                .arena()
+                .required_ceiling()
+                .max(ledger.budget.ram_bytes),
             None => ledger.budget.ram_bytes,
         }
     }
@@ -666,7 +669,9 @@ impl SourceScratch {
             }
             ledger.arena.clone()?
         };
-        let (arena_ram, units) = permit.arena().reserve_spare_units(fixed, unit, ideal, floor)?;
+        let (arena_ram, units) = permit
+            .arena()
+            .reserve_spare_units(fixed, unit, ideal, floor)?;
         Some((
             SourceRamLease {
                 scratch: self.clone(),

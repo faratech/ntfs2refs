@@ -41,7 +41,9 @@ fn anchor(
     index: usize,
 ) -> io::Result<&File> {
     handles.anchor(index).ok_or_else(|| {
-        io::Error::other(format!("no anchor handle is held for directory object {index}"))
+        io::Error::other(format!(
+            "no anchor handle is held for directory object {index}"
+        ))
     })
 }
 
@@ -145,7 +147,9 @@ fn sorted_namespace_pass(
     if let Some(aliases) = aliases {
         for path in aliases.paths() {
             let Some((child, parent)) = path.split_last() else {
-                return Err(invalid("derived alias collides with a canonical source name"));
+                return Err(invalid(
+                    "derived alias collides with a canonical source name",
+                ));
             };
             let mut key = namespace_path_key(parent);
             key.push(NAMESPACE_CHILD);
@@ -188,7 +192,9 @@ fn sorted_namespace_pass(
         previous = Some(key.to_vec());
         // A name below what is not a directory of the input is never
         // listed, as in the map.
-        let Some((_, owner)) = directory.as_ref().filter(|(path, _)| path.as_slice() == parent)
+        let Some((_, owner)) = directory
+            .as_ref()
+            .filter(|(path, _)| path.as_slice() == parent)
         else {
             return Ok(());
         };
@@ -309,7 +315,8 @@ impl DepthOrder {
         let mut order = vec![0u32; self.depths.len()];
         for (index, depth) in self.depths.iter().enumerate() {
             let at = starts.get_mut(depth).expect("counted depth");
-            order[*at] = u32::try_from(index).map_err(|_| invalid("object index exceeds 32 bits"))?;
+            order[*at] =
+                u32::try_from(index).map_err(|_| invalid("object index exceeds 32 bits"))?;
             *at += 1;
         }
         self.order = order;
@@ -351,7 +358,9 @@ impl<'a> Repeats<'a> {
         if let Some(payer) = payer
             && let Some(source) = payer.spill_source()
         {
-            return Ok(Self::Sorted(super::spill_sort::SpillSort::new(payer, source)?));
+            return Ok(Self::Sorted(super::spill_sort::SpillSort::new(
+                payer, source,
+            )?));
         }
         Ok(Self::Held(BTreeSet::new(), None))
     }
@@ -2137,8 +2146,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     };
     // Report which facet differs; one combined refusal cannot be acted on.
     let compare = |item: &Input<'_>, index: usize, actual: &Snapshot| -> io::Result<()> {
-        let identity_same =
-            query_bytes(actual, 18, 24)? == identity_of(handles, index)?.as_slice();
+        let identity_same = query_bytes(actual, 18, 24)? == identity_of(handles, index)?.as_slice();
         let basic_same = basic_matches(item, query_bytes(actual, 0, 40)?);
         let security_same = security_matches(item, actual, &same_security)?;
         let ea_same = extended_attributes_match(item, actual)?;
@@ -2719,7 +2727,8 @@ mod tests {
             fn held(
                 &self,
                 _: usize,
-            ) -> io::Result<Option<super::super::private_tree::object_handles::HandleRef<'_>>> {
+            ) -> io::Result<Option<super::super::private_tree::object_handles::HandleRef<'_>>>
+            {
                 Ok(None)
             }
             fn anchor(&self, _: usize) -> Option<&File> {

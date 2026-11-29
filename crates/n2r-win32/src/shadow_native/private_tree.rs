@@ -1748,7 +1748,10 @@ impl PrivateTree {
             .saturating_add(8)
             .saturating_add(2)
             .saturating_add(threads.saturating_mul(3 * 2));
-        Some(usize::try_from(admission.budget.handle_slots.saturating_sub(beside)).unwrap_or(usize::MAX))
+        Some(
+            usize::try_from(admission.budget.handle_slots.saturating_sub(beside))
+                .unwrap_or(usize::MAX),
+        )
     }
 
     /// Holds the placeholders' window to the admission's handles

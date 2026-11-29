@@ -167,7 +167,11 @@ impl WindowedHandles {
             .map_err(io::Error::other)?;
         Ok(Self {
             entries,
-            limit: if volume.is_some() { limit.max(1) } else { usize::MAX },
+            limit: if volume.is_some() {
+                limit.max(1)
+            } else {
+                usize::MAX
+            },
             volume,
             window: Mutex::new(Window::default()),
             _memory: memory,
@@ -194,7 +198,11 @@ impl WindowedHandles {
 
     /// Adds the handle of object `index`, taken with metadata rights; the
     /// objects come in increasing order.
-    pub(in crate::shadow_native) fn insert(&mut self, index: usize, handle: File) -> io::Result<()> {
+    pub(in crate::shadow_native) fn insert(
+        &mut self,
+        index: usize,
+        handle: File,
+    ) -> io::Result<()> {
         let object = u32::try_from(index)
             .map_err(|_| invalid("metadata handle object index exceeds 32 bits"))?;
         if self.entries.last().is_some_and(|last| last.index >= object) {
@@ -219,7 +227,11 @@ impl WindowedHandles {
     /// Puts the objects in order; refuses an object added twice.
     pub(in crate::shadow_native) fn finish(&mut self) -> io::Result<()> {
         self.entries.sort_unstable_by_key(|entry| entry.index);
-        if self.entries.windows(2).any(|pair| pair[0].index == pair[1].index) {
+        if self
+            .entries
+            .windows(2)
+            .any(|pair| pair[0].index == pair[1].index)
+        {
             return Err(invalid("duplicate canonical metadata handle"));
         }
         Ok(())
@@ -451,16 +463,20 @@ impl WindowedHandles {
             // data-write rights; its metadata rights are asked again alone.
             Err(error) if error.raw_os_error() == Some(5) => {
                 reduced = true;
-                open(crate::shadow_native::METADATA_WRITE_ACCESS & !0x6).map_err(|error| {
-                    failed("reopen by file ID", error.to_string(), error.kind())
-                })?
+                open(crate::shadow_native::METADATA_WRITE_ACCESS & !0x6)
+                    .map_err(|error| failed("reopen by file ID", error.to_string(), error.kind()))?
             }
             Err(error) => {
                 return Err(failed("reopen by file ID", error.to_string(), error.kind()));
             }
         };
-        let actual = info(&file, 18, 24)
-            .map_err(|error| failed("identity query after reopen", error.to_string(), error.kind()))?;
+        let actual = info(&file, 18, 24).map_err(|error| {
+            failed(
+                "identity query after reopen",
+                error.to_string(),
+                error.kind(),
+            )
+        })?;
         if actual.as_slice() != identity.as_slice() {
             return Err(failed(
                 "identity check after reopen",
@@ -472,8 +488,13 @@ impl WindowedHandles {
                 io::ErrorKind::InvalidData,
             ));
         }
-        suppress_access(&file)
-            .map_err(|error| failed("access suppression after reopen", error.to_string(), error.kind()))?;
+        suppress_access(&file).map_err(|error| {
+            failed(
+                "access suppression after reopen",
+                error.to_string(),
+                error.kind(),
+            )
+        })?;
         validate_open_type(&file, false)
             .map_err(|error| failed("type check after reopen", error.to_string(), error.kind()))?;
         Ok((file, reduced))

@@ -1141,7 +1141,10 @@ mod tests {
         let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003));
         let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000));
         assert!(hundred_thousand < half_million && half_million < two_million);
-        assert!((0.38..0.6).contains(&hundred_thousand), "{hundred_thousand}");
+        assert!(
+            (0.38..0.6).contains(&hundred_thousand),
+            "{hundred_thousand}"
+        );
         assert!(two_million < 1.5, "{two_million}");
         // A volume of a hundred files: what a run holds whatever it converts.
         let small = memory_needed(130, 100, 10, 100);

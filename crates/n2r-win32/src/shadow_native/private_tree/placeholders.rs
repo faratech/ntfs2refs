@@ -330,7 +330,10 @@ fn read_record(
         }
         read_at(&file.file, offset, &mut length)?;
         let length = u32::from_le_bytes(length) as u64;
-        if (offset + 12).checked_add(length).is_none_or(|n| n > file.end) {
+        if (offset + 12)
+            .checked_add(length)
+            .is_none_or(|n| n > file.end)
+        {
             return Err(damaged());
         }
         let mut body = vec![0u8; length as usize + 8];
@@ -486,9 +489,7 @@ impl<'a> Parts<'a> {
             .open_memory_bytes()?
             .checked_add(node as u64 + HANDLE_BYTES)
             .and_then(|n| n.checked_add(2 * 2 * key.name_utf16.len() as u64))
-            .and_then(|n| {
-                n.checked_add(self.payer.map_or(0, |payer| payer.lease_heap_bytes()))
-            })
+            .and_then(|n| n.checked_add(self.payer.map_or(0, |payer| payer.lease_heap_bytes())))
             .ok_or_else(|| invalid("private placeholder window RAM overflow"))
     }
 
@@ -680,18 +681,16 @@ impl Placeholders {
         if self.shared.payer.is_none() || self.reopen.is_some() {
             return Ok(());
         }
-        let root =
-            crate::file_storage::HeldVolumeRoot::open(&format!("{shadow_volume}\\")).map_err(
-                |error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!(
-                            "private placeholders: the shadow root {shadow_volume:?} could not \
+        let root = crate::file_storage::HeldVolumeRoot::open(&format!("{shadow_volume}\\"))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "private placeholders: the shadow root {shadow_volume:?} could not \
                              be held for reopening closed files: {error}"
-                        ),
-                    )
-                },
-            )?;
+                    ),
+                )
+            })?;
         self.reopen = Some(Reopen {
             volume: volume.try_clone()?,
             root,
@@ -912,7 +911,10 @@ impl Placeholders {
 
     /// The open placeholder of `key` to change, opened again where it was
     /// closed, or `None` where the tree has none.
-    pub(super) fn get_mut(&mut self, key: &StreamKey) -> io::Result<Option<&mut PrivatePlaceholder>> {
+    pub(super) fn get_mut(
+        &mut self,
+        key: &StreamKey,
+    ) -> io::Result<Option<&mut PrivatePlaceholder>> {
         let file = {
             let (parts, mut window) = self.locked()?;
             if parts.load(&mut window, key, false)?.is_none() {
@@ -1131,7 +1133,10 @@ impl Placeholders {
         // is held only by its own slot, distinct keys are distinct slots
         // and allocations, and each is lent and batched until this store
         // is used again.
-        Ok(files.into_iter().map(|file| unsafe { &mut *file }).collect())
+        Ok(files
+            .into_iter()
+            .map(|file| unsafe { &mut *file })
+            .collect())
     }
 
     /// The placeholders of the last batch may be closed again.

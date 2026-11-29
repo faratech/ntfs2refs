@@ -622,7 +622,9 @@ impl PlaceholderState {
         let path = String::from_utf8(take(path_len)?.to_vec()).map_err(|_| damaged())?;
         let placed_len = u32_of(take(4)?) as usize;
         let mut placed = Vec::new();
-        placed.try_reserve_exact(placed_len).map_err(io::Error::other)?;
+        placed
+            .try_reserve_exact(placed_len)
+            .map_err(io::Error::other)?;
         for _ in 0..placed_len {
             let vcn = u64_of(take(8)?);
             let lcn = u64_of(take(8)?);
@@ -812,9 +814,9 @@ impl PrivatePlaceholder {
             Ok(())
         };
         let check_path = |file: &File, path: &str| -> io::Result<()> {
-            let held = root
-                .held_at_guid_path(file, path)
-                .map_err(|error| failed("path check after reopen", error.to_string(), error.kind()))?;
+            let held = root.held_at_guid_path(file, path).map_err(|error| {
+                failed("path check after reopen", error.to_string(), error.kind())
+            })?;
             if !held {
                 return Err(failed(
                     "path check after reopen",
@@ -827,7 +829,11 @@ impl PrivatePlaceholder {
         let (file, _base) = match stream {
             Some(base_path) => {
                 let base = open_by_id(0x80, 3).map_err(|error| {
-                    failed("reopen of the stream's file by file ID", error.to_string(), error.kind())
+                    failed(
+                        "reopen of the stream's file by file ID",
+                        error.to_string(),
+                        error.kind(),
+                    )
                 })?;
                 check_identity(&base, "identity check of the stream's file")?;
                 check_path(&base, base_path)?;
@@ -838,7 +844,11 @@ impl PrivatePlaceholder {
                     .custom_flags(state.flags)
                     .open(&state.path)
                     .map_err(|error| {
-                        failed("reopen of the named stream", error.to_string(), error.kind())
+                        failed(
+                            "reopen of the named stream",
+                            error.to_string(),
+                            error.kind(),
+                        )
                     })?;
                 check_identity(&file, "identity check of the named stream")?;
                 (file, Some(base))
@@ -856,8 +866,9 @@ impl PrivatePlaceholder {
                 (file, None)
             }
         };
-        let standard = super::info(&file, 1, 24)
-            .map_err(|error| failed("length query after reopen", error.to_string(), error.kind()))?;
+        let standard = super::info(&file, 1, 24).map_err(|error| {
+            failed("length query after reopen", error.to_string(), error.kind())
+        })?;
         if crate::layout::u64_at(&standard, 8)? != state.bytes || standard[20] != 0 {
             return Err(failed(
                 "length check after reopen",
@@ -974,13 +985,8 @@ impl PrivatePlaceholder {
         // sharing disabled and SYSTEM-only protected security descriptor.
         let access = 0xc0020000 | if retire { 0x10000 } else { 0 };
         let flags = placeholder_flags();
-        let file = crate::shadow_native::create_fresh(
-            &name,
-            !stream_name.is_empty(),
-            access,
-            &sa,
-            flags,
-        )?;
+        let file =
+            crate::shadow_native::create_fresh(&name, !stream_name.is_empty(), access, &sa, flags)?;
         ctl(&file, 0x9c280, &[0; 8], 0)?;
         if bytes >= crate::target_cluster::bytes() {
             let allocation = crate::target_cluster::ceil(bytes)
@@ -1082,12 +1088,17 @@ impl PrivatePlaceholder {
         let end = offset
             .checked_add(output.len() as u64)
             .ok_or_else(|| invalid("private verify read overflow"))?;
-        if self.state.poisoned || output.len() > 65536 || end > self.state.bytes || end > self.state.valid_prefix {
+        if self.state.poisoned
+            || output.len() > 65536
+            || end > self.state.bytes
+            || end > self.state.valid_prefix
+        {
             return Err(invalid(
                 "private verification read escapes initialized bytes",
             ));
         }
-        self.state.verification_read_bytes
+        self.state
+            .verification_read_bytes
             .checked_add(output.len() as u64)
             .ok_or_else(|| invalid("private verification read accounting overflow"))?;
         self.file.seek(SeekFrom::Start(offset))?;
@@ -1134,15 +1145,21 @@ impl PrivatePlaceholder {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("private write overflow"))?;
-        if self.state.poisoned || data.len() > 65536 || end > self.state.bytes || offset > self.state.valid_prefix {
+        if self.state.poisoned
+            || data.len() > 65536
+            || end > self.state.bytes
+            || offset > self.state.valid_prefix
+        {
             return Err(invalid(
                 "private exception write state, bounds or initialization gap differs",
             ));
         }
-        self.state.materialized_bytes
+        self.state
+            .materialized_bytes
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("private write accounting overflow"))?;
-        self.state.readback_bytes
+        self.state
+            .readback_bytes
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("private readback accounting overflow"))?;
         self.state.poisoned = true;
@@ -1276,11 +1293,21 @@ impl PrivatePlaceholder {
         mut guard: impl FnMut(&DestinationWindows) -> io::Result<()>,
     ) -> io::Result<Placement> {
         let fast_skip_bitmap = crate::verify_policy::verifies_once();
-        let limits = destination_limits(clusters, self.state.partition / crate::target_cluster::bytes())?;
+        let limits = destination_limits(
+            clusters,
+            self.state.partition / crate::target_cluster::bytes(),
+        )?;
         let resource_memory = self
             .resource
             .as_ref()
-            .map(|r| r.move_workspace(self.state.bytes, limits, self.state.placed.len(), !fast_skip_bitmap))
+            .map(|r| {
+                r.move_workspace(
+                    self.state.bytes,
+                    limits,
+                    self.state.placed.len(),
+                    !fast_skip_bitmap,
+                )
+            })
             .transpose()?;
         let max_submissions = self
             .resource
@@ -1625,7 +1652,8 @@ impl PrivatePlaceholder {
         let _memory = if prepaid {
             None
         } else {
-            self.state.resource
+            self.state
+                .resource
                 .as_ref()
                 .map(|r| r.tracking_workspace(self.state.bytes))
                 .transpose()?

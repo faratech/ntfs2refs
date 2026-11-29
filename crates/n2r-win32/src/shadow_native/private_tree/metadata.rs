@@ -468,7 +468,7 @@ fn complete_domain_body(
         }
         stream_progress(1, total, total);
     }
-    tree.files.clear();
+    tree.files.clear()?;
     let sparse_count = sparse_files.len() as u64;
     for (ordinal, (key, file)) in sparse_files.into_iter().enumerate() {
         stream_progress(2, ordinal as u64, sparse_count);

@@ -1079,6 +1079,23 @@ where
             &placement_directory.join("evidence"),
             placement_scratch,
         )?;
+        // The constructor's placeholders that have no room open keep their
+        // records in a working file of the capture group. The tree gives it
+        // back, emptied and checked, when metadata completion clears its
+        // placeholders, before the group is sealed below; the file's lease
+        // is kept with the group's other files until then and after.
+        let placeholder_directory = output.join("placeholders");
+        std::fs::create_dir(&placeholder_directory)?;
+        let placeholder_records =
+            crate::general_composite_target::paged_memory::SpilledFiles::default();
+        let constructor_memory = Arc::new(
+            crate::general_composite_target::paged_memory::ArenaReportStorage::new(
+                ArenaReportMemory(arena.clone()),
+                capture_group.clone(),
+                &placeholder_directory,
+                Arc::clone(&placeholder_records),
+            ),
+        );
 
         let completed_payloads = effective_resume
             .as_ref()
@@ -1107,7 +1124,7 @@ where
                         &request.pair,
                         native_profile,
                     )?;
-                let memory = Arc::new(ArenaReportMemory(arena.clone()));
+                let memory = constructor_memory.clone();
                 use n2r_win32::shadow_native::private_tree::recovery::metadata_transition::{
                     self, PayloadsShape,
                 };
@@ -1268,7 +1285,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                         saved.prior_spend,
                         saved.placement_limits,
                         saved.shadow_origin.clone(),
@@ -1279,7 +1296,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                         saved.prior_spend,
                         saved.placement_limits,
                         saved.shadow_origin.clone(),
@@ -1290,7 +1307,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                         saved.prior_spend,
                         saved.placement_limits,
                         saved.shadow_origin.clone(),
@@ -1356,7 +1373,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                     )?
                 };
                 ensure!(

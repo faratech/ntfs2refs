@@ -75,19 +75,27 @@ struct Slot {
     _lease: Option<Lease>,
 }
 
-enum Log {
-    None,
-    Memory {
-        bytes: Vec<u8>,
-        leases: Vec<Lease>,
-        reserved: u64,
-    },
-    File {
-        file: File,
-        spill: Option<Box<dyn SpillFile>>,
-        end: u64,
-    },
+/// Where closed placeholders' records are: a working file of the payer's
+/// for as long as its storage grants room, and memory for the rest (a
+/// record in memory has [`IN_MEMORY`] in its place).
+#[derive(Default)]
+struct Log {
+    // Made with the first record; `None` where the payer offers no storage.
+    file: Option<FileLog>,
+    file_tried: bool,
+    memory: Vec<u8>,
+    leases: Vec<Lease>,
+    reserved: u64,
 }
+struct FileLog {
+    file: File,
+    spill: Option<Box<dyn SpillFile>>,
+    end: u64,
+    // The storage refused more room: later records go to memory.
+    refused: bool,
+}
+/// The place of a record kept in memory carries this bit.
+const IN_MEMORY: u64 = 1 << 62;
 
 struct Window {
     // Where each stream's latest record is, in the order of `keys`.
@@ -291,115 +299,116 @@ impl<'a> Parts<'a> {
         record.extend_from_slice(&length.to_le_bytes());
         record.extend_from_slice(&body);
         record.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
-        if matches!(window.log, Log::None) {
-            window.log = self.make_log()?;
+        let log = &mut window.log;
+        if !log.file_tried {
+            log.file_tried = true;
+            log.file = self.make_file()?;
         }
-        match &mut window.log {
-            Log::None => Err(invalid("placeholder record store absent")),
-            Log::Memory {
-                bytes,
-                leases,
-                reserved,
-            } => {
-                let offset = bytes.len() as u64;
-                let needed = offset + record.len() as u64;
-                if needed > *reserved {
-                    let more = (needed - *reserved).max(MEMORY_LOG_STEP).max(*reserved);
-                    if let Some(payer) = self.payer {
-                        leases.push(payer.reserve(more)?);
+        if let Some(file) = log.file.as_mut().filter(|file| !file.refused) {
+            let room = match file.spill.as_mut() {
+                Some(spill) => spill.extend(record.len() as u64),
+                None => Ok(()),
+            };
+            match room {
+                Ok(()) => {
+                    let offset = file.end;
+                    if offset.checked_add(record.len() as u64).is_none_or(|end| end >= IN_MEMORY) {
+                        return Err(invalid("placeholder record file exceeds its address space"));
                     }
-                    bytes
-                        .try_reserve_exact(more as usize)
-                        .map_err(io::Error::other)?;
-                    *reserved += more;
+                    write_at(&file.file, offset, &record)?;
+                    file.end += record.len() as u64;
+                    return Ok(offset);
                 }
-                bytes.extend_from_slice(&record);
-                Ok(offset)
-            }
-            Log::File { file, spill, end } => {
-                let offset = *end;
-                if let Some(spill) = spill.as_mut() {
-                    spill.extend(record.len() as u64)?;
-                }
-                write_at(file, offset, &record)?;
-                *end += record.len() as u64;
-                Ok(offset)
+                // The working storage has no more room: what is written
+                // from here on is kept in memory, paid for as it is.
+                Err(_) => file.refused = true,
             }
         }
+        let offset = log.memory.len() as u64;
+        let needed = offset + record.len() as u64;
+        if needed > log.reserved {
+            let more = (needed - log.reserved)
+                .max(MEMORY_LOG_STEP)
+                .max(log.reserved);
+            if let Some(payer) = self.payer {
+                log.leases.push(payer.reserve(more)?);
+            }
+            log.memory
+                .try_reserve_exact(more as usize)
+                .map_err(io::Error::other)?;
+            log.reserved += more;
+        }
+        log.memory.extend_from_slice(&record);
+        Ok(IN_MEMORY | offset)
     }
 
-    /// The store of the records: a working file where the payer offers
-    /// one, otherwise memory.
-    fn make_log(&self) -> io::Result<Log> {
-        if let Some(source) = self.spill {
-            if let Ok(spill) = source.create() {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .share_mode(0)
-                    .custom_flags(0x0020_0000)
-                    .open(spill.path())
-                    .map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!(
-                                "private placeholder records: working file {:?} could not be \
-                                 made: {error}",
-                                spill.path()
-                            ),
-                        )
-                    })?;
-                return Ok(Log::File {
-                    file,
-                    spill: Some(spill),
-                    end: 0,
-                });
-            }
-        }
-        Ok(Log::Memory {
-            bytes: Vec::new(),
-            leases: Vec::new(),
-            reserved: 0,
-        })
+    /// The working file of the records, where the payer offers storage.
+    fn make_file(&self) -> io::Result<Option<FileLog>> {
+        let Some(source) = self.spill else {
+            return Ok(None);
+        };
+        let Ok(spill) = source.create() else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(0x0020_0000)
+            .open(spill.path())
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "private placeholder records: working file {:?} could not be made: {error}",
+                        spill.path()
+                    ),
+                )
+            })?;
+        Ok(Some(FileLog {
+            file,
+            spill: Some(spill),
+            end: 0,
+            refused: false,
+        }))
     }
 
     /// The state the record at `offset` holds.
     fn read(&self, window: &Window, offset: u64) -> io::Result<PlaceholderState> {
         let damaged = || invalid("placeholder record in working storage is damaged");
-        let body = match &window.log {
-            Log::None => return Err(invalid("placeholder record store absent")),
-            Log::Memory { bytes, .. } => {
-                let start = usize::try_from(offset).map_err(|_| damaged())?;
-                let length = bytes
-                    .get(start..start + 4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                    .ok_or_else(damaged)?;
-                let body = bytes
-                    .get(start + 4..start + 4 + length)
-                    .ok_or_else(damaged)?;
-                let sum = bytes
-                    .get(start + 4 + length..start + 12 + length)
-                    .ok_or_else(damaged)?;
-                if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-                    return Err(damaged());
-                }
-                return PlaceholderState::decode(body, self.payer);
+        let log = &window.log;
+        let body = if offset & IN_MEMORY != 0 {
+            let start = usize::try_from(offset & !IN_MEMORY).map_err(|_| damaged())?;
+            let bytes = &log.memory;
+            let length = bytes
+                .get(start..start + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                .ok_or_else(damaged)?;
+            let body = bytes
+                .get(start + 4..start + 4 + length)
+                .ok_or_else(damaged)?;
+            let sum = bytes
+                .get(start + 4 + length..start + 12 + length)
+                .ok_or_else(damaged)?;
+            if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+                return Err(damaged());
             }
-            Log::File { file, end, .. } => {
-                let mut length = [0u8; 4];
-                if offset.checked_add(4).is_none_or(|n| n > *end) {
-                    return Err(damaged());
-                }
-                read_at(file, offset, &mut length)?;
-                let length = u32::from_le_bytes(length) as u64;
-                if (offset + 12).checked_add(length).is_none_or(|n| n > *end) {
-                    return Err(damaged());
-                }
-                let mut body = vec![0u8; length as usize + 8];
-                read_at(file, offset + 4, &mut body)?;
-                body
+            return PlaceholderState::decode(body, self.payer);
+        } else {
+            let file = log.file.as_ref().ok_or_else(damaged)?;
+            let mut length = [0u8; 4];
+            if offset.checked_add(4).is_none_or(|n| n > file.end) {
+                return Err(damaged());
             }
+            read_at(&file.file, offset, &mut length)?;
+            let length = u32::from_le_bytes(length) as u64;
+            if (offset + 12).checked_add(length).is_none_or(|n| n > file.end) {
+                return Err(damaged());
+            }
+            let mut body = vec![0u8; length as usize + 8];
+            read_at(&file.file, offset + 4, &mut body)?;
+            body
         };
         let (body, sum) = body.split_at(body.len() - 8);
         if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
@@ -514,7 +523,7 @@ impl Placeholders {
                 order: BTreeMap::new(),
                 clock: 0,
                 batch: Vec::new(),
-                log: Log::None,
+                log: Log::default(),
                 failed: None,
             }),
             payer,
@@ -754,8 +763,8 @@ impl Placeholders {
         Ok(Some(file))
     }
 
-    /// Closes and drops every placeholder.
-    pub(super) fn clear(&mut self) {
+    /// Closes and drops every placeholder, and gives the records' working file back to its storage, checked.
+    pub(super) fn clear(&mut self) -> io::Result<()> {
         let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
         window.open.clear();
         window.order.clear();
@@ -763,6 +772,12 @@ impl Placeholders {
         window.records.clear();
         self.keys.clear();
         self.names.clear();
+        close_log(&mut window.log).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("private placeholder records: closing their working file failed: {error}"),
+            )
+        })
     }
 
     /// `change` for every placeholder in key order, each open while it is
@@ -906,23 +921,30 @@ impl Placeholders {
     }
 }
 
+/// Gives the records' working file back to its storage: emptied (what it
+/// held was this tree's alone), and closed with the digest of what it then
+/// holds, which its storage checks. Later records are kept in memory.
+fn close_log(log: &mut Log) -> io::Result<()> {
+    log.file_tried = true;
+    let Some(FileLog { mut file, spill, .. }) = log.file.take() else {
+        return Ok(());
+    };
+    file.set_len(0)?;
+    let digest = crate::metadata_pages::pinning_digest(&mut file, 0)?;
+    drop(file);
+    match spill {
+        Some(spill) => spill.close(&hex::encode(digest)),
+        None => Ok(()),
+    }
+}
+
 impl Drop for Placeholders {
     fn drop(&mut self) {
         let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
         window.open.clear();
         window.order.clear();
-        // A working file is given back empty: what it held was this
-        // tree's alone, and a payer's storage is closed with the digest of
-        // what the file holds.
-        if let Log::File { file, spill, .. } = std::mem::replace(&mut window.log, Log::None) {
-            let mut file = file;
-            let digest = file
-                .set_len(0)
-                .and_then(|_| crate::metadata_pages::pinning_digest(&mut file, 0));
-            drop(file);
-            if let (Some(spill), Ok(digest)) = (spill, digest) {
-                let _ = spill.close(&hex::encode(digest));
-            }
-        }
+        // A failure here is reported where the tree is cleared
+        // ([`Placeholders::clear`]); a tree dropped otherwise ends the run.
+        let _ = close_log(&mut window.log);
     }
 }

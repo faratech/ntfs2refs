@@ -585,7 +585,7 @@ fn complete_domain_body(
         let count = guards.len() as u64;
         let mut streams = guards.drain(..);
         for handle in opened.into_iter().flatten() {
-            let (key, _identity, _guard) = streams.next().ok_or_else(|| {
+            let (key, identity, _guard) = streams.next().ok_or_else(|| {
                 invalid("metadata handles: a handle was taken for a stream outside its batch")
             })?;
             let handle = handle?;
@@ -593,10 +593,14 @@ fn complete_domain_body(
                 if tree.metadata_targets.contains_key(&key.object_index) {
                     return Err(invalid("duplicate canonical metadata handle"));
                 }
+                // The handle has just been held to this identity.
+                let identity: [u8; 24] = identity
+                    .try_into()
+                    .map_err(|_| invalid("metadata handle identity has another length"))?;
                 tree.metadata_files
                     .as_mut()
                     .ok_or_else(|| invalid("metadata file handles absent"))?
-                    .insert(key.object_index, handle)?;
+                    .insert(key.object_index, handle, identity)?;
             } else {
                 // A named stream's metadata handle was held, unused, to
                 // the end of completion: one for every named stream. It is

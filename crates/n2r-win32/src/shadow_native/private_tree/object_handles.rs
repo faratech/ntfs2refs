@@ -197,18 +197,21 @@ impl WindowedHandles {
     }
 
     /// Adds the handle of object `index`, taken with metadata rights; the
-    /// objects come in increasing order.
+    /// objects come in increasing order. `identity` is the FILE_ID_INFO the
+    /// caller has just read through `handle` and held to the object's: it is
+    /// recorded as it is, not asked of the same handle again.
     pub(in crate::shadow_native) fn insert(
         &mut self,
         index: usize,
         handle: File,
+        identity: [u8; 24],
     ) -> io::Result<()> {
         let object = u32::try_from(index)
             .map_err(|_| invalid("metadata handle object index exceeds 32 bits"))?;
         if self.entries.last().is_some_and(|last| last.index >= object) {
             return Err(invalid("duplicate canonical metadata handle"));
         }
-        self.push(object, index, handle)
+        self.push(object, index, handle, Some(identity))
     }
 
     /// [`Self::insert`] for objects that come in another order (a recovery
@@ -221,7 +224,7 @@ impl WindowedHandles {
     ) -> io::Result<()> {
         let object = u32::try_from(index)
             .map_err(|_| invalid("metadata handle object index exceeds 32 bits"))?;
-        self.push(object, index, handle)
+        self.push(object, index, handle, None)
     }
 
     /// Puts the objects in order; refuses an object added twice.
@@ -237,10 +240,19 @@ impl WindowedHandles {
         Ok(())
     }
 
-    fn push(&mut self, object: u32, index: usize, handle: File) -> io::Result<()> {
-        let identity: [u8; 24] = info(&handle, 18, 24)?
-            .try_into()
-            .map_err(|_| invalid("metadata handle identity has another length"))?;
+    fn push(
+        &mut self,
+        object: u32,
+        index: usize,
+        handle: File,
+        identity: Option<[u8; 24]>,
+    ) -> io::Result<()> {
+        let identity: [u8; 24] = match identity {
+            Some(identity) => identity,
+            None => info(&handle, 18, 24)?
+                .try_into()
+                .map_err(|_| invalid("metadata handle identity has another length"))?,
+        };
         if self.entries.len() == self.entries.capacity() {
             return Err(invalid("metadata handle index exceeds its reservation"));
         }

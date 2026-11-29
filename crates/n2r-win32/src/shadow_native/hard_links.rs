@@ -350,20 +350,20 @@ impl MadeLinks {
 
 pub(super) fn create_owned(
     input: &[Input<'_>],
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
 ) -> io::Result<Vec<serde_json::Value>> {
     create_owned_domain(&SliceInputs(input), handles)
 }
 
 pub(super) fn create_owned_domain(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
 ) -> io::Result<Vec<serde_json::Value>> {
     create_owned_domain_inner(input, handles, None, false).map(|links| links.listed)
 }
 pub(super) fn create_owned_resource_domain(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_names: usize,
     root: &str,
     payer: &dyn report_memory::ReportMemoryAccountant,
@@ -372,7 +372,7 @@ pub(super) fn create_owned_resource_domain(
 }
 pub(super) fn reconcile_owned_resource_domain(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_names: usize,
     root: &str,
     payer: &dyn report_memory::ReportMemoryAccountant,
@@ -408,7 +408,7 @@ fn entry_by_name(path: &str) -> io::Result<Option<(Vec<u8>, u32)>> {
 
 fn create_owned_domain_inner(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     resources: Option<(usize, &str, &dyn report_memory::ReportMemoryAccountant)>,
     recovering: bool,
 ) -> io::Result<MadeLinks> {
@@ -491,9 +491,10 @@ fn create_owned_domain_inner(
         if item.additional_names.is_empty() {
             return Ok((created, made));
         }
-        let file = handles
-            .get(&index)
+        let file_held = handles
+            .held(index)?
             .ok_or_else(|| invalid("owned canonical link handle missing"))?;
+        let file: &File = &file_held;
         if recovering && crate::reparse_native::capture(file)?.is_some() {
             validate_bound_type(file, item)?;
         } else {
@@ -510,9 +511,10 @@ fn create_owned_domain_inner(
             let &(parent_index, parent_children) = directories
                 .get(parent_path)
                 .ok_or_else(|| invalid("hard-link parent is not a canonical owned directory"))?;
-            let parent = handles
-                .get(&parent_index)
+            let parent_held = handles
+                .held(parent_index)?
                 .ok_or_else(|| invalid("hard-link parent handle missing"))?;
+            let parent: &File = &parent_held;
             let name = path.last().ok_or_else(|| invalid("empty hard-link name"))?;
             if lean {
                 if limits.is_some_and(|(maximum_names, _)| parent_children > maximum_names) {

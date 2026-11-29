@@ -273,6 +273,7 @@ fn complete_domain_inner(
         payer.as_deref(),
         std::mem::take(&mut tree.metadata_targets).into_values(),
     );
+    drop(tree.metadata_files.take());
     match (result, closing, finish) {
         (Ok(value), Ok(()), Ok(())) => Ok(value),
         (Err(error), closing, finish) => {
@@ -437,6 +438,31 @@ fn complete_domain_body(
     // streams in one item of a batch, as before.
     let mut named_guards = BTreeMap::new();
     let total = (tree.files.len() + sparse_files.len()) as u64;
+    // A file object's metadata handle is one of a window, not held to the
+    // end of completion: its identity is recorded and it is opened again by
+    // its file ID when it is used (`object_handles`). Directories, the root
+    // and system objects stay the anchors the tree holds.
+    let file_objects = tree
+        .files
+        .keys()
+        .filter(|key| key.name_utf16.is_empty())
+        .count()
+        + sparse_files
+            .keys()
+            .filter(|key| key.name_utf16.is_empty())
+            .count();
+    let handle_limit = tree.placeholder_handle_limit();
+    let reopen_volume = match handle_limit {
+        Some(_) => Some(tree.volume.try_clone()?),
+        None => None,
+    };
+    let handle_payer = tree.memory.as_ref().map(|memory| memory.payer());
+    tree.metadata_files = Some(super::object_handles::WindowedHandles::new(
+        file_objects,
+        reopen_volume,
+        handle_limit.unwrap_or(usize::MAX),
+        handle_payer.as_deref(),
+    )?);
     let most_streams = tree.files.round_limit().max(1);
     let mut placeholder = 0usize;
     let mut sparse = sparse_files.into_iter().peekable();
@@ -565,13 +591,13 @@ fn complete_domain_body(
             })?;
             let handle = handle?;
             if key.name_utf16.is_empty() {
-                if tree
-                    .metadata_targets
-                    .insert(key.object_index, handle)
-                    .is_some()
-                {
+                if tree.metadata_targets.contains_key(&key.object_index) {
                     return Err(invalid("duplicate canonical metadata handle"));
                 }
+                tree.metadata_files
+                    .as_mut()
+                    .ok_or_else(|| invalid("metadata file handles absent"))?
+                    .insert(key.object_index, handle)?;
             } else {
                 named_guards.insert(key, handle);
             }
@@ -599,11 +625,18 @@ fn complete_domain_body(
     } else {
         None
     };
+    let handles = super::object_handles::MetadataHandles {
+        anchors: &tree.metadata_targets,
+        files: tree
+            .metadata_files
+            .as_ref()
+            .ok_or_else(|| invalid("metadata file handles absent"))?,
+    };
     crate::perf::step("metadata: create hard links");
     let links = if let Some(admission) = tree.metadata_resource_admission {
         super::super::hard_links::create_owned_resource_domain(
             input,
-            &tree.metadata_targets,
+            &handles,
             admission.maximum_namespace_names()?,
             &format!("{}\\", tree.pair.shadow.volume_path()?),
             enumeration_payer
@@ -613,7 +646,7 @@ fn complete_domain_body(
     } else {
         super::super::hard_links::MadeLinks::listed(super::super::hard_links::create_owned_domain(
             input,
-            &tree.metadata_targets,
+            &handles,
         )?)
     };
     tree.require_source_excluded()?;
@@ -634,7 +667,7 @@ fn complete_domain_body(
             input,
             aliases,
             &tree.pair,
-            &tree.metadata_targets,
+            &handles,
             admission,
             &memory.payer(),
         )?)
@@ -651,7 +684,7 @@ fn complete_domain_body(
             tree.partition_source.as_ref().map(|lease|lease.witness()),
             &tree.volume,
             input,
-            &tree.metadata_targets,
+            &handles,
             tree.metadata_object_limit,
             tree.metadata_resource_admission,
             alias_stage.as_mut(),
@@ -665,7 +698,7 @@ fn complete_domain_body(
             tree.partition_source.as_ref().map(|lease| lease.witness()),
             &tree.volume,
             input,
-            &tree.metadata_targets,
+            &handles,
             tree.metadata_object_limit,
             tree.metadata_resource_admission,
             alias_stage.as_mut(),

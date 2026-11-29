@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod enrollment;
 mod memory;
 pub(super) mod metadata;
+pub(in crate::shadow_native) mod object_handles;
 mod placeholders;
 use placeholders::StreamSlots;
 mod placement;
@@ -211,6 +212,9 @@ pub struct PrivateTree {
     // Constructor-owned identity anchors, never reconstructed from a report.
     // Directories/root stay open without DELETE sharing for the whole session.
     metadata_targets: BTreeMap<usize, File>,
+    // The file objects' metadata handles during completion, a window of
+    // them open (`object_handles`); closed with the anchors above.
+    metadata_files: Option<object_handles::WindowedHandles>,
     metadata_input_sha256: [u8; 32],
     metadata_object_limit: usize,
     metadata_resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
@@ -3090,6 +3094,7 @@ fn allocate_domain_with_memory(
         system_payloads_started: false,
         system_payloads_complete: false,
         metadata_targets,
+        metadata_files: None,
         metadata_input_sha256,
         metadata_object_limit: maximum_objects,
         metadata_resource_admission: resource_admission,

@@ -25,10 +25,24 @@ pub(super) fn at_object(
 /// The handle a pass holds for an object. Every object has one; a missing
 /// one is an inconsistency inside the converter and is reported with the
 /// object's index (the caller adds its path) instead of ending in a panic.
-fn held(handles: &BTreeMap<usize, File>, index: usize) -> io::Result<&File> {
+fn held(
+    handles: &dyn super::private_tree::object_handles::HandleSource,
+    index: usize,
+) -> io::Result<super::private_tree::object_handles::HandleRef<'_>> {
     handles
-        .get(&index)
+        .held(index)?
         .ok_or_else(|| io::Error::other(format!("no handle is held for object {index}")))
+}
+
+/// The handle of an object the constructor holds open for the whole
+/// session (a directory, the root, a system object), borrowed from it.
+fn anchor(
+    handles: &dyn super::private_tree::object_handles::HandleSource,
+    index: usize,
+) -> io::Result<&File> {
+    handles.anchor(index).ok_or_else(|| {
+        io::Error::other(format!("no anchor handle is held for directory object {index}"))
+    })
 }
 
 /// Whether owned metadata completion snapshots each file's mapping before it
@@ -582,7 +596,7 @@ pub(super) fn complete_owned_metadata(
     source_before: &native::GeneralDiskState,
     volume: &File,
     input: &[Input<'_>],
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     same_security: impl Fn(&[u8], &[u8]) -> io::Result<bool>,
 ) -> io::Result<serde_json::Value> {
     complete_owned_metadata_domain(
@@ -602,7 +616,7 @@ pub(super) fn complete_owned_metadata_domain(
     source_before: &native::GeneralDiskState,
     volume: &File,
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_objects: usize,
     resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
     same_security: impl Fn(&[u8], &[u8]) -> io::Result<bool>,
@@ -631,7 +645,7 @@ pub(super) fn complete_owned_metadata_scoped_domain(
     partition_source: Option<&native::PartitionSourceMetadataWitness>,
     volume: &File,
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_objects: usize,
     resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
     same_security: impl Fn(&[u8], &[u8]) -> io::Result<bool>,
@@ -657,7 +671,7 @@ pub(super) fn complete_owned_metadata_scoped_windows_aliases_domain(
     partition_source: Option<&native::PartitionSourceMetadataWitness>,
     volume: &File,
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_objects: usize,
     resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
     aliases: Option<&mut super::windows_aliases::StagedWindowsAliases>,
@@ -689,7 +703,7 @@ pub(super) fn complete_owned_metadata_scoped_windows_aliases_domain_with_securit
     partition_source: Option<&native::PartitionSourceMetadataWitness>,
     volume: &File,
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_objects: usize,
     resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
     aliases: Option<&mut super::windows_aliases::StagedWindowsAliases>,
@@ -725,7 +739,7 @@ pub(super) fn complete_recovered_metadata_scoped_windows_aliases_domain(
     source_before: &private_tree::source_scope::ConstructionSourceState,
     volume: &File,
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_objects: usize,
     admission: crate::tree_resources::SourceResourceAdmission,
     aliases: &mut super::windows_aliases::StagedWindowsAliases,
@@ -761,7 +775,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     partition_source: Option<&native::PartitionSourceMetadataWitness>,
     volume: &File,
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_objects: usize,
     resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
     mut aliases: Option<&mut super::windows_aliases::StagedWindowsAliases>,
@@ -890,9 +904,10 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // interrupted run left and changes one object at a time, as before.
     let change_payer = if recovering { None } else { enumeration_payer };
     let handle_shape = |(index, item): &(usize, Input<'_>)| {
-        let handle = handles
-            .get(index)
+        let handle_held = handles
+            .held(*index)?
             .ok_or_else(|| invalid("owned metadata handle absent"))?;
+        let handle: &File = &handle_held;
         if recovering && crate::reparse_native::capture(handle)?.is_some() {
             validate_bound_type(handle, item)?;
         } else {
@@ -1058,11 +1073,12 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                 }
                 if (points_installed && directory.reparse.is_some())
                     || (recovering
-                        && crate::reparse_native::capture(held(handles, index)?)?.is_some())
+                        && crate::reparse_native::capture(&*held(handles, index)?)?.is_some())
                 {
                     continue;
                 }
-                let handle = held(handles, index)?;
+                // A directory is an anchor the constructor holds open.
+                let handle = anchor(handles, index)?;
                 let _memory;
                 let listing = if let Some(payer) = enumeration_payer {
                     let (evidence, _) = extent(&owned_namespace, directory.components)?;
@@ -1102,7 +1118,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                     if !directory.directory || (points_installed && directory.reparse.is_some()) {
                         return Ok(None);
                     }
-                    let handle = held(handles, next)?;
+                    let handle = anchor(handles, next)?;
                     let (evidence, memory) = extent(&owned_namespace, directory.components)?;
                     let memory = if memory > super::directory_pages::INLINE_BYTES as u64 {
                         None
@@ -1287,7 +1303,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
                 &items,
                 |(_, _, item)| Some(report_memory::security_query_peak(item.security.len())),
                 |(_, index, item)| -> io::Result<Option<Snapshot>> {
-                    let handle = held(handles, *index)?;
+                    let handle_held = held(handles, *index)?;
+                    let handle: &File = &handle_held;
                     if (!fresh_fast_security || !crate::verify_policy::checks_once())
                         && info(handle, 18, 24)? != *identity_of(&identities, *index)?
                     {
@@ -1348,7 +1365,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             4,
             |((_, _, item), _)| Some(report_memory::security_query_peak(item.security.len())),
             |((_, index, item), found)| -> io::Result<(ProtectionRestore, io::Result<Option<Snapshot>>)> {
-                let handle = held(handles, *index)?;
+                let handle_held = held(handles, *index)?;
+                let handle: &File = &handle_held;
                 let protection = match found {
                     Some(observed) => {
                         restore_acl_protection_observed(handle, item, row_limit, observed)?
@@ -1417,7 +1435,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             let Some(expected) = item.extended_attributes else {
                 return Ok(None);
             };
-            let handle = held(handles, index)?;
+            let handle_held = held(handles, index)?;
+            let handle: &File = &handle_held;
             if info(handle, 18, 24)? != *identity_of(&identities, index)? {
                 return Err(invalid("owned identity changed before EA restoration"));
             }
@@ -1478,7 +1497,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             let Some(point) = item.reparse else {
                 return Ok(false);
             };
-            let handle = held(handles, index)?;
+            let handle_held = held(handles, index)?;
+            let handle: &File = &handle_held;
             if info(handle, 18, 24)? != *identity_of(&identities, index)? {
                 return Err(invalid(
                     "owned identity changed before reparse installation",
@@ -1593,7 +1613,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         |ordinal| metadata_progress(6, ordinal),
         |_| 1,
         |index, item, before_mutation| -> io::Result<()> {
-            let handle = held(handles, index)?;
+            let handle_held = held(handles, index)?;
+            let handle: &File = &handle_held;
             if (recovering
                 || !crate::verify_policy::checks_once()
                 || !crate::verify_policy::verifies_once())
@@ -1646,7 +1667,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     let read_back_limit = resource_admission.map(|a| a.budget.max_row_bytes);
     // What is read of a file beside its metadata snapshot.
     let rest_of = |item: &Input<'_>, index: usize, actual: &Snapshot| -> io::Result<()> {
-        let handle = held(handles, index)?;
+        let handle_held = held(handles, index)?;
+        let handle: &File = &handle_held;
         if let Some(mapping) = mappings.get(&index) {
             let canonical = crate::stream_native::retrieval_capture(handle)?.canonical;
             if canonical.len() != mapping.0 || Sha256::digest(&canonical) != mapping.1 {
@@ -1705,7 +1727,8 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         Ok(())
     };
     let read_one = |(index, item): &(usize, Input<'_>)| -> io::Result<(Snapshot, io::Result<()>)> {
-        let handle = held(handles, *index)?;
+        let handle_held = held(handles, *index)?;
+        let handle: &File = &handle_held;
         let actual = metadata_snapshot_with_limit(handle, item, read_back_limit);
         let rest = rest_of(item, *index, &actual);
         Ok((actual, rest))

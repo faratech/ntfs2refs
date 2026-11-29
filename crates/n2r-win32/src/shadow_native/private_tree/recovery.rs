@@ -841,6 +841,7 @@ fn adopt_recovery_domain(
         system_payloads_started: false,
         system_payloads_complete: false,
         metadata_targets,
+        metadata_files: None,
         metadata_input_sha256: digest,
         metadata_object_limit: usize::try_from(admission.objects()?).map_err(io::Error::other)?,
         metadata_resource_admission: Some(admission),

@@ -1,0 +1,348 @@
+//! The handles metadata completion works through, by object.
+//!
+//! Completion took one handle with metadata rights for every object and
+//! held them all to its end: the directories, the root and the formatter's
+//! system objects, which the constructor holds for the whole session as the
+//! anchors of its namespace (opened without DELETE sharing, they keep every
+//! path below them from being renamed or removed), and every file object,
+//! one handle a file: two million handles for two million files.
+//!
+//! The anchors stay as they are. A file object's handle is now one of a
+//! window ([`WindowedHandles`]): its 128-bit file ID and volume serial are
+//! recorded when it is taken, it is closed when the window has no room,
+//! and it is opened again by its file ID with the same rights and sharing
+//! (read and write, never DELETE) and held to the same identity before it
+//! is handed out again. Read-only file objects (completion restores the
+//! READONLY attribute) are opened again without the data-write rights,
+//! which Windows refuses for them; their metadata rights are the same.
+//!
+//! What a closed file object loses is the exclusion of delete and rename
+//! between the passes that use it: each use holds the handle, so a pass,
+//! and the batch of objects its helpers work on, keeps the guarantee for
+//! the objects it touches while it touches them. A file object replaced in
+//! between fails its identity check when it is opened again, and a rename
+//! is found by the namespace check every pass of completion makes.
+use super::*;
+use std::sync::{Arc, Mutex};
+
+/// A handle on an object, borrowed from its holder or shared with the
+/// window that opened it (which does not close it while it is held).
+pub(in crate::shadow_native) enum HandleRef<'a> {
+    Borrowed(&'a File),
+    Shared(Arc<File>),
+}
+impl std::ops::Deref for HandleRef<'_> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        match self {
+            Self::Borrowed(file) => file,
+            Self::Shared(file) => file,
+        }
+    }
+}
+
+/// Where metadata completion takes an object's handle from.
+pub(in crate::shadow_native) trait HandleSource: Sync {
+    /// How many objects have a handle.
+    fn len(&self) -> usize;
+    /// Whether object `index` has a handle.
+    fn contains_key(&self, index: &usize) -> bool;
+    /// The handle of object `index`, opened again where it was closed;
+    /// `None` where the object has none.
+    fn held(&self, index: usize) -> io::Result<Option<HandleRef<'_>>>;
+    /// The handle of object `index` where it is one held open for the
+    /// whole session (a directory, the root, a system object).
+    fn anchor(&self, index: usize) -> Option<&File>;
+}
+
+impl HandleSource for BTreeMap<usize, File> {
+    fn len(&self) -> usize {
+        BTreeMap::len(self)
+    }
+    fn contains_key(&self, index: &usize) -> bool {
+        BTreeMap::contains_key(self, index)
+    }
+    fn held(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        Ok(self.get(&index).map(HandleRef::Borrowed))
+    }
+    fn anchor(&self, index: usize) -> Option<&File> {
+        self.get(&index)
+    }
+}
+
+/// The anchors the tree holds and the file objects of a window, together.
+pub(in crate::shadow_native) struct MetadataHandles<'a> {
+    pub(in crate::shadow_native) anchors: &'a BTreeMap<usize, File>,
+    pub(in crate::shadow_native) files: &'a WindowedHandles,
+}
+impl HandleSource for MetadataHandles<'_> {
+    fn len(&self) -> usize {
+        self.anchors.len() + self.files.len()
+    }
+    fn contains_key(&self, index: &usize) -> bool {
+        self.anchors.contains_key(index) || self.files.contains(*index)
+    }
+    fn held(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        if let Some(file) = self.anchors.get(&index) {
+            return Ok(Some(HandleRef::Borrowed(file)));
+        }
+        self.files.held(index)
+    }
+    fn anchor(&self, index: usize) -> Option<&File> {
+        self.anchors.get(&index)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    index: u32,
+    identity: [u8; 24],
+}
+
+#[derive(Default)]
+struct Window {
+    open: BTreeMap<usize, (Arc<File>, u64)>,
+    order: BTreeMap<u64, usize>,
+    clock: u64,
+}
+
+/// The handles of file objects with metadata rights, a window of them open.
+pub(in crate::shadow_native) struct WindowedHandles {
+    // In object order: each object's identity.
+    entries: Vec<Entry>,
+    // A handle on the shadow volume to open closed ones again by ID, or
+    // `None` where nothing is closed.
+    volume: Option<File>,
+    limit: usize,
+    window: Mutex<Window>,
+    _memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
+}
+
+impl WindowedHandles {
+    /// Room for `objects` file objects, of which at most `limit` are open
+    /// at once where `volume` (a handle on the shadow volume) lets a closed
+    /// one be opened again; without it, every handle is kept.
+    pub(in crate::shadow_native) fn new(
+        objects: usize,
+        volume: Option<File>,
+        limit: usize,
+        payer: Option<&dyn report_memory::ReportMemoryAccountant>,
+    ) -> io::Result<Self> {
+        let bytes = (objects as u64)
+            .checked_mul(std::mem::size_of::<Entry>() as u64)
+            .and_then(|n| n.checked_add(65536))
+            .ok_or_else(|| invalid("metadata handle index RAM overflow"))?;
+        let memory = payer.map(|payer| payer.reserve(bytes)).transpose()?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(objects)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            entries,
+            limit: if volume.is_some() { limit.max(1) } else { usize::MAX },
+            volume,
+            window: Mutex::new(Window::default()),
+            _memory: memory,
+        })
+    }
+
+    pub(in crate::shadow_native) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn position(&self, index: usize) -> Option<usize> {
+        let index = u32::try_from(index).ok()?;
+        self.entries
+            .binary_search_by_key(&index, |entry| entry.index)
+            .ok()
+    }
+    pub(in crate::shadow_native) fn contains(&self, index: usize) -> bool {
+        self.position(index).is_some()
+    }
+
+    /// Adds the handle of object `index`, taken with metadata rights; the
+    /// objects come in increasing order.
+    pub(in crate::shadow_native) fn insert(&mut self, index: usize, handle: File) -> io::Result<()> {
+        let object = u32::try_from(index)
+            .map_err(|_| invalid("metadata handle object index exceeds 32 bits"))?;
+        if self.entries.last().is_some_and(|last| last.index >= object) {
+            return Err(invalid("duplicate canonical metadata handle"));
+        }
+        let identity: [u8; 24] = info(&handle, 18, 24)?
+            .try_into()
+            .map_err(|_| invalid("metadata handle identity has another length"))?;
+        if self.entries.len() == self.entries.capacity() {
+            return Err(invalid("metadata handle index exceeds its reservation"));
+        }
+        self.entries.push(Entry {
+            index: object,
+            identity,
+        });
+        let window = self.window.get_mut().map_err(|_| poisoned())?;
+        Self::admit(window, self.limit, index, Arc::new(handle));
+        Ok(())
+    }
+
+    /// Holds `file` open for `index`, closing those used longest ago that
+    /// nothing holds where the window is full.
+    fn admit(window: &mut Window, limit: usize, index: usize, file: Arc<File>) {
+        while window.open.len() >= limit {
+            let chosen = window
+                .order
+                .iter()
+                .find(|(_, index)| {
+                    window
+                        .open
+                        .get(index)
+                        .is_some_and(|(file, _)| Arc::strong_count(file) == 1)
+                })
+                .map(|(&used, &index)| (used, index));
+            let Some((used, closed)) = chosen else {
+                break;
+            };
+            window.order.remove(&used);
+            window.open.remove(&closed);
+        }
+        window.clock += 1;
+        let used = window.clock;
+        window.order.insert(used, index);
+        window.open.insert(index, (file, used));
+    }
+
+    /// The handle of object `index`, opened again by its file ID where it
+    /// was closed and held to the identity it was taken with.
+    pub(in crate::shadow_native) fn held(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        let Some(position) = self.position(index) else {
+            return Ok(None);
+        };
+        {
+            let mut window = self.window.lock().map_err(|_| poisoned())?;
+            window.clock += 1;
+            let clock = window.clock;
+            if let Some((file, used)) = window.open.get_mut(&index) {
+                let file = Arc::clone(file);
+                let previous = std::mem::replace(used, clock);
+                window.order.remove(&previous);
+                window.order.insert(clock, index);
+                return Ok(Some(HandleRef::Shared(file)));
+            }
+        }
+        // Opened outside the lock: helpers of a pass open theirs at once.
+        let file = Arc::new(self.reopen(index, &self.entries[position].identity)?);
+        let mut window = self.window.lock().map_err(|_| poisoned())?;
+        if let Some((open, _)) = window.open.get(&index) {
+            // Another helper opened it meanwhile: its handle is kept.
+            return Ok(Some(HandleRef::Shared(Arc::clone(open))));
+        }
+        Self::admit(&mut window, self.limit, index, Arc::clone(&file));
+        Ok(Some(HandleRef::Shared(file)))
+    }
+
+    fn reopen(&self, index: usize, identity: &[u8; 24]) -> io::Result<File> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{
+                ExtendedFileIdType, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+                OpenFileById,
+            },
+        };
+        let volume = self.volume.as_ref().ok_or_else(|| {
+            invalid(&format!(
+                "metadata handle of object {index} was closed but cannot be opened again"
+            ))
+        })?;
+        let failed = |phase: &str, detail: String, kind: io::ErrorKind| {
+            io::Error::new(
+                kind,
+                format!(
+                    "metadata handle of object {index}, {phase}: expected volume serial {} and \
+                     file ID {}: {detail}",
+                    hex::encode(&identity[..8]),
+                    hex::encode(&identity[8..24])
+                ),
+            )
+        };
+        let mut identifier = [0u8; 16];
+        identifier.copy_from_slice(&identity[8..24]);
+        let descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: ExtendedFileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                ExtendedFileId: FILE_ID_128 {
+                    Identifier: identifier,
+                },
+            },
+        };
+        let open = |access: u32| {
+            // SAFETY: an initialized descriptor and a live handle on the
+            // shadow volume; read and write sharing, never DELETE, backup
+            // semantics and no reparse traversal, as the handle was taken.
+            let handle = unsafe {
+                OpenFileById(
+                    volume.as_raw_handle(),
+                    &descriptor,
+                    access,
+                    3,
+                    ptr::null(),
+                    0x02200000,
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                Err(io::Error::last_os_error())
+            } else {
+                // SAFETY: sole ownership of the handle just opened.
+                Ok(unsafe { File::from_raw_handle(handle) })
+            }
+        };
+        let file = match open(crate::shadow_native::METADATA_WRITE_ACCESS) {
+            Ok(file) => file,
+            // A file whose READONLY attribute completion restored refuses
+            // data-write rights; its metadata rights are asked again alone.
+            Err(error) if error.raw_os_error() == Some(5) => {
+                open(crate::shadow_native::METADATA_WRITE_ACCESS & !0x6).map_err(|error| {
+                    failed("reopen by file ID", error.to_string(), error.kind())
+                })?
+            }
+            Err(error) => {
+                return Err(failed("reopen by file ID", error.to_string(), error.kind()));
+            }
+        };
+        let actual = info(&file, 18, 24)
+            .map_err(|error| failed("identity query after reopen", error.to_string(), error.kind()))?;
+        if actual.as_slice() != identity.as_slice() {
+            return Err(failed(
+                "identity check after reopen",
+                format!(
+                    "the file opened has volume serial {} and file ID {}",
+                    hex::encode(&actual[..8.min(actual.len())]),
+                    hex::encode(actual.get(8..).unwrap_or(&[]))
+                ),
+                io::ErrorKind::InvalidData,
+            ));
+        }
+        suppress_access(&file)
+            .map_err(|error| failed("access suppression after reopen", error.to_string(), error.kind()))?;
+        validate_open_type(&file, false)
+            .map_err(|error| failed("type check after reopen", error.to_string(), error.kind()))?;
+        Ok(file)
+    }
+}
+
+impl HandleSource for WindowedHandles {
+    fn len(&self) -> usize {
+        WindowedHandles::len(self)
+    }
+    fn contains_key(&self, index: &usize) -> bool {
+        self.contains(*index)
+    }
+    fn held(&self, index: usize) -> io::Result<Option<HandleRef<'_>>> {
+        WindowedHandles::held(self, index)
+    }
+    fn anchor(&self, _index: usize) -> Option<&File> {
+        None
+    }
+}
+
+fn poisoned() -> io::Error {
+    invalid("metadata handle window lock poisoned")
+}

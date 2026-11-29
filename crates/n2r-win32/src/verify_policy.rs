@@ -56,6 +56,10 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 ///   observation without FILE_FLAG_OVERLAPPED on the frozen source, and a
 ///   handle names one object while it is open (its reparse point is read
 ///   the same way);
+/// - the identity and size of a source stream whose contents are not read
+///   (proved by its extents, or plain), asked again of its handles after
+///   its mapping or its valid-data region was: nothing but those queries
+///   lies between the two;
 /// - the shadow's payloads and metadata (its short-name links' among them)
 ///   read back before the capture and again by the walk of the frozen
 ///   shadow, and its directories listed again after their metadata is

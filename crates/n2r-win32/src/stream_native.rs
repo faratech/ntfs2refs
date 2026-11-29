@@ -614,8 +614,8 @@ fn hash_stream(
         // Windows reads only if the stream's valid data runs to its end
         // (past it Windows reads zeros), and the raw reading's valid data
         // length is what made it plain. So Windows is asked that, without
-        // reading the stream; its identity and EOF are still queried here,
-        // before and after. Where it does not answer that the valid data
+        // reading the stream; its identity and EOF are still queried here
+        // before (and after, in a run that does not verify once). Where it does not answer that the valid data
         // runs to the end (the query fails, is not supported, or says
         // otherwise), the stream is read as every other stream is.
         let valid = skip_read
@@ -636,6 +636,15 @@ fn hash_stream(
             crate::logical_hash::read(&mut data, expected, budget)
         }
     };
+    // In a run that verifies once, a stream whose contents were not read
+    // (proved by its extents, or plain with its valid data to its end) is
+    // not asked for its identity and size again: only the region query, if
+    // any, was made through this handle since, on the frozen source.
+    if not_read(&out) && crate::verify_policy::verifies_once() {
+        out.identity_after = out.identity_before.clone();
+        out.standard_after = out.standard_before.clone();
+        return out;
+    }
     let after = info(&data, 18, 24);
     let valid = binding(&after, r, id);
     out.identity_after = Some(after);
@@ -654,6 +663,16 @@ fn hash_stream(
         out.valid_data = None;
     }
     out
+}
+/// Whether a stream's observation read none of its contents: it was proved
+/// by its extents, or is plain and Windows said its valid data runs to its
+/// end.
+fn not_read(hash: &StreamHash) -> bool {
+    matches!(
+        hash.outcome.status,
+        crate::logical_hash::Status::NotReadExtentIdentityV1
+            | crate::logical_hash::Status::NotReadPlainRunsV1
+    )
 }
 /// `extent_identity_streams` are the selectors that prove this object's
 /// streams by their extents: the request's own, or with paged selectors the
@@ -831,8 +850,16 @@ pub(crate) fn capture(
                 skip_read,
             )
         };
+        // As in `hash_stream`: where the stream's contents were not read, in
+        // a run that verifies once, only its mapping was asked of this handle
+        // since its identity, which is not asked for again.
+        let after = if not_read(&hash) && crate::verify_policy::verifies_once() {
+            q.identity_before.clone()
+        } else {
+            None
+        };
         hashes.push(hash);
-        let after = info(f, 18, 24);
+        let after = after.unwrap_or_else(|| info(f, 18, 24));
         if let Err(e) = binding(&after, r, id) {
             q.binding_error = Some(e.to_string());
         }

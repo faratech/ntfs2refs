@@ -17,9 +17,16 @@ pub(crate) fn free_memory_for(ram: u64) -> u64 {
 
 /// The memory a run needs for a volume of this many objects.
 ///
-/// Two things decide it. What a run is admitted with: its indexes, which
-/// are held in memory, may take a quarter of the run's memory, and its
-/// handles a 1024th (`SourceResourceAdmission::validate`). And what its
+/// Two things decide it. What a run is admitted with (schema 3 of
+/// `SourceResourceAdmission`): the per-object indexes it leases (the native
+/// observation's row directories, 48 bytes a raw identity, and the expected
+/// tree's object directory, 24 bytes an object) may take a quarter of the
+/// run's memory, and the handles it holds at once (every directory and
+/// named-stream carrier, a window of a quarter of the slots for the data
+/// streams, and eight) a 1024th; and the expected tree's validation, whose
+/// identity and path indexes are still held in memory and are held to the
+/// same quarter (`preflight_resource_indexes`, at least 512 bytes an
+/// object; its paths and links add to that beyond what counts tell). And what its
 /// ledger of reservations then holds while it builds the new volume, which
 /// is the larger for every volume the lab has run. What is held for every
 /// file and directory was read from each step of runs of 100,000 and
@@ -71,13 +78,22 @@ pub(crate) fn ledger_needed(
     streams: u64,
 ) -> u64 {
     let objects = files.saturating_add(directories);
+    // Leased per object (`SourceResourceAdmission::leased_index_bytes`),
+    // and the expected tree's validation indexes, each within a quarter.
     let indexes = raw_identities
-        .saturating_mul(256)
-        .saturating_add(objects.saturating_add(streams).saturating_mul(64));
-    let handles = streams
-        .saturating_mul(2)
-        .saturating_add(objects)
+        .saturating_mul(48)
+        .saturating_add(objects.saturating_mul(24))
+        .saturating_add(4096)
+        .max(objects.saturating_mul(VALIDATION_BYTES_AN_OBJECT).saturating_add(4096));
+    // Held at once (`SourceResourceAdmission::held_handles`): those that
+    // stay open, and a window of a quarter of the slots, or a handle a file
+    // where there are fewer files than that.
+    let open = directories
+        .saturating_add(streams.saturating_sub(files))
         .saturating_add(8);
+    let handles = open
+        .saturating_add(files)
+        .min(open.saturating_mul(4).div_ceil(3));
     let admitted = indexes.saturating_mul(4).max(handles.saturating_mul(1024));
     let ledger = streams
         .saturating_mul(LEDGER_BYTES_A_STREAM)
@@ -89,12 +105,19 @@ pub(crate) fn ledger_needed(
 /// What the ledger holds for a stream beside its file: the placement
 /// indexes and the coordinates kept from them.
 const LEDGER_BYTES_A_STREAM: u64 = 1024;
-/// The planning allowance for a file or directory.
+/// The planning allowance for a file or directory. Kept while the new
+/// volume's constructor holds a record and handle for every object (3.4
+/// KiB, measured): it becomes that constructor's window once it holds
+/// them for a window of objects, and only a measured run may lower it.
 const LEDGER_BYTES_AN_OBJECT: u64 = 8192;
 /// The share of the ledger that reservations sized by the ledger take.
 const LEDGER_FIXED_PERCENT: u64 = 10;
 /// What a run holds whatever the volume holds.
 const LEDGER_FIXED_BYTES: u64 = 256 << 20;
+/// What the expected tree's validation holds in memory for an object at
+/// the least: its identity and its path, 256 bytes each
+/// (`shadow_tree::preflight_resource_indexes`).
+const VALIDATION_BYTES_AN_OBJECT: u64 = 512;
 
 /// What a volume that needs more memory than there is, is refused with:
 /// what it needs free, what is free, and, where the user set a limit that

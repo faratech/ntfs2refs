@@ -2249,12 +2249,15 @@ impl ArtifactArena {
     /// A run under a memory limit made 410,670 one-at-a-time passes because
     /// one phase's large request bound every later batch.
     pub fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        let began = n2r_win32::evict::now();
         let id = self.0.state.lock().ok().map(|mut state| {
             let id = state.spare.next_pass;
             state.spare.next_pass += 1;
             state.spare.passes.push(OpenPass {
                 id,
                 largest: largest_required,
+                thread: std::thread::current().id(),
+                began,
             });
             id
         });
@@ -2308,6 +2311,9 @@ impl ArtifactArena {
         let caller = std::panic::Location::caller();
         let site = (caller.file(), caller.line());
         self.sample_machine(false);
+        if !temporary {
+            self.give_up_stale_caches_for_spare(bytes);
+        }
         let mut state = self
             .0
             .state
@@ -2347,6 +2353,52 @@ impl ArtifactArena {
             spare: true,
             site,
         })
+    }
+    /// Inside a batching pass the calling thread opened, gives up that
+    /// thread's caches not used since the pass began, the one used longest
+    /// ago first and one at a time, while a spare request of `bytes` would
+    /// be refused with them and granted without them (owner, 2026-11-29).
+    /// That is only a request beyond the budget: headroom is already
+    /// measured beside what is not a cache. A cache used since the pass
+    /// began is the pass's own and stays; outside a pass nothing is given
+    /// up for spare memory. Nothing is counted: the request that follows
+    /// is asked, and counted, once.
+    fn give_up_stale_caches_for_spare(&self, bytes: u64) {
+        loop {
+            let began = {
+                let Ok(state) = self.0.state.lock() else {
+                    return;
+                };
+                let Some(began) = state.spare.began_on_this_thread() else {
+                    return;
+                };
+                let Ok(held) = add(state.leased_ram_bytes, state.index_bytes) else {
+                    return;
+                };
+                let caches = state.optional_ram_bytes;
+                let budget = self.speed_budget();
+                let non_cache = held.saturating_sub(caches);
+                let fits_beside_rest = spare_fits(budget, non_cache, bytes, state.spare.beside());
+                let within_budget = held.checked_add(bytes).is_some_and(|total| total <= budget);
+                let within_without_caches = non_cache
+                    .checked_add(bytes)
+                    .is_some_and(|total| total <= budget);
+                if state.ram_poisoned
+                    || caches == 0
+                    || within_budget
+                    || !fits_beside_rest
+                    || !within_without_caches
+                {
+                    return;
+                }
+                began
+            };
+            // The lock is not held while a cache goes: it returns its own
+            // reservation to this ledger.
+            if !n2r_win32::evict::evict_oldest_unused_since(began) {
+                return;
+            }
+        }
     }
     /// Memory for a cache that is held whenever the ledger has room: a
     /// store the run looks things up in, the expected tree's pages, the
@@ -2428,8 +2480,9 @@ impl ArtifactArena {
     /// Whether, once `needed` more is reserved beside everything held now
     /// (caches included), none of it a single reservation larger than
     /// `largest`, a spare reservation of `spare` would still be granted
-    /// ([`spare_fits`], which no cache is given up for). Nothing is
-    /// reserved and nothing counted.
+    /// ([`spare_fits`]; no cache is given up for it here, and outside a
+    /// batching pass none is for spare memory at all). Nothing is reserved
+    /// and nothing counted.
     pub fn spare_would_fit_beside(&self, needed: u64, largest: u64, spare: u64) -> bool {
         self.0.state.lock().is_ok_and(|state| {
             let beside = state.spare.beside().max(largest);
@@ -4211,10 +4264,13 @@ struct SpareMemory {
     next_pass: u64,
 }
 /// A batching pass that is open: what it declared it cannot do without at
-/// most, raised by every larger reservation it needs while it is open.
+/// most, raised by every larger reservation it needs while it is open, and
+/// the thread that began it with that thread's cache clock at the time.
 struct OpenPass {
     id: u64,
     largest: u64,
+    thread: std::thread::ThreadId,
+    began: u64,
 }
 impl SpareMemory {
     /// The ledger was asked for `bytes` the conversion cannot do without.
@@ -4244,6 +4300,17 @@ impl SpareMemory {
             Some(largest) => largest,
             None => self.largest_beside.max(self.largest_since),
         }
+    }
+    /// The cache clock at which the earliest pass the calling thread opened
+    /// began, if it opened one. Clocks are the thread's own: a pass another
+    /// thread opened says nothing of this thread's caches.
+    fn began_on_this_thread(&self) -> Option<u64> {
+        let thread = std::thread::current().id();
+        self.passes
+            .iter()
+            .filter(|pass| pass.thread == thread)
+            .map(|pass| pass.began)
+            .min()
     }
     /// The ledger, of `budget` bytes and holding `held`, was asked for
     /// `bytes` of spare memory: whether it grants them, counted if it does.

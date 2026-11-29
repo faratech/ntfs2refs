@@ -53,7 +53,8 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   under half full). Each is an `n2r_win32::evict::Evictable`: a reservation
   the run needs, or a cache that is asked for now, that finds no room gives
   up the thread's caches, the one used longest ago first and one at a
-  time. A store or a reader that is read through its pages for a while asks
+  time; inside a batching pass a spare request may give up those not
+  used since the pass began (owner, 2026-11-29). A store or a reader that is read through its pages for a while asks
   to be held again. A new cache follows that pattern; it never holds memory
   without a lease, and nothing may depend on its being there. Without its
   cache a lookup in a store decodes megabytes: a store that cannot be held

@@ -20,6 +20,9 @@
 //! shared between threads, so the registry is the thread's own. A request
 //! that fails on another thread gives up nothing; such a request is for
 //! doing more at once, and its refusal is the ordinary end of a batch.
+//! A request for doing more at once on the thread that opened a batching
+//! pass may give up that thread's caches not used since the pass began
+//! ([`evict_oldest_unused_since`]), never one the pass has used.
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -181,6 +184,24 @@ fn by_last_use() -> Vec<Rc<dyn Evict>> {
 /// one was given up.
 pub fn evict_oldest() -> bool {
     for cache in by_last_use() {
+        if cache.evict() {
+            GIVEN_UP.fetch_add(1, Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+/// As [`evict_oldest`], among only the caches last used before `tick` on
+/// this thread's clock ([`now`]): those not used since a batching pass
+/// began. A cache used since then is the pass's own and stays. Returns
+/// whether one was given up.
+pub fn evict_oldest_unused_since(tick: u64) -> bool {
+    for cache in by_last_use() {
+        if cache.last_used() >= tick {
+            // The rest were used later still.
+            break;
+        }
         if cache.evict() {
             GIVEN_UP.fetch_add(1, Relaxed);
             return true;

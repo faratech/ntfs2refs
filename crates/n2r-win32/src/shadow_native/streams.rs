@@ -332,10 +332,25 @@ pub(super) fn observe_with_tails(
         // just after, as the walk does for its object: the same attributes
         // of the same handle, asked for once.
         let type_from_snapshot = protected && observes_frozen_once();
+        // The handle reads the stream's data only where its contents are
+        // hashed, its residual tail is read, or it is sparse, as the walk
+        // chooses for its object; otherwise it carries metadata rights
+        // alone. Its snapshot, mapping, initialized regions and integrity
+        // are asked with any access.
+        let reads_data = hash
+            || named.sparse.is_some()
+            || residuals
+                .iter()
+                .any(|residual| residual.stream_name_utf16 == named.name_utf16);
+        let protected_access = if reads_data {
+            PROTECTED_READ_ACCESS
+        } else {
+            PROTECTED_METADATA_ACCESS
+        };
         let mut file = if type_from_snapshot {
-            open_protected_unchecked(&path, PROTECTED_READ_ACCESS)?
+            open_protected_unchecked(&path, protected_access)?
         } else if protected {
-            open_protected_readonly(&path, false)?
+            open_protected(&path, false, protected_access)?
         } else {
             open(&path, false, false)?
         };

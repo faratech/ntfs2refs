@@ -73,6 +73,51 @@ impl std::fmt::Display for LiveScratchShortfall {
 }
 impl std::error::Error for LiveScratchShortfall {}
 
+/// The working volume is short of what this run itself needs: more than any
+/// other program has taken from it since the run began, so no wait can
+/// bring it back. Not a [`LiveScratchShortfall`], which is waited for.
+#[derive(Debug)]
+pub(crate) struct OwnScratchShortfall {
+    root: PathBuf,
+    available: u64,
+    required: u64,
+    taken_by_others: u64,
+    run_growth: u64,
+}
+impl std::fmt::Display for OwnScratchShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the working volume is too small for this run: {} has {} bytes available and {} are required, {} short; since the run began its own files grew by {} bytes and other programs took {}, so waiting cannot free enough. Use a working volume with at least {} more bytes free",
+            self.root.display(),
+            self.available,
+            self.required,
+            self.required.saturating_sub(self.available),
+            self.run_growth,
+            self.taken_by_others,
+            self.required.saturating_sub(self.available)
+        )
+    }
+}
+impl std::error::Error for OwnScratchShortfall {}
+
+/// The bytes of every file under `folder`, at any depth: what a run folder
+/// holds, its shadow disk among them. Errors count as nothing; only asked
+/// when a reservation is already short.
+fn folder_bytes(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folder_bytes(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |data| data.len()),
+            _ => 0,
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
 pub(crate) fn retry_capacity<T>(
     phase: impl std::fmt::Display,
     transient: impl Fn(&anyhow::Error) -> bool,
@@ -330,6 +375,12 @@ struct Inner {
     // all, for working storage another program took: one allowance for the
     // ledger, not five minutes for every write.
     wait_left_ms: std::sync::atomic::AtomicU64,
+    // The working volume's free space when the ledger was made, and what
+    // the run folder (the ledger root's parent: working files and the
+    // shadow disk) then held: how much of a later drop in free space other
+    // programs took, which is what a wait can hope to get back.
+    free_at_start: u64,
+    run_bytes_at_start: u64,
     root: PathBuf,
     root_guid: String,
     allocation_slack: u64,
@@ -1426,6 +1477,8 @@ impl ArtifactArena {
             fitted_ceiling: std::sync::atomic::AtomicU64::new(0),
             fitted_at_ms: std::sync::atomic::AtomicU64::new(0),
             wait_left_ms: std::sync::atomic::AtomicU64::new(WAIT_ALLOWANCE.as_millis() as u64),
+            free_at_start: available.scratch_available_bytes,
+            run_bytes_at_start: root.parent().map_or(0, folder_bytes),
             root: fs::canonicalize(root)?,
             root_guid,
             allocation_slack,
@@ -2849,17 +2902,74 @@ impl ArtifactArena {
         // complete observation was never part of this decision.
         let free = n2r_win32::resource_native::scratch_free_bytes(&self.0.root)?;
         if free < pending {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                LiveScratchShortfall {
-                    root: self.0.root.clone(),
-                    available: free,
-                    required: pending,
-                },
-            )
-            .into());
+            return Err(self.shortfall(free, pending).into());
         }
         Ok(())
+    }
+    /// The error for a working volume with `available` bytes free where
+    /// `required` are needed: one that is waited for where other programs
+    /// took at least the difference since the run began, and one that ends
+    /// the run at once where the run's own growth explains it.
+    pub(crate) fn shortfall(&self, available: u64, required: u64) -> std::io::Error {
+        let short = required.saturating_sub(available);
+        let run_now = self.0.root.parent().map_or(0, folder_bytes);
+        let run_growth = run_now.saturating_sub(self.0.run_bytes_at_start);
+        let taken_by_others = self
+            .0
+            .free_at_start
+            .saturating_sub(available)
+            .saturating_sub(run_growth);
+        if short > taken_by_others {
+            return std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                OwnScratchShortfall {
+                    root: self.0.root.clone(),
+                    available,
+                    required,
+                    taken_by_others,
+                    run_growth,
+                },
+            );
+        }
+        std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            LiveScratchShortfall {
+                root: self.0.root.clone(),
+                available,
+                required,
+            },
+        )
+    }
+    /// [`Self::shortfall`] for an error some other check made of a
+    /// [`LiveScratchShortfall`] on this ledger's volume (the capture's own
+    /// free-space check): kept as it is where other programs can explain the
+    /// shortage, and turned into an [`OwnScratchShortfall`] where they cannot.
+    pub(crate) fn reclassify_shortfall(&self, error: anyhow::Error) -> anyhow::Error {
+        let found = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<LiveScratchShortfall>()
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::get_ref)
+                        .and_then(|inner| inner.downcast_ref::<LiveScratchShortfall>())
+                })
+                .map(|shortfall| (shortfall.available, shortfall.required))
+        });
+        match found {
+            Some((available, required)) => {
+                let classified = self.shortfall(available, required);
+                if classified
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<OwnScratchShortfall>())
+                {
+                    anyhow::Error::from(classified).context(format!("{error:#}"))
+                } else {
+                    error
+                }
+            }
+            None => error,
+        }
     }
     pub fn usage(&self) -> Result<ArenaUsage> {
         let mut state = self

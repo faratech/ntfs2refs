@@ -1656,7 +1656,9 @@ where
                                 p.literal_backing_bytes,
                             );
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
-                            p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())?;
+                            // A shortage the run's own files explain is not waited for.
+                            p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())
+                                .map_err(|error| arena.reclassify_shortfall(error))?;
                             capture_progress.report(n2r_win32::progress::Update::new(
                                 n2r_win32::progress::Phase::TargetCapture,
                                 n2r_win32::progress::Unit::Bytes,p.literal_backing_bytes,None,

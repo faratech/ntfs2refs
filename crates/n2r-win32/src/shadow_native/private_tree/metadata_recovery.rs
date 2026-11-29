@@ -33,7 +33,11 @@ pub struct PendingMetadataRecovery {
     before: source_scope::ConstructionSourceState,
     source: source_scope::DedicatedShadowConstructionLease,
     volume: File,
+    // The anchors: the root and every directory, held for the session.
     handles: BTreeMap<usize, File>,
+    // Every file object's handle, a window of them open
+    // (`object_handles::WindowedHandles`).
+    files: super::object_handles::WindowedHandles,
     alias_handles: BTreeMap<Vec<String>, File>,
     identities: BTreeMap<usize, [u8; 24]>,
     names: BTreeMap<Vec<String>, Name>,
@@ -51,6 +55,19 @@ pub struct PendingMetadataRecovery {
     payer: Arc<dyn report_memory::ReportMemoryAccountant>,
     _memory: Box<dyn report_memory::ReportMemoryLease>,
 }
+impl PendingMetadataRecovery {
+    /// The handle of object `index`: a held anchor, or a file object's from
+    /// the window, opened again by its file ID where it was closed.
+    fn handle(&self, index: usize) -> io::Result<super::object_handles::HandleRef<'_>> {
+        if let Some(file) = self.handles.get(&index) {
+            return Ok(super::object_handles::HandleRef::Borrowed(file));
+        }
+        self.files
+            .held(index)?
+            .ok_or_else(|| invalid("metadata recovery canonical handle absent"))
+    }
+}
+
 /// Not constructible from saved facts. The native namespace, storage validity,
 /// complete-digest streams and source-compared tails have all closed freshly.
 pub struct VerifiedMetadataRecovery {
@@ -611,7 +628,9 @@ pub fn adopt_domain(
     )?;
     let mut bytes = 1024 * 1024u64;
     let mut names_count = 0u64;
+    let mut directories = 0u64;
     input.for_each(|_, item| {
+        directories += u64::from(item.directory);
         for path in super::super::hard_links::paths(item) {
             names_count = names_count
                 .checked_add(1)
@@ -658,13 +677,24 @@ pub fn adopt_domain(
                 .ok_or_else(|| invalid("recovery stream index overflow"))?,
         )
         .ok_or_else(|| invalid("recovery owner RAM overflow"))?;
-    if (input.len() as u64)
+    // The directories and aliases are held for the session; the file
+    // objects' handles are a window of what is left, at least one.
+    let held_beside_files = directories
         .checked_add(aliases.len() as u64)
-        .and_then(|n| n.checked_add(12))
+        .and_then(|n| n.checked_add(12));
+    if held_beside_files
+        .and_then(|n| n.checked_add(1))
         .is_none_or(|n| n > admission.budget.handle_slots)
     {
         return Err(invalid("metadata recovery native handles exceed budget"));
     }
+    let file_window = usize::try_from(
+        admission
+            .budget
+            .handle_slots
+            .saturating_sub(held_beside_files.unwrap_or(u64::MAX)),
+    )
+    .unwrap_or(usize::MAX);
     let memory = payer.reserve(bytes)?;
     let _work = payer.reserve(
         admission
@@ -742,6 +772,13 @@ pub fn adopt_domain(
     }
     order.sort_unstable();
     let mut handles = BTreeMap::new();
+    let mut files = super::object_handles::WindowedHandles::new(
+        usize::try_from(input.len() as u64 - directories.min(input.len() as u64))
+            .map_err(io::Error::other)?,
+        Some(enrollment.volume.try_clone()?),
+        file_window,
+        Some(payer.as_ref()),
+    )?;
     let mut identities = BTreeMap::new();
     let mut unique = BTreeSet::new();
     let mut has_installed_points = false;
@@ -749,6 +786,9 @@ pub fn adopt_domain(
     for (ordinal, (_, index)) in order.into_iter().enumerate() {
         let owner = input.object(index)?;
         let item = owner.input();
+        // A file object's handle, checked below and then handed to the
+        // window; a directory's goes to the anchors at once.
+        let mut opened_file = None;
         if !item.components.is_empty() {
             let parent = &item.components[..item.components.len() - 1];
             let parent_index = names
@@ -769,13 +809,20 @@ pub fn adopt_domain(
             if !crate::file_storage::held_at_guid_path(&file, &path)? {
                 return Err(invalid("metadata recovery final native path differs"));
             }
-            handles.insert(index, file);
+            if item.directory {
+                handles.insert(index, file);
+            } else {
+                opened_file = Some(file);
+            }
         } else if index != 0 || !item.directory {
             return Err(invalid("metadata recovery canonical root differs"));
         }
-        let file = handles
-            .get(&index)
-            .ok_or_else(|| invalid("metadata recovery canonical handle absent"))?;
+        let file = match &opened_file {
+            Some(file) => file,
+            None => handles
+                .get(&index)
+                .ok_or_else(|| invalid("metadata recovery canonical handle absent"))?,
+        };
         crate::extended_attributes_native::validate_recovery_subset(file, item.extended_attributes)
             .map_err(io::Error::other)?;
         has_installed_points |= crate::reparse_native::capture(file)?.is_some();
@@ -803,7 +850,11 @@ pub fn adopt_domain(
             )
             .with_pass(21),
         );
+        if let Some(file) = opened_file {
+            files.insert_unordered(index, file)?;
+        }
     }
+    files.finish()?;
     let canonical_ids = identities
         .values()
         .map(|id| id[8..24].try_into().unwrap())
@@ -820,6 +871,7 @@ pub fn adopt_domain(
         source: dedicated,
         volume: enrollment.volume,
         handles,
+        files,
         alias_handles: BTreeMap::new(),
         identities,
         names,
@@ -867,7 +919,8 @@ impl PendingMetadataRecovery {
         for index in 0..input.len() {
             let owner = input.object(index)?;
             let item = owner.input();
-            let file = &self.handles[&index];
+            let file_held = self.handle(index)?;
+            let file: &File = &file_held;
             if identity(file)? != self.identities[&index] {
                 return Err(invalid("metadata recovery canonical identity changed"));
             }
@@ -1018,7 +1071,7 @@ impl PendingMetadataRecovery {
                 continue;
             }
             let links = observed_links.get(&index).copied().unwrap_or(0);
-            if layout::u32_at(&info(&self.handles[&index], 1, 24)?, 16)? as usize != links {
+            if layout::u32_at(&info(&*self.handle(index)?, 1, 24)?, 16)? as usize != links {
                 return Err(invalid(
                     "metadata recovery has undeclared native hard links",
                 ));
@@ -1197,7 +1250,7 @@ impl VerifiedMetadataRecovery {
     pub fn observation(&self) -> serde_json::Value {
         serde_json::json!({"kind":"fresh-native-metadata-recovery-verified-v1","pair":self.inner.pair,
             "input_sha256":hex::encode(self.inner.input_digest),"alias_plan_sha256":hex::encode(self.inner.alias_digest),
-            "canonical_objects":self.inner.handles.len(),"verified_streams":self.inner.streams.len(),
+            "canonical_objects":self.inner.handles.len() + self.inner.files.len(),"verified_streams":self.inner.streams.len(),
             "existing_aliases":self.inner.alias_handles.len(),"complete_logical_bytes_verified":self.inner.verified_complete_bytes,
             "same_coordinate_source_reference_bytes_read":self.inner.verified_reference_bytes,
             "materialized_tail_bytes_compared":self.inner.verified_tail_bytes,"payload_bytes_written":0,"source_payload_writes":0,
@@ -1253,7 +1306,7 @@ impl VerifiedMetadataRecovery {
                 if !security_matches(
                     &item,
                     &security_snapshot_with_limit(
-                        &state.handles[&index],
+                        &*state.handle(index)?,
                         Some(state.admission.budget.max_row_bytes),
                     ),
                     &same_security,
@@ -1267,7 +1320,10 @@ impl VerifiedMetadataRecovery {
         let root = format!("{}\\", state.pair.shadow.volume_path()?);
         let links = super::super::hard_links::reconcile_owned_resource_domain(
             input,
-            &state.handles,
+            &super::object_handles::MetadataHandles {
+                anchors: &state.handles,
+                files: &state.files,
+            },
             state.admission.maximum_namespace_names()?,
             &root,
             state.payer.as_ref(),
@@ -1278,7 +1334,10 @@ impl VerifiedMetadataRecovery {
             input,
             aliases,
             &state.pair,
-            &state.handles,
+            &super::object_handles::MetadataHandles {
+                anchors: &state.handles,
+                files: &state.files,
+            },
             state.admission,
             &state.payer,
             std::mem::take(&mut state.alias_handles),
@@ -1289,7 +1348,10 @@ impl VerifiedMetadataRecovery {
                 &state.before,
                 &state.volume,
                 input,
-                &state.handles,
+                &super::object_handles::MetadataHandles {
+                    anchors: &state.handles,
+                    files: &state.files,
+                },
                 input.len(),
                 state.admission,
                 &mut staged,
@@ -1351,7 +1413,7 @@ impl VerifiedMetadataRecovery {
         state.boundary()?;
         aliases.revalidate()?;
         report["recovery"] = serde_json::json!({"kind":"fresh-native-mixed-metadata-reconciliation-v1",
-            "canonical_objects":state.handles.len(),"verified_streams":state.streams.len(),
+            "canonical_objects":state.handles.len() + state.files.len(),"verified_streams":state.streams.len(),
             "hard_links_made":links,"source_payload_writes":0,"payload_rematerialization_bytes":0,
             "saved_flags_used_as_authority":false,"partial_carrier_transfer_supported":false,
             "protected_target_capture_required":true,"conversion_qualified":false});

@@ -180,6 +180,32 @@ impl WindowedHandles {
         if self.entries.last().is_some_and(|last| last.index >= object) {
             return Err(invalid("duplicate canonical metadata handle"));
         }
+        self.push(object, index, handle)
+    }
+
+    /// [`Self::insert`] for objects that come in another order (a recovery
+    /// opens them parents first): the index is put in object order by
+    /// [`Self::finish`], before any handle is asked for.
+    pub(in crate::shadow_native) fn insert_unordered(
+        &mut self,
+        index: usize,
+        handle: File,
+    ) -> io::Result<()> {
+        let object = u32::try_from(index)
+            .map_err(|_| invalid("metadata handle object index exceeds 32 bits"))?;
+        self.push(object, index, handle)
+    }
+
+    /// Puts the objects in order; refuses an object added twice.
+    pub(in crate::shadow_native) fn finish(&mut self) -> io::Result<()> {
+        self.entries.sort_unstable_by_key(|entry| entry.index);
+        if self.entries.windows(2).any(|pair| pair[0].index == pair[1].index) {
+            return Err(invalid("duplicate canonical metadata handle"));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, object: u32, index: usize, handle: File) -> io::Result<()> {
         let identity: [u8; 24] = info(&handle, 18, 24)?
             .try_into()
             .map_err(|_| invalid("metadata handle identity has another length"))?;

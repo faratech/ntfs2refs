@@ -84,11 +84,14 @@ function Read-ScaleWorkerSamples([string]$Trace, [string]$Conversion, [string]$R
         $phaseWorkers = $workers[$phase]
         if (!$phaseWorkers.ContainsKey($key)) {
             $phaseWorkers[$key] = [ordered]@{ executable = $sample.executable; process_id = $sample.process_id
-                started_utc = $started; samples = 0; peak_handles = $null; peak_working_set_bytes = $null; peak_private_bytes = $null }
+                started_utc = $started; samples = 0; peak_handles = $null; peak_working_set_bytes = $null; peak_private_bytes = $null
+                peak_page_faults = $null; peak_read_operations = $null; peak_write_operations = $null; peak_other_operations = $null }
         }
         $worker = $phaseWorkers[$key]
         $worker.samples++
-        foreach ($counter in 'handles', 'working_set_bytes', 'private_bytes') {
+        # The operation and fault counts are running totals: their peak is the
+        # last count sampled. A trace written before they were sampled has none.
+        foreach ($counter in 'handles', 'working_set_bytes', 'private_bytes', 'page_faults', 'read_operations', 'write_operations', 'other_operations') {
             $peak = "peak_$counter"
             if ($null -ne $sample.$counter -and ($null -eq $worker[$peak] -or $sample.$counter -gt $worker[$peak])) {
                 $worker[$peak] = $sample.$counter

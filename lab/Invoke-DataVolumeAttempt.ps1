@@ -1566,6 +1566,12 @@ public static class SiblingRaw {
                                 handles = $process.HandleCount; working_set_bytes = $process.WorkingSetSize
                                 private_bytes = $process.PrivatePageCount; process_read_bytes = $process.ReadTransferCount
                                 process_write_bytes = $process.WriteTransferCount
+                                # Running totals, as the converter's own counters
+                                # read them: what a stretch of the run asked of Windows.
+                                page_faults = $process.PageFaults
+                                read_operations = $process.ReadOperationCount
+                                write_operations = $process.WriteOperationCount
+                                other_operations = $process.OtherOperationCount
                                 guest_committed_bytes = $committedBytes
                                 guest_commit_limit_bytes = $commitLimitBytes
                                 guest_work_volume_free_bytes = $workVolumeFree

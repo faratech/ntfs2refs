@@ -331,7 +331,7 @@ impl Placement {
             return Err(invalid("actual prepaid resource proof owner absent"));
         }
         // This same guard was acquired before FSCTL_MOVE_FILE and covers
-        // native capture plus both JSON copies and serialization workspace.
+        // native capture, the raw map, and the JSON serialization workspace.
         let mapping_after = mem::take(&mut self.mapping_after);
         let mut value = serde_json::to_value(&self).map_err(io::Error::other)?;
         if value
@@ -826,10 +826,11 @@ impl PrivatePlaceholder {
         reposition: bool,
         mut guard: impl FnMut(&DestinationWindows) -> io::Result<()>,
     ) -> io::Result<Placement> {
+        let fast_skip_bitmap = crate::verify_policy::verifies_once();
         let resource_memory = self
             .resource
             .as_ref()
-            .map(|r| r.move_workspace(self.bytes, clusters, self.placed.len()))
+            .map(|r| r.move_workspace(self.bytes, clusters, self.placed.len(), !fast_skip_bitmap))
             .transpose()?;
         let max_submissions = self
             .resource
@@ -994,7 +995,6 @@ impl PrivatePlaceholder {
                     metadata: bitmap_window_transport::from_proof(metadata.into_proof())?,
                 })
             };
-        let fast_skip_bitmap = crate::verify_policy::verifies_once();
         let destination_bitmap = if fast_skip_bitmap {
             DestinationWindows {
                 schema_version: 1,

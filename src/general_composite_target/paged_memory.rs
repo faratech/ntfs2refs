@@ -118,20 +118,21 @@ impl SpillSource for ArenaSpillSource {
             .native()?;
         let permit = self
             .group
-            .reserve_file(&path, FIRST_RESERVATION)
+            .reserve_file(&path, INITIAL_RESERVATION)
             .map_err(io::Error::other)?;
         Ok(Box::new(ArenaSpillFile {
             permit,
-            reserved: FIRST_RESERVATION,
+            reserved: INITIAL_RESERVATION,
             written: 0,
             budget,
             files: Arc::clone(&self.files),
         }))
     }
 }
-/// What a spill file reserves of its group before anything is written, and
-/// the least it reserves more at a time.
-const FIRST_RESERVATION: u64 = 16 * 1024 * 1024;
+/// Pays for the initial metadata framing and up to the first small record.
+const INITIAL_RESERVATION: u64 = 256;
+/// Avoid an arena check per small write while space is plentiful.
+const GROWTH_BATCH: u64 = 16 * 1024 * 1024;
 
 struct ArenaSpillFile {
     permit: ArtifactPathPermit,
@@ -148,15 +149,27 @@ impl SpillFile for ArenaSpillFile {
         self.budget
     }
     fn extend(&mut self, bytes: u64) -> io::Result<()> {
-        self.written = self
+        let next = self
             .written
             .checked_add(bytes)
             .ok_or_else(|| io::Error::other("spill file size overflow"))?;
-        if self.written > self.reserved {
-            let more = (self.written - self.reserved).max(FIRST_RESERVATION);
-            self.permit.extend(more).map_err(io::Error::other)?;
-            self.reserved += more;
+        if next > self.reserved {
+            let needed = next - self.reserved;
+            if needed < GROWTH_BATCH && self.permit.extend(GROWTH_BATCH).is_ok() {
+                self.reserved += GROWTH_BATCH;
+            } else {
+                self.permit.extend(needed).map_err(io::Error::other)?;
+                self.reserved = next;
+            }
         }
+        self.written = next;
+        Ok(())
+    }
+    fn refund_unwritten(&mut self, bytes: u64) -> io::Result<()> {
+        self.written = self
+            .written
+            .checked_sub(bytes)
+            .ok_or_else(|| io::Error::other("spill refund exceeds its complete write allowance"))?;
         Ok(())
     }
     fn close(self: Box<Self>, sha256: &str) -> io::Result<()> {

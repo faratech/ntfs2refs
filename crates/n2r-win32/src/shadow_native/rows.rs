@@ -89,6 +89,10 @@ struct State {
     count: usize,
     // Closed blocks, in order.
     blocks: Vec<Block>,
+    written_blocks: usize,
+    // A measured reservation for the first unwritten block, if it had to
+    // wait for scratch. Blocks cannot overtake one another.
+    next_spill_bound: Option<u64>,
     // Every row's native file identity (24 bytes), or none where the row
     // has none to give: asked for by index in no order (a link's parent
     // and target), which rows in the file could answer only by reading a
@@ -125,8 +129,6 @@ struct Block {
     bytes: u64,
     // In memory, with what pays for it.
     held: Option<BlockRows>,
-    // In the file.
-    written: bool,
 }
 enum FileState {
     None,
@@ -222,10 +224,13 @@ impl State {
     }
     /// Writes every closed block that is in memory and not in the file, in
     /// order. A failure is kept: the rows cannot be used after it.
-    fn write_held(&mut self) -> io::Result<()> {
+    fn write_held(&mut self) -> io::Result<std::ops::Range<usize>> {
+        let start = self.written_blocks;
         let State {
             file,
             blocks,
+            written_blocks,
+            next_spill_bound,
             refused,
             ..
         } = self;
@@ -233,33 +238,51 @@ impl State {
             let FileState::Writing { writer, spill, .. } = file.get()? else {
                 return Err(io::Error::other("the file is not being written"));
             };
-            for (number, block) in blocks.iter_mut().enumerate() {
-                if block.written {
-                    continue;
-                }
+            for (offset, block) in blocks[start..].iter().enumerate() {
+                let number = start + offset;
                 let Some(rows) = &block.held else {
                     return Err(io::Error::other("a block is neither held nor written"));
                 };
-                // JSON of byte fields in hexadecimal pages: at most eight
-                // times the rows' bytes, and the block's own records. Where
-                // the storage has no more room for the file, this block
-                // and those after it stay in memory.
-                if spill
-                    .extend(block.bytes.saturating_mul(8).saturating_add(65536))
-                    .is_err()
-                {
-                    *refused = true;
-                    break;
+                // Avoid serializing twice when there is room for the usual
+                // estimate. A tight reservation uses the measured wire size.
+                let mut funded = next_spill_bound
+                    .unwrap_or_else(|| block.bytes.saturating_mul(8).saturating_add(65536));
+                if spill.extend(funded).is_err() {
+                    if next_spill_bound.is_some() {
+                        *refused = true;
+                        break;
+                    }
+                    funded = writer.measured_block_bound(rows)?;
+                    *next_spill_bound = Some(funded);
+                    if spill.extend(funded).is_err() {
+                        *refused = true;
+                        break;
+                    }
                 }
+                let before = writer.projected_file_bytes()?;
+                let limit = before
+                    .checked_add(funded)
+                    .ok_or_else(|| failed("block allocation limit overflow"))?;
+                writer.set_file_limit(limit)?;
                 writer.write_block(number as u64, rows)?;
-                block.written = true;
+                let after = writer.projected_file_bytes()?;
+                spill.refund_unwritten(limit - after)?;
+                *written_blocks = number + 1;
+                *next_spill_bound = None;
             }
-            Ok(())
+            Ok(start..*written_blocks)
         })();
         if let Err(error) = &result {
             self.failed = Some(error.to_string());
         }
         result
+    }
+
+    fn release_written(&mut self, written: std::ops::Range<usize>) -> Vec<BlockRows> {
+        self.blocks[written]
+            .iter_mut()
+            .filter_map(|block| block.held.take())
+            .collect()
     }
     /// Makes the rows file, if there is none yet. A refusal is not kept as
     /// a failure: the rows are where they were.
@@ -270,7 +293,8 @@ impl State {
         // Only the thread that made the rows writes their file.
         self.file.get()?;
         let made = (|| {
-            let spill = self.source.create()?;
+            let mut spill = self.source.create()?;
+            spill.extend(crate::metadata_pages::Writer::EMPTY_FILE_BYTES)?;
             let path = spill.path().to_owned();
             let budget = spill.page_budget();
             // A file that was reserved has to be closed: if its writer
@@ -311,6 +335,8 @@ impl State {
             self.writing = false;
             let summary = writer.finish()?;
             spill.close(&summary.sha256)?;
+            crate::perf::add_call(crate::perf::Point::NativeReportSpill);
+            crate::perf::add_bytes(crate::perf::Point::NativeReportSpill, summary.bytes);
             *file = FileState::Reading(Box::new(file::RowsFileReader::open(
                 &path,
                 &summary.sha256,
@@ -348,10 +374,11 @@ impl State {
             if !self.complete {
                 return Err(failed("a block was asked for while rows were still added"));
             }
-            self.write_held()?;
+            let written = self.write_held()?;
+            drop(self.release_written(written));
             self.finish_file()?;
         }
-        if !self.blocks[number].written {
+        if number >= self.written_blocks {
             return Err(failed("a block is in neither memory nor the file"));
         }
         let FileState::Reading(reader) = self.file.get()? else {
@@ -405,20 +432,18 @@ impl Paged {
         if state.failed.is_some()
             || state.refused
             || (state.made && !state.writing)
-            || !state.blocks.iter().any(|block| block.held.is_some())
+            || state.written_blocks == state.blocks.len()
         {
             return false;
         }
-        if state.make_file().is_err() || state.write_held().is_err() {
+        if state.make_file().is_err() {
             return false;
         }
+        let Ok(written) = state.write_held() else {
+            return false;
+        };
         // The rows that are in the file first, then what paid for them.
-        let held: Vec<_> = state
-            .blocks
-            .iter_mut()
-            .filter(|block| block.written)
-            .filter_map(|block| block.held.take())
-            .collect();
+        let held = state.release_written(written);
         let any = !held.is_empty();
         drop(held);
         if state.complete {
@@ -471,7 +496,6 @@ impl Paged {
             rows: count,
             bytes,
             held: Some(Arc::new(rows)),
-            written: false,
         });
         // No memory to spare: the blocks go to the file now, before the
         // run's caches are pressed for the room the rows take. A file the
@@ -482,13 +506,8 @@ impl Paged {
         // Once blocks had to go to the file, memory is short: the blocks
         // that follow go there as they are closed.
         if state.writing {
-            state.write_held()?;
-            let written: Vec<_> = state
-                .blocks
-                .iter_mut()
-                .filter(|block| block.written)
-                .filter_map(|block| block.held.take())
-                .collect();
+            let written = state.write_held()?;
+            let written = state.release_written(written);
             drop(state);
             drop(written);
         }
@@ -551,6 +570,8 @@ impl Rows {
             state: Mutex::new(State {
                 count: 0,
                 blocks: Vec::new(),
+                written_blocks: 0,
+                next_spill_bound: None,
                 identities: Vec::new(),
                 tail: Vec::new(),
                 tail_leases: Vec::new(),
@@ -713,13 +734,8 @@ impl Rows {
         // A file that was begun is finished here, with every block that
         // can go to it, and closed before the storage it is in is sealed.
         if state.writing {
-            state.write_held()?;
-            let held: Vec<_> = state
-                .blocks
-                .iter_mut()
-                .filter(|block| block.written)
-                .filter_map(|block| block.held.take())
-                .collect();
+            let written = state.write_held()?;
+            let held = state.release_written(written);
             drop(held);
             state.finish_file()?;
         }
@@ -1222,6 +1238,7 @@ mod tests {
             Some(Box::new(Source {
                 path: self.directory.join("rows.pages"),
                 closed: Arc::clone(&self.closed),
+                quota: u64::MAX,
             }))
         }
         fn lease_heap_bytes(&self) -> u64 {
@@ -1231,6 +1248,7 @@ mod tests {
     struct Source {
         path: std::path::PathBuf,
         closed: Arc<AtomicBool>,
+        quota: u64,
     }
     impl SpillSource for Source {
         fn create(&self) -> io::Result<Box<dyn SpillFile>> {
@@ -1238,12 +1256,16 @@ mod tests {
             Ok(Box::new(File {
                 path: self.path.clone(),
                 closed: Arc::clone(&self.closed),
+                quota: self.quota,
+                funded: 0,
             }))
         }
     }
     struct File {
         path: std::path::PathBuf,
         closed: Arc<AtomicBool>,
+        quota: u64,
+        funded: u64,
     }
     impl SpillFile for File {
         fn path(&self) -> &std::path::Path {
@@ -1258,11 +1280,21 @@ mod tests {
                 max_file_bytes: 1 << 30,
             }
         }
-        fn extend(&mut self, _bytes: u64) -> io::Result<()> {
+        fn extend(&mut self, bytes: u64) -> io::Result<()> {
+            self.funded = self
+                .funded
+                .checked_add(bytes)
+                .filter(|next| *next <= self.quota)
+                .ok_or_else(|| io::Error::other("test scratch quota exhausted"))?;
+            Ok(())
+        }
+        fn refund_unwritten(&mut self, bytes: u64) -> io::Result<()> {
+            self.funded -= bytes;
             Ok(())
         }
         fn close(self: Box<Self>, sha256: &str) -> io::Result<()> {
             assert_eq!(sha256.len(), 64);
+            assert!(std::fs::metadata(&self.path)?.len() <= self.funded);
             self.closed.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -1304,6 +1336,7 @@ mod tests {
         let mut capture = directory_pages::Capture::new(Box::new(Source {
             path: payer.directory.join("directories.pages"),
             closed: Arc::new(AtomicBool::new(false)),
+            quota: u64::MAX,
         }));
         let span = capture
             .write(payer, 0, |write| {
@@ -1577,6 +1610,38 @@ mod tests {
         drop(inner);
         drop(walk.rows);
         assert_eq!(walk.payer.held.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_small_scratch_quota_pays_for_wire_bytes_and_keeps_the_unwritten_suffix() {
+        let count = 3 * BLOCK_ROWS;
+        for paid_blocks in [1, 3] {
+            let json_bytes: u64 = (0..paid_blocks * BLOCK_ROWS)
+                .map(|index| {
+                    serde_json::to_vec(&row(&format!("object-{index}")))
+                        .unwrap()
+                        .len() as u64
+                        + 1
+                })
+                .sum();
+            let quota = json_bytes + json_bytes / 10 + 4096;
+            let mut walk = Walk::new();
+            walk.rows = Rows::paged(
+                &walk.payer,
+                Box::new(Source {
+                    path: walk.payer.directory.join("rows.pages"),
+                    closed: Arc::clone(&walk.payer.closed),
+                    quota,
+                }),
+            )
+            .unwrap();
+            walk.payer.spare.store(false, Ordering::SeqCst);
+            walk.add(count);
+            walk.finish();
+            assert_eq!(walk.inner().lock().unwrap().written_blocks, paid_blocks);
+            assert!(walk.payer.closed.load(Ordering::SeqCst));
+            assert_eq!(text(&walk.rows), walk.expected);
+        }
     }
 
     #[test]

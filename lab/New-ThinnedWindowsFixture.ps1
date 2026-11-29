@@ -14,11 +14,11 @@ param(
     [string]$Checkpoint = 'N2R-Qualification-NTFS-*',
     [string]$FixtureCheckpoint = 'N2R-Thinned-Fixture',
     [int]$KeepOneIn = 10,
-    [int]$TimeoutMinutes = 120
+    [int]$TimeoutMinutes = 120,
+    [guid]$VmId = '8f7fc646-8c9f-41d0-b65a-ecfadccfc36a'
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
-$vmId = '8f7fc646-8c9f-41d0-b65a-ecfadccfc36a'
 function Say([string]$Text) { Write-Host ('{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text) }
 $saved = Import-Clixml -LiteralPath (Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml')
 $credential = [pscredential]::new('LabAdmin', $saved.Password)

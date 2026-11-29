@@ -1,10 +1,8 @@
 //! The memory a run needs for a volume.
 //!
-//! Asked in two places, which must agree: by the check of a data volume
-//! while it is online, and of the frozen source of a Windows volume, which
-//! has no such check before it. A volume the machine cannot convert is
-//! refused there, with the figure, before anything is built; it was found
-//! out minutes or half an hour in, at whichever reservation came short.
+//! Used to size an adaptive conversion and report likely memory pressure.
+//! The online data-volume check tests the actual source resource admission.
+//! The offline Windows route still has its separate early estimate gate.
 use crate::{
     ntfs_admission,
     ntfs_inspect::{PagedInspection, RootFileDomain},
@@ -91,7 +89,7 @@ pub(crate) fn ledger_needed(
 /// What the ledger holds for a stream beside its file: the placement
 /// indexes and the coordinates kept from them.
 const LEDGER_BYTES_A_STREAM: u64 = 1024;
-/// What the ledger holds for a file or directory, at the most.
+/// The planning allowance for a file or directory.
 const LEDGER_BYTES_AN_OBJECT: u64 = 8192;
 /// The share of the ledger that reservations sized by the ledger take.
 const LEDGER_FIXED_PERCENT: u64 = 10;
@@ -128,6 +126,19 @@ pub(crate) enum Short {
     Refused(String),
 }
 
+pub(crate) fn memory_estimate_note(needed: u64, free: u64, fits_machine: bool) -> String {
+    let behavior = if fits_machine {
+        "Windows may use the page file, which can slow conversion."
+    } else {
+        "The conversion stays within its memory budget. It may run slower or stop if a required reservation cannot fit."
+    };
+    format!(
+        "This volume is estimated to need {} MiB of free memory, and {} MiB are free. {behavior}",
+        needed.div_ceil(1 << 20),
+        free >> 20
+    )
+}
+
 /// A volume needs `needed` bytes of free memory and `free` are free.
 ///
 /// A run whose user set a limit is held to it and refused. A run without
@@ -136,16 +147,15 @@ pub(crate) enum Short {
 /// and is told that it will be slower. It stops for memory only where
 /// Windows has none left to commit, which the ledger finds out when it
 /// asks, not this estimate beforehand.
-pub(crate) fn short_of_memory(needed: u64, free: u64) -> Short {
-    let limit = n2r_win32::resource_native::memory_limit();
+fn short_of_memory(needed: u64, free: u64) -> Short {
     if n2r_win32::resource_native::memory_fits_the_machine() {
-        Short::GoesOn(format!(
-            "this volume wants about {} MiB of free memory, and {} MiB are free. The conversion goes ahead and takes the rest from the page file, which makes it slower; closing other programs first makes it faster.",
-            needed >> 20,
-            free >> 20
-        ))
+        Short::GoesOn(memory_estimate_note(needed, free, true))
     } else {
-        Short::Refused(memory_refusal(needed, free, limit))
+        Short::Refused(memory_refusal(
+            needed,
+            free,
+            n2r_win32::resource_native::memory_limit(),
+        ))
     }
 }
 
@@ -188,6 +198,17 @@ pub(crate) fn refuse_frozen_source(raw: &PagedInspection, ram_bytes: u64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_estimate_describes_fixed_and_adaptive_budgets() {
+        let needed = 718 << 20;
+        let free = 601 << 20;
+        let capped = memory_estimate_note(needed, free, false);
+        assert!(capped.contains("718 MiB of free memory, and 601 MiB are free"));
+        assert!(capped.contains("stays within its memory budget"));
+        assert!(!capped.contains("page file"));
+        assert!(memory_estimate_note(needed, free, true).contains("may use the page file"));
+    }
 
     #[test]
     fn the_lab_windows_volume_fits_a_machine_with_four_gigabytes() {

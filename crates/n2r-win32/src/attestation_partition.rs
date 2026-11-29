@@ -286,7 +286,7 @@ pub fn collect_partition_ntfs_paged(
         ));
     }
     drop(routes);
-    let receipt = sink.finish(&header)?;
+    let receipt = sink.finish_accounted(&header, &memory)?;
     drop(header);
     // Its one caller compares every row with the raw reading next
     // (`compare_partition_domain`).

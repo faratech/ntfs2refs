@@ -28,8 +28,16 @@ impl<'a> PagedObservationRequest<'a> {
         binding: &GeneralDiskBinding,
         budget: ResourceBudget,
         policy: VerificationPolicy,
+        cached_native_admission: Option<SourceResourceAdmission>,
     ) -> Result<Self> {
-        Self::new_with_known(source, binding, budget, policy, None)
+        Self::new_with_known(
+            source,
+            binding,
+            budget,
+            policy,
+            None,
+            cached_native_admission,
+        )
     }
     /// As [`new`](Self::new), for a caller that holds the admission an
     /// earlier selector of this process counted for the same source.
@@ -43,12 +51,13 @@ impl<'a> PagedObservationRequest<'a> {
     /// of them now: the source's pin, its record and row counts, the budget
     /// and the namespace policy. Anything else, and every other process
     /// (`--recheck-everything`, inside the gate), counts again.
-    pub(crate) fn new_with_known(
+    fn new_with_known(
         source: &'a PagedInspection,
         binding: &GeneralDiskBinding,
         budget: ResourceBudget,
         policy: VerificationPolicy,
         known: Option<SourceResourceAdmission>,
+        observed: Option<SourceResourceAdmission>,
     ) -> Result<Self> {
         binding.validate()?;
         budget.validate()?;
@@ -80,10 +89,22 @@ impl<'a> PagedObservationRequest<'a> {
         let pin_bytes: [u8; 32] = hex::decode(&pin)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("paged source pin length differs"))?;
-        let admit = if windows_paths {
+        let new_admission = if windows_paths {
             SourceResourceAdmission::new_windows
         } else {
             SourceResourceAdmission::new
+        };
+        let admit = |files, directories, streams| -> io::Result<_> {
+            let fresh = new_admission(
+                pin_bytes,
+                header.mft_record_count,
+                source.file_count(),
+                files,
+                directories,
+                streams,
+                budget,
+            )?;
+            Ok(observed.map_or(fresh, |saved| fresh.with_artifact_formats_of(saved)))
         };
         // The known counts stand only where this constructor makes the very
         // same admission of them; a refusal here is no refusal of the run,
@@ -91,17 +112,9 @@ impl<'a> PagedObservationRequest<'a> {
         let recounted = known
             .filter(|_| !n2r_win32::verify_policy::full_unremembered())
             .and_then(|known| {
-                admit(
-                    pin_bytes,
-                    header.mft_record_count,
-                    source.file_count(),
-                    known.files,
-                    known.directories,
-                    known.data_streams,
-                    budget,
-                )
-                .ok()
-                .filter(|admission| *admission == known)
+                admit(known.files, known.directories, known.data_streams)
+                    .ok()
+                    .filter(|admission| *admission == known)
             });
         let admission = if let Some(admission) = recounted {
             admission
@@ -122,15 +135,7 @@ impl<'a> PagedObservationRequest<'a> {
                 }
                 counts.add(&file)?;
             }
-            admit(
-                pin_bytes,
-                header.mft_record_count,
-                source.file_count(),
-                counts.files,
-                counts.directories,
-                counts.streams,
-                budget,
-            )?
+            admit(counts.files, counts.directories, counts.streams)?
         };
         source.require_paged_source(admission.source_pages, admission.semantic_byte_budget())?;
         let value = Self {
@@ -608,10 +613,17 @@ fn compare_domain_with_header(
     // The selector is built again, for the request's header and every row
     // of it that the native rows are held to below; only the count of what
     // it selects is not made a second time where the caller holds it.
-    let expected =
-        PagedObservationRequest::new_with_known(source, binding, budget, policy, selected)?;
-    let admission = expected.admission();
     let header = native.header();
+    let observed = header
+        .request
+        .resource_profile
+        .map(ResourceProfile::resource_admission)
+        .transpose()?
+        .flatten();
+    let expected = PagedObservationRequest::new_with_known(
+        source, binding, budget, policy, selected, observed,
+    )?;
+    let admission = expected.admission();
     ensure!(
         native.is_paged()
             && matches!(

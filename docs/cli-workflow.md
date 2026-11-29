@@ -20,8 +20,10 @@ and the [recovery matrix](recovery-matrix.md).
 3. **Working storage on another disk**, given with `--scratch-directory`.
    The run builds the new file system there, on a virtual disk as large as the
    volume that takes only the space its contents need, and keeps there the
-   old content of every sector it changes. Leave it alone until the
-   conversion has finished and you have looked at the result.
+   old content of every sector it changes. Spare RAM can hold some of the
+   temporary capture payload, which reduces its writes to working storage.
+   The recovery journal is still durable on the working disk. Leave it
+   alone until the conversion has finished and you have looked at the result.
 4. **The volume's layout.** A data volume has to be on a disk that is not
    the disk of the running Windows. The disk may be GPT or MBR (on MBR, a
    primary partition) and may hold other partitions; they
@@ -88,9 +90,10 @@ seconds on one of 23,000 files. It prints:
   security descriptors in place of `$Secure`. Nothing is upgraded first.
 - **What a conversion would take:** the number of files, directories and
   streams; how much data stays where it is and how much is copied, for the
-  cluster size asked for (`--target-cluster-bytes`); the working storage and
-  the free memory it needs at least; and a range for the time, from the lab's
-  runs on virtual disks.
+  cluster size asked for (`--target-cluster-bytes`); estimates for working
+  storage and free memory; and a time range based on the lab's virtual disks.
+  The data-volume check uses measured source counts for resource admission.
+  Conversion still enforces the memory budget when it reserves space for each stage.
 - **Geometry and release evidence:** the source's NTFS file-record and
   index-record sizes (with a note where the lab has not converted that size) and
   the ReFS versions the release exercised with this Windows build, edition and
@@ -121,8 +124,8 @@ Decided only when the volume is frozen for a conversion: that the NTFS log close
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Working storage: at least 4102 MiB (4 GiB and what is copied, twice); 117.1 GiB are free there.
-  Memory: at least 95 MiB free; 15.3 GiB are free now.
+  Working storage: planning estimate 4102 MiB (4 GiB for metadata plus copied data twice); 117.1 GiB are free there.
+  Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
   Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```
 
@@ -142,8 +145,13 @@ inspection itself decides against (a reparse point it does not recreate, two
 names that differ only by case) is read twice and then reported, because a
 conversion would find it too.
 
-The working-storage figure is a floor, not a forecast: the lab's Windows
-volume, with 22.9 GB in use, used about 30 GB.
+When the artifact arena exhausts a scratch reservation, the check reports
+that allocation and exits 1 after cleaning up its temporary files.
+
+The working-storage figure helps plan capacity. The converter checks
+the actual space needed by the shadow, its working files, and the recovery
+journal before applying changes. One full Windows lab volume with 22.9 GB in
+use consumed about 30 GB of working storage.
 
 ## Rehearse: `--diagnose`
 
@@ -1126,12 +1134,17 @@ after any run:
 
 ### Experimental and older options
 
-`--minimize-scratch` reduces the working storage by not saving the content of
-unused NTFS space. It first moves files on the volume through NTFS, and those
-moves are not undone if the run stops; a rollback then restores files and
-metadata but not what unused space held. It is refused on a volume with shadow
-copies. The lab's `scratch-minimized` cases cover conversion, resume after
-interrupted apply, and rollback with an exact NTFS listing comparison.
+`--minimize-scratch` reduces working storage by omitting the rollback payload
+for ranges proven free on frozen NTFS. Rollback restores allocated files and
+metadata, and the contents of unused space may change. A whole-disk data
+conversion can also move files through NTFS before the freeze. Those moves
+survive cancellation and rollback. An offline Windows conversion uses the
+frozen allocation proof directly. Temporary capture can pack zero-filled
+regions before writing the journal. The journal receives the original bytes
+it needs for recovery. The option requires fast verification and
+refuses volumes with VSS snapshots or hosted diff areas. The lab's
+`scratch-minimized` data cases cover conversion, resume after interrupted
+apply, and rollback with an exact NTFS listing comparison.
 
 The routes and commands of earlier designs
 were removed with 0.0.1: `--whole-image-verification`, the thin temporary

@@ -35,6 +35,14 @@ pub(super) fn reserve(bytes: u64) -> u64 {
     (bytes / 4).min(16 * 1024 * 1024 * 1024)
 }
 
+/// Prove that the working volume can at least admit the journal format.
+pub(super) fn bootstrap_journal_budget(free_bytes: u64) -> Result<u64> {
+    let usable = aligned(free_bytes - reserve(free_bytes));
+    let upper_combined = aligned(usable - usable / 6);
+    n2r_win32::journal_file::JournalProfile::from_schema_and_capacity(3, Some(upper_combined))?;
+    Ok(usable)
+}
+
 /// These are current hardware shares, not file/stream/volume-count limits.
 pub(super) fn budget(
     available: AvailableResources,
@@ -219,9 +227,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
         )?;
         observer.attach_backing_guard(guard)?;
     }
-    // The public CLI selects this policy for --minimize-scratch. Prealignment
-    // runs on live NTFS before the final frozen source certificate exists.
-    if selected_capacity_policy == SelectedCapacityPolicy::SourceFreeActualBytesV1 {
+    // Reduced-scratch capture still requires a fresh frozen allocation and
+    // VSS proof. A data disk can also avoid some collisions by moving files
+    // through live NTFS before that certificate exists.
+    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile) {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");
@@ -270,8 +279,12 @@ pub(crate) fn convert_owned_with_provider_commitment(
     );
     let resources = budget(available, scratch, observer.ram_bytes())?;
     let capture = aligned(scratch / 3);
-    let journal_bytes = aligned(scratch - scratch / 3);
     let combined = aligned(scratch - scratch / 6);
+    // Literal backing and the journal compete for the same bounded space.
+    // Capture charges their projected total, and also checks the working
+    // volume's actual free space before accepting more. A journal can use
+    // the part of the combined allowance that the capture did not need.
+    let journal_bytes = combined;
     let plan = PublicPlan {
         observed: available,
         resources,
@@ -1193,6 +1206,18 @@ fn detach_after_completed_recovery(directory: &Path) {
                 disk.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_budget_tests {
+    use super::*;
+
+    #[test]
+    fn low_free_space_is_checked_against_the_journal_format() {
+        assert_eq!(bootstrap_journal_budget(256 << 20).unwrap(), 192 << 20);
+        assert!(bootstrap_journal_budget(8 << 20).is_err());
+        assert!(bootstrap_journal_budget(0).is_err());
     }
 }
 

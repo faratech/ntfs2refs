@@ -784,7 +784,7 @@ pub(crate) fn collect_file_metadata_paged_domain_with_memory(
         single_content_pass,
         Some(&mut sink),
     )?;
-    let receipt = sink.finish(&header)?;
+    let receipt = sink.finish_accounted(&header, &memory)?;
     drop(header);
     if for_comparison {
         crate::observation_pages::PagedNativeObservation::open_with_memory_for_comparison(
@@ -873,17 +873,18 @@ struct SourceObjects<'a> {
     skip_plain_reads: bool,
 }
 impl SourceObjects<'_> {
-    /// The stream evidence an object may hold, taken after objects that
-    /// hold `stream_bytes` between them.
+    /// Paged rows release their buffers after each write. Only a report
+    /// that retains all its rows has to subtract their held memory here.
     fn row_stream_budget(&self, stream_bytes: usize) -> usize {
-        self.limits
-            .stream_evidence_bytes
-            .saturating_sub(stream_bytes)
-            .min(self.paged_security_limit.unwrap_or(usize::MAX))
+        self.paged_security_limit.unwrap_or_else(|| {
+            self.limits
+                .stream_evidence_bytes
+                .saturating_sub(stream_bytes)
+        })
     }
     /// One object as Windows shows it, with `row_stream_budget` bytes of
     /// stream evidence and its content read against `read_budget`. Nothing
-    /// is counted against the run's totals here ([`account_source_object`]
+    /// is counted against the run's totals here ([`account_held_source_object`]
     /// does that), so the same object observed on any thread is the same.
     /// `plain` names the object's plain streams, whose contents are not read
     /// where the run skips plain reads.
@@ -1002,9 +1003,8 @@ impl SourceObjects<'_> {
     }
 }
 
-/// Counts what one observed object holds against the run's totals, in the
-/// objects' order, and refuses the object that exceeds one.
-fn account_source_object(
+/// Counts allocations retained by the in-memory report.
+fn account_held_source_object(
     obs: &Observation,
     logical: &LogicalFile,
     limits: &ResourceLimits,
@@ -1052,6 +1052,24 @@ fn account_source_object(
         .saturating_add(hash_retained_bytes(&logical.before) + hash_retained_bytes(&logical.after));
     if *stream_bytes > limits.stream_evidence_bytes {
         return Err(invalid("native stream evidence budget exhausted"));
+    }
+    Ok(())
+}
+
+fn check_paged_evidence(audit: &ResourceAudit, limits: &ResourceLimits) -> io::Result<()> {
+    for (what, used, maximum) in [
+        ("descriptor", audit.security_bytes, limits.security_bytes),
+        (
+            "stream",
+            audit.stream_evidence_bytes,
+            limits.stream_evidence_bytes,
+        ),
+    ] {
+        if used > maximum as u64 {
+            return Err(invalid(&format!(
+                "native {what} evidence budget exhausted ({used} bytes, limit {maximum})"
+            )));
+        }
     }
     Ok(())
 }
@@ -1320,17 +1338,8 @@ pub(crate) fn collect_file_metadata_with_routes(
             } else {
                 (selectors.row(index)?, Vec::new())
             };
-            // What the object may hold if it is taken after what the objects
-            // taken so far hold: right for every object of the batch while
-            // the row limit, not the run's total, is what bounds it.
             let row_stream_budget = objects.row_stream_budget(taken.stream_bytes);
-            // Where the run's total bounds it instead, every object taken
-            // changes it, and an object observed ahead would be observed
-            // again: it waits for its turn.
-            let ahead = row_payer.filter(|_| {
-                !taken.helper_workspaces.is_empty()
-                    && Some(row_stream_budget) == paged_security_limit
-            });
+            let ahead = row_payer.filter(|_| !taken.helper_workspaces.is_empty());
             let mut paid = None;
             if let (Some(payer), Cow::Owned(owned)) = (ahead, &row) {
                 let plain_bytes = plain.iter().fold(
@@ -1401,13 +1410,6 @@ pub(crate) fn collect_file_metadata_with_routes(
                         (obs, logical, None)
                     }
                 };
-                account_source_object(
-                    &obs,
-                    &logical,
-                    &limits,
-                    &mut taken.stream_bytes,
-                    &mut taken.security_bytes,
-                )?;
                 taken.skipped.add_object(&logical.before)?;
                 let is_plain_file = obs.open_error.is_none()
                     && obs.before.as_ref().is_some_and(|before| {
@@ -1422,8 +1424,19 @@ pub(crate) fn collect_file_metadata_with_routes(
                     taken.needs_namespace_open[index / 64] |= 1u64 << (index % 64);
                 }
                 if let Some(sink) = taken.sink.as_deref_mut() {
+                    // The writer bounds encoded pages and records the same
+                    // payload bytes that reopen will audit. This row's heap
+                    // capacities go away when this call returns.
                     sink.file(&selected.row, &obs, &logical)?;
+                    check_paged_evidence(sink.resources(), &limits)?;
                 } else {
+                    account_held_source_object(
+                        &obs,
+                        &logical,
+                        &limits,
+                        &mut taken.stream_bytes,
+                        &mut taken.security_bytes,
+                    )?;
                     taken.files.push(obs);
                     taken.logical_files.push(logical);
                 }
@@ -1468,7 +1481,7 @@ pub(crate) fn collect_file_metadata_with_routes(
         return Err(invalid("native bitmap page evidence budget exhausted"));
     }
     stream_bytes = stream_bytes.saturating_add(base_after.bytes.capacity());
-    if stream_bytes > limits.stream_evidence_bytes {
+    if sink.is_none() && stream_bytes > limits.stream_evidence_bytes {
         return Err(invalid("native allocation evidence budget exhausted"));
     }
     let namespace = if let Some(sink) = sink.as_deref_mut() {
@@ -1562,19 +1575,8 @@ pub(crate) fn collect_file_metadata_with_routes(
     if let Some(profile) = request.resource_profile {
         let mut resources = report.measured_resources(profile)?;
         if let Some(sink) = sink.as_deref() {
-            let rows = sink.resources();
-            resources.security_bytes = resources
-                .security_bytes
-                .checked_add(rows.security_bytes)
-                .ok_or_else(|| invalid("native security accounting overflow"))?;
-            resources.stream_evidence_bytes = resources
-                .stream_evidence_bytes
-                .checked_add(rows.stream_evidence_bytes)
-                .ok_or_else(|| invalid("native stream accounting overflow"))?;
-            resources.namespace_evidence_bytes = resources
-                .namespace_evidence_bytes
-                .checked_add(rows.namespace_evidence_bytes)
-                .ok_or_else(|| invalid("native namespace accounting overflow"))?;
+            resources.merge(sink.resources().clone())?;
+            check_paged_evidence(&resources, &limits)?;
         }
         report.resources = Some(resources);
     }
@@ -1685,6 +1687,81 @@ mod source_record_tests {
             error.to_string(),
             "source observation of MFT record 4711 (sequence 3): native descriptor budget exhausted"
         );
+    }
+
+    #[test]
+    fn paged_collection_budgets_evidence_without_retaining_row_allocations() -> io::Result<()> {
+        use crate::observation_pages::{NativeObservationBudget, NativePageWriter};
+
+        let temporary = tempfile::tempdir()?;
+        let profile = ResourceProfile::ExperimentalStreamingTreeV2;
+        let limits = ResourceLimits {
+            stream_evidence_bytes: 96,
+            ..profile.limits()
+        };
+        let budget = NativeObservationBudget {
+            pages: crate::metadata_pages::PageBudget {
+                max_page_bytes: 4096,
+                max_records_per_page: 8,
+                max_records: 32,
+                max_pages: 32,
+                max_file_bytes: 128 << 10,
+            },
+            max_row_bytes: 4096,
+            max_total_row_bytes: 64 << 10,
+            max_index_bytes: 1024,
+        };
+        let mut writer =
+            NativePageWriter::new(&temporary.path().join("native.pages"), budget, profile)?;
+        for record_number in 42..=44 {
+            let identity = FileIdentity {
+                record_number,
+                sequence_number: 1,
+            };
+            let mut bytes = Vec::with_capacity(4096);
+            bytes.resize(24, 0);
+            let capture = StreamCapture {
+                enumeration: Query {
+                    class: 22,
+                    bytes,
+                    native_error: None,
+                },
+                parse_error: None,
+                streams: Vec::new(),
+            };
+            let observation = Observation {
+                identity: identity.clone(),
+                open_error: None,
+                before: None,
+                after: None,
+                streams_after: Some(capture.clone()),
+                streams_before: Some(capture),
+                case_only_fallback: None,
+            };
+            let request = NativeRequestRow {
+                identity: identity.clone(),
+                extent_identity_streams: Vec::new(),
+            };
+            let logical = LogicalFile {
+                identity,
+                before: Vec::new(),
+                after: Vec::new(),
+            };
+            assert!(
+                account_held_source_object(&observation, &logical, &limits, &mut 0, &mut 0)
+                    .is_err()
+            );
+            writer.file(&request, &observation, &logical)?;
+            assert_eq!(
+                writer.resources().stream_evidence_bytes,
+                48 * (record_number - 41)
+            );
+            assert_eq!(
+                check_paged_evidence(writer.resources(), &limits).is_ok(),
+                record_number < 44
+            );
+        }
+        Ok(())
     }
 }
 

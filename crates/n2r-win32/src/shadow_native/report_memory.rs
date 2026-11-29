@@ -68,6 +68,11 @@ pub trait SpillFile: Send + Sync {
     fn page_budget(&self) -> crate::metadata_pages::PageBudget;
     /// Before `bytes` more are written to the file.
     fn extend(&mut self, bytes: u64) -> io::Result<()>;
+    /// Return the unused part of the last growth estimate. A payer may keep
+    /// its already-reserved allocation for subsequent writes.
+    fn refund_unwritten(&mut self, _bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
     /// The file is complete and closed for writing; `sha256` is what its
     /// writer returned. The payer keeps the file for as long as its other
     /// working files.
@@ -394,6 +399,7 @@ pub(super) fn row_bytes(r: &ObjectReport) -> io::Result<u64> {
         n = add(n, sparse_bytes(s)?)?;
     }
     if let Some(c) = &r.source_candidate {
+        n = add(n, mem::size_of::<CandidateReport>() as u64)?;
         n = add(
             n,
             add(

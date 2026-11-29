@@ -9,6 +9,7 @@ use super::{
     read_lanes::LanePrefetch,
     record_store::{RecordStorePin, SortedRecordStore, SortedRecordWriter},
     security_input::{PagedSecurityCapture, PagedSecurityInput, SecurityCapturePins},
+    stream_evidence::{self, StreamEvidencePin},
 };
 use std::{fs, path::Path};
 
@@ -19,6 +20,10 @@ pub struct SourceInspectionPin {
     header: SourceHeader,
     budget: SourceMetadataBudget,
     files: RecordStorePin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_roles: Option<SourcePagePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_streams: Option<StreamEvidencePin>,
     extensions: SourcePagePin,
     assemblies: assembled_io::PagedAssemblyEvidence,
     namespace: NamespacePagePins,
@@ -32,6 +37,26 @@ pub struct SourceInspectionPin {
     #[serde(default, skip_serializing_if = "is_false")]
     preparation_only: bool,
     serialized_facts_grant_source_admission: bool,
+}
+impl SourceInspectionPin {
+    fn open_files(&self, scratch: &SourceScratch) -> Result<PagedRawFiles> {
+        let bitmap = paged_storage::PagedMetadataRange::open(&self.assemblies.mft_bitmap, scratch)?;
+        let mut files = PagedRawFiles::from_live_bitmap(
+            self.header.clone(),
+            &self.files,
+            Box::new(bitmap),
+            &self.extensions,
+            scratch,
+            None,
+        )?;
+        if let Some(pin) = &self.file_roles {
+            files.install_roles(pin)?;
+        }
+        if let Some(pin) = &self.deferred_streams {
+            files.install_streams(pin)?;
+        }
+        Ok(files)
+    }
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -149,15 +174,7 @@ impl PagedInspection {
             );
             owners.push(owner);
         }
-        let bitmap = paged_storage::PagedMetadataRange::open(&pin.assemblies.mft_bitmap, scratch)?;
-        let files = PagedRawFiles::from_live_bitmap(
-            pin.header.clone(),
-            &pin.files,
-            Box::new(bitmap),
-            &pin.extensions,
-            scratch,
-            None,
-        )?;
+        let files = pin.open_files(scratch)?;
         let directories = PagedNamespaceDomain::open(&pin.namespace, scratch)?;
         ensure!(
             crate::ntfs_namespace::reconcile_windows_domains(&files, &directories)?
@@ -228,15 +245,7 @@ impl PagedInspection {
                     == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
             "cached raw source schema, purpose or original wire bounds differ"
         );
-        let bitmap = paged_storage::PagedMetadataRange::open(&pin.assemblies.mft_bitmap, scratch)?;
-        let files = PagedRawFiles::from_live_bitmap(
-            pin.header.clone(),
-            &pin.files,
-            Box::new(bitmap),
-            &pin.extensions,
-            scratch,
-            None,
-        )?;
+        let files = pin.open_files(scratch)?;
         let directories = PagedNamespaceDomain::open(&pin.namespace, scratch)?;
         ensure!(
             crate::ntfs_namespace::reconcile_windows_domains(&files, &directories)?
@@ -817,7 +826,7 @@ pub(crate) fn inspect_paged_with_layout_scope<R: Read + Seek>(
 /// stops there: such a row comes back unserialized and is written by the
 /// scan's thread.
 ///
-/// The rewrites of the store (roles, stream evidence) go through it too.
+/// The raw file inventory is written once, in scan order.
 /// With [`WrittenRows`], every row written is kept as it was serialized,
 /// for the opening of the store: the worker hands the row back with its
 /// JSON.
@@ -1208,7 +1217,7 @@ fn inspect_paged_internal<R: Read + Seek>(
     };
     n2r_win32::perf::step("NTFS: scan MFT records");
     let (mut root_seen, mut volume_bitmap, mut ext_byte) = (false, None, 0u8);
-    let _working = scratch.lease_ram(
+    let scan_memory = scratch.lease_ram(
         budget
             .record_bytes
             .checked_mul(8)
@@ -1340,7 +1349,19 @@ fn inspect_paged_internal<R: Read + Seek>(
                 if number == 6 {
                     let value = unnamed(&record, 0x80)?;
                     require_bitmap_bytes(&value.report, geometry.total_clusters.div_ceil(8))?;
-                    volume_bitmap = Some(value.clone());
+                    // The volume bitmap is used after the current-row
+                    // reservation has been released. Charge its retained
+                    // attribute before cloning it.
+                    let mut retained = ReportBudget {
+                        limit: u64::MAX,
+                        used: std::mem::size_of::<Attribute>() as u64,
+                    };
+                    charge_attribute_heap(&mut retained, &value.report)?;
+                    if let Some(bytes) = &value.resident_value {
+                        retained.charge(bytes.capacity() as u64)?;
+                    }
+                    let bitmap_memory = scratch.lease_ram(retained.used)?;
+                    volume_bitmap = Some((value.clone(), bitmap_memory));
                 }
                 let mut inventory = inventory_record(
                     reader,
@@ -1389,6 +1410,9 @@ fn inspect_paged_internal<R: Read + Seek>(
     drop(reads_ahead);
     drop(mft_data);
     drop(bootstrap_record);
+    drop(raw);
+    report.blockers = Vec::new();
+    drop(scan_memory);
     n2r_win32::perf::step("NTFS: finish raw file store");
     let extension_pin = extension_writer.finish()?;
     let file_pin = files_writer.finish()?;
@@ -1396,7 +1420,7 @@ fn inspect_paged_internal<R: Read + Seek>(
         root_seen && report.volume_flags.is_some(),
         "allocated root or volume information absent"
     );
-    let volume_bitmap = volume_bitmap.context("allocated volume bitmap absent")?;
+    let (volume_bitmap, bitmap_memory) = volume_bitmap.context("allocated volume bitmap absent")?;
     let summary = {
         let mut bits = AttributeBitmapReader {
             reader,
@@ -1420,14 +1444,15 @@ fn inspect_paged_internal<R: Read + Seek>(
     )?;
     n2r_win32::perf::step("NTFS: resolve attribute lists and classify roles");
     let assemblies = resolver.finish(&files)?;
-    super::paged_roles::classify(
-        &mut files,
+    let roles = super::paged_roles::classify(
+        &files,
         &root.join("roles"),
         &scratch,
         purpose == InspectionPurpose::WindowsConversion,
         crate::ntfs_version::legacy_layout_text(report.volume_version.as_deref()),
         |item| emit_blocker(&mut blockers, &mut blocker_count, &item),
     )?;
+    files.install_roles(&roles)?;
     n2r_win32::perf::step("NTFS: finish and reconcile namespace");
     let directories = namespace.finish()?;
     let namespace_entries = if purpose == InspectionPurpose::WindowsConversion {
@@ -1457,11 +1482,17 @@ fn inspect_paged_internal<R: Read + Seek>(
         allocation.status == AllocationReconciliationStatus::ConsistentRawModel,
         "complete raw allocation closure absent"
     );
-    n2r_win32::perf::step("NTFS: decide stream evidence and rewrite file store");
+    drop(volume_bitmap);
+    drop(bitmap_memory);
+    n2r_win32::perf::step("NTFS: record deferred stream evidence");
     if policy.is_fast() && !preparation_only {
-        let mut output =
-            SortedRecordWriter::new(&root.join("hashed-files"), *b"N2RFILE1", &scratch)?;
-        let _working = scratch.lease_ram(
+        let mut offsets = scratch.writer(
+            &root.join("stream-evidence-offsets.pages"),
+            stream_evidence::OFFSETS,
+        )?;
+        let mut evidence =
+            scratch.writer(&root.join("stream-evidence.pages"), stream_evidence::DATA)?;
+        let working = scratch.lease_ram(
             budget
                 .record_bytes
                 .checked_mul(8)
@@ -1470,9 +1501,9 @@ fn inspect_paged_internal<R: Read + Seek>(
                 })
                 .context("raw hashing working memory overflow")?,
         )?;
-        let mut rows_ahead = RowsAhead::new(&scratch, budget.record_bytes, files.written_rows());
         for ordinal in 0..files.file_count() {
-            let mut file = files.take_file(ordinal)?;
+            offsets.write_all(&evidence.byte_len().to_le_bytes())?;
+            let file = files.file_shared(ordinal)?;
             for index in 0..file.streams.len() {
                 if file.streams[index].logical_hash_status != LogicalHashStatus::NotComputed {
                     continue;
@@ -1533,14 +1564,15 @@ fn inspect_paged_internal<R: Read + Seek>(
                         },
                     )?;
                 }
-                file.streams[index].logical_hash_status = status;
-                file.streams[index].logical_sha256 = digest;
+                stream_evidence::write(&mut evidence, status, digest.as_deref())?;
             }
-            let record_number = file.record_number;
-            rows_ahead.push(&mut output, record_number, file)?;
         }
-        let written = rows_ahead.finish(&mut output)?;
-        files.replace_files(&output.finish()?, written)?;
+        offsets.write_all(&evidence.byte_len().to_le_bytes())?;
+        drop(working);
+        files.install_streams(&StreamEvidencePin {
+            offsets: offsets.finish()?,
+            data: evidence.finish()?,
+        })?;
     }
     n2r_win32::perf::step("NTFS: reconcile security");
     let security_input = security.finish()?;
@@ -1605,6 +1637,8 @@ fn inspect_paged_internal<R: Read + Seek>(
         header: files.header().clone(),
         budget,
         files: files.file_pin().clone(),
+        file_roles: files.role_pin().cloned(),
+        deferred_streams: files.stream_pin().cloned(),
         extensions: extension_pin,
         assemblies: assemblies.clone(),
         namespace: directories.pins().clone(),

@@ -246,14 +246,25 @@ impl ExpectedTree {
 /// Complete object access, never a deserializable admission capability. Paged
 /// implementations return one owned object; inline trees borrow their objects.
 mod expected_domain_sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Largest encoded row in a held, validated compact projection.
+        /// Other object sources keep the admitted row limit.
+        #[cfg(windows)]
+        fn largest_compact_object(&self) -> Option<u64> {
+            None
+        }
+    }
     impl Sealed for super::ExpectedTree {}
     #[cfg(windows)]
     impl Sealed for super::PagedExpectedTree {}
     #[cfg(windows)]
     impl Sealed for super::ExpectedTreeView<'_> {}
     #[cfg(windows)]
-    impl Sealed for super::source_pages::SourceExpectedDomain {}
+    impl Sealed for super::source_pages::SourceExpectedDomain {
+        fn largest_compact_object(&self) -> Option<u64> {
+            Some(self.largest_encoded_object())
+        }
+    }
 }
 pub trait ExpectedObjectDomain: Serialize + expected_domain_sealed::Sealed {
     fn object_count(&self) -> usize;

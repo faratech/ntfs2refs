@@ -91,6 +91,8 @@ impl PartitionProtectedPreparedJournal<'_, '_, '_, '_, '_> {
             "phase":"native-journal-prepared-before-publication","metadata_queries_only":true,
             "admitted_arena_ram_bytes":arena.budget().ram_bytes,
             "capture_literal_file_bytes":literal.snapshot.file_bytes,
+            "capture_literal_disk_logical_bytes":capture.literal().len() - capture.literal().memory_prefix_bytes(),
+            "capture_literal_memory_prefix_bytes":capture.literal().memory_prefix_bytes(),
             "capture_literal_recorded_allocation_bytes":literal.snapshot.allocation_bytes,
             "capture_literal_current_allocation_bytes":literal_allocation.as_ref().ok().copied(),
             "capture_literal_allocation_error":literal_allocation.as_ref().err().map(ToString::to_string),
@@ -1191,12 +1193,18 @@ fn prepare_native_inner<'journal, 'domain, 'capture, S: ReadSeek>(
             && facts.journal_quota.maximum_bytes()? == quota_bytes,
         "native journal creation facts differ from frozen owners or admitted capacity"
     );
-    let volume = format!("{}\\", facts.binding.disk.volume_path()?);
-    let space = n2r_win32::discovery::observe_volume_space(&volume)?;
-    ensure!(
-        space.available_bytes_to_caller >= f.journal_length,
-        "native journal volume lacks the calculated available space"
-    );
+    // The one-shot borrow verified the held file's physical preallocation
+    // for a buffered journal. Marker construction still needs free backing.
+    if facts.marker_profile.is_some() {
+        let volume = format!("{}\\", facts.binding.disk.volume_path()?);
+        let space = n2r_win32::discovery::observe_volume_space(&volume)?;
+        ensure!(
+            space.available_bytes_to_caller >= f.journal_length,
+            "native marker journal at {volume} requires {} bytes; {} are free",
+            f.journal_length,
+            space.available_bytes_to_caller
+        );
+    }
     // The journal takes the source's changed ranges in ascending order, read
     // ahead to the end of each group of ranges that lie close together, as
     // the apply's passes read them (`AscendingRanges`): a window that ran a

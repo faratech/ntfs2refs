@@ -3532,7 +3532,7 @@ impl GeneralFrozenPartition {
             token: Arc::clone(&token),
         };
         if let Some(admission) = resource_admission {
-            admission.validate_constructor_metadata(&witness)?;
+            admission.validate_allocation_witness_metadata(&witness)?;
         } else {
             let encoded = serde_json::to_vec_pretty(&witness).map_err(io::Error::other)?;
             let witness_limit = if resource_profile.is_some() {

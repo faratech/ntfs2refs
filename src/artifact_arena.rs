@@ -28,6 +28,82 @@ pub enum ArtifactGroup {
     Capture,
     NativeJournal,
 }
+
+#[derive(Debug)]
+struct ArtifactScratchLimit {
+    group: ArtifactGroup,
+    path: PathBuf,
+    held: u64,
+    requested: u64,
+    limit: u64,
+}
+
+impl std::fmt::Display for ArtifactScratchLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} metadata at {} needs {} more scratch bytes with {} already held and a limit of {} bytes",
+            self.group,
+            self.path.display(),
+            self.requested,
+            self.held,
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for ArtifactScratchLimit {}
+
+fn require_group_room(
+    group: ArtifactGroup,
+    path: &Path,
+    held: u64,
+    requested: u64,
+    limit: u64,
+) -> Result<()> {
+    if add(held, requested)? > limit {
+        return Err(ArtifactScratchLimit {
+            group,
+            path: path.to_path_buf(),
+            held,
+            requested,
+            limit,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn is_scratch_capacity_error(error: &anyhow::Error) -> bool {
+    fn contains(error: &(dyn std::error::Error + 'static)) -> bool {
+        if error.is::<ArtifactScratchLimit>() {
+            return true;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            // `io::Error::source` skips the immediate payload of `Other`.
+            return io.kind() == std::io::ErrorKind::StorageFull
+                || io.get_ref().is_some_and(|inner| contains(inner));
+        }
+        if error
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(|json| json.io_error_kind() == Some(std::io::ErrorKind::StorageFull))
+        {
+            return true;
+        }
+        error.source().is_some_and(contains)
+    }
+    contains(error.as_ref())
+}
+
+/// Keep the capacity class through `Write` and serde's I/O error boundary.
+pub(crate) fn scratch_write_error(error: anyhow::Error) -> std::io::Error {
+    if is_scratch_capacity_error(&error) {
+        std::io::Error::new(std::io::ErrorKind::StorageFull, error)
+    } else {
+        std::io::Error::other(error)
+    }
+}
+
 impl ArtifactGroup {
     fn limit(self, budget: ResourceBudget, windows_native: bool) -> u64 {
         match self {
@@ -2139,7 +2215,8 @@ impl ArtifactArena {
             .try_fold(state.overhead, |n, g| add(n, g.maximum))?;
         ensure!(
             add(held, maximum)? <= self.0.budget.scratch_bytes,
-            "aggregate artifact reservation exhausted"
+            "artifact group {group:?} needs {maximum} scratch bytes with {held} already reserved and {} admitted in total",
+            self.0.budget.scratch_bytes
         );
         self.check_free(&state, maximum)?;
         state.groups.insert(
@@ -2365,7 +2442,8 @@ impl ArtifactGroupPermit {
             .maximum)
     }
     /// Change a live phase promise without discarding any actual file owner.
-    /// Growth still pays the same aggregate and current physical-space gates.
+    /// Map output can be sized after projection, before opening its file.
+    /// Growth still pays the aggregate and current physical-space gates.
     pub(crate) fn resize_reservation(&self, maximum: u64) -> Result<()> {
         let mut state = self
             .arena
@@ -2381,7 +2459,8 @@ impl ArtifactGroupPermit {
                 && !group.sealed
                 && !group.poisoned
                 && group.native_journal.is_none()
-                && self.group == ArtifactGroup::RecoveryCopy
+                && (self.group == ArtifactGroup::RecoveryCopy
+                    || (self.group == ArtifactGroup::Map && group.files == 0 && group.held == 0))
                 && maximum >= group.held
                 && maximum
                     <= self
@@ -2537,9 +2616,10 @@ impl ArtifactGroupPermit {
             .get(&self.group)
             .context("artifact group missing")?;
         ensure!(
-            !group.sealed && !group.poisoned && add(group.held, maximum)? <= group.maximum,
-            "artifact group sealed/poisoned/exhausted"
+            !group.sealed && !group.poisoned,
+            "artifact group is sealed or poisoned"
         );
+        require_group_room(self.group, &path, group.held, maximum, group.maximum)?;
         let all = state
             .groups
             .values()
@@ -2761,12 +2841,16 @@ impl ArtifactPathPermit {
             .get(&self.group.group)
             .context("artifact group missing")?;
         ensure!(
-            !state.prepared_closed
-                && !group.sealed
-                && !group.poisoned
-                && add(group.held, bytes)? <= group.maximum,
-            "artifact group cannot extend reservation"
+            !state.prepared_closed && !group.sealed && !group.poisoned,
+            "artifact reservation cannot grow after its group or preparation is closed or poisoned"
         );
+        require_group_room(
+            self.group.group,
+            &self.path,
+            group.held,
+            bytes,
+            group.maximum,
+        )?;
         self.group.arena.check_free(&state, 0)?;
         let entry = state
             .entries
@@ -3542,6 +3626,35 @@ mod ram_site_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn source_quota_exhaustion_survives_the_page_serialization_errors() {
+    struct ShortScratch;
+    impl std::io::Write for ShortScratch {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            let error = require_group_room(
+                ArtifactGroup::Source,
+                Path::new("classified-files.data"),
+                980,
+                30,
+                1000,
+            )
+            .unwrap_err();
+            Err(scratch_write_error(error))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let serialize = serde_json::to_writer(ShortScratch, &[3, 5]).unwrap_err();
+    let error = anyhow::Error::new(std::io::Error::other(serialize)).context("writing source rows");
+    assert!(is_scratch_capacity_error(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("with 980 already held and a limit of 1000"));
+    assert!(!is_scratch_capacity_error(&anyhow::anyhow!(
+        "the source allocation bitmap did not agree"
+    )));
+}
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -3571,6 +3684,54 @@ mod cache_tests {
     fn held(arena: &ArtifactArena) -> (u64, u64) {
         let state = arena.0.state.lock().unwrap();
         (state.leased_ram_bytes, state.optional_ram_bytes)
+    }
+
+    #[test]
+    fn closed_capture_releases_the_unused_quota_before_journal_reservation() {
+        let (directory, arena) = ledger();
+        let capture = arena
+            .reserve_group(ArtifactGroup::Capture, 200 << 20)
+            .unwrap();
+        let file = capture
+            .reserve_file(&directory.path().join("literal.bin"), 4096)
+            .unwrap();
+        fs::write(file.path(), b"retained").unwrap();
+        let artifact = file.verify_closed_current().unwrap();
+        assert!(
+            arena
+                .reserve_group(ArtifactGroup::NativeJournal, 80 << 20)
+                .is_err()
+        );
+        let seal = capture.seal().unwrap();
+        assert_eq!(seal.wire_bytes, 8);
+        assert_eq!(
+            arena
+                .reserve_group(ArtifactGroup::NativeJournal, 80 << 20)
+                .unwrap()
+                .maximum_bytes()
+                .unwrap(),
+            80 << 20
+        );
+        artifact.revalidate().unwrap();
+    }
+
+    #[test]
+    fn a_recovery_map_can_reserve_its_projected_size_in_the_remaining_space() {
+        let (directory, arena) = ledger();
+        let _capture = arena
+            .reserve_group(ArtifactGroup::Capture, 240 << 20)
+            .unwrap();
+        assert!(arena.reserve_group(ArtifactGroup::Map, 32 << 20).is_err());
+        let map = arena.reserve_group(ArtifactGroup::Map, 0).unwrap();
+        map.resize_reservation(8 << 20).unwrap();
+        let file = map
+            .reserve_file(&directory.path().join("map.bin"), 4096)
+            .unwrap();
+        fs::write(file.path(), b"map evidence").unwrap();
+        let artifact = file.verify_closed_current().unwrap();
+        assert!(map.resize_reservation(9 << 20).is_err());
+        assert_eq!(map.maximum_bytes().unwrap(), 8 << 20);
+        artifact.revalidate().unwrap();
     }
 
     #[test]

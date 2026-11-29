@@ -1586,6 +1586,10 @@ enum AtOnce {
 }
 
 impl SourceExpectedDomain {
+    pub(super) fn largest_encoded_object(&self) -> u64 {
+        self.objects.largest_record_bytes()
+    }
+
     /// Linear current-code equality proof for an authenticated saved body.
     /// Native rows are visited in source ordinal order; no projection stores,
     /// sort runs or replacement expected file are produced.
@@ -2307,7 +2311,7 @@ impl SourceExpectedDomain {
             drop(row_ram);
         }
         let object_pin = objects.finish()?;
-        let row_ram = scratch.lease_ram(row_working_bytes)?;
+        let mut row_ram = scratch.lease_ram(row_working_bytes)?;
         let objects = SortedRecordStore::open(&object_pin, scratch)?;
         ensure!(
             objects.len() == admission.new_tree_objects()? && directories > 0,
@@ -2368,6 +2372,14 @@ impl SourceExpectedDomain {
         }
         source.revalidate()?;
         native.revalidate()?;
+        // The complete projection has finished its joins and ordering work.
+        // Its remaining readers load one typed object from the held store.
+        if admission.uses_compact_expected_digest()
+            && let Some(bytes) =
+                super::pages::projected_read_workspace(objects.largest_record_bytes())
+        {
+            row_ram.shrink_to(bytes.min(row_ram.held_bytes()))?;
+        }
         let value = Self {
             objects,
             windows_ea_normalizations,

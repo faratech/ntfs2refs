@@ -45,6 +45,7 @@ points! {
     SourceObject => "source object observation",
     SourceNamespace => "source namespace observation",
     ShadowObject => "shadow object observation",
+    NativeReportSpill => "native report spill",
     OwnedDirectoryStream => "streamed shadow constructor directory",
     JournalScan => "journal scan",
     TargetCheck => "changed-range check",

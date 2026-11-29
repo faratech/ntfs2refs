@@ -246,10 +246,12 @@ pub struct CaptureProgress {
 }
 impl CaptureProgress {
     /// Already written backing is reflected in current filesystem free space;
-    /// charge only the pending append, future journal and working reserve.
-    pub fn required_available_bytes(&self) -> Result<u64> {
+    /// charge only the pending append, future journal with allocation
+    /// rounding, and working reserve.
+    pub fn required_available_bytes(&self, journal_allocation_slack: u64) -> Result<u64> {
         self.projected_journal_bytes
-            .checked_add(self.next_append_bytes)
+            .checked_add(journal_allocation_slack)
+            .and_then(|n| n.checked_add(self.next_append_bytes))
             .and_then(|n| n.checked_add(self.minimum_free_bytes))
             .context("capture free-space requirement overflow")
     }

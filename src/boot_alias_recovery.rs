@@ -104,7 +104,6 @@ pub(crate) struct ReopenedWindowsAliasNativeDomain<'expected> {
     scratch: SourceScratch,
     semantic_sha256: [u8; 32],
     length: usize,
-    _held_files: [File; 2],
     _owner_ram: SourceRamLease,
 }
 
@@ -168,7 +167,7 @@ impl<'expected> ReopenedWindowsAliasNativeDomain<'expected> {
                 "reopened alias reader is not the authenticated held artifact"
             );
         }
-        let entries = SortedRecordStore::open(pin, scratch)?;
+        let entries = SortedRecordStore::open_recovery_held(pin, scratch, held_files)?;
         let mut index_writer =
             ExternalSort::with_record_hint(output, *b"WINAIDX1", scratch, expected.len() as u64)?;
         let mut namespace_writer = ExternalSort::with_record_hint(
@@ -276,7 +275,6 @@ impl<'expected> ReopenedWindowsAliasNativeDomain<'expected> {
             scratch: scratch.clone(),
             semantic_sha256,
             length,
-            _held_files: held_files,
             _owner_ram: owner_ram,
         };
         value.revalidate_owner()?;

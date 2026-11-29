@@ -33,7 +33,7 @@ The next signed candidate requires its own soak evidence.
 | Transformation acceptance | The combined draft carries extra recovery checks for WOF, EFS, Cloud Files, ProjFS, SVI and Deduplication. [PR #338](https://github.com/faratech/ntfs2refs/pull/338) is still a draft. | Run the combined gate on fresh fixtures, including genuine provider and legacy environments where required. |
 | Lifecycle completion | Native Windows 11 development runs covered pre-handoff resume and rollback, torn handoff, durable-handoff recovery, and rollback after forced verification failure in both modes. The current WinRE runner completed a v1 conversion and resumed or rolled back interrupted v1 applies. The public shared-disk route requires WinRE. Direct live apply is refused before source writes. | Complete the exact-candidate native matrix, including an automated fast durable-handoff rerun. Complete late handoff and native tests before exposing direct live apply. |
 | Integrity controls | The retained loaded native and converted controls each proved two load windows and reported zero scoped serious events. | Complete the candidate's matched controls and retain any crash dumps. The cause of [event 131](https://github.com/faratech/ntfs2refs/issues/253) and the [native remount crashes](https://github.com/faratech/ntfs2refs/issues/324) remains open. |
-| Bounded resources | Matched 100k samples and 500,511-object conversion, resume and rollback receipts are retained. With a 2 GiB reservation request, the revised resume and rollback peaked at 1,586 MiB and 66 MiB of private memory, respectively. The 2m fixture passed preflight and stopped before apply at the native observation allowance. | Complete conversion and separate-process recovery through 2m. Measure minimum viable RAM and working storage on the same runs and preserve exact verification and recovery. |
+| Bounded resources | Conversion and separate-process resume matched 2,002,026 objects on the 22 GiB profile. The 2 GiB guest passed 23,137-object resume and rollback with a 5 GiB scratch disk and 320 MiB converter ceiling. | Bound the remaining count-dependent allocations and working files. Qualify larger counts and wider layouts at the low-resource settings with exact resume and rollback comparisons. |
 | Platform and physical storage | The combined verifier checks the observed Windows revision, allocation units, sectors and file records for required profiles. The 100 GiB and 500 GiB virtual payload cases are prepared. | Run the profiles and payload cases on exact candidate bytes. Qualify a designated disposable physical disk after it is supplied. |
 | Product and release | Local guide changes describe preparation effects, consent, the verified handoff and resource admission. | Generate candidate-specific matrices from native verdicts and verify an unpublished signed archive. |
 
@@ -527,12 +527,81 @@ attachments and startup memory were restored. The converter peaked at
 8,897 MiB of private memory and 10,692 MiB of sampled working storage.
 The apply seal was never reached, so this attempt has no resume result.
 
+On the same 22 GiB VM and grouped workload, `scale-2m-default-resume-1128-151720`
+completed the read-only preflight in 430.5 seconds compared with 843 seconds
+in the earlier run. The new reading kept the original source-inspection
+budget and admitted the conversion with its larger planned budget. The retry
+message disappeared. Both readings passed with zero refusals and agreed on
+the file and stream counts and the amount of data to reuse or copy.
+`verified-preflight-comparison.json` retains both check hashes and a live
+conversion sample for converter SHA-256
+`ec298094fdafdb2e7f88a1ffcd782afc372f608042bd1c03d8d251a583b1dfa8`.
+That conversion completed source preparation in 925.0 seconds. Native
+observation took 386.8 seconds and raw/native comparison took 253.6 seconds.
+The next phase stopped in expected-tree construction when its streamed
+legacy pretty JSON exceeded the allowance for a file it no longer writes.
+NTFS was restored before apply, and both scratch cleanup and VM restoration
+passed. The run recorded 5,509 MiB of required reservations and a 12,518 MiB
+private-memory peak. Native conversion and recovery at this count remain
+open.
+
+New expected-tree publications digest the already-encoded object rows with
+their own recorded encoding. The physical page budget still bounds the
+stream, and reopening checks each typed object and the complete counts.
+Older publications still use the original pretty-JSON digest and budget.
+The format-sized candidate started a fresh grouped two-million-file attempt
+on the same 22 GiB Windows 11 profile with the dedicated 14 GiB page file.
+`scale-format-sized-1128-1744-2m-resume` pins the converter and listing tool
+under `%LOCALAPPDATA%/ntfs2refs-2m-format-sized-1128-1744/`. This attempt
+must reach the apply seal and complete separate-process recovery before it
+counts as a pass.
+Its read-only check passed in 490.8 seconds with zero refusals. The before
+listing held 2,002,026 objects and zero unreadable entries. Conversion
+started after preflight. The host also ran a build and a constrained
+fixture during this check, so the duration is not a matched speed result.
+Source preparation finished in 670.8 seconds and the compact expected tree
+in 147.5 seconds. The run then stopped before apply while the constructor
+counted its unused pretty-printed view against the legacy semantic limit.
+NTFS was restored and both the harness and VM restoration reported clean
+cleanup. The observed peaks were 12,151 MiB of working set and 23,338 MiB
+of working files. The converter ledger peaked at 5,861 MiB of required
+reservations. Compact-format constructor preflight now counts its streamed
+compact view against the expected-tree allowance, while legacy trees and
+allocation witnesses retain their existing limit.
+`scale-compact-constructor-1128-1836-2m-resume` started a fresh grouped
+fixture on the same 22 GiB lab profile to verify the constructor change.
+It passed the constructor preflight and completed private creation of
+all 2,002,026 objects. Creation pass 1 took 260.1 seconds and the complete
+shadow-allocation phase took 339.6 seconds. It then entered extent placement.
+One sample around that boundary recorded 2,003,150 handles and
+16,645,918,720 bytes of private memory. The live handle count remains a
+scaling cost. The run completed payload supply pass 2 for all 2,002,026
+objects, with 1,038,587,288 logical bytes read and written on that pass.
+The converter then reached the durable `apply-seal-recorded` hold after
+about 105 minutes. It applied 592,290 changed ranges in 98,734 writes,
+writing 9.21 GiB. The worker trace peaked at 2,003,422 handles, 15,900 MiB
+of private bytes and 50.8 GiB of logical working files. The harness stopped
+the converter at the hold and started a fresh recovery process.
+Recovery finished in 1,419.2 seconds and returned healthy 4 KiB ReFS 3.14.
+The independent listing matched all 2,002,026 objects and 4,724,987,376 bytes
+with zero differences and zero unreadable entries. Cleanup passed. Of the
+recovery wall time, 1,189.6 seconds were spent observing the converted volume
+and 20.6 seconds comparing maps. Recovery reported 5,611 MiB of required
+reservations. This is the default-memory baseline on the 22 GiB profile.
+The converter SHA-256 was
+`76424085b07b5e298874b84bf3fdcf3a4bfe5a4ee659e52e993ffd9b1d530b03`.
+
 #### Low-memory and low-storage design
 
 - Size batches and caches to the RAM lease. Charge each workspace for its own
   lifetime and page the remaining count-dependent indexes. When RAM and
   scratch are both scarce, re-read held metadata in bounded windows where
   re-reading preserves the same source and identity checks.
+- Qualify a guest with 2 GiB of assigned physical RAM and record its available
+  physical memory and commit separately. Use RAM for rebuildable temporary
+  workspace when it costs less than spilling and fits the available memory.
+  Persist the authenticated journal and everything a new process needs for
+  recovery before the first source write.
 - Charge native observation payloads according to their raw chunk encoding.
   The page writer must still account for keys, frames and indexes within the
   paid file allowance. Preserve the recorded allowance when reopening an
@@ -545,6 +614,498 @@ The apply seal was never reached, so this attempt has no resume result.
 - Verify minimum-space conversion and separate-process resume and rollback
   with strict listings. Repeat below the measured limit to check that the
   source stays unchanged and that the refusal identifies the missing resource.
+
+The matched `low-resource-1128-1441-prior` and `low-resource-1128-1441-revised`
+boot fixtures used a 4 GiB Windows guest, a 768 MiB conversion limit, a 9 GiB
+ReFS scratch disk, and byte-identical 8,079-object source listings. Ending
+the NTFS scan workspace at the end of the scan lowered required reservations
+in the subsequent stream-evidence rewrite from 349 to 249 MiB. The peak
+for the entire run remained 491 MiB of required reservations. Both attempts
+reached target capture and stopped before publication when their journals
+exceeded the fixed 4.0 GB share. At the point of refusal the combined
+projection was about 4.25 GB against a 5.0 GB allowance. The converter
+reported restoring unchanged NTFS and cleanup passed.
+
+The shared journal change permits new whole-disk runs to use the unused
+part of the combined journal and capture allowance. Capture continues to
+check the combined projection and available working space with its reserve.
+The next journal optimization keeps verified all-zero old ranges separate
+from nonzero data. Rollback uses the existing zero encoding to restore
+their exact bytes without storing a zero-filled payload. The capacity check
+charges the bytes the journal will store. Measure the change in journal
+length, range count, and apply and rollback time on a matched fixture.
+On the same 9 GiB profile, it advanced from about 3.73 GB to 4.47 GB of
+observed changed ranges, then stopped at the 5.0 GB combined allowance.
+The 12 GiB probe `shared-journal-1128-1457-resume` reached the durable apply
+seal and resumed in a separate process with `--memory-limit=768` on both
+workers. ReFS mounted healthy and the listing had zero differences under
+the conversion comparator. Recovery peaked at 106 MiB of private memory,
+and cleanup passed. The converter SHA-256 was
+`ec298094fdafdb2e7f88a1ffcd782afc372f608042bd1c03d8d251a583b1dfa8`.
+With the same build and limits, `shared-journal-1128-1457-rollback` stopped
+mid-apply and rolled back in a separate process. Its exact comparison
+matched all 8,079 original NTFS listing entries with zero allowances.
+Both workers started with a 4 GiB guest, and both cases passed cleanup.
+The same build in `ram2g-1128-1512-resume` ran on a 2 GiB guest and 12 GiB
+scratch disk. Windows had about 0.6 GiB of free physical memory and the
+converter's effective arena was 289 MiB. It observed all 8,047 selected
+records and then refused an additional 64 MiB reservation while serializing
+the native observation header. It restored NTFS before apply, and cleanup
+passed. Cleanup hashed the 61.69 GiB source partition in about 175 seconds.
+The timing counter labels that read as a working-file hash. This run has no
+conversion or recovery pass.
+`compact-zero-1128-1549-ram2g` cleared source observation and expected-tree
+construction with the prepaid-header fix. Extent placement then requested
+153 MiB for a move proof while the effective arena was 274 MiB. That proof
+already streams the raw range map. Its new reservation accounts for the raw
+map alongside the existing native query and bitmap proof buffers.
+`compact-zero-1128-1549-scratch9` completed capture on the 9 GiB scratch
+profile and stopped when the arena tried to reserve the separate journal.
+Both cases restored NTFS before apply and passed cleanup. The capture
+quota is now closed to further writes as soon as the capture and journal
+layout index have been verified, allowing the journal to use the unused
+quota while retaining the captured files.
+`low-resource-1128-1629-scratch9` passed that reservation and created the
+buffered journal. Preparation then demanded its full length in free space
+after preallocation. The buffered path now validates that the same held
+file has the required physical allocation within its admitted quota. The
+2 GiB cases still encountered the placement proof budget. Fast placement
+now charges native bitmap query buffers while reserving JSON bitmap copies
+only when the recorded proof includes them.
+The next 2 GiB run completed placement and payload supply, then exhausted
+RAM at the old 256 MiB trust-repair reservation. Trust repair now pays for
+its live parse workspace and the metadata it reads. The 4 GiB RAM and 9 GiB
+scratch control prepared a 4,450,037,904-byte journal and stopped when
+publication requested the map's entire upper allowance. Recovery maps now
+reserve their projected encoded bytes before opening the output file.
+
+`preallocated-1128-1651-sub4-data` passed the read-only check and resumed
+from a durable apply seal on a 2 GiB guest with 2,859 MiB free on the
+working volume at preflight. This small, five-entry data fixture consumed
+a sampled peak of 139 MiB of working storage and 208 MiB of process
+memory during conversion. A separate process resumed under the same
+768 MiB reservation limit, the listings matched, and cleanup passed.
+Converter SHA-256 was
+`39a78d682fbe7bdd5c309e7820635690afad3c6334f88ba4b2c62c2e7b017cc4`.
+The fixed 4 GiB startup cutoff has been replaced by the journal format's
+minimum and the existing phase-specific live storage checks.
+The same converter rolled the five-entry fixture back in a separate
+process in `preallocated-1128-1708-sub2-rollback`, with 2 GiB of guest RAM
+and 811 MiB free on the working volume at preflight. The NTFS comparison
+matched with zero allowances. Working storage peaked at a sampled 139 MiB
+and the conversion worker peaked at 207 MiB of process memory.
+`preallocated-1128-1712-pressure-resume` attempted conversion with 252 MiB
+free at preflight. The dynamic source VHDX shared the pressured working
+volume. Windows disconnected the source during an apply write, and the
+attempt has no recovery pass.
+`preallocated-1128-1716-pressure4kn-resume` placed the 4Kn source VHDX on
+independent host backing. With 2 GiB of guest RAM and 272 MiB free on the
+working volume at preflight, it reached the apply seal and resumed in a
+separate process. The five-entry listing matched with zero differences,
+cleanup passed, and conversion sampled 139 MiB of working storage and
+208 MiB of working set. The successful case uses a different sector and
+backing configuration from the disconnected source.
+
+On the Windows fixture, the trust and map sizing build reached capture on
+2 GiB of guest RAM with 9 GiB of scratch disk capacity. Capture stopped
+1,469,168 bytes short of a projection that included 16 MiB of fixed journal
+metadata. Capture now derives this charge from the largest supported
+descriptor and lifecycle record layout, with allocation rounding and the
+existing working reserve. The 4 GiB RAM control prepared its journal and
+exposed a mismatch between the map's serialized budget and its reader.
+The map writer now keeps that authenticated budget and enforces its tighter
+allocation ceiling separately. Both attempts restored NTFS before apply.
+The format-sized build passed 1,249 workspace tests and produced release
+binaries. Its 2 GiB RAM and 9 GiB scratch run still stopped before apply,
+this time 1,521,167 bytes below the live storage check. The source
+fingerprint matched on restore and cleanup passed. That run peaked at
+211 MiB of private memory and 245 MiB of required reservations.
+The 4 GiB RAM and 9 GiB scratch control on the same build reached
+`apply-mid-ranges` and rolled back in a separate process. NTFS was healthy
+and all 8,079 listing entries matched exactly with zero allowances.
+Cleanup passed. Converter SHA-256 was
+`8de923f498b56f4a966e1529ef4114783b592bca22011478538e9f31d017791d`.
+The verified recovery map was 4,389,899 bytes. Its authenticated budget
+still records the original 733,345,792-byte ceiling.
+
+`format-sized-1128-1733-10g-combined-resume` reached the apply seal with
+2 GiB of guest RAM and 9,310,224,384 bytes free on its 10 GiB scratch disk
+at preparation. The separate recovery worker completed read-only
+verification and mounted healthy ReFS 3.14, with zero listing differences
+under the existing conversion comparator. Recovery peaked at 89 MiB of
+private memory and cleanup passed. This fixture run did not boot disk0.
+`format-sized-1128-1733-10g-combined-rollback` used the same build and
+2 GiB RAM and 10 GiB scratch profile. It reached `apply-mid-ranges`, then
+rolled back in a separate process. NTFS was healthy, all 8,079 entries
+matched exactly with zero allowances, and cleanup passed.
+
+Selected capture can now keep the start of its literal payload in spare
+RAM. It pays for each allocation before growing the prefix and writes the
+rest to the ordinary held file. Reads across that boundary preserve the
+same offset domain. The prefix digest and file pin are both checked during
+prewrite validation, and the durable journal includes all required data.
+The prefix is temporary and absent from the recovery dependency set.
+The workspace suite passed 1,251 tests, including native arena refusal and
+read coverage across the split. Converter SHA-256 was
+`f44ce44e14a20de8285751d664a8899190f8219c57e719122afb3279d463c5dc`.
+This build passed separate-process resume at 2 GiB RAM and 9 GiB scratch
+and exact rollback at 2 GiB RAM and 10 GiB scratch. Both used disk for
+their whole literal payload because the RAM lease was unavailable. The
+successful 9 GiB case's literal file was smaller than the earlier refusal's
+captured total. The pass does not establish a stable 9 GiB threshold.
+The 4 GiB RAM and 9 GiB scratch control kept 5,750,784 literal bytes in
+RAM and 257,900,544 in the held file. It resumed after the apply seal,
+matched the listing with zero differences, and passed cleanup.
+
+`ram-prefix-1128-1757-pressure4kn-resume` used 2 GiB of guest RAM and
+223 MiB of scratch free at preflight. The small five-entry source was an
+independently backed 8 GiB 4Kn VHDX. All 1,347,584 literal bytes stayed in
+RAM and the literal file allocated zero bytes. The durable journal was
+1,790,720 bytes. The apply seal was reached and a fresh process resumed
+to healthy ReFS with zero listing differences. Conversion sampled a peak
+of 209 MiB of working set and 137 MiB of working files. The verified receipt
+is `verified-native-data-pressure.json` beside the frozen binaries.
+
+The separate `low-resource-1128-1447-minimize` boot probe stopped during
+prealignment because its rediscovered source route differed. That probe
+did not qualify reduced-scratch prealignment on the offline Windows route.
+Prealignment now rediscovers the enrolled offline Windows profile and
+still compares the complete source binding. The next 2 GiB and 9 GiB probe,
+`prealignment-1128-1805-boot2-scratch9-rollback`, passed that rediscovery.
+Its planning inventory then stopped on NTFS FILE 35258, whose header
+reported 16 links alongside one recorded canonical name. It never reached
+apply, and cleanup passed. Offline Windows prealignment still needs a
+namespace proof that covers this shape before it can move files.
+The offline Windows reduced-scratch route now goes straight to the existing
+frozen allocation and VSS checks. It leaves live NTFS extent placement alone.
+With 2 GiB of guest RAM and a 7 GiB scratch disk, `frozen-minimize-1128-1826`
+passed separate-process resume from the apply seal and exact rollback from
+mid-apply. The resume compared with zero listing differences and rollback
+restored all 8,079 original entries with zero allowances. Both cleanups
+passed. The resume journal was 1,078,925,112 bytes, including digests for
+3,489,087,488 bytes proven free on frozen NTFS. A prior default-mode run of
+the same fixture used a 4,549,998,016-byte journal. The reduced-scratch
+converter SHA-256 was
+`561590a96deca55727e4bc1a3114bf632c2546fdbe87296e19e00dfc27713b37`.
+The subsequent compact-constructor build also passed separate-process
+resume and rollback on the same Windows fixture with 2 GiB RAM and a
+5 GiB scratch disk. The resume began with 3,941,548,032 bytes free on the
+working volume and encoded a 1,123,043,496-byte journal. The mid-apply
+rollback encoded 1,061,167,800 bytes and restored the complete original
+NTFS listing exactly. Both cases passed cleanup. Converter SHA-256 was
+`76424085b07b5e298874b84bf3fdcf3a4bfe5a4ee659e52e993ffd9b1d530b03`.
+The same build stopped safely on the 4 GiB scratch trial with 2 GiB RAM.
+During capture the working volume reported 1,372,536,832 free bytes against
+the then-required 1,375,930,791 bytes, including its 759,818,240-byte
+reserve. The converter restored unchanged NTFS before publication and
+cleanup passed. This observed shortfall is for the batch it refused.
+
+The expected-tree writer now sizes its workspace from the largest row in
+the authenticated projection directory. It refuses an emitted row above
+that bound before storing it. The separate decoded-row and page limits
+remain in force. On the 2 GiB RAM and 5 GiB scratch rollback fixture, the
+build step's required reservations fell from 192 MiB to 150 MiB. Both
+runs reached mid-apply, restored all 8,079 original entries exactly, and
+passed cleanup. The independent comparison binds the two measurements
+to their converter hashes, stderr and source listing
+in `verified-expected-workspace-comparison.json` beside the writer build.
+
+Once projection joins and ordering finish, the compact source projection
+shrinks its remaining lease to the typed decode bound for the largest
+authenticated row. The held store and its checks remain active. On the
+2 GiB RAM and 5 GiB scratch resume fixture, required reservations during
+expected-tree construction fell from 196 MiB on the earlier build to
+101 MiB with both workspace changes. The apply seal was reached, a fresh
+process mounted healthy ReFS, and the listing had zero differences.
+Cleanup passed. The release build and 1,255 workspace tests passed for
+converter SHA-256
+`a16d75831dccbc4a13ad744597a9c8dfc11fe2aa521fb7deee7df45e44da5864`.
+
+The reduced-scratch route can pack zero-filled stripes in its temporary
+literal file while retaining a bounded memory directory and read buffers.
+It uses raw storage when packing would expand a batch or the directory
+cannot grow. The wire file remains held and hashed. Each packed frame is
+held to a digest of the original capture bytes when decoded for journal
+preparation. The journal format and its full logical payload are unchanged.
+On `packed-literals-1128-1933-2g-5g-resume`, 417,808,384 logical bytes used
+136,988,792 bytes in the temporary file. Resume after the apply seal
+finished in a fresh process with zero listing differences and passed
+cleanup. `packed-literals-rollback-1128-1949-2g-5g-rollback` stored
+403,009,536 logical bytes in 138,644,240 file bytes. Its fresh recovery
+process restored all 8,079 NTFS entries exactly after interruption at
+mid-apply. Cleanup passed. The same build restored unchanged NTFS before
+apply on the 4 GiB test. At the refused batch it reported 1,658,867,712 free bytes and
+required 1,659,143,167, including the existing 759,814,144-byte reserve.
+This result is for the refused batch and leaves the 4 GiB profile open.
+The build and 1,258 workspace tests passed for converter SHA-256
+`ffee2e9fd3dd5ab7326d51bf007c2a62295d1c16baf6865754023b556d6b134a`.
+
+The stream-evidence rewrite now returns its working lease before the closed
+replacement store is validated. The file-store validator releases its
+bitmap windows before row decoding and sizes that workspace from the
+largest authenticated row. Cached rows retain their own accounting and an
+oversized retained row pays for the excess while it is borrowed. The full
+bitmap, row identity, ordering and allocation checks still run.
+On the same 2 GiB RAM and 5 GiB scratch Windows resume fixture, required
+reservations fell from 106 to 66 MiB when opening the raw file store and
+from 146 to 111 MiB across the rewrite and readback sequence. The separate
+new readback phase required 52 MiB. Both runs had the same source listing
+hash and initial scratch free bytes. They reached the apply seal and
+resumed with zero listing differences. The receipt is
+`verified-source-row-workspace.json` beside the new binary, SHA-256
+`d6356fafefca96b1c498804504fb8253a30ff406e3782b9d53feb4d2498eb8cd`.
+
+The same binary also passed four data geometry cases on a 2 GiB Windows
+guest with a 768 MiB configured conversion ceiling. Fixtures with 512-byte
+NTFS clusters and fixtures on 4Kn disks each converted to 4 KiB and 64 KiB
+ReFS. `--check` agreed with conversion, every listing matched, and cleanup
+passed. The separate 23,137-object lived-in case initially stopped at the
+online memory estimate, which reported 718 MiB against 601 MiB available at
+conversion preflight. The source listing still matched exactly after refusal.
+These results are in `native-data-results.json` beside the binary.
+
+Data-volume preflight now reports the count-based memory estimate as advice
+after actual resource admission passes. The memory cap and required
+reservations still apply. The same 23,137-object lived-in workload cleared
+`--check` with 635 MiB free against a 719 MiB planning estimate. It converted
+in 73.3 seconds on the 2 GiB guest with `--memory-limit=768`, zero listing
+differences, successful post-conversion use and successful cleanup. The
+worker reported 217 MiB of required reservations, with a sampled peak of
+241 MiB working set and 266 MiB private bytes. Its sampled peak working
+file lengths totaled 2,245,668,213 bytes. This was one conversion timing,
+with the separate scale VM active. The build and 1,260 workspace tests
+passed for converter SHA-256
+`90285092e9dd849ec0c4268c7bdee9da26b548d8eccc1300da24729a7c19cd59`.
+The case is `memory-advisory-1128-2030-lived-in`.
+
+Both standing Windows fixtures initially stopped before handoff because the
+finalizer's current page target was smaller than a page in the authenticated
+alias store. Recovery now reads those records through the publication's
+held files. The original format ceiling bounds each page, and the current
+ledger pays for the read buffers before opening either store. Ordinary
+readers keep their local page ceiling. The 1-in-10 and administrator
+1-in-40 fixtures passed with zero listing differences on converter SHA-256
+`685a8d1a8c3e7ae2fe9d54264dc38da10207ae45774c158c3b6467c1d491101f`.
+Separate processes also resumed at `apply-mid-ranges`, `apply-seal-recorded`
+and `handoff-sealed` with zero listing differences and clean cleanup.
+The five verdicts and their hashes are in `verified-native-windows-fixtures.json`
+beside the frozen build.
+The release build and 1,261 workspace tests passed. The regression covers
+a smaller reader page target, misbound files and insufficient aggregate RAM.
+
+A separate stack profile of the 2 GiB lived-in workload recorded 424 apply
+reader samples in `NtReadFile` and 407 writer samples waiting for staged
+bytes. The staged writer now uses an optional 64 KiB forward window over
+the sealed journal, retaining direct reads for distant COPY payloads.
+The code logs forward reads and window hits to compare the change under
+the same memory ceiling. The release build and 1,262 workspace tests
+passed for converter SHA-256
+`17b683b0e735a9d9da6af064b5340dd06e7e9737a2060738c26abadc844db75d`.
+
+On the 2 GiB lived-in case with the 768 MiB ceiling, the forward journal
+window served 15,752 requests in RAM and issued 2,206 file reads of
+401,528,648 bytes, excluding COPY reads. The conversion matched all 23,137
+listed objects and passed cleanup. On the same host scratch drive the write
+pass took 3.6 seconds with the window and 3.9 seconds on the previous build.
+The full conversions took 61.4 and 58.5 seconds respectively, and the
+native write counts differed (2,947 and 784). The observed reduction in
+forward read calls and the single-run timings describe these fixtures.
+
+The same build passed `journal-window-1128-2103-full-d` on the 8 GiB
+Windows boot fixture. Conversion took 720.5 seconds. The independent
+listing matched 28,514,609,218 bytes with zero differences, including
+112,609 NTFS short names recreated as links. With only disk 0 attached and
+Secure Boot enabled, Windows reached the desktop with C: on disk 0,
+partition 3, healthy ReFS 3.14 with 4 KiB clusters. Microsoft signatures
+were valid for `winload.efi` and `refs.sys`. Cleanup passed. The journal
+window served 334,096 forward requests in memory, with 62,393 file reads
+apart from the COPY path. This is a correctness run of the full boot route.
+
+The native walk now spills its report rows as tagged raw chunks inside the
+authenticated page store. It advances through unwritten blocks in order,
+uses the measured wire size when a growth estimate is refused, and keeps
+the unwritten suffix in RAM if scratch is exhausted. The page writer
+checks the funded limit before it writes. The spill regression covered
+both a quota that fits the whole report and one that fits a single block.
+Its file shrank from 817,354 to 408,941 bytes. The complete report JSON
+retains its existing encoding and fields.
+
+Two native conversions of the 23,137-object lived-in fixture passed on the
+same 2 GiB control guest, 7 GiB scratch disk and 384 MiB converter ceiling.
+Sampled closing-walk row file lengths fell from 73,752,117 bytes on
+`17b683b0e735a9d9da6af064b5340dd06e7e9737a2060738c26abadc844db75d` to
+36,878,104 bytes on
+`fac053ea778d1c33847a070c6b0859ce61f8b811b57a54680683b2a6ec4267c3`.
+Both had zero listing differences and passed cleanup. Each recorded
+209 MiB of required reservations. Conversion took 77.9 and 120.6 seconds
+respectively. The baseline was stack-sampled, and builds were active
+during the pair. The measured change here is the report's scratch use.
+
+Legacy source placement evidence now allocates its own storage only on
+rows that have it. The x64 row layout test measured 408 bytes removed per
+empty candidate slot and 712 bytes for the resulting complete row slot.
+The retained-byte check charges populated candidates for their allocation,
+and the pinned report JSON still matches. The release build and 1,264
+workspace tests passed for converter SHA-256
+`6edd1da199f8fda2853309f52b2ccb30975a9d492d10b6358fa52ab8ed2487e5`.
+That build reached the durable apply seal twice on the 2 GiB guest with a
+5 GiB scratch disk. Each conversion and separate recovery process used a
+320 MiB ceiling. The 23,137-object lived-in source had 3,211 MiB and
+3,209 MiB of working-volume space free at preflight. Resume returned healthy
+4 KiB ReFS with zero listing differences. Rollback verified the original
+source fingerprint and matched every listed NTFS object with zero
+allowances. Both cases passed cleanup. Recovery reported 131 MiB of
+required reservations for resume and 47 MiB for rollback. The exact cases
+are `native-compact-rows-1128-2225-resume` and
+`native-compact-rows-1128-2225-rollback`.
+
+Native verification now reserves one UTF-16 name buffer and a sorted array
+of child entries. The directory walk still detects exact duplicate names,
+checks native file identities and attributes, and verifies child counts.
+Windows aliases share the same index. Both arrays are reserved before the
+walk and their capacities are checked. The index uses RAM and creates no
+working files.
+
+Counting 2,002,025 child names and 32,010,120 UTF-16 name units in the
+retained two-million-object source listing projects 146,037,217 bytes for
+the new namespace reservation. The prior reservation calculation gives
+728,798,778 bytes for those paths, consistent with the 695 MiB in the
+recovery trace. This calculation covers the namespace reservation.
+
+An isolated x64 benchmark built and searched both indexes using two million
+synthetic names. Three alternating runs per input order gave median build
+and lookup totals of 4.70 and 3.32 seconds for the per-name tree and packed
+index on grouped input. Interleaved input measured 4.15 and 1.88 seconds,
+respectively. These are index timings measured outside the converter's
+Windows volume walk. The release build and 1,265 workspace tests passed on
+converter SHA-256
+`63a5ca0b1c64352eb673698bd9743f437ab1e490524c29d1476f773592d60c59`.
+The same build resumed `packed-namespace-1128-2250-lived-in` on the 2 GiB
+guest, 5 GiB scratch disk and 320 MiB converter ceiling, with zero listing
+differences and successful cleanup. `packed-namespace-1128-2250-100k`
+listed 100,107 objects on the same guest. Source inspection exhausted its
+metadata quota during role classification, before apply. Conversion
+reported restoration of unchanged NTFS. The online check spent 93.5 seconds
+on four readings and reported a changing volume.
+
+The check now preserves artifact quota exhaustion through the page writer
+and exits after the first exhausted allocation. `packed-namespace-1128-2318-scratch-check`
+reproduced the shortage in `raw/roles/classified-files.data.pages`, with
+321,490,711 bytes held, a 321,646,592-byte limit and a 490,363-byte growth
+request. It exited 1 after 12.3 seconds with zero retries, left NTFS online
+and cleaned up its temporary check directories. This identifies the full
+classified-file rewrite as the first observed scratch obstacle at this
+count. All 1,266 workspace tests passed for converter SHA-256
+`ef2fc3a94bbcf53448201b49067b423f6adde0109ec66bcecee971cf446c8d18`.
+`packed-namespace-1128-2318-50k` listed 50,057 objects on the same 2 GiB guest
+and 5 GiB scratch disk. The 384 MiB ceiling allowed the check and raw NTFS
+collection to finish. During Windows source observation, the writer reached
+276,518,400 admitted bytes and refused a page projection of 276,712,377
+bytes. The converter reported restoration of unchanged NTFS before apply,
+and fixture cleanup passed. The projected bytes describe the refused page.
+
+Raw source collection now writes the file inventory once. Role evidence
+uses one byte per file, and the deferred-stream store records offsets,
+status bytes, and complete digests where required. The inspection pin
+authenticates these stores with the inventory, and reopening reconstructs
+the same typed rows. The ancestry traversal keeps its temporary states in
+RAM when it can reserve them. Older pins still read their embedded roles
+and stream evidence.
+
+On the 2 GiB guest with a 5 GiB scratch disk, the same build resumed the
+23,137-object fast case at a 320 MiB ceiling and the 76-object thorough
+case at a 384 MiB ceiling. Both reached the durable apply seal, recovered
+in separate processes, matched their listings and passed cleanup. The
+release build and 1,268 workspace tests passed on converter SHA-256
+`39bc292fdd81683e7c60dfe475ad74e3937759445d1ef77cd69c594b1e77dd4f`.
+
+`source-evidence-1128-2343-100k` completed raw role and stream-evidence
+collection. Its three compact files totaled 912,896
+bytes. The online check reached resource admission and refused within
+the memory it could obtain then. The conversion had a 500 MiB arena
+ceiling and reached Windows source observation. At MFT record 55,563,
+the native page writer needed 282,697,695 bytes against 282,694,144 admitted.
+The converter reported restoration of original NTFS before journal apply,
+and fixture cleanup passed.
+
+Native observation now stores one copy of each exactly equal before/after
+snapshot, stream observation or logical-hash list. The reader reserves
+space for the expanded row before restoring its copies. The tests verify
+exact reconstruction, distinct observations and malformed markers. The
+release build and 1,269 workspace tests passed for converter SHA-256
+`fe17d6611af08124c70eb6e64e42cd1c0d7834536a85853981374ebfdf9acfe6`.
+
+On the 2 GiB guest and 5 GiB scratch disk,
+`compact-observation-1129-0008-100k` passed the online check with 3,269 MiB
+of scratch free and a 512 MiB converter ceiling. Conversion reached MFT
+record 86,935 and stopped on the aggregate stream-evidence budget before
+apply. The previous build stopped at record 55,563 on the native page-file
+quota. `compact-observation-1129-0008-50k` completed Windows observation with
+a 172,540,811-byte native report. It reached target capture before the
+next batch needed 1,458,199,095 free bytes against 1,429,659,648 available.
+The 805,451,776-byte reserve is included in the required figure. Both runs
+reported restoration of original NTFS before apply and passed cleanup.
+The 76-object thorough fixture resumed at the 384 MiB ceiling with zero
+listing differences and successful cleanup on the same build.
+
+`compact-observation-1129-0024-50k-minimize` reused the 2 GiB guest and
+5 GiB scratch disk with `--minimize-scratch` and a 384 MiB converter ceiling.
+Its check and 173,388,749-byte native observation completed. ReFS refused
+`FSCTL_MOVE_FILE` for `file-0029229.dat` with Windows error 5 during private
+shadow placement. The run stopped before publication, brought NTFS back
+online and passed fixture cleanup.
+
+The paged source collector now checks the writer's evidence totals during
+collection and after adding the allocation header. A separate ceiling still
+controls the encoded page file. The in-memory report continues to charge
+the allocations it retains. The regression refused the same large-capacity
+row in an in-memory report, accepted two spilled rows at the evidence limit,
+and refused a third. All 1,270 workspace tests passed, with 15 ignored.
+
+The converter with SHA-256
+`8f0deaa3e0eecbb19907bced1a0a3ac9e3329291e373800f8a0b90e4862ab03b`
+was tested on the 2 GiB guest and 5 GiB scratch disk. The 100,000-file
+case (`paged-account-1129-0040-100k`, 512 MiB converter ceiling) passed
+its check with 3,269 MiB free and reached MFT record 93,585. The page
+writer stopped before apply at its 257,841,152-byte encoded allowance.
+The 50,000-file case (384 MiB converter ceiling) passed its check and
+completed source preparation in 27.5 s. Windows refused `FSCTL_MOVE_FILE`
+with error 5 during private shadow placement after eight fresh allocation
+plans. Both cases restored unchanged NTFS and passed cleanup. The mixed
+76-object thorough case reached the apply seal, resumed in a separate
+process at the 384 MiB ceiling, matched the independent listing with zero
+differences and passed cleanup. It needed 79 MiB of reserved RAM in recovery.
+
+The same executable passed conversion and independent listing comparison
+on NTFS with 512-byte clusters and on 4Kn media, each to 4 KiB and 64 KiB
+ReFS, and on a 7,137-object lived-in data fixture. All five ran on the
+2 GiB guest with the same 5 GiB scratch disk and passed cleanup. The
+512-byte-to-4-KiB and lived-in post-conversion use tests stopped when the
+Windows Storage provider could no longer find the partition by drive
+letter. For the lived-in fixture, ReFS event 134 recorded a metadata
+write to `V:` failing with "A device which does not exist was specified"
+at the end of the fill step, before the remount step. This fixture's 8 GiB
+test VHDX was backed by the 5 GiB scratch volume. The harness now records
+failed post-conversion use when invoking the guest test throws, as well as
+when it returns a failed result.
+
+Both post-use cases passed when repeated with a separate 16 GiB scratch
+disk on the same 2 GiB guest. Each matched the independent listing,
+filled and freed the converted volume, remounted it five times, and
+reread the sampled files. The ReFS event check recorded only the expected
+offline events, and both cases passed fixture cleanup.
+
+The frozen build passed the 1-in-10 Windows fixture and the 1-in-40
+fixture as administrator. The 1-in-40 fixture also resumed in separate
+processes after mid-apply, apply seal and handoff, and rolled back from
+mid-apply. Every comparison had zero listing differences.
+
+The full Windows attempt `pa1129-full-system` passed on an 8 GiB guest.
+The independent listing matched 28,514,609,218 bytes with zero differences,
+including 112,609 short names recreated as links. With only disk 0 attached
+and Secure Boot enabled, Windows 11 build 26300.9457 reached the desktop
+from partition 3 on healthy ReFS 3.14 with 4 KiB clusters. Microsoft
+signatures on `winload.efi` and `refs.sys` were valid. Cleanup passed.
 
 Matrix probe `scale-readiness-capped-1128-072858-resume` used the
 expanded scratch volume and kept its host records on C: through

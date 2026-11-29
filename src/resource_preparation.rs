@@ -1618,7 +1618,7 @@ where
                         )?.with_closing_bytes(closing);
                         let mut guard = |p: CaptureProgress| -> Result<()> {
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
-                            let required = p.required_available_bytes()?;
+                            let required = p.required_available_bytes(arena.allocation_slack_bytes())?;
                             ensure!(
                                 space.available_bytes_to_caller >= required,
                                 "capture does not have its remaining journal and reserve capacity: {journal_root} has {} bytes free, the capture needs {required} (of which {} kept free); free space there or use a larger working volume",
@@ -1677,6 +1677,10 @@ where
         )?;
         events.checkpoint()?;
         events.phase("native-journal-create");
+        // The capture and journal layout index now have closed owners. Journal
+        // preparation reads them and writes only its separately paid file.
+        // Release the unused capture quota before reserving that journal.
+        let _capture_seal = capture_group.seal()?;
         let mut creation = {
             let (source, _) = context.source_and_inspection()?;
             BoundNativeCreationJournal::create_new(
@@ -1704,10 +1708,6 @@ where
             &mut events,
         )?;
         events.checkpoint()?;
-        // No capture producer remains after native preparation. Seal its actual
-        // closed files before reserving the separate map group, so unused promised
-        // capture capacity is not mistaken for a second simultaneous allocation.
-        let _capture_seal = capture_group.seal()?;
         // Observational post-alpha accounting at the existing closed-capture /
         // prepared-journal boundary. No payload read, new authority or quota.
         let literal = proof.captured().literal().pin();
@@ -1720,6 +1720,7 @@ where
             "kind":"pre-ap-resource-accounting-v1","phase":"native-journal-prepared-before-publication",
             "admitted_resource_ram_bytes":request.resources.ram_bytes,
             "capture_literal_file_bytes":literal.snapshot.file_bytes,
+            "capture_literal_memory_prefix_bytes":proof.captured().literal().memory_prefix_bytes(),
             "capture_literal_recorded_allocation_bytes":literal.snapshot.allocation_bytes,
             "capture_literal_allocation_basis":"closed held capture pin; not a peak measurement",
             "capture_index_wire_bytes":index.bytes,
@@ -1753,6 +1754,9 @@ where
             "metadata_queries_only":true,"peak_or_physical_usage_measured":false,
             "AP_or_source_write_authority_granted":false
         });
+        accounting["capture_literal_disk_logical_bytes"] = serde_json::json!(
+            proof.captured().literal().len() - proof.captured().literal().memory_prefix_bytes()
+        );
         accounting["capture_index_allocation_observation_error"] =
             serde_json::json!(index_allocation.as_ref().err().map(ToString::to_string));
         accounting["capture_index_allocation_basis"] =
@@ -1760,10 +1764,7 @@ where
         events.observer.note(&accounting)?;
         events.phase("recovery-map-publication");
         let map_group = if prepared.recovery_maps_required(&expected)? {
-            Some(arena.reserve_group(
-                ArtifactGroup::Map,
-                admission.map_page_budget()?.max_file_bytes,
-            )?)
+            Some(arena.reserve_group(ArtifactGroup::Map, 0)?)
         } else {
             None
         };

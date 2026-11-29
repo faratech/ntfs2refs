@@ -140,6 +140,10 @@ its process there, and running the recovery command it printed:
 .\lab\Invoke-BootConversionAttempt.ps1 -Name rollback-check -Fixture -FixtureCheckpoint N2R-Thinned-Fixture-40 -NoBoot -InterruptAt apply-mid-ranges -RecoverMode rollback
 ```
 
+Use `-RecoveryMemoryLimitMiB` to cap the separate worker in an interrupted
+boot fixture. The conversion's ceiling still comes from `-ConverterArgs`.
+The verdict records the recovery arguments and the actual reached hold.
+
 A resume ends `RESUMED-NOT-BOOTED` and is compared as a conversion is; a
 rollback ends `ROLLED-BACK-NOT-BOOTED` and is compared with the listing taken
 before in every field (`compare --exact`: nothing allowed).

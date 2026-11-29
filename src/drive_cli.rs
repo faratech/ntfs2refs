@@ -183,11 +183,11 @@ pub struct DriveArgs {
     /// The earlier spelling of --verify thorough, kept for scripts.
     #[arg(long, hide = true, requires = "drive")]
     pub verify_full_content: bool,
-    /// Experimental: reduce the working storage by not saving what unused
-    /// NTFS space holds, so a rollback does not restore it. It first moves
-    /// files on the volume through NTFS; those moves are not undone if the
-    /// run stops later. Refused with --verify thorough and on a volume with
-    /// shadow copies.
+    /// Experimental: reduce working storage by omitting unused NTFS bytes
+    /// from the rollback payload. Whole-disk data conversions can move files
+    /// through NTFS before freezing, and those moves survive cancellation.
+    /// Offline Windows uses allocation from the frozen source directly.
+    /// Requires fast verification and a volume without shadow copies.
     #[arg(long, requires = "drive", conflicts_with = "verify_full_content")]
     pub minimize_scratch: bool,
     /// Check the volume while it stays online: nothing is frozen, formatted
@@ -380,7 +380,7 @@ impl DriveArgs {
     pub const DIAGNOSE_REFUSES: &'static [(&'static str, &'static str)] = &[
         (
             "--minimize-scratch",
-            "it moves files on the source before preparation starts",
+            "it can move files on the source before preparation starts",
         ),
         (
             "--restart-media",
@@ -1571,6 +1571,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             println!(
                 "Reduced scratch: rollback restores allocated NTFS data and metadata; unused-space contents may change. Volumes with VSS snapshots or hosted diff areas are refused."
             );
+            if crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
+                .uses_live_prealignment(before.binding.layout_profile)
+            {
+                println!(
+                    "NTFS may move files before the source is frozen. Those moves survive cancellation and rollback."
+                );
+            }
         }
         if let Some(decision) = boot_geometry {
             super::boot::describe_geometry(decision);
@@ -1683,6 +1690,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         ""
                     }
                 ),
+                super::precheck::Outcome::ScratchLimited { reason } => println!(
+                    "The online check ran out of working storage. {reason}. The run examines the volume again once it is frozen."
+                ),
             }
             if let (Some(shrink_bytes), crate::execution_mode::ExecutionMode::Diagnose) =
                 (shrink, mode)
@@ -1692,6 +1702,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 return Ok(match checked {
                     super::precheck::Outcome::Changing { .. } => EXIT_CHECK_INCONCLUSIVE,
+                    super::precheck::Outcome::ScratchLimited { .. } => 1,
                     super::precheck::Outcome::Read(_) => 0,
                 });
             }
@@ -2201,6 +2212,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     fn check_exit_code(outcome: &super::precheck::Outcome) -> u8 {
         match outcome {
             super::precheck::Outcome::Changing { .. } => EXIT_CHECK_INCONCLUSIVE,
+            super::precheck::Outcome::ScratchLimited { .. } => 1,
             super::precheck::Outcome::Read(report) if !report.refusals.is_empty() => {
                 EXIT_CHECK_REFUSALS
             }
@@ -2223,16 +2235,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     ) -> Result<u8> {
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
-        ensure!(
-            space.available_bytes_to_caller >= 4 * 1024 * 1024 * 1024,
-            "working volume {work_root} lacks space for the conversion: {} bytes available, 4 GiB required",
+        let journal_bytes = super::resource::bootstrap_journal_budget(
+            space.available_bytes_to_caller,
+        ).with_context(|| format!(
+            "working volume {work_root} has {} free bytes and cannot reserve the recovery journal",
             space.available_bytes_to_caller
-        );
-        let reserve = (space.available_bytes_to_caller / 4).min(16 * 1024 * 1024 * 1024);
-        // Journal and literal backing share one measured pool. Encoded
-        // zeros/copies must not strand an unused fixed backing fraction.
-        let usable = space.available_bytes_to_caller - reserve;
-        let journal_bytes = usable / 4096 * 4096;
+        ))?;
         let id = new_run_id()?;
         let parent = working_directory(scratch, &os_root, &work_root)?;
         let run = parent.join(&id);
@@ -2388,7 +2396,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             if minimize_scratch {
                 crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
             } else {
-                Default::default()
+                crate::selected_capacity::SelectedCapacityPolicy::OldZeroActualBytesV1
             },
             provider_commitment,
             0,

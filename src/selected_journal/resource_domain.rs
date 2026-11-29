@@ -12,7 +12,7 @@ pub(crate) mod source_scope;
 
 use super::{
     BODY, COPY_RECORD, FOOTER, FREE_DIGEST, GRANULE, HEADER, OLD_ZERO_RECORD, RECORD,
-    REDUNDANT_BODY, SelectedMarkerProfile, ZERO_RECORD,
+    REDUNDANT_BODY, SelectedMarkerProfile, ZERO_RECORD, journal_wire_bytes,
 };
 use crate::{
     artifact_arena::{ArtifactGroup, ArtifactGroupPermit, ArtifactLease},
@@ -213,7 +213,7 @@ fn facts(
             && old_zero == pin.old_zero_bytes
             && free == pin.source_free_bytes
             && literal == pin.packed_bytes
-            && literal == capture.literal().pin().snapshot.file_bytes,
+            && literal == capture.literal().len(),
         "resource journal complete counts or literal owner differ"
     );
     ensure!(
@@ -234,20 +234,18 @@ fn facts(
     } else {
         BODY
     };
-    let payload = selected
-        .checked_mul(2)
-        .and_then(|n| n.checked_sub(new_zero))
-        .and_then(|n| n.checked_sub(copy))
-        .and_then(|n| n.checked_sub(old_zero))
+    let stored_old = selected
+        .checked_sub(old_zero)
         .and_then(|n| n.checked_sub(free))
-        .and_then(|n| n.checked_add((free / GRANULE).checked_mul(FREE_DIGEST)?))
-        .context("resource journal payload size overflow")?;
-    let journal_length = body_offset
-        .checked_add(HEADER as u64)
-        .and_then(|n| n.checked_add((count as u64).checked_mul(record_size as u64)?))
-        .and_then(|n| n.checked_add(payload))
-        .and_then(|n| n.checked_add(FOOTER as u64))
-        .context("resource journal total size overflow")?;
+        .context("resource journal stored OLD size overflow")?;
+    let journal_length = journal_wire_bytes(
+        body_offset,
+        u64::from(count),
+        record_size,
+        stored_old,
+        literal,
+        free,
+    )?;
     ensure!(
         journal_length <= budget.max_journal_bytes,
         "resource journal exceeds its budget"

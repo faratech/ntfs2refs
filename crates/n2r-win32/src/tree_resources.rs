@@ -127,6 +127,35 @@ impl ResourceBudget {
     }
 }
 
+/// How native row payloads consume the separately enforced wire budget.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum NativeRowAccounting {
+    #[default]
+    LegacyHex,
+    RawChunks,
+}
+
+impl NativeRowAccounting {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::LegacyHex)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ExpectedDigestEncoding {
+    #[default]
+    LegacyPrettyJson,
+    CompactJsonV1,
+}
+
+impl ExpectedDigestEncoding {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::LegacyPrettyJson)
+    }
+}
+
 /// Complete actual source counts, authenticated by the caller's frozen raw
 /// inspection pin. Saved JSON preserves these facts for recovery; it cannot
 /// recreate the frozen owner, native observation or fresh Apply certificate.
@@ -145,6 +174,10 @@ pub struct SourceResourceAdmission {
     pub native_pages: MetadataPageBudget,
     pub expected_pages: MetadataPageBudget,
     pub map_pages: MetadataPageBudget,
+    #[serde(default, skip_serializing_if = "NativeRowAccounting::is_legacy")]
+    native_row_accounting: NativeRowAccounting,
+    #[serde(default, skip_serializing_if = "ExpectedDigestEncoding::is_legacy")]
+    expected_digest_encoding: ExpectedDigestEncoding,
 }
 impl SourceResourceAdmission {
     pub fn new(
@@ -170,6 +203,8 @@ impl SourceResourceAdmission {
             native_pages: pages,
             expected_pages: pages,
             map_pages: pages,
+            native_row_accounting: NativeRowAccounting::RawChunks,
+            expected_digest_encoding: ExpectedDigestEncoding::CompactJsonV1,
         };
         value.validate()?;
         Ok(value)
@@ -278,10 +313,38 @@ impl SourceResourceAdmission {
     pub fn semantic_byte_budget(self) -> u64 {
         self.budget.scratch_bytes / 16
     }
-    /// Decoded native row bytes occupy the same HEX-encoded native artifact;
-    /// this is not an additional disk reservation or constructor allowance.
+    /// Keep the recorded artifact formats when rebuilding a selector for a
+    /// held observation. The new selector still derives its live counts,
+    /// identity and resource budget independently.
+    pub fn with_artifact_formats_of(mut self, observed: Self) -> Self {
+        self.native_row_accounting = observed.native_row_accounting;
+        self.expected_digest_encoding = observed.expected_digest_encoding;
+        self
+    }
+
+    pub fn uses_compact_expected_digest(self) -> bool {
+        !self.expected_digest_encoding.is_legacy()
+    }
+
+    /// New expected-tree digests consume the encoded compact rows. The
+    /// physical expected-page limit already bounds that complete stream.
+    pub fn expected_semantic_byte_budget(self) -> u64 {
+        if self.uses_compact_expected_digest() {
+            self.expected_pages.max_file_bytes
+        } else {
+            self.semantic_byte_budget()
+        }
+    }
+
+    /// Native row bytes occupy the same, separately bounded page file.
+    /// Existing admissions keep the recorded allowance for hex chunks. New
+    /// admissions count raw payload bytes against the full wire allowance;
+    /// the page writer still charges framing, keys and page indexes to it.
     pub fn native_semantic_byte_budget(self) -> u64 {
-        self.native_pages.max_file_bytes / 2
+        match self.native_row_accounting {
+            NativeRowAccounting::LegacyHex => self.native_pages.max_file_bytes / 2,
+            NativeRowAccounting::RawChunks => self.native_pages.max_file_bytes,
+        }
     }
     /// How many streams, runs, extents and planned steps the placement of
     /// the new volume's data may index.
@@ -301,6 +364,39 @@ impl SourceResourceAdmission {
         usize::try_from(self.budget.retained_index_bytes / 128).map_err(io::Error::other)
     }
     pub fn validate_constructor_metadata(self, value: &impl Serialize) -> io::Result<u64> {
+        // Constructor inputs stream from the authenticated expected tree one
+        // row at a time. New trees charge the compact view against that tree's
+        // admitted wire allowance. The pretty representation was only counted,
+        // but its whitespace could exhaust the legacy share after the actual
+        // objects had already fit and been validated.
+        self.count_metadata(
+            value,
+            self.expected_semantic_byte_budget(),
+            self.uses_compact_expected_digest(),
+            "constructor metadata",
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn validate_allocation_witness_metadata(
+        self,
+        value: &impl Serialize,
+    ) -> io::Result<u64> {
+        self.count_metadata(
+            value,
+            self.semantic_byte_budget(),
+            false,
+            "allocation witness",
+        )
+    }
+
+    fn count_metadata(
+        self,
+        value: &impl Serialize,
+        maximum: u64,
+        compact: bool,
+        kind: &str,
+    ) -> io::Result<u64> {
         self.validate()?;
         struct Counter {
             used: u64,
@@ -312,20 +408,25 @@ impl SourceResourceAdmission {
                     .used
                     .checked_add(bytes.len() as u64)
                     .filter(|n| *n <= self.maximum)
-                    .ok_or_else(|| {
-                        io::Error::other("constructor metadata exceeds pinned resource budget")
-                    })?;
+                    .ok_or_else(|| io::Error::other("serialized byte limit exceeded"))?;
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let mut counter = Counter {
-            used: 0,
-            maximum: self.semantic_byte_budget(),
+        let mut counter = Counter { used: 0, maximum };
+        let result = if compact {
+            serde_json::to_writer(&mut counter, value)
+        } else {
+            serde_json::to_writer_pretty(&mut counter, value)
         };
-        serde_json::to_writer_pretty(&mut counter, value).map_err(io::Error::other)?;
+        result.map_err(|error| {
+            io::Error::other(format!(
+                "{kind} serialization failed after {} bytes (admitted {maximum}): {error}",
+                counter.used
+            ))
+        })?;
         Ok(counter.used)
     }
     #[cfg(windows)]
@@ -695,6 +796,91 @@ mod tests {
     use crate::plain_ledger::{
         DeclaredDrops, LEDGER_KIND, LedgerRow, LedgerState, PlainKind, PlainLedger, declare,
     };
+
+    #[test]
+    fn native_row_accounting_preserves_legacy_admissions_and_wire_caps() {
+        let resource = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 1 << 30,
+            scratch_bytes: 8 << 30,
+            page_bytes: METADATA_PAGE_BYTES,
+            max_row_bytes: 4 << 20,
+            retained_index_bytes: 256 << 20,
+            handle_slots: 10_000,
+        };
+        for new in [
+            SourceResourceAdmission::new,
+            SourceResourceAdmission::new_windows,
+        ] {
+            let current = new([7; 32], 100, 30, 10, 5, 10, resource).unwrap();
+            let mut legacy_json = serde_json::to_value(current).unwrap();
+            assert_eq!(
+                legacy_json
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("native_row_accounting"),
+                Some(serde_json::json!("raw-chunks"))
+            );
+            assert_eq!(
+                legacy_json
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("expected_digest_encoding"),
+                Some(serde_json::json!("compact-json-v1"))
+            );
+            let legacy: SourceResourceAdmission =
+                serde_json::from_value(legacy_json.clone()).unwrap();
+            legacy.validate().unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(), legacy_json);
+            assert_eq!(legacy.native_pages, current.native_pages);
+            assert_eq!(legacy.budget, current.budget);
+            assert_eq!(
+                legacy.native_semantic_byte_budget(),
+                legacy.native_pages.max_file_bytes / 2
+            );
+            assert_eq!(
+                current.native_semantic_byte_budget(),
+                current.native_pages.max_file_bytes
+            );
+            assert_eq!(
+                legacy.expected_semantic_byte_budget(),
+                legacy.semantic_byte_budget()
+            );
+            assert_eq!(
+                current.expected_semantic_byte_budget(),
+                current.expected_pages.max_file_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_stream_uses_its_recorded_encoding_and_budget() {
+        let budget = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 64 << 20,
+            scratch_bytes: 8 << 20,
+            page_bytes: 4096,
+            max_row_bytes: 4096,
+            retained_index_bytes: 1 << 20,
+            handle_slots: 1024,
+        };
+        let current = SourceResourceAdmission::new([7; 32], 100, 30, 10, 5, 10, budget).unwrap();
+        let legacy = SourceResourceAdmission {
+            expected_digest_encoding: ExpectedDigestEncoding::LegacyPrettyJson,
+            ..current
+        };
+        let rows = vec![0u8; (current.semantic_byte_budget() / 2) as usize];
+        assert_eq!(
+            current.validate_constructor_metadata(&rows).unwrap(),
+            current.semantic_byte_budget() + 1,
+        );
+        assert!(legacy.validate_constructor_metadata(&rows).is_err());
+        #[cfg(windows)]
+        assert!(current.validate_allocation_witness_metadata(&rows).is_err());
+
+        let too_large = vec![0u8; (current.expected_semantic_byte_budget() / 2) as usize];
+        assert!(current.validate_constructor_metadata(&too_large).is_err());
+    }
 
     #[test]
     fn the_new_tree_is_counted_with_exactly_its_declared_drops() {

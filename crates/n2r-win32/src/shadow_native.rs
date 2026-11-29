@@ -2,6 +2,7 @@
 //! source disk, manufactures ReFS bytes or grants conversion authority.
 pub mod cache_refresh;
 mod domain_memory;
+mod expected_namespace;
 mod hard_links;
 pub mod input_domain;
 mod known_content_memory;
@@ -1065,7 +1066,9 @@ pub struct ObjectReport {
     pub namespace: Vec<namespace_layout::Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     namespace_span: Option<directory_pages::Span>,
-    pub source_candidate: Option<CandidateReport>,
+    /// Legacy placement evidence. The native layout walk has none, so its
+    /// row slots need only a pointer for this field.
+    pub source_candidate: Option<Box<CandidateReport>>,
     pub streams: Vec<u8>,
 }
 #[derive(Debug, Serialize)]
@@ -2497,28 +2500,6 @@ impl ExpectedNamespaceChild {
     }
 }
 
-type ExpectedChildren = std::collections::BTreeMap<Box<[u16]>, ExpectedNamespaceChild>;
-type ExpectedNamespace = std::collections::BTreeMap<Vec<String>, ExpectedChildren>;
-
-/// Returns whether this exact name already has an entry under `parent`.
-fn insert_expected_child(
-    namespace: &mut ExpectedNamespace,
-    parent: &[String],
-    name: &str,
-    child: ExpectedNamespaceChild,
-) -> bool {
-    let name = name.encode_utf16().collect::<Box<[u16]>>();
-    if let Some(children) = namespace.get_mut(parent) {
-        children.insert(name, child).is_some()
-    } else {
-        namespace
-            .entry(parent.to_vec())
-            .or_default()
-            .insert(name, child)
-            .is_some()
-    }
-}
-
 /// A separate identity pass keeps the checker's temporary array out of the
 /// namespace index's lifetime. The rows already retain the native IDs.
 fn validate_native_file_ids(
@@ -2614,24 +2595,32 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
     } else {
         None
     };
+    let (mut namespace_capacity, validation_bytes) = domain_memory::validation_plan(input)?;
+    if let Some(aliases) = aliases {
+        // The existing alias validation lease also covers their packed names
+        // and entries. Source rows pay only for their share of the arrays.
+        for alias in &aliases.entries {
+            let name = alias
+                .components
+                .last()
+                .ok_or_else(|| invalid("Windows alias path is empty"))?;
+            namespace_capacity.include(name)?;
+        }
+    }
     let _index_memory = memory
         .map(|payer| {
             payer.reserve(
-                domain_memory::input_plan(input)?
-                    .validation_bytes
+                validation_bytes
                     .checked_add(payer.lease_heap_bytes())
                     .ok_or_else(|| invalid("validation adapter RAM overflow"))?,
             )
         })
         .transpose()?;
-    // A path twice is refused where it is entered under its parent's
-    // expected children; the root has no parent, and is counted. (A map
-    // from every object's path to its identity did both, and held every
-    // path of the volume for it: with what was charged for it, 538 MiB of
-    // the full Windows volume's walks.)
+    // The packed namespace rejects duplicate paths under their parent. The
+    // root has no parent and is still counted separately.
     let mut roots = 0usize;
     let mut directories = Vec::new();
-    let mut expected_children = ExpectedNamespace::new();
+    let mut expected_children = expected_namespace::ExpectedNamespace::new(namespace_capacity)?;
     // Set when only the root's later times differ; cleared by the entry that
     // explains them.
     let mut root_times_refusal = None;
@@ -2767,15 +2756,12 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
         }
         let attributes = i.attributes | if has_sparse(i) { 0x200 } else { 0 };
         for path in hard_links::paths(i) {
-            if let Some((name, parent)) = path.split_last()
-                && insert_expected_child(
-                    &mut expected_children,
+            if let Some((name, parent)) = path.split_last() {
+                expected_children.insert(
                     parent,
                     name,
                     ExpectedNamespaceChild::new(NamespaceChild::Source(index), attributes)?,
-                )
-            {
-                return Err(invalid("duplicate expected namespace name"));
+                )?;
             }
         }
         let standard = query_bytes(&o.before, 1, 24)?;
@@ -2892,18 +2878,14 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     "Windows alias point does not name a canonical sibling",
                 ));
             }
-            if insert_expected_child(
-                &mut expected_children,
+            expected_children.insert(
                 parent.components,
                 alias.components.last().expect("nonempty alias path"),
                 ExpectedNamespaceChild::new(NamespaceChild::Alias(ordinal), alias.attributes)?,
-            ) {
-                return Err(invalid(
-                    "Windows alias collides with an expected namespace name",
-                ));
-            }
+            )?;
         }
     }
+    expected_children.finish()?;
     let svi_name: Vec<u16> = "System Volume Information".encode_utf16().collect();
     let indexer_name: Vec<u16> = "IndexerVolumeGuid".encode_utf16().collect();
     for (index, path, reparse) in directories {
@@ -2911,8 +2893,7 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             continue;
         }
         let components = path.as_slice();
-        let mut empty = ExpectedChildren::new();
-        let expected = expected_children.get_mut(components).unwrap_or(&mut empty);
+        let mut expected = expected_children.children(components);
         let mut matched = 0;
         let mut cache_seen = false;
         let is_svi = components == ["System Volume Information"];
@@ -7296,7 +7277,7 @@ fn run_role_content_domain_accounted(
                         let (legacy_view, metadata_view) = candidate_views
                             .as_ref()
                             .ok_or_else(|| invalid("candidate bitmap views missing"))?;
-                        Ok(CandidateReport {
+                        Ok(Box::new(CandidateReport {
                             legacy: legacy_view.candidate(offset, candidate_bytes)?,
                             metadata_inclusive: metadata_view.candidate(offset, candidate_bytes)?,
                             legacy_page_proof: bitmaps
@@ -7309,7 +7290,7 @@ fn run_role_content_domain_accounted(
                                 .ok_or_else(|| invalid("candidate metadata bitmap missing"))?
                                 .1
                                 .proof(),
-                        })
+                        }))
                     })
                     .transpose()?,
             },
@@ -7549,43 +7530,77 @@ mod tests {
 
     #[test]
     fn expected_namespace_borrows_exact_parent_and_child_names() {
-        let mut namespace = ExpectedNamespace::new();
+        use expected_namespace::{ExpectedNamespace, NamespaceCapacity};
         let first_parent = [String::from("parent"), String::from("first")];
         let second_parent = [String::from("parent"), String::from("second")];
         let name = "Ä名🙂";
+        let mut capacity = NamespaceCapacity::default();
+        capacity.include(name).unwrap();
+        capacity.include(name).unwrap();
+        let mut namespace = ExpectedNamespace::new(capacity).unwrap();
         let canonical = ExpectedNamespaceChild::new(NamespaceChild::Source(2), 0x20).unwrap();
-        let alias = || ExpectedNamespaceChild::new(NamespaceChild::Alias(3), 0x400).unwrap();
-        assert!(!insert_expected_child(
-            &mut namespace,
-            &first_parent,
-            name,
-            canonical
-        ));
-        assert!(!insert_expected_child(
-            &mut namespace,
-            &second_parent,
-            name,
-            alias()
-        ));
+        let alias = ExpectedNamespaceChild::new(NamespaceChild::Alias(3), 0x400).unwrap();
+        namespace.insert(&second_parent, name, alias).unwrap();
+        namespace.insert(&first_parent, name, canonical).unwrap();
+        namespace.finish().unwrap();
         let units: Vec<_> = name.encode_utf16().collect();
         let other_units: Vec<_> = "ä名🙂".encode_utf16().collect();
-        let children = namespace.get(first_parent.as_slice()).unwrap();
+        let mut children = namespace.children(&first_parent);
         assert!(matches!(
-            children.get(units.as_slice()).unwrap().child(),
+            children.get_mut(&units).unwrap().child(),
             NamespaceChild::Source(2)
         ));
-        assert!(!children.contains_key(other_units.as_slice()));
-        let children = namespace.get(second_parent.as_slice()).unwrap();
+        assert!(!children.contains_key(&other_units));
+        let mut children = namespace.children(&second_parent);
         assert!(matches!(
-            children.get(units.as_slice()).unwrap().child(),
+            children.get_mut(&units).unwrap().child(),
             NamespaceChild::Alias(3)
         ));
-        assert!(insert_expected_child(
-            &mut namespace,
-            &first_parent,
-            name,
-            alias()
-        ));
+        assert_eq!(namespace.children(&["absent".to_owned()]).len(), 0);
+    }
+
+    #[test]
+    fn packed_namespace_rejects_duplicate_paths_and_enforces_its_reservation() {
+        use expected_namespace::{ExpectedNamespace, NamespaceCapacity};
+        let parent = ["parent".to_owned()];
+        let mut capacity = NamespaceCapacity::default();
+        for name in ["file", "another", "file"] {
+            capacity.include(name).unwrap();
+        }
+        for (duplicate, error) in [
+            (
+                NamespaceChild::Source(4),
+                "duplicate expected namespace name",
+            ),
+            (NamespaceChild::Alias(4), "Windows alias collides"),
+        ] {
+            let mut namespace = ExpectedNamespace::new(capacity).unwrap();
+            for (name, child) in [
+                ("file", NamespaceChild::Source(2)),
+                ("another", NamespaceChild::Source(3)),
+                ("file", duplicate),
+            ] {
+                namespace
+                    .insert(
+                        &parent,
+                        name,
+                        ExpectedNamespaceChild::new(child, 0x20).unwrap(),
+                    )
+                    .unwrap();
+            }
+            assert!(namespace.finish().unwrap_err().to_string().contains(error));
+            assert!(
+                namespace
+                    .insert(
+                        &parent,
+                        "extra",
+                        ExpectedNamespaceChild::new(NamespaceChild::Source(5), 0x20).unwrap()
+                    )
+                    .is_err()
+            );
+        }
+        let mut namespace = ExpectedNamespace::new(capacity).unwrap();
+        assert!(namespace.finish().is_err());
     }
 
     #[test]

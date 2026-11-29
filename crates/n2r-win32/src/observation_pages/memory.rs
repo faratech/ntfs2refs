@@ -13,6 +13,7 @@ pub(crate) struct Memory {
     construction: bool,
     // The row the window was sized for; a longer one pays for the rest.
     window_row: u64,
+    header_workspace: u64,
 }
 
 /// The row the collection's window is sized for. A row is one object as
@@ -124,12 +125,10 @@ impl Memory {
         // before/after bitmap and header owners remain in this window, and
         // what they can hold follows the row limit: four rows, as the walks
         // reserve for their bitmap views.
+        let header_workspace = add(mul(budget.max_row_bytes, 4)?, 64 * 1024 * 1024)?;
         let working = add(
-            add(
-                add(mul(window_row, 32)?, mul(budget.max_row_bytes, 4)?)?,
-                mul(u64::from(budget.pages.max_page_bytes), 12)?,
-            )?,
-            64 * 1024 * 1024,
+            add(mul(window_row, 32)?, header_workspace)?,
+            mul(u64::from(budget.pages.max_page_bytes), 12)?,
         )?;
         let header = accountant.reserve(working)?;
         let index_reserved = add(
@@ -155,6 +154,7 @@ impl Memory {
             index_reserved,
             construction: true,
             window_row,
+            header_workspace,
         })
     }
     /// The workspace of a row of `row_bytes` beyond what the window holds for
@@ -173,6 +173,21 @@ impl Memory {
     }
     pub(crate) fn window_row(&self) -> u64 {
         self.window_row
+    }
+    pub(super) fn reserve_extra_header(
+        &self,
+        header: &Report,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        require(
+            self.construction,
+            "native collection workspace has been released",
+        )?;
+        Self::beyond_window(
+            &*self.accountant,
+            self.header_workspace,
+            header_bytes(header)?,
+            1,
+        )
     }
     pub(super) fn close(
         &mut self,
@@ -207,6 +222,30 @@ impl Memory {
         file_bytes: u64,
         directory_bytes: u64,
     ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        self.decode_with_factor(budget, file_bytes, directory_bytes, 16)
+    }
+    pub(super) fn decode_file(
+        &self,
+        budget: NativeObservationBudget,
+        row: RowIndex,
+        directory_bytes: u64,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        // Each captured before value can be expanded at most once. Reserve
+        // for the expanded row before the reader materializes any clones.
+        self.decode_with_factor(
+            budget,
+            row.bytes,
+            directory_bytes,
+            if row.repeats() { 32 } else { 16 },
+        )
+    }
+    fn decode_with_factor(
+        &self,
+        budget: NativeObservationBudget,
+        file_bytes: u64,
+        directory_bytes: u64,
+        file_factor: u64,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
         require(
             (file_bytes > 0 || directory_bytes > 0)
                 && file_bytes <= budget.max_row_bytes
@@ -218,7 +257,7 @@ impl Memory {
         // at the conservative expansion factor, a directory's listing at
         // its own.
         let rows = add(
-            mul(file_bytes, 16)?,
+            mul(file_bytes, file_factor)?,
             mul(directory_bytes, super::DIRECTORY_ROW_FACTOR)?,
         )?;
         if self.construction {
@@ -416,7 +455,7 @@ mod window_tests {
         assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
         let text = refused.to_string();
         assert!(
-            text.contains("row 3 of the observation of the source through Windows"),
+            text.contains("row 3 of phase 0 in the observation of the source through Windows"),
             "{text}"
         );
         assert_eq!(none.held(), 0);

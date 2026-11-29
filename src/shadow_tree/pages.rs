@@ -106,6 +106,27 @@ struct HeaderRef<'a> {
     resource_admission: Option<n2r_win32::tree_resources::SourceResourceAdmission>,
 }
 
+/// The compact digest covers semantic fields and ordered object bytes.
+/// Page boundaries, file allocation and resource envelopes are authenticated
+/// separately. A zero delimiter cannot occur in valid JSON text.
+fn compact_expected_digest(
+    profile: &str,
+    logical_bytes: u64,
+    pending: &[String],
+    objects: u64,
+) -> Result<Sha256> {
+    let mut digest = Sha256::new();
+    digest.update(b"ntfs2refs-expected-compact-json-v1\0");
+    digest.update(serde_json::to_vec(&(
+        profile,
+        logical_bytes,
+        pending,
+        objects,
+    ))?);
+    digest.update([0]);
+    Ok(digest)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ExpectedTreePageCounts {
     pub objects: u64,
@@ -137,7 +158,7 @@ impl ExpectedTreePageCounts {
 }
 
 /// This receipt is descriptive. Opening still requires independently pinned
-/// file and legacy-semantic hashes and complete validation of the actual
+/// file and semantic hashes and complete validation of the actual
 /// file, except the opening of the pages this process has just written in
 /// a run that verifies once, which takes what their creation derived and
 /// checked of them instead of the pass over every object (see
@@ -163,7 +184,7 @@ pub struct ExpectedTreePageReceipt {
 }
 
 /// What this process's creation of a tree's pages derived and checked of
-/// them, while it wrote them: the digest of the tree's legacy JSON and the
+/// them, while it wrote them: the tree's digest in its recorded encoding and the
 /// counts of its objects, of the file it wrote, under the budgets it wrote
 /// it to, and whether it decoded every object back from the chunks it had
 /// just written ([`DecodeBack`]).
@@ -604,6 +625,7 @@ fn object_key(object: u64, chunk: u64) -> [u8; 16] {
 
 struct ChunkWriter<'a> {
     writer: &'a mut Writer,
+    semantic: Option<&'a mut Sha256>,
     object: u64,
     chunks: u64,
     bytes: u64,
@@ -622,6 +644,9 @@ impl ChunkWriter<'_> {
             .map_err(io::Error::other)?;
         self.writer
             .push(&object_key(self.object, self.chunks), &payload)?;
+        if let Some(digest) = self.semantic.as_mut() {
+            digest.update(&self.buffer);
+        }
         if let Some(kept) = &mut self.kept {
             kept.try_reserve(1).map_err(io::Error::other)?;
             kept.push(payload);
@@ -639,6 +664,9 @@ impl ChunkWriter<'_> {
         if self.chunks == 0 {
             return Err(io::Error::other("empty object JSON"));
         }
+        if let Some(digest) = self.semantic.as_mut() {
+            digest.update([0]);
+        }
         Ok(self.kept.take())
     }
 }
@@ -649,7 +677,12 @@ impl Write for ChunkWriter<'_> {
             .bytes
             .checked_add(count as u64)
             .filter(|n| *n <= self.maximum)
-            .ok_or_else(|| io::Error::other("object JSON exceeds legacy semantic budget"))?;
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "object JSON exceeds its {}-byte writing allowance",
+                    self.maximum
+                ))
+            })?;
         while !bytes.is_empty() {
             let n = bytes.len().min(self.chunk_bytes - self.buffer.len());
             let required = self.buffer.len() + n;
@@ -1312,11 +1345,23 @@ fn check_object_memory(object: &Object, compact: u64, maximum: u64) -> Result<()
 /// reach the budget even so is parsed once, not twice, and its actual
 /// memory is still checked after decoding.
 fn decoded_cannot_exceed(compact: u64, limit: u64) -> bool {
+    decoded_allocation_bound(compact).is_some_and(|bound| bound <= limit)
+}
+
+fn decoded_allocation_bound(compact: u64) -> Option<u64> {
     const DECODE_GROWTH: u64 = 1024;
     compact
         .checked_mul(DECODE_GROWTH)
         .and_then(|n| n.checked_add(std::mem::size_of::<Object>() as u64))
-        .is_some_and(|n| n <= limit)
+}
+
+/// The completed projection only needs to decode one typed object at a time.
+/// Use the same upper bound as the decoder's allocation precheck and add
+/// space for a cold read of the encoded row and transient parser state.
+pub(super) fn projected_read_workspace(largest_record: u64) -> Option<u64> {
+    decoded_allocation_bound(largest_record)?
+        .checked_add(largest_record)?
+        .checked_add(DECODED_OBJECT_ALLOWANCE)
 }
 
 /// One object decoded from the complete compact JSON its chunks hold, as
@@ -1567,6 +1612,7 @@ impl<'c> DecodeBack<'c> {
 /// record, and what was counted of the objects written so far.
 struct CompactObjects<'c> {
     writer: Writer,
+    semantic: Option<Sha256>,
     counts: ExpectedTreePageCounts,
     maximum_chunk: usize,
     // The most compact bytes one object may take.
@@ -1577,23 +1623,50 @@ struct CompactObjects<'c> {
     // Every object written decoded back from its chunks (see `DecodeBack`).
     decode_back: Option<DecodeBack<'c>>,
 }
+
+fn writer_row_limit(
+    tree: &impl ExpectedObjectDomain,
+    admission: n2r_win32::tree_resources::SourceResourceAdmission,
+) -> u64 {
+    let limit = admission.budget.max_row_bytes;
+    if admission.uses_compact_expected_digest() {
+        tree.largest_compact_object().unwrap_or(limit).min(limit)
+    } else {
+        limit
+    }
+}
+
 impl<'c> CompactObjects<'c> {
     fn begin(
         path: &Path,
         budget: PageBudget,
         header: &HeaderRef<'_>,
-        semantic_byte_budget: u64,
+        maximum_bytes: u64,
         row_limit: Option<u64>,
         decode_back: Option<DecodeBackTo<'c>>,
     ) -> Result<Self> {
         let maximum_chunk = chunk_bytes(budget)?;
         let mut writer = Writer::new(path, PURPOSE, budget)?;
         writer.push(&[], &record(header, budget)?)?;
+        let semantic = if header
+            .resource_admission
+            .is_some_and(|a| a.uses_compact_expected_digest())
+        {
+            Some(compact_expected_digest(
+                header.profile,
+                header.logical_bytes,
+                header.internal_replacement_pending,
+                header.total_objects,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             writer,
+            semantic,
             counts: ExpectedTreePageCounts::default(),
             maximum_chunk,
-            maximum_bytes: row_limit.unwrap_or(semantic_byte_budget),
+            maximum_bytes,
             row_limit,
             decode_back: decode_back.map(DecodeBack::new),
         })
@@ -1639,6 +1712,7 @@ impl<'c> CompactObjects<'c> {
         }
         let mut chunks = ChunkWriter {
             writer: &mut self.writer,
+            semantic: self.semantic.as_mut(),
             object: u64::try_from(ordinal)?,
             chunks: 0,
             bytes: 0,
@@ -1647,7 +1721,12 @@ impl<'c> CompactObjects<'c> {
             chunk_bytes: self.maximum_chunk,
             kept: self.decode_back.is_some().then(Vec::new),
         };
-        serde_json::to_writer(&mut chunks, object)?;
+        serde_json::to_writer(&mut chunks, object).with_context(|| {
+            format!(
+                "writing expected-tree object {ordinal} (FILE {}, path {:?})",
+                object.record_number, object.path
+            )
+        })?;
         if let Some(limit) = self.row_limit {
             check_object_memory(object, chunks.bytes, limit)?;
         }
@@ -1781,15 +1860,13 @@ impl PagedExpectedTree {
             "actual expected arena group differs"
         );
         let page = u64::from(admission.expected_page_budget()?.max_page_bytes);
+        let row = writer_row_limit(tree, admission);
+        // The domain already pays for each decoded input. This lease covers
+        // the writer's page windows and one row's retained encoded chunks
+        // until the exact decode-back workspace takes over.
         let working = page
             .checked_mul(4)
-            .and_then(|n| {
-                admission
-                    .budget
-                    .max_row_bytes
-                    .checked_mul(8)
-                    .and_then(|row| n.checked_add(row))
-            })
+            .and_then(|n| row.checked_mul(8).and_then(|bytes| n.checked_add(bytes)))
             .context("expected writer RAM overflow")?;
         let _ram = group.arena().reserve_ram(working)?;
         let permit = group.reserve_file(path, admission.expected_page_budget()?.max_file_bytes)?;
@@ -1852,7 +1929,7 @@ impl PagedExpectedTree {
             tree,
             path,
             admission.expected_page_budget()?,
-            admission.semantic_byte_budget(),
+            admission.expected_semantic_byte_budget(),
             Some(admission),
             decode_back,
         )
@@ -1878,7 +1955,6 @@ impl PagedExpectedTree {
             records <= budget.max_records,
             "expected-tree object domain exceeds record budget"
         );
-        let mut semantic = SemanticHash::new(semantic_byte_budget)?;
         let header = HeaderRef {
             schema_version: if resource_admission.is_some() { 3 } else { 2 },
             profile: tree.profile(),
@@ -1888,55 +1964,74 @@ impl PagedExpectedTree {
             resource_admission,
         };
         let row_limit = resource_admission.map(|admission| admission.budget.max_row_bytes);
+        let maximum_bytes = resource_admission.map_or(semantic_byte_budget, |admission| {
+            writer_row_limit(tree, admission)
+        });
         // Whether every object written was decoded back from its chunks.
         let mut decoded_back = false;
-        let (semantic_sha256, compact) = if n2r_win32::verify_policy::full_unremembered() {
-            // Two passes over the tree, as it always was: its legacy JSON
-            // first, then its pages. (Their opening derives everything from
-            // them again: nothing is decoded back here.)
-            write_legacy_json(&mut semantic, tree)?;
-            let semantic_sha256 = semantic.finish()?;
-            let mut compact = CompactObjects::begin(
-                path,
-                budget,
-                &header,
-                semantic_byte_budget,
-                row_limit,
-                None,
-            )?;
-            for ordinal in 0..tree.object_count() {
-                let object = tree.object(ordinal)?;
-                compact.write(ordinal, object)?;
-            }
-            (semantic_sha256, compact)
-        } else {
-            // One pass (check-once, outside its gate): each object is
-            // decoded once, for its pages and for the legacy JSON. What
-            // the pages refuse is kept until the JSON is complete, so the
-            // refusal that comes first is the one that came first. The
-            // objects decoded back from the pages are of the pages too:
-            // their refusal comes after the JSON's.
-            let compact = RefCell::new(CompactObjects::begin(
-                path,
-                budget,
-                &header,
-                semantic_byte_budget,
-                row_limit,
-                decode_back,
-            ));
-            write_legacy_json(
-                &mut semantic,
-                &CreationView {
-                    tree,
-                    compact: &compact,
-                },
-            )?;
-            let semantic_sha256 = semantic.finish()?;
-            let mut compact = compact.into_inner()?;
-            compact.finish_decoding_back()?;
-            decoded_back = compact.decode_back.is_some();
-            (semantic_sha256, compact)
-        };
+        let (semantic_sha256, compact) =
+            if resource_admission.is_some_and(|a| a.uses_compact_expected_digest()) {
+                let mut compact = CompactObjects::begin(
+                    path,
+                    budget,
+                    &header,
+                    maximum_bytes,
+                    row_limit,
+                    decode_back,
+                )?;
+                for ordinal in 0..tree.object_count() {
+                    compact.write(ordinal, tree.object(ordinal)?)?;
+                }
+                compact.finish_decoding_back()?;
+                decoded_back = compact.decode_back.is_some();
+                let digest = compact
+                    .semantic
+                    .take()
+                    .context("compact expected digest absent")?;
+                (hex::encode(digest.finalize()), compact)
+            } else if n2r_win32::verify_policy::full_unremembered() {
+                // Two passes over the tree, as it always was: its legacy JSON
+                // first, then its pages. (Their opening derives everything from
+                // them again: nothing is decoded back here.)
+                let mut semantic = SemanticHash::new(semantic_byte_budget)?;
+                write_legacy_json(&mut semantic, tree)?;
+                let semantic_sha256 = semantic.finish()?;
+                let mut compact =
+                    CompactObjects::begin(path, budget, &header, maximum_bytes, row_limit, None)?;
+                for ordinal in 0..tree.object_count() {
+                    let object = tree.object(ordinal)?;
+                    compact.write(ordinal, object)?;
+                }
+                (semantic_sha256, compact)
+            } else {
+                // One pass (check-once, outside its gate): each object is
+                // decoded once, for its pages and for the legacy JSON. What
+                // the pages refuse is kept until the JSON is complete, so the
+                // refusal that comes first is the one that came first. The
+                // objects decoded back from the pages are of the pages too:
+                // their refusal comes after the JSON's.
+                let compact = RefCell::new(CompactObjects::begin(
+                    path,
+                    budget,
+                    &header,
+                    maximum_bytes,
+                    row_limit,
+                    decode_back,
+                ));
+                let mut semantic = SemanticHash::new(semantic_byte_budget)?;
+                write_legacy_json(
+                    &mut semantic,
+                    &CreationView {
+                        tree,
+                        compact: &compact,
+                    },
+                )?;
+                let semantic_sha256 = semantic.finish()?;
+                let mut compact = compact.into_inner()?;
+                compact.finish_decoding_back()?;
+                decoded_back = compact.decode_back.is_some();
+                (semantic_sha256, compact)
+            };
         let CompactObjects { writer, counts, .. } = compact;
         if let Some(admission) = resource_admission {
             admission.validate_new_tree(counts.files, counts.directories, counts.data_streams)?;
@@ -1973,17 +2068,17 @@ impl PagedExpectedTree {
 
     /// The held-file/page reader authenticates the entire file and page/index
     /// domain first. This layer then checks every ordinal key, typed object and
-    /// scalar count while reconstructing the exact legacy pretty JSON pin.
+    /// scalar count while reconstructing the recorded semantic digest.
     pub fn open(
         path: &Path,
         file_sha256: &str,
-        legacy_semantic_sha256: &str,
+        expected_semantic_sha256: &str,
         budget: PageBudget,
     ) -> Result<Self> {
         Self::open_with_limits(
             path,
             file_sha256,
-            legacy_semantic_sha256,
+            expected_semantic_sha256,
             wire_budget(budget)?,
             budget.max_file_bytes,
         )
@@ -1992,14 +2087,14 @@ impl PagedExpectedTree {
     pub fn open_with_limits(
         path: &Path,
         file_sha256: &str,
-        legacy_semantic_sha256: &str,
+        expected_semantic_sha256: &str,
         budget: PageBudget,
         semantic_byte_budget: u64,
     ) -> Result<Self> {
         Self::open_domain(
             path,
             file_sha256,
-            legacy_semantic_sha256,
+            expected_semantic_sha256,
             budget,
             semantic_byte_budget,
             None,
@@ -2009,16 +2104,16 @@ impl PagedExpectedTree {
     pub fn open_with_resources(
         path: &Path,
         file_sha256: &str,
-        legacy_semantic_sha256: &str,
+        expected_semantic_sha256: &str,
         admission: n2r_win32::tree_resources::SourceResourceAdmission,
     ) -> Result<Self> {
         admission.validate()?;
         Self::open_domain(
             path,
             file_sha256,
-            legacy_semantic_sha256,
+            expected_semantic_sha256,
             admission.expected_page_budget()?,
-            admission.semantic_byte_budget(),
+            admission.expected_semantic_byte_budget(),
             Some(admission),
             None,
         )
@@ -2026,7 +2121,7 @@ impl PagedExpectedTree {
     pub fn open_with_resources_in_group(
         path: &Path,
         file_sha256: &str,
-        legacy_semantic_sha256: &str,
+        expected_semantic_sha256: &str,
         admission: n2r_win32::tree_resources::SourceResourceAdmission,
         group: &crate::artifact_arena::ArtifactGroupPermit,
         artifact: crate::artifact_arena::ArtifactLease,
@@ -2042,9 +2137,9 @@ impl PagedExpectedTree {
         Self::open_domain(
             path,
             file_sha256,
-            legacy_semantic_sha256,
+            expected_semantic_sha256,
             admission.expected_page_budget()?,
-            admission.semantic_byte_budget(),
+            admission.expected_semantic_byte_budget(),
             Some(admission),
             Some((group.arena().clone(), artifact)),
         )
@@ -2079,7 +2174,7 @@ impl PagedExpectedTree {
             &receipt.file_sha256,
             Some(&receipt.semantic_sha256),
             admission.expected_page_budget()?,
-            admission.semantic_byte_budget(),
+            admission.expected_semantic_byte_budget(),
             Some(admission),
             false,
             Some(ExpectedMemoryOwner {
@@ -2093,7 +2188,7 @@ impl PagedExpectedTree {
     fn open_domain(
         path: &Path,
         file_sha256: &str,
-        legacy_semantic_sha256: &str,
+        expected_semantic_sha256: &str,
         budget: PageBudget,
         semantic_byte_budget: u64,
         resource_admission: Option<n2r_win32::tree_resources::SourceResourceAdmission>,
@@ -2105,7 +2200,7 @@ impl PagedExpectedTree {
         Self::open_owned_domain(
             path,
             file_sha256,
-            Some(legacy_semantic_sha256),
+            Some(expected_semantic_sha256),
             budget,
             semantic_byte_budget,
             resource_admission,
@@ -2142,7 +2237,7 @@ impl PagedExpectedTree {
             file_sha256,
             None,
             admission.expected_page_budget()?,
-            admission.semantic_byte_budget(),
+            admission.expected_semantic_byte_budget(),
             Some(admission),
             false,
             Some(ExpectedMemoryOwner {
@@ -2174,7 +2269,7 @@ impl PagedExpectedTree {
             file_sha,
             None,
             current.expected_page_budget()?,
-            current.semantic_byte_budget(),
+            current.expected_semantic_byte_budget(),
             Some(current),
             true,
             Some(ExpectedMemoryOwner {
@@ -2313,7 +2408,7 @@ impl PagedExpectedTree {
             file_sha,
             Some(semantic_sha),
             current.expected_page_budget()?,
-            current.semantic_byte_budget(),
+            current.expected_semantic_byte_budget(),
             Some(current),
             true,
             Some(ExpectedMemoryOwner {
@@ -2372,7 +2467,7 @@ impl PagedExpectedTree {
             file_sha256,
             Some(semantic_sha256),
             admission.expected_page_budget()?,
-            admission.semantic_byte_budget(),
+            admission.expected_semantic_byte_budget(),
             Some(admission),
             false,
             Some(ExpectedMemoryOwner {
@@ -2390,7 +2485,7 @@ impl PagedExpectedTree {
     fn open_owned_domain(
         path: &Path,
         file_sha256: &str,
-        legacy_semantic_sha256: Option<&str>,
+        expected_semantic_sha256: Option<&str>,
         budget: PageBudget,
         semantic_byte_budget: u64,
         resource_admission: Option<n2r_win32::tree_resources::SourceResourceAdmission>,
@@ -2405,7 +2500,7 @@ impl PagedExpectedTree {
             "invalid expected semantic byte budget"
         );
         ensure!(
-            canonical_sha(file_sha256) && legacy_semantic_sha256.is_none_or(canonical_sha),
+            canonical_sha(file_sha256) && expected_semantic_sha256.is_none_or(canonical_sha),
             "canonical file and legacy expectation SHA-256 pins required"
         );
         // Pay the page cache, immutable path/snapshot state and read/hash
@@ -2588,6 +2683,17 @@ impl PagedExpectedTree {
         }
         let mut cursor = 1u64;
         let mut total_compact = 0u64;
+        let mut compact_digest =
+            if resource_admission.is_some_and(|a| a.uses_compact_expected_digest()) {
+                Some(compact_expected_digest(
+                    &header.profile,
+                    header.logical_bytes,
+                    &header.internal_replacement_pending,
+                    header.total_objects,
+                )?)
+            } else {
+                None
+            };
         for ordinal in 0..header.total_objects {
             let start = cursor;
             let mut chunks = 0u64;
@@ -2618,12 +2724,18 @@ impl PagedExpectedTree {
                             && resource_admission.is_none_or(|a| *n <= a.budget.max_row_bytes)
                     })
                     .context("object exceeds semantic/decoded resource budget")?;
+                if let Some(digest) = &mut compact_digest {
+                    digest.update(&raw);
+                }
                 chunks = chunks
                     .checked_add(1)
                     .context("object chunk count overflow")?;
                 cursor += 1;
             }
             ensure!(chunks > 0, "object has no complete JSON chunks");
+            if let Some(digest) = &mut compact_digest {
+                digest.update([0]);
+            }
             total_compact = total_compact
                 .checked_add(bytes)
                 .filter(|n| *n <= semantic_byte_budget)
@@ -2647,7 +2759,7 @@ impl PagedExpectedTree {
             header,
             counts: ExpectedTreePageCounts::default(),
             file_sha256: file_sha256.into(),
-            semantic_sha256: legacy_semantic_sha256.unwrap_or_default().into(),
+            semantic_sha256: expected_semantic_sha256.unwrap_or_default().into(),
             budget,
             semantic_byte_budget,
             directory,
@@ -2677,18 +2789,32 @@ impl PagedExpectedTree {
                 && !allow_original_source_header
                 && view.reader.borrow().written_by_this_process()
                 && created.file_sha256 == file_sha256
-                && legacy_semantic_sha256 == Some(created.semantic_sha256.as_str())
+                && expected_semantic_sha256 == Some(created.semantic_sha256.as_str())
                 && created.budget == budget
                 && created.semantic_byte_budget == semantic_byte_budget
                 && created.resource_admission == view.resource_admission
                 && created.counts.objects == view.header.total_objects
         });
+        let compact_sha256 = compact_digest.map(|digest| hex::encode(digest.finalize()));
+        if let Some(digest) = &compact_sha256 {
+            ensure!(
+                expected_semantic_sha256.is_none_or(|expected| digest == expected),
+                "paged objects do not reproduce the pinned compact expected digest"
+            );
+        }
         if let Some((created, decoded)) = created {
             view.semantic_sha256 = created.semantic_sha256.clone();
             view.counts = created.counts;
             if let Some(decoded) = decoded {
                 view.decoded = decoded;
             }
+        } else if let Some(digest) = compact_sha256 {
+            let mut counts = ExpectedTreePageCounts::default();
+            for ordinal in 0..view.len() {
+                counts.include(&view.object(ordinal)?)?;
+            }
+            view.semantic_sha256 = digest;
+            view.counts = counts;
         } else {
             let counts = Cell::new(ExpectedTreePageCounts::default());
             let mut semantic = SemanticHash::new(semantic_byte_budget)?;
@@ -2701,7 +2827,7 @@ impl PagedExpectedTree {
             )?;
             let derived_semantic_sha256 = semantic.finish()?;
             ensure!(
-                legacy_semantic_sha256.is_none_or(|expected| derived_semantic_sha256 == expected),
+                expected_semantic_sha256.is_none_or(|expected| derived_semantic_sha256 == expected),
                 "paged objects do not reproduce the pinned legacy expectation JSON"
             );
             view.semantic_sha256 = derived_semantic_sha256;
@@ -3218,7 +3344,7 @@ impl PagedExpectedTree {
             !self.cached_body_pending
                 && self.resource_admission == Some(admission)
                 && self.budget == admission.expected_page_budget()?
-                && self.semantic_byte_budget == admission.semantic_byte_budget(),
+                && self.semantic_byte_budget == admission.expected_semantic_byte_budget(),
             "expected resource page owner differs from admission"
         );
         admission.validate_new_tree(
@@ -3568,6 +3694,19 @@ mod created_tests {
         );
     }
 
+    #[test]
+    fn projection_workspace_covers_a_cold_typed_row_and_checks_overflow() {
+        let mut source = object(64, &["dir", "α"], false);
+        source.additional_names.push(vec!["alias\"".into()]);
+        source.security = vec![0; 1024];
+        let encoded = serde_json::to_vec(&source).unwrap();
+        let workspace = projected_read_workspace(encoded.len() as u64).unwrap();
+        let decoded = decode_compact_object(&encoded, Some(workspace)).unwrap();
+        assert_eq!(source, decoded);
+        assert!(object_memory_bytes(&decoded, encoded.len() as u64, workspace).is_ok());
+        assert!(projected_read_workspace(u64::MAX).is_none());
+    }
+
     /// What a creation keeps of its pages for an opening in a run that
     /// verifies once is what an opening derives from them again, and never
     /// part of the receipt's serialized form.
@@ -3622,6 +3761,82 @@ mod created_tests {
 
         let written = serde_json::to_value(&receipt).unwrap();
         assert!(!written.as_object().unwrap().contains_key("created"));
+    }
+
+    #[test]
+    fn compact_expected_digest_fits_pages_where_pretty_json_would_exhaust_its_quota() {
+        use n2r_win32::tree_resources::{ResourceBudget, SourceResourceAdmission};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut objects = vec![object(5, &[], true)];
+        for record in 16..64 {
+            let mut file = object(record, &[&format!("file-{record}")], false);
+            file.security = vec![1; 1024];
+            objects.push(file);
+        }
+        let tree = ExpectedTree {
+            profile: "compact-resource-fixture".into(),
+            logical_bytes: 240,
+            internal_replacement_pending: Vec::new(),
+            objects,
+        };
+        let budget = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 128 << 20,
+            scratch_bytes: 2 << 20,
+            page_bytes: 64 << 10,
+            max_row_bytes: 64 << 10,
+            retained_index_bytes: 1 << 20,
+            handle_slots: 1024,
+        };
+        let admission = SourceResourceAdmission::new([7; 32], 100, 49, 48, 1, 48, budget).unwrap();
+        let path = directory.path().join("expected.pages");
+        let pretty = serde_json::to_vec_pretty(&tree).unwrap();
+        assert!(pretty.len() as u64 > admission.semantic_byte_budget());
+        let receipt = PagedExpectedTree::create_with_resources(&tree, &path, admission).unwrap();
+        assert!(receipt.bytes <= admission.expected_pages.max_file_bytes);
+        let opened = PagedExpectedTree::open_with_resources(
+            &path,
+            &receipt.file_sha256,
+            &receipt.semantic_sha256,
+            admission,
+        )
+        .unwrap();
+        assert_eq!(opened.len(), tree.objects.len());
+        assert_eq!(opened.object(48).unwrap(), tree.objects[48]);
+        assert!(
+            PagedExpectedTree::open_with_resources(
+                &path,
+                &receipt.file_sha256,
+                &hex::encode(Sha256::digest(&pretty)),
+                admission,
+            )
+            .is_err()
+        );
+
+        // The recorded encoding, not page boundaries or the budget, defines
+        // the meaning of the expected-tree digest carried by recovery.
+        let differently_paged = SourceResourceAdmission::new(
+            [7; 32],
+            100,
+            49,
+            48,
+            1,
+            48,
+            ResourceBudget {
+                page_bytes: 32 << 10,
+                ..budget
+            },
+        )
+        .unwrap();
+        let other = PagedExpectedTree::create_with_resources(
+            &tree,
+            &directory.path().join("smaller-pages"),
+            differently_paged,
+        )
+        .unwrap();
+        assert_eq!(other.semantic_sha256, receipt.semantic_sha256);
+        assert_ne!(other.file_sha256, receipt.file_sha256);
     }
 
     /// A ledger of 256 MiB in `directory`.
@@ -3760,7 +3975,7 @@ mod created_tests {
                 &second,
                 wire,
                 &header,
-                budget.max_file_bytes,
+                65536,
                 Some(65536),
                 Some(DecodeBackTo {
                     cache: &cache,

@@ -3143,8 +3143,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     if ($Acceptance -and $verdict.outcome -in 'converted', 'resumed') {
         # The listing shows what was carried over; this shows that the result
         # is a volume one can go on working with.
+        $conversionOutcome = $verdict.outcome
+        $verdict.outcome = "$conversionOutcome-but-use-failed"
         $use = Invoke-UseTest $guestRoot
-        if (-not $use.passed) { $verdict.outcome = "$($verdict.outcome)-but-use-failed" }
+        if ($use.passed) { $verdict.outcome = $conversionOutcome }
     }
 } catch {
     $verdict.error = "$($_.Exception.Message)"

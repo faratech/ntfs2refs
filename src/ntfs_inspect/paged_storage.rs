@@ -1218,7 +1218,9 @@ impl Write for SourceRangeWriter {
         if result.is_err() {
             self.scratch.0.borrow_mut().poisoned = true;
         }
-        result.map(|()| total).map_err(io::Error::other)
+        result
+            .map(|()| total)
+            .map_err(crate::artifact_arena::scratch_write_error)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -1331,6 +1333,25 @@ impl PagedMetadataRange {
         writer.finish()
     }
     pub fn open(pin: &SourcePagePin, scratch: &SourceScratch) -> Result<Self> {
+        Self::open_range(pin, scratch, None)
+    }
+
+    /// Read an authenticated recovery artifact through the handle its recovery
+    /// publication already holds. Its original page geometry is immutable.
+    /// Charge its actual read/decode workspace to the current scratch owner.
+    pub(super) fn open_recovery_held(
+        pin: &SourcePagePin,
+        scratch: &SourceScratch,
+        file: File,
+    ) -> Result<Self> {
+        Self::open_range(pin, scratch, Some(file))
+    }
+
+    fn open_range(
+        pin: &SourcePagePin,
+        scratch: &SourceScratch,
+        held: Option<File>,
+    ) -> Result<Self> {
         for digest in [&pin.file_sha256, &pin.logical_sha256] {
             ensure!(
                 digest.len() == 64
@@ -1369,11 +1390,15 @@ impl PagedMetadataRange {
             .and_then(|n| n.checked_add(32768 * 24 + 65536))
             .context("source reader path memory overflow")?;
         let mut path_ram = scratch.lease_ram(path_work)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .custom_flags(0x0020_0000)
-            .open(&pin.path)?;
+        let recovery = held.is_some();
+        let file = match held {
+            Some(file) => file,
+            None => OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x0020_0000)
+                .open(&pin.path)?,
+        };
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file()
@@ -1385,13 +1410,13 @@ impl PagedMetadataRange {
         // A source chunk uses lossless base64, so no decoded chunk can exceed
         // the actual complete file length even before its logical footer closes.
         let initial_decoded = u64::from(declared_chunk).min(metadata.len());
-        // The producer's page geometry is part of the authenticated format,
-        // not a request to allocate that maximum in a different boot's owner.
-        // Admit only the actual held-file body/decode bounds under this SAME
-        // owner's existing page cap; the normal aggregate leases still follow.
+        // Ordinary readers must fit the local page budget. Authenticated held
+        // recovery files use their pinned format's validated page bound. The
+        // aggregate RAM lease below applies to both before any buffers exist.
         ensure!(
-            body <= u64::from(scratch.budget().page_bytes)
-                && initial_decoded <= u64::from(scratch.budget().page_bytes),
+            recovery
+                || (body <= u64::from(scratch.budget().page_bytes)
+                    && initial_decoded <= u64::from(scratch.budget().page_bytes)),
             "source range held buffers exceed owner page cap: wire={}, format_page={}, body={}, decoded={}, owner_page={}",
             metadata.len(),
             pin.page_budget.max_page_bytes,

@@ -3,6 +3,7 @@ use super::*;
 use super::{
     paged_storage::{PagedMetadataRange, SourcePagePin, SourceRamLease, SourceScratch},
     record_store::{RecordStorePin, SortedRecordStore},
+    stream_evidence::{StreamEvidence, StreamEvidencePin},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -73,6 +74,35 @@ struct LastRow {
     _ram: SourceRamLease,
 }
 
+fn validation_row_workspace(encoded: u64, admitted: u64) -> Result<u64> {
+    let existing = admitted
+        .checked_mul(8)
+        .context("file validation RAM overflow")?;
+    // FileInventory's serialized collections contain inline typed elements,
+    // strings and nested vectors. Each element consumes input and expands to
+    // at most a fixed-size value plus its children. Leave room for vector
+    // growth, unescaping, the encoded row and the decoder's fixed state.
+    const WIRE_GROWTH: u64 = 1024;
+    const DECODER_STATE: u64 = 64 * 1024;
+    let observed = encoded
+        .checked_mul(WIRE_GROWTH)
+        .and_then(|bytes| bytes.checked_add(DECODER_STATE))
+        .unwrap_or(existing);
+    Ok(existing.min(observed))
+}
+
+fn validation_row_heap(file: &FileInventory, limit: u64) -> Result<u64> {
+    let bytes = file_heap_bytes(file)?
+        .checked_add(std::mem::size_of::<FileInventory>() as u64)
+        .context("canonical file validation row memory overflow")?;
+    ensure!(
+        bytes <= limit,
+        "canonical FILE {} keeps {bytes} bytes above its {limit}-byte validation window",
+        file.record_number
+    );
+    Ok(bytes)
+}
+
 /// The rows of the file store decoded so far, by ordinal.
 ///
 /// A conversion goes through the whole store some twenty-seven times, and
@@ -99,9 +129,8 @@ struct DecodedRows {
     // Declared before the blocks, so the rows are dropped before the
     // credit that pays for them.
     rows: Vec<Option<Arc<FileInventory>>>,
-    // The rows of the store that replaces this one, by their ordinal there,
-    // as this process serialized them ([`WrittenRows`]): not served until
-    // that store is opened and they take the place of `rows`.
+    // The rows as this process serialized them during the raw scan. They
+    // become readable only after the authenticated file store is opened.
     written: Vec<Option<Arc<FileInventory>>>,
     leases: Vec<SourceRamLease>,
     // What the blocks hold together, and what of it no row has taken yet.
@@ -197,29 +226,8 @@ impl DecodedRows {
         self.unspent -= bytes;
         true
     }
-    /// Takes the row at `index` out of the rows served, giving back to the
-    /// blocks what it was paid with.
-    fn take(&mut self, index: usize) -> Option<Arc<FileInventory>> {
-        let row = self.rows.get_mut(index)?.take()?;
-        if let Some(bytes) = Self::charge_of(&row) {
-            self.credit(bytes);
-        }
-        Some(row)
-    }
-    /// Drops the rows written for a replacement, giving back what they were
-    /// paid with.
-    fn drop_written(&mut self) {
-        let written = std::mem::take(&mut self.written);
-        let mut freed = Self::slots_charge(written.len());
-        for row in written.iter().flatten() {
-            freed = freed.saturating_add(Self::charge_of(row).unwrap_or(0));
-        }
-        drop(written);
-        self.credit(freed);
-    }
-    /// The rows written for the replacement, a store of `count` rows, become
-    /// the rows served; the rows before them are dropped, and the blocks no
-    /// row needs any more are given back.
+    /// The rows written for the store become the rows served once it is open.
+    /// Release the blocks that the final domain no longer needs.
     fn promote_written(&mut self, count: usize) {
         let old = std::mem::replace(&mut self.rows, std::mem::take(&mut self.written));
         let mut freed = Self::slots_charge(old.len());
@@ -419,6 +427,8 @@ pub struct PagedRawFiles {
     allocated: Box<dyn SourceMetadataRange>,
     extensions: PagedMetadataRange,
     extension_pin: SourcePagePin,
+    roles: Option<RoleEvidence>,
+    streams: Option<StreamEvidence>,
     scratch: SourceScratch,
     directory_rows: RefCell<DirectoryRowCache>,
     last_row: RefCell<Option<LastRow>>,
@@ -426,6 +436,13 @@ pub struct PagedRawFiles {
     // memory.
     decoded: Rc<DecodedRowCache>,
 }
+
+struct RoleEvidence {
+    pin: SourcePagePin,
+    bytes: PagedMetadataRange,
+    legacy: bool,
+}
+
 impl PagedRawFiles {
     /// Opens the store `files`. `written` are its rows as this process
     /// wrote them ([`WrittenRows`]), where they were kept: those are held
@@ -452,6 +469,8 @@ impl PagedRawFiles {
             allocated,
             extensions: PagedMetadataRange::open(extensions, scratch)?,
             extension_pin: extensions.clone(),
+            roles: None,
+            streams: None,
             scratch: scratch.clone(),
             directory_rows: RefCell::new(DirectoryRowCache::default()),
             last_row: RefCell::new(None),
@@ -483,69 +502,54 @@ impl PagedRawFiles {
         self.decoded.state.borrow_mut().promote_written(count);
         Ok(())
     }
-    /// The rows of the store that is to replace this one, written in this
-    /// process in its order: kept beside the rows of this one, paid from the
-    /// same blocks, and served once it has replaced this one
-    /// ([`Self::replace_files`]). None where rows are not kept.
-    pub(super) fn written_rows(&self) -> Option<WrittenRows> {
-        if !WrittenRows::keeps() {
-            return None;
-        }
-        let count = usize::try_from(self.files.len()).ok()?;
-        self.decoded.state.borrow_mut().drop_written();
-        Some(WrittenRows {
-            cache: Rc::clone(&self.decoded),
-            scratch: self.scratch.clone(),
-            count,
-        })
-    }
-    /// The row at `ordinal` as a value of the caller's own, for a pass that
-    /// rewrites every row, in order, into the store that replaces this one
-    /// ([`Self::written_rows`]). A row that is no directory and is held
-    /// with the decoded rows is handed over, not copied: it is held no
-    /// more, and the memory it took pays for the rows written. Asked for
-    /// again, it is decoded from the store. Directories, which the paths of
-    /// other rows are built from, are copied as [`RootFileDomain::file`]
-    /// copies them, and so is every row where rows written are not kept.
-    ///
-    /// The row is taken out of the decoded rows under one borrow, before
-    /// anything else is read: reading the store's index may ask for memory
-    /// that gives the decoded rows up. A row that is not held there (never
-    /// kept, or given up) is decoded from the store, as [`Self::file`] does.
-    pub(super) fn take_file(&self, ordinal: u64) -> Result<FileInventory> {
-        let taken = if WrittenRows::keeps()
-            && let Ok(index) = usize::try_from(ordinal)
-            && let Ok(mut decoded) = self.decoded.state.try_borrow_mut()
-            && decoded
-                .rows
-                .get(index)
-                .and_then(Option::as_ref)
-                .is_some_and(|row| !row.is_directory)
-        {
-            decoded.take(index)
-        } else {
-            None
-        };
-        let Some(row) = taken else {
-            return self.file(ordinal);
-        };
-        self.decoded.last_used.set(n2r_win32::evict::now());
-        // Held to the store's key at its ordinal, as a row served is.
+    pub(super) fn record_number_at(&self, ordinal: u64) -> Result<u64> {
         let key = self.files.key(ordinal)?;
         let number = u64::from_be_bytes(key[..8].try_into()?);
         ensure!(
             key == file_key(number),
             "canonical ordinal key is not a file identity"
         );
-        ensure!(
-            row.record_number == number,
-            "the decoded row held for ordinal {ordinal} of the source file store is FILE {}, where the store's index has FILE {number}",
-            row.record_number
-        );
-        Ok(Arc::unwrap_or_clone(row))
+        Ok(number)
     }
     pub fn file_pin(&self) -> &RecordStorePin {
         self.files.pin()
+    }
+    pub(super) fn role_pin(&self) -> Option<&SourcePagePin> {
+        self.roles.as_ref().map(|roles| &roles.pin)
+    }
+    pub(super) fn stream_pin(&self) -> Option<&StreamEvidencePin> {
+        self.streams.as_ref().map(StreamEvidence::pin)
+    }
+    pub(super) fn install_roles(&mut self, pin: &SourcePagePin) -> Result<()> {
+        ensure!(
+            self.roles.is_none()
+                && pin.purpose == super::paged_roles::PURPOSE
+                && pin.logical_bytes == self.files.len(),
+            "raw metadata roles do not describe this file domain"
+        );
+        let bytes = PagedMetadataRange::open(pin, &self.scratch)?;
+        self.invalidate_decoded();
+        self.roles = Some(RoleEvidence {
+            pin: pin.clone(),
+            bytes,
+            legacy: crate::ntfs_version::legacy_layout_text(self.header.volume_version.as_deref()),
+        });
+        Ok(())
+    }
+    pub(super) fn install_streams(&mut self, pin: &StreamEvidencePin) -> Result<()> {
+        ensure!(
+            self.streams.is_none(),
+            "raw deferred stream evidence already installed"
+        );
+        let streams = StreamEvidence::open(pin, self.files.len(), &self.scratch)?;
+        self.invalidate_decoded();
+        self.streams = Some(streams);
+        Ok(())
+    }
+    fn invalidate_decoded(&mut self) {
+        self.directory_rows.get_mut().clear();
+        self.last_row.get_mut().take();
+        self.decoded.clear();
     }
     pub fn extension_pin(&self) -> &SourcePagePin {
         &self.extension_pin
@@ -591,54 +595,6 @@ impl PagedRawFiles {
         );
         self.header = header;
         Ok(())
-    }
-    /// Replaces the store with `pin`, a store of the same records. `written`
-    /// are its rows as this process wrote them ([`Self::written_rows`]),
-    /// where they were kept: those are held to the store as they are, the
-    /// others decoded.
-    pub(super) fn replace_files(
-        &mut self,
-        pin: &RecordStorePin,
-        written: Option<WrittenRows>,
-    ) -> Result<()> {
-        ensure!(
-            pin.records == self.files.len() && pin.data.path != self.files.pin().data.path,
-            "source row replacement cannot change its complete identity domain"
-        );
-        // Replacement changes roles or hash evidence. Never serve an old row,
-        // and return optional cache credit before opening replacement pages.
-        self.directory_rows.get_mut().clear();
-        self.last_row.get_mut().take();
-        let promoted = written.is_some_and(|written| {
-            Rc::ptr_eq(&written.cache, &self.decoded)
-                && u64::try_from(written.count) == Ok(pin.records)
-        }) && WrittenRows::keeps();
-        if promoted {
-            self.promote_written()?;
-        } else {
-            self.decoded.clear();
-        }
-        self.files.clear_resident_cache();
-        let result = (|| {
-            let replacement = SortedRecordStore::open(pin, &self.scratch)?;
-            for ordinal in 0..replacement.len() {
-                ensure!(
-                    replacement.key(ordinal)? == self.files.key(ordinal)?,
-                    "source row replacement changed a canonical identity"
-                );
-            }
-            let old = self.files.pin().clone();
-            self.files = replacement;
-            self.validate_complete_files(promoted)?;
-            self.scratch.retire_created(&old.data)?;
-            self.scratch.retire_created(&old.directory)?;
-            Ok(())
-        })();
-        if result.is_err() && promoted {
-            // The rows held may be of a store that was not taken.
-            self.decoded.clear();
-        }
-        result
     }
     pub(super) fn ordinal(&self, number: u64) -> Result<Option<u64>> {
         let key = file_key(number);
@@ -764,11 +720,19 @@ impl PagedRawFiles {
     }
     /// Decodes the row at `ordinal`, which must carry `key`.
     fn decode_row(&self, ordinal: u64, key: [u8; 16]) -> Result<FileInventory> {
-        let file: FileInventory = self.files.get(ordinal)?;
+        let mut file: FileInventory = self.files.get(ordinal)?;
         ensure!(
             file_key(file.record_number) == key,
             "canonical ordinal row identity differs"
         );
+        if let Some(roles) = &self.roles {
+            let mut byte = [0];
+            roles.bytes.read_exact_at(ordinal, &mut byte)?;
+            super::paged_roles::apply_role(&mut file, byte[0], roles.legacy)?;
+        }
+        if let Some(streams) = &self.streams {
+            streams.apply(ordinal, &mut file)?;
+        }
         Ok(file)
     }
     /// The row at `ordinal`, shared: a held one, or the row decoded now,
@@ -943,13 +907,7 @@ impl PagedRawFiles {
             "complete physical record bitmap lengths differ"
         );
         let window = (u64::from(self.budget().page_bytes) / 4).clamp(1, 65536) as usize;
-        let _ram = self.scratch.lease_ram(
-            self.budget()
-                .record_bytes
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(2 * window as u64))
-                .context("file validation RAM overflow")?,
-        )?;
+        let bitmaps_ram = self.scratch.lease_ram(2 * window as u64)?;
         let mut allocated = Vec::new();
         allocated.try_reserve_exact(window)?;
         allocated.resize(window, 0);
@@ -991,6 +949,15 @@ impl PagedRawFiles {
                 && self.files.len().checked_add(extension_count) == Some(allocated_count),
             "complete canonical and physical extension record counts differ"
         );
+        drop(allocated);
+        drop(extensions);
+        drop(bitmaps_ram);
+        let admitted_row = self.budget().record_bytes;
+        let admitted_heap = admitted_row
+            .checked_mul(8)
+            .context("file validation RAM overflow")?;
+        let row_bytes = validation_row_workspace(self.files.largest_record_bytes(), admitted_row)?;
+        let _rows_ram = self.scratch.lease_ram(row_bytes)?;
         let mut previous = None;
         for ordinal in 0..self.files.len() {
             let held = if written {
@@ -1013,10 +980,21 @@ impl PagedRawFiles {
                 // give the decoded rows up, and the rows after it are then
                 // decoded.
                 self.decoded.last_used.set(n2r_win32::evict::now());
-                self.check_complete_row(ordinal, &file, &mut previous)?;
+                // A row retained from its producer can have larger vector
+                // capacities than a fresh decode. Pay for any excess while
+                // this borrow can outlive the cache that first paid for it.
+                let bytes = validation_row_heap(&file, admitted_heap)?;
+                let extra = bytes
+                    .checked_sub(row_bytes)
+                    .filter(|bytes| *bytes != 0)
+                    .map(|bytes| self.scratch.lease_ram(bytes))
+                    .transpose()?;
+                let covered = (file, extra);
+                self.check_complete_row(ordinal, &covered.0, &mut previous)?;
                 continue;
             }
             let file: FileInventory = self.files.get(ordinal)?;
+            validation_row_heap(&file, row_bytes)?;
             self.check_complete_row(ordinal, &file, &mut previous)?;
             // Every row is decoded here and held to its key: the first pass
             // that asks for it need not decode it again.
@@ -1041,12 +1019,6 @@ impl PagedRawFiles {
                 && self.bit(self.allocated.as_ref(), file.record_number)?
                 && !self.bit(&self.extensions, file.record_number)?,
             "canonical source identity/key/allocation differs"
-        );
-        ensure!(
-            file_heap_bytes(file)?
-                .checked_add(std::mem::size_of::<FileInventory>() as u64)
-                .is_some_and(|n| n <= self.budget().record_bytes.saturating_mul(8)),
-            "one source row exceeds its resource working window"
         );
         *previous = Some(file.record_number);
         Ok(())
@@ -1191,7 +1163,14 @@ impl RootFileDomain for PagedRawFiles {
     fn revalidate(&self) -> Result<()> {
         self.files.revalidate()?;
         self.allocated.revalidate()?;
-        self.extensions.revalidate()
+        self.extensions.revalidate()?;
+        if let Some(roles) = &self.roles {
+            roles.bytes.revalidate()?;
+        }
+        if let Some(streams) = &self.streams {
+            streams.revalidate()?;
+        }
+        Ok(())
     }
 }
 
@@ -1235,6 +1214,23 @@ mod tests {
             reparse: None,
         })
     }
+
+    #[test]
+    fn file_validator_uses_observed_row_workspace_without_changing_the_admitted_limit() {
+        let source = row(42, false);
+        let encoded = serde_json::to_vec(&*source).unwrap();
+        let maximum = 64 << 20;
+        let workspace = validation_row_workspace(encoded.len() as u64, maximum).unwrap();
+        let decoded: FileInventory = serde_json::from_slice(&encoded).unwrap();
+        assert!(workspace < maximum);
+        assert!(validation_row_heap(&decoded, workspace).unwrap() <= workspace);
+        assert!(validation_row_heap(&decoded, 1).is_err());
+        assert_eq!(
+            validation_row_workspace(u64::MAX, maximum).unwrap(),
+            maximum * 8
+        );
+    }
+
     /// What the blocks have paid out: every row held, and the slots of
     /// each of the two vectors that has any.
     fn spent(rows: &DecodedRows) -> u64 {
@@ -1252,34 +1248,13 @@ mod tests {
     }
 
     #[test]
-    fn rows_handed_over_pay_for_the_rows_written_and_spare_blocks_go_back() {
+    fn the_scan_keeps_its_serialized_rows_paid_when_the_store_opens() {
         let scratch = scratch();
         let share = scratch.budget().ram_bytes / DECODED_ROW_SHARE;
         let before = scratch.working_ram_bytes();
         let mut rows = DecodedRows::default();
         const COUNT: usize = 60_000;
         for index in 0..COUNT {
-            assert!(rows.hold(
-                false,
-                index,
-                COUNT,
-                &row(index as u64 + 16, index % 7 == 0),
-                &scratch,
-                share
-            ));
-        }
-        assert_eq!(rows.leased - rows.unspent, spent(&rows));
-        let full = rows.leased;
-        assert!(full > DECODED_ROW_BLOCK_BYTES, "more than one block");
-        // A rewrite: each row that is no directory is taken over and its
-        // replacement written.
-        for index in 0..COUNT {
-            let taken = if index % 7 == 0 {
-                None
-            } else {
-                Some(rows.take(index).unwrap())
-            };
-            assert!(rows.rows[index].is_none() == taken.is_some());
             assert!(rows.hold(
                 true,
                 index,
@@ -1293,8 +1268,7 @@ mod tests {
             }
         }
         assert_eq!(rows.leased - rows.unspent, spent(&rows));
-        // The rows handed over paid for most of the rows written.
-        assert!(rows.leased < full * 3 / 2, "{} of {full}", rows.leased);
+        assert!(rows.leased > DECODED_ROW_BLOCK_BYTES, "more than one block");
         rows.promote_written(COUNT);
         assert!(rows.written.is_empty());
         assert!(rows.rows.iter().all(Option::is_some));
@@ -1310,6 +1284,95 @@ mod tests {
         );
         rows.drop_rows();
         assert_eq!(scratch.working_ram_bytes(), before);
+    }
+
+    #[test]
+    fn role_evidence_keeps_reserved_record_and_legacy_rules() {
+        use super::super::paged_roles::apply_role;
+        let mut file = Arc::unwrap_or_clone(row(42, false));
+        apply_role(&mut file, 3, false).unwrap();
+        assert_eq!(file.metadata_role, MetadataRole::ExtendDescendantCandidate);
+        assert!(file.is_metadata);
+        apply_role(&mut file, 2, false).unwrap();
+        assert_eq!(file.metadata_role, MetadataRole::OutsideExtendCandidate);
+        assert!(!file.is_metadata);
+        assert!(apply_role(&mut file, 1, false).is_err());
+        assert!(apply_role(&mut file, 255, false).is_err());
+
+        let mut extend = Arc::unwrap_or_clone(row(11, true));
+        apply_role(&mut extend, 5, false).unwrap();
+        assert_eq!(extend.metadata_role, MetadataRole::ReservedSystemRecord);
+        assert_eq!(
+            extend.metadata_role_issue,
+            Some(MetadataRoleIssue::InvalidExtendAnchor)
+        );
+        apply_role(&mut extend, 5, true).unwrap();
+        assert!(extend.is_metadata);
+        assert!(extend.metadata_role_issue.is_none());
+    }
+
+    #[test]
+    fn evidence_applies_exactly_to_its_file_and_stream_slots() {
+        use super::super::stream_evidence::{DATA, OFFSETS, write};
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = scratch();
+        let mut before = Arc::unwrap_or_clone(row(42, false));
+        let stream = StreamInventory {
+            name: String::new(),
+            name_utf16: Vec::new(),
+            resident: false,
+            flags: 0,
+            logical_size: 4096,
+            initialized_size: 4096,
+            allocated_size: 4096,
+            extents: Vec::new(),
+            resident_sha256: None,
+            logical_sha256: None,
+            logical_hash_status: LogicalHashStatus::NotComputed,
+        };
+        before.streams = vec![stream.clone(), stream.clone(), stream];
+        before.streams[1].logical_hash_status = LogicalHashStatus::UnsupportedEncryption;
+        let mut index = scratch
+            .writer(&directory.path().join("offsets"), OFFSETS)
+            .unwrap();
+        let mut data = scratch
+            .writer(&directory.path().join("evidence"), DATA)
+            .unwrap();
+        index.write_all(&0u64.to_le_bytes()).unwrap();
+        let digest = n2r_win32::content_digest::of(b"stream");
+        write(&mut data, LogicalHashStatus::Complete, Some(&digest)).unwrap();
+        write(&mut data, LogicalHashStatus::NotReadExtentIdentityV1, None).unwrap();
+        index.write_all(&data.byte_len().to_le_bytes()).unwrap();
+        let pin = StreamEvidencePin {
+            offsets: index.finish().unwrap(),
+            data: data.finish().unwrap(),
+        };
+        assert!(StreamEvidence::open(&pin, 2, &scratch).is_err());
+        let evidence = StreamEvidence::open(&pin, 1, &scratch).unwrap();
+        assert!(
+            evidence
+                .apply(0, &mut Arc::unwrap_or_clone(row(43, false)))
+                .is_err()
+        );
+        assert!(evidence.apply(1, &mut before.clone()).is_err());
+        evidence.apply(0, &mut before).unwrap();
+        assert_eq!(
+            before.streams[0].logical_sha256.as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(
+            before.streams[0].logical_hash_status,
+            LogicalHashStatus::Complete
+        );
+        assert_eq!(
+            before.streams[1].logical_hash_status,
+            LogicalHashStatus::UnsupportedEncryption
+        );
+        assert_eq!(
+            before.streams[2].logical_hash_status,
+            LogicalHashStatus::NotReadExtentIdentityV1
+        );
+        assert!(evidence.apply(0, &mut before).is_err());
     }
 
     #[test]

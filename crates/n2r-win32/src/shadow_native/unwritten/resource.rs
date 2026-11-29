@@ -136,6 +136,7 @@ impl ResourcePlacement {
         file_bytes: u64,
         clusters: u32,
         tracked: usize,
+        record_destination_bitmap: bool,
     ) -> io::Result<Lease> {
         if clusters == 0 || tracked > self.max_tracked_slots {
             return Err(invalid("resource move workspace bounds differ"));
@@ -156,25 +157,25 @@ impl ResourcePlacement {
             .checked_mul(16)
             .and_then(|n| n.checked_add(16))
             .ok_or_else(|| invalid("resource canonical bound overflow"))?;
-        // Serialization happens after native query temporaries drop. Keep
-        // the larger peak, then TRANSFER this prepaid guard into the returned
-        // JSON owner: no allocator reservation is required after movement.
-        // into_resource_value first owns the raw canonical bytes and one
-        // Value array, then drops that raw Placement before returning. The
-        // enclosing move record creates a second Value array while the first
-        // owner/guard stays live. Both compact sizing and the resource sink
-        // serialize into streaming writers, not a third whole-proof buffer.
-        // Two Value slots per canonical byte therefore cover both stages;
-        // every paging/window allowance below remains independently paid.
-        // (The mapping now stays raw bytes in the proof and the record is
-        // serialized once, so this is more than a move takes; it is left
-        // as it was until a change of its own narrows it.)
+        // Reserve the larger of the native query and proof-serialization
+        // peaks before the move. ResourceMoveValue keeps the canonical map
+        // as raw bytes and streams it directly. Pay twice its byte length
+        // for capacity and transfer. Fast mode still pays for the native
+        // bitmap queries that diagnose a failed move. Its persisted proof
+        // has the omission marker, so it needs no JSON copy of those buffers.
+        let bitmap_json = if record_destination_bitmap {
+            (windows.max_returned_bytes as u64)
+                .checked_mul(32)
+                .and_then(|n| n.checked_add((windows.max_window_bytes as u64).checked_mul(16)?))
+                .and_then(|n| n.checked_add((windows.max_pages as u64).checked_mul(4096)?))
+                .ok_or_else(|| invalid("resource bitmap JSON proof bound overflow"))?
+        } else {
+            0
+        };
         let json = canonical
-            .checked_mul(2 * mem::size_of::<serde_json::Value>() as u64)
+            .checked_mul(2)
             .and_then(|n| n.checked_add((retrieval.max_pages as u64).checked_mul(6144)?))
-            .and_then(|n| n.checked_add((windows.max_returned_bytes as u64).checked_mul(32)?))
-            .and_then(|n| n.checked_add((windows.max_window_bytes as u64).checked_mul(16)?))
-            .and_then(|n| n.checked_add((windows.max_pages as u64).checked_mul(4096)?))
+            .and_then(|n| n.checked_add(bitmap_json))
             .and_then(|n| n.checked_add(8 * 1024 * 1024 + self.payer.lease_heap_bytes()))
             .ok_or_else(|| invalid("resource JSON proof bound overflow"))?;
         self.payer.reserve(bytes.max(json))
@@ -230,6 +231,54 @@ impl ResourcePlacement {
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
+
+    #[test]
+    fn a_large_raw_mapping_fits_a_bounded_move_workspace() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        use crate::tree_resources::ResourceBudget;
+
+        // Destination bitmap proof buffers keep their separate allowance.
+        // This budget fits those buffers and the raw map, but cannot also
+        // accommodate the old pair of JSON arrays for the map.
+        let payer = Arc::new(Counted::with_limit(200 << 20));
+        let admission = SourceResourceAdmission::new(
+            [7; 32],
+            100,
+            3,
+            2,
+            1,
+            2,
+            ResourceBudget {
+                schema_version: 1,
+                ram_bytes: 256 << 20,
+                scratch_bytes: 1 << 30,
+                page_bytes: 4 << 20,
+                max_row_bytes: 16 << 20,
+                retained_index_bytes: 16 << 20,
+                handle_slots: 1024,
+            },
+        )
+        .unwrap();
+        let placement = ResourcePlacement::new(
+            admission,
+            16,
+            1,
+            crate::target_cluster::bytes(),
+            payer.clone(),
+        )
+        .unwrap();
+        let state = payer.held();
+        let workspace = placement.move_workspace(1 << 30, 1, 0, true).unwrap();
+        let full = payer.held() - state;
+        assert!(full > 0);
+        drop(workspace);
+        assert_eq!(payer.held(), state);
+        let fast_workspace = placement.move_workspace(1 << 30, 1, 0, false).unwrap();
+        let fast = payer.held() - state;
+        assert!(fast < full, "fast {fast}, full {full}");
+        drop(fast_workspace);
+        assert_eq!(payer.held(), state);
+    }
 
     #[test]
     fn a_files_mapping_workspace_follows_its_clusters_up_to_the_row() {

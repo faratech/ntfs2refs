@@ -576,6 +576,21 @@ impl PreparationObserver for FilePreparationObserver {
             text(value["capture_index_physical_allocation_bytes"].as_u64()),
             text(value["capture_source_logical_bytes"].as_u64())
         );
+        if let Some(bytes) = value["capture_literal_memory_prefix_bytes"].as_u64()
+            && bytes != 0
+        {
+            let _ = writeln!(out, "Temporary capture payload kept in RAM: {bytes} bytes.");
+        }
+        if let (Some(logical), Some(stored)) = (
+            value["capture_literal_disk_logical_bytes"].as_u64(),
+            value["capture_literal_file_bytes"].as_u64(),
+        ) && stored < logical
+        {
+            let _ = writeln!(
+                out,
+                "Temporary capture packed on disk: {logical} logical bytes in {stored} stored bytes."
+            );
+        }
         let _ = out.flush();
         Ok(())
     }

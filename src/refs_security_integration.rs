@@ -23,7 +23,6 @@ use std::{
 
 const REPAIR_SCRATCH: u64 = 128 << 20;
 const REPAIR_RAM: u64 = 96 << 20;
-const GRAPH_RAM: u64 = 256 << 20;
 const GRAPH_PAGES: u32 = 4096;
 const CHANGED_CLUSTERS: u32 = 4096;
 const JOURNAL_BYTES: u64 = 64 << 20;
@@ -164,13 +163,13 @@ pub(crate) fn repair_constructor_shadow(
         !recipes.is_empty() && main_arena.budget() == allocation.main,
         "actual Windows trust-repair owner or allocation is absent"
     );
-    let graph_memory = main_arena.reserve_ram(GRAPH_RAM)?;
+    let mut graph_memory = Vec::new();
     let mut vbr = [0u8; 512];
     shadow.seek(SeekFrom::Start(0))?;
     shadow.read_exact(&mut vbr)?;
     let image_bytes = shadow.byte_len();
     let geometry = crate::refs_inspect::inspect_boot_sector(&vbr, image_bytes)?;
-    let plan = crate::refs_security_patch::plan_native_canonical_trust_label_restoration(
+    let plan = crate::refs_security_patch::plan_native_canonical_trust_label_restoration_accounted(
         &mut shadow,
         image_bytes,
         &hex::encode(Sha256::digest(vbr)),
@@ -178,6 +177,10 @@ pub(crate) fn repair_constructor_shadow(
         &recipes.values,
         GRAPH_PAGES,
         CHANGED_CLUSTERS,
+        &mut |bytes| {
+            graph_memory.push(main_arena.reserve_ram(bytes)?);
+            Ok(())
+        },
     )?;
     ensure!(
         !output.exists(),

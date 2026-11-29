@@ -9,6 +9,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -308,6 +309,24 @@ impl DirectoryCache {
 
 impl SortedRecordStore {
     pub fn open(pin: &RecordStorePin, scratch: &SourceScratch) -> Result<Self> {
+        Self::open_ranges(pin, scratch, None)
+    }
+
+    /// The recovery publication has already bound both exact held files.
+    /// Revalidate their stored contents in the current reader's memory budget.
+    pub(crate) fn open_recovery_held(
+        pin: &RecordStorePin,
+        scratch: &SourceScratch,
+        files: [File; 2],
+    ) -> Result<Self> {
+        Self::open_ranges(pin, scratch, Some(files))
+    }
+
+    fn open_ranges(
+        pin: &RecordStorePin,
+        scratch: &SourceScratch,
+        held: Option<[File; 2]>,
+    ) -> Result<Self> {
         ensure!(
             pin.schema_version == 1
                 && pin.data.purpose == pin.purpose
@@ -316,11 +335,19 @@ impl SortedRecordStore {
                 && pin.records.checked_mul(DIRECTORY_BYTES) == Some(pin.directory.logical_bytes),
             "invalid record store root/counts"
         );
-        let data = PagedMetadataRange::open(&pin.data, scratch)?;
-        let directory = PagedMetadataRange::open(&pin.directory, scratch)?;
+        let (data, directory) = match held {
+            Some([data, directory]) => (
+                PagedMetadataRange::open_recovery_held(&pin.data, scratch, data)?,
+                PagedMetadataRange::open_recovery_held(&pin.directory, scratch, directory)?,
+            ),
+            None => (
+                PagedMetadataRange::open(&pin.data, scratch)?,
+                PagedMetadataRange::open(&pin.directory, scratch)?,
+            ),
+        };
         let directory_cache =
             DirectoryCache::try_load(&directory, scratch)?.map(n2r_win32::evict::Evictable::new);
-        let store = Self {
+        let mut store = Self {
             data,
             directory,
             directory_cache,
@@ -334,6 +361,7 @@ impl SortedRecordStore {
             !(store.data.written_by_this_process() && store.directory.written_by_this_process());
         let mut offset = 0;
         let mut previous = None;
+        let mut largest = 0;
         for ordinal in 0..store.len() {
             let (key, start, length) = store.entry(ordinal)?;
             ensure!(
@@ -351,12 +379,16 @@ impl SortedRecordStore {
             }
             previous = Some(key);
             offset = start.checked_add(length).context("record range overflow")?;
+            largest = largest.max(length);
         }
         ensure!(
             offset == store.data.byte_len(),
             "unindexed trailing metadata bytes"
         );
         store.revalidate()?;
+        // The complete directory was validated against the admitted ceiling
+        // above. The same held directory now supplies a tighter runtime bound.
+        store.maximum_record_bytes = largest;
         Ok(store)
     }
 
@@ -411,6 +443,9 @@ impl SortedRecordStore {
     }
     pub fn record_bytes(&self, ordinal: u64) -> Result<u64> {
         Ok(self.entry(ordinal)?.2)
+    }
+    pub(crate) fn largest_record_bytes(&self) -> u64 {
+        self.maximum_record_bytes
     }
     pub fn get_json(&self, ordinal: u64) -> Result<Vec<u8>> {
         let (_, offset, length) = self.entry(ordinal)?;
@@ -470,5 +505,91 @@ impl SortedRecordStore {
     /// of text each, and an hour that did not end the step.
     pub(crate) fn clear_resident_cache(&mut self) {
         self.data.clear_resident_cache();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_inspect::SourceMetadataBudget;
+
+    #[test]
+    fn held_row_bound_is_the_largest_validated_encoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&directory.path().join("rows"), *b"ROWLIMIT", &scratch)
+                .unwrap();
+        let larger = "α\"\\".repeat(200);
+        writer.push([0; 16], &larger).unwrap();
+        writer.push([1; 16], &"end").unwrap();
+        let pin = writer.finish().unwrap();
+        let store = SortedRecordStore::open(&pin, &scratch).unwrap();
+        assert_eq!(
+            store.largest_record_bytes(),
+            serde_json::to_vec(&larger).unwrap().len() as u64
+        );
+        assert_eq!(store.get::<String>(0).unwrap(), larger);
+        assert_eq!(store.get::<String>(1).unwrap(), "end");
+    }
+
+    #[test]
+    fn held_recovery_pages_use_original_geometry_and_current_ram() {
+        let directory = tempfile::tempdir().unwrap();
+        let budget = SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 256 << 10,
+            record_bytes: 1 << 20,
+            merge_fan_in: 8,
+        };
+        let writing = SourceScratch::new(budget).unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&directory.path().join("rows"), *b"OLDRANGE", &writing)
+                .unwrap();
+        let row = "a".repeat(300 << 10);
+        writer.push([0; 16], &row).unwrap();
+        let pin = writer.finish().unwrap();
+        let hold = || {
+            [
+                File::open(&pin.data.path).unwrap(),
+                File::open(&pin.directory.path).unwrap(),
+            ]
+        };
+        let recovery_budget = SourceMetadataBudget {
+            page_bytes: 4096,
+            ..budget
+        };
+        let reading = SourceScratch::new(recovery_budget).unwrap();
+        let normal_error = SortedRecordStore::open(&pin, &reading).err().unwrap();
+        assert!(normal_error.to_string().contains("owner page cap"));
+
+        let store = SortedRecordStore::open_recovery_held(&pin, &reading, hold()).unwrap();
+        assert_eq!(store.get::<String>(0).unwrap(), row);
+        let mut reversed = hold();
+        reversed.swap(0, 1);
+        assert!(SortedRecordStore::open_recovery_held(&pin, &reading, reversed).is_err());
+
+        let tight = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 1 << 20,
+            record_bytes: 256 << 10,
+            ..recovery_budget
+        })
+        .unwrap();
+        let error = SortedRecordStore::open_recovery_held(&pin, &tight, hold())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("source metadata working RAM exhausted")
+        );
     }
 }

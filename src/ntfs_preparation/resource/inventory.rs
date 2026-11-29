@@ -8,7 +8,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use n2r_win32::{
-    GeneralDiskState, GeneralPartitionReader, NativeEvent, general_layout::GeneralDiskBinding,
+    GeneralDiskState, GeneralPartitionReader, NativeEvent,
+    discovery::{self, Role},
+    general_layout::{GeneralDiskBinding, GeneralDiskLayoutProfile},
     tree_resources::ResourceBudget,
 };
 use serde::Serialize;
@@ -94,12 +96,27 @@ impl PreparationInventory {
         );
         let memory = arena.reserve_ram(32 * 1024 * 1024)?;
         let root = format!("{}\\", source.volume_path()?);
-        let discovered = n2r_win32::discovery::discover(&root, n2r_win32::discovery::Role::Source)?;
+        let role = match source.layout_profile {
+            GeneralDiskLayoutProfile::OfflineWindows => Role::OfflineWindowsSource,
+            GeneralDiskLayoutProfile::DedicatedData | GeneralDiskLayoutProfile::SharedData => {
+                Role::Source
+            }
+        };
+        let discovered = discovery::discover(&root, role)
+            .with_context(|| format!("prealignment: rediscovering {root} as {role:?}"))?;
         ensure!(
             discovered.binding == source
                 && discovered.filesystem == "NTFS"
                 && discovered.source_write_requests == 0,
-            "actual online NTFS source route differs"
+            "prealignment: {root} no longer matches the enrolled NTFS route (disk {} partition {} {:?}); observed disk {} partition {} {:?}, filesystem {}, {} write requests",
+            source.disk_number,
+            source.identity.partition_number,
+            source.layout_profile,
+            discovered.binding.disk_number,
+            discovered.binding.identity.partition_number,
+            discovered.binding.layout_profile,
+            discovered.filesystem,
+            discovered.source_write_requests,
         );
         let before = n2r_win32::observe_general_disk_state_readonly(source.clone(), events)?;
         ensure!(

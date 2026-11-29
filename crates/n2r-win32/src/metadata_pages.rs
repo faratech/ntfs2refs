@@ -474,10 +474,15 @@ fn projected(data_end: u64, pages: u64, budget: PageBudget) -> io::Result<u64> {
         )?,
         FOOTER,
     )?;
-    require(
-        pages <= budget.max_pages && bytes <= budget.max_file_bytes,
-        "metadata file/page budget exhausted",
-    )?;
+    if pages > budget.max_pages || bytes > budget.max_file_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "metadata file/page budget exhausted (requires {bytes} bytes and {pages} pages, admitted {} bytes and {} pages)",
+                budget.max_file_bytes, budget.max_pages
+            ),
+        ));
+    }
     Ok(bytes)
 }
 
@@ -485,6 +490,7 @@ pub struct Writer {
     file: File,
     purpose: [u8; 8],
     budget: PageBudget,
+    max_write_bytes: u64,
     body: Vec<u8>,
     pending: u32,
     records: u64,
@@ -501,8 +507,31 @@ pub struct Writer {
     page_sums: Vec<u64>,
 }
 impl Writer {
+    pub(crate) const EMPTY_FILE_BYTES: u64 = HEADER + FOOTER;
+
+    /// Key and framing bytes if this record occupies a page by itself.
+    pub(crate) const fn record_overhead(key_bytes: u64) -> u64 {
+        8 + key_bytes + FRAME + INDEX
+    }
+
     pub fn new(path: &Path, purpose: [u8; 8], budget: PageBudget) -> io::Result<Self> {
+        Self::new_with_file_limit(path, purpose, budget, budget.max_file_bytes)
+    }
+
+    /// Keep the pinned format budget while enforcing a smaller allocation
+    /// limit for this writer. The reader continues to authenticate the same
+    /// header and footer against the caller's original budget.
+    pub fn new_with_file_limit(
+        path: &Path,
+        purpose: [u8; 8],
+        budget: PageBudget,
+        max_write_bytes: u64,
+    ) -> io::Result<Self> {
         budget.validate()?;
+        require(
+            (HEADER + FOOTER..=budget.max_file_bytes).contains(&max_write_bytes),
+            "metadata write limit is outside the pinned budget",
+        )?;
         require(purpose != [0; 8], "typed metadata purpose required")?;
         ordinary(path)?;
         let mut file = OpenOptions::new()
@@ -523,6 +552,7 @@ impl Writer {
             file,
             purpose,
             budget,
+            max_write_bytes,
             body: Vec::with_capacity(budget.max_page_bytes as usize - FRAME as usize),
             pending: 0,
             records: 0,
@@ -534,6 +564,42 @@ impl Writer {
             lagging: None,
             page_sums: Vec::new(),
         })
+    }
+
+    fn projected_write_bytes(&self, data_end: u64, pages: u64) -> io::Result<u64> {
+        projected(
+            data_end,
+            pages,
+            PageBudget {
+                max_file_bytes: self.max_write_bytes,
+                ..self.budget
+            },
+        )
+    }
+
+    /// Final file length if the current pending page is flushed and the
+    /// existing records are closed now, including the index and footer.
+    pub(crate) fn projected_file_bytes(&self) -> io::Result<u64> {
+        if self.pending == 0 {
+            self.projected_write_bytes(self.data_end, self.pages)
+        } else {
+            self.projected_write_bytes(
+                add(add(self.data_end, FRAME)?, self.body.len() as u64)?,
+                add(self.pages, 1)?,
+            )
+        }
+    }
+
+    /// A disk-backed caller has paid through this byte. The authenticated
+    /// format budget in the file stays fixed while its allocation grows.
+    pub(crate) fn set_file_limit(&mut self, bytes: u64) -> io::Result<()> {
+        let limit = bytes.min(self.budget.max_file_bytes);
+        require(
+            limit >= self.projected_file_bytes()?,
+            "metadata write limit is below existing records",
+        )?;
+        self.max_write_bytes = limit;
+        Ok(())
     }
     /// Keys are strictly increasing binary strings; only the first may be empty.
     /// A refused record poisons the writer, so finish cannot certify a prefix.
@@ -563,13 +629,12 @@ impl Writer {
         {
             self.flush_page()?;
         }
-        projected(
+        self.projected_write_bytes(
             add(
                 add(self.data_end, FRAME)?,
                 add(self.body.len() as u64, bytes)?,
             )?,
             add(self.pages, 1)?,
-            self.budget,
         )?;
         self.body
             .extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -587,7 +652,7 @@ impl Writer {
             return Ok(());
         }
         let next = add(add(self.data_end, FRAME)?, self.body.len() as u64)?;
-        projected(next, add(self.pages, 1)?, self.budget)?;
+        self.projected_write_bytes(next, add(self.pages, 1)?)?;
         let mut frame = [0; 64];
         frame[..8].copy_from_slice(&PAGE_MAGIC);
         frame[8..12].copy_from_slice(&(self.body.len() as u32).to_le_bytes());
@@ -642,7 +707,7 @@ impl Writer {
     pub fn finish(mut self) -> io::Result<Summary> {
         require(!self.poisoned, "metadata writer is poisoned")?;
         self.flush_page()?;
-        let bytes = projected(self.data_end, self.pages, self.budget)?;
+        let bytes = self.projected_write_bytes(self.data_end, self.pages)?;
         let mut running = self
             .hash
             .take()

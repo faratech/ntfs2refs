@@ -957,11 +957,19 @@ impl BoundNativeCreationJournal {
             Storage::Buffered(file) => {
                 let observed =
                     observe_general_journal_file_with_profile(file, &self.binding, self.profile)?;
+                let quota = self.journal_quota.maximum_bytes()?;
                 ensure!(
                     self.marker_profile.is_none()
                         && observed.identity == self.identity
-                        && observed.file_bytes == 0,
-                    "fresh buffered native journal identity changed"
+                        && observed.file_bytes == 0
+                        && observed.number_of_links == 1
+                        && Path::new(&observed.final_path) == self.path.as_path()
+                        && (self.expected_journal_length..=quota)
+                            .contains(&observed.allocation_bytes),
+                    "fresh buffered native journal identity or preallocation changed at {}: {} allocated bytes, {} required, {quota} reserved",
+                    self.path.display(),
+                    observed.allocation_bytes,
+                    self.expected_journal_length
                 );
             }
             Storage::Constructing(file) => {

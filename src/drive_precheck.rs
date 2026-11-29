@@ -131,12 +131,12 @@ pub(super) enum Outcome {
     /// It was not: it changed while it was read, each time. Nothing is
     /// known, and nothing is refused.
     Changing { last: String },
+    /// The local allocation failed while reading the source.
+    ScratchLimited { reason: String },
 }
 
-/// The working storage a run needs at least: the 4 GiB it refuses to start
-/// below, and room for what is copied twice over, once in the working
-/// volume it is written to first and once as what it replaces on the
-/// source, kept for the way back.
+/// Planning estimate for metadata and two copies of the replaced data.
+/// Exact space is checked against the actual staging and recovery files.
 fn working_needed(copied_bytes: u64) -> u64 {
     (4u64 << 30).saturating_add(copied_bytes.saturating_mul(2))
 }
@@ -307,9 +307,9 @@ pub(super) fn examine(
                 );
             }
         }
-        match result? {
-            Ok(report) => return Ok(Outcome::Read(report)),
-            Err(failure) => {
+        match result {
+            Ok(Ok(report)) => return Ok(Outcome::Read(report)),
+            Ok(Err(failure)) => {
                 if repeats(&failures, &failure) {
                     return Ok(Outcome::Read(Report {
                         refusals: vec![failure.text],
@@ -318,6 +318,12 @@ pub(super) fn examine(
                 }
                 failures.push(failure);
             }
+            Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => {
+                return Ok(Outcome::ScratchLimited {
+                    reason: format!("{error:#}"),
+                });
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(Outcome::Changing {
@@ -383,12 +389,14 @@ fn read_in(
             .eq_ignore_ascii_case(&journal.disk.volume_path()?),
         "the check's working directory is not on the working volume"
     );
-    Ok(
-        read(source, resources, available, directory, &arena).map_err(|error| Failure {
+    match read(source, resources, available, directory, &arena) {
+        Ok(report) => Ok(Ok(report)),
+        Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => Err(error),
+        Err(error) => Ok(Err(Failure {
             decided: error.chain().any(n2r_win32::refusal::is_refusal),
             text: format!("{error:#}"),
-        }),
-    )
+        })),
+    }
 }
 
 fn read(
@@ -638,9 +646,9 @@ fn read(
         .ok()
         .context("the inspection's checksum is not 32 bytes")?;
     // A run that fits itself to the machine is sized by this volume from
-    // here on: its budget, and the admission below, are no smaller than
-    // what the volume wants.
-    let resources = if n2r_win32::resource_native::memory_fits_the_machine() {
+    // here on: the conversion's admission uses the new budget. The
+    // existing observation was read under the original resource owner.
+    let conversion_resources = if n2r_win32::resource_native::memory_fits_the_machine() {
         n2r_win32::resource_native::want_memory(crate::run_memory::ledger_needed(
             raw.file_count(),
             files,
@@ -658,25 +666,22 @@ fn read(
         files,
         directories,
         streams,
-        resources,
+        conversion_resources,
     );
-    let admission_failed = admission.is_err();
     match admission {
         Err(error) => {
-            let detail = if estimate.memory_needed_bytes > estimate.memory_free_bytes {
-                crate::run_memory::memory_refusal(
-                    estimate.memory_needed_bytes,
-                    estimate.memory_free_bytes,
-                    n2r_win32::resource_native::memory_limit(),
-                )
-            } else {
-                format!("resource admission refused: {error}")
-            };
             report.refusals.push(format!(
-                "the volume has {files} file(s), {directories} directories and {streams} data stream(s): {detail}"
+                "the volume has {files} file(s), {directories} directories and {streams} data stream(s): resource admission refused: {error}"
             ));
         }
         Ok(admission) => {
+            if estimate.memory_needed_bytes > estimate.memory_free_bytes {
+                report.notes.push(crate::run_memory::memory_estimate_note(
+                    estimate.memory_needed_bytes,
+                    estimate.memory_free_bytes,
+                    n2r_win32::resource_native::memory_fits_the_machine(),
+                ));
+            }
             let mut refused = ntfs_admission::RefusedObjects::default();
             let mut plain = Vec::new();
             let mut wof = Vec::new();
@@ -712,6 +717,7 @@ fn read(
                         &raw,
                         &file,
                         admission,
+                        resources,
                         object_ids.as_deref(),
                     )?;
                     if !issues.is_empty() {
@@ -750,6 +756,7 @@ fn read(
                     &raw,
                     &file,
                     admission,
+                    resources,
                     object_ids.as_deref(),
                 )?;
                 // Counted for the whole volume above, with one example.
@@ -929,15 +936,6 @@ fn read(
             estimate.object_ids
         ));
     }
-    if estimate.memory_needed_bytes > estimate.memory_free_bytes && !admission_failed {
-        match crate::run_memory::short_of_memory(
-            estimate.memory_needed_bytes,
-            estimate.memory_free_bytes,
-        ) {
-            crate::run_memory::Short::GoesOn(note) => report.notes.push(note),
-            crate::run_memory::Short::Refused(refusal) => report.refusals.push(refusal),
-        }
-    }
     report.estimate = Some(estimate);
     laps.end("the volume's conditions");
     report.laps = laps.done;
@@ -987,12 +985,12 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             }
         ),
         format!(
-            "Working storage: at least {} (4 GiB and what is copied, twice); {} are free there.",
+            "Working storage: planning estimate {} (4 GiB for metadata plus copied data twice); {} are free there.",
             mib(estimate.working_needed_bytes),
             mib(estimate.working_free_bytes)
         ),
         format!(
-            "Memory: at least {} free; {} are free now.",
+            "Memory: planning estimate {} free; {} are free now.",
             mib(estimate.memory_needed_bytes),
             mib(estimate.memory_free_bytes)
         ),
@@ -1008,6 +1006,9 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
 pub(super) fn lines(outcome: &Outcome, target_cluster_bytes: u64) -> Vec<String> {
     let mut text = Vec::new();
     match outcome {
+        Outcome::ScratchLimited { reason } => {
+            text.push(format!("The check ran out of working storage. {reason}"));
+        }
         Outcome::Changing { last } => {
             text.push(format!(
                 "The volume changed while it was read, {READINGS} times running over {} s, so nothing can be said of it and nothing is refused. Run the check again when the volume is at rest; if nothing writes to it, `chkdsk <drive>:` (which only reads) says whether its structures are damaged. The last reading stopped at: {last}",
@@ -1128,7 +1129,7 @@ mod tests {
         // A volume of a hundred files: what a run holds whatever it converts.
         let small = memory_needed(130, 100, 10, 100);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");
-        // A run never starts with less than 4 GiB, and keeps what it copies twice.
+        // Use the planning allowance for metadata and two copies of relocated data.
         assert_eq!(working_needed(0), 4 << 30);
         assert_eq!(working_needed(10 << 30), 24 << 30);
     }
@@ -1308,7 +1309,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Working storage: at least 4096 MiB"),
+            text.contains("Working storage: planning estimate 4096 MiB"),
             "{text}"
         );
 

@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 #[cfg(windows)]
 pub(crate) mod capture_index;
 #[cfg(windows)]
+mod literal_pack;
+#[cfg(windows)]
 pub mod paged_candidate;
 #[cfg(windows)]
 pub(crate) mod paged_capture;

@@ -1,10 +1,8 @@
-//! Raw ancestry classification with disk states and RAM-accounted DFS frames.
+//! Raw ancestry classification with RAM-accounted DFS frames and compact role evidence.
 use super::*;
 use super::{
     paged_files::PagedRawFiles,
-    paged_inspection::RowsAhead,
-    paged_storage::{SourceRamLease, SourceScratch, SourceTemporaryLease},
-    record_store::SortedRecordWriter,
+    paged_storage::{SourcePagePin, SourceRamLease, SourceScratch, SourceTemporaryLease},
 };
 use std::{
     fs::{File, OpenOptions},
@@ -13,11 +11,18 @@ use std::{
 };
 
 struct States {
-    file: File,
     rows: u64,
-    resident: Option<ResidentStates>,
-    _lease: SourceTemporaryLease,
+    storage: StateStorage,
 }
+enum StateStorage {
+    Memory(ResidentStates),
+    Disk {
+        file: File,
+        _lease: SourceTemporaryLease,
+    },
+}
+
+pub(super) const PURPOSE: [u8; 8] = *b"N2RROLE1";
 struct ResidentStates {
     bytes: Vec<u8>,
     // The transient table is dropped before returning its memory credit.
@@ -39,69 +44,69 @@ impl ResidentStates {
         Some(Self { bytes, _ram: ram })
     }
 }
-fn issue(value: u8) -> Result<MetadataRoleIssue> {
+const ROLE_ISSUES: [MetadataRoleIssue; 16] = {
     use MetadataRoleIssue::*;
-    Ok(match value {
-        0 => InvalidRootAnchor,
-        1 => InvalidExtendAnchor,
-        2 => ExtensionRecord,
-        3 => AttributeListUnassembled,
-        4 => ZeroSequenceNumber,
-        5 => MissingNames,
-        6 => LinkCountMismatch,
-        7 => InvalidName,
-        8 => MissingParent,
-        9 => ParentSequenceMismatch,
-        10 => ParentNotDirectory,
-        11 => UnsupportedReservedParent,
-        12 => Cycle,
-        13 => MixedAncestry,
-        14 => AncestorUnresolved,
-        15 => DepthLimit,
-        _ => anyhow::bail!("invalid ancestry state byte"),
-    })
-}
+    [
+        InvalidRootAnchor,
+        InvalidExtendAnchor,
+        ExtensionRecord,
+        AttributeListUnassembled,
+        ZeroSequenceNumber,
+        MissingNames,
+        LinkCountMismatch,
+        InvalidName,
+        MissingParent,
+        ParentSequenceMismatch,
+        ParentNotDirectory,
+        UnsupportedReservedParent,
+        Cycle,
+        MixedAncestry,
+        AncestorUnresolved,
+        DepthLimit,
+    ]
+};
 impl States {
     fn new(path: &Path, rows: u64, scratch: &SourceScratch) -> Result<Self> {
-        let lease = scratch.reserve_temporary_file(path, rows, 4096)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(0)
-            .custom_flags(0x0020_0000)
-            .open(path)?;
-        file.set_len(rows)?;
-        Ok(Self {
-            file,
-            rows,
-            resident: ResidentStates::try_new(rows, scratch),
-            _lease: lease,
-        })
+        let storage = if let Some(resident) = ResidentStates::try_new(rows, scratch) {
+            StateStorage::Memory(resident)
+        } else {
+            let lease = scratch.reserve_temporary_file(path, rows, 4096)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(0x0020_0000)
+                .open(path)?;
+            file.set_len(rows)?;
+            StateStorage::Disk {
+                file,
+                _lease: lease,
+            }
+        };
+        Ok(Self { rows, storage })
     }
-    fn get(&mut self, row: u64) -> Result<AncestryState> {
+    fn get_byte(&mut self, row: u64) -> Result<u8> {
         ensure!(
             row < self.rows,
             "ancestry state escapes complete file domain"
         );
-        let byte = if let Some(resident) = &self.resident {
-            *resident
+        match &mut self.storage {
+            StateStorage::Memory(resident) => resident
                 .bytes
                 .get(usize::try_from(row)?)
-                .context("resident ancestry address differs")?
-        } else {
-            let mut byte = [0];
-            self.file.seek(SeekFrom::Start(row))?;
-            self.file.read_exact(&mut byte)?;
-            byte[0]
-        };
-        Ok(match byte {
-            0 => AncestryState::Unseen,
-            1 => AncestryState::Visiting,
-            2 => AncestryState::OutsideExtend,
-            3 => AncestryState::WithinExtend,
-            n => AncestryState::Unresolved(issue(n - 4)?),
-        })
+                .copied()
+                .context("resident ancestry address differs"),
+            StateStorage::Disk { file, .. } => {
+                let mut byte = [0];
+                file.seek(SeekFrom::Start(row))?;
+                file.read_exact(&mut byte)?;
+                Ok(byte[0])
+            }
+        }
+    }
+    fn get(&mut self, row: u64) -> Result<AncestryState> {
+        state_from_byte(self.get_byte(row)?)
     }
     fn set(&mut self, row: u64, state: AncestryState) -> Result<()> {
         ensure!(
@@ -113,30 +118,81 @@ impl States {
             AncestryState::Visiting => 1,
             AncestryState::OutsideExtend => 2,
             AncestryState::WithinExtend => 3,
-            AncestryState::Unresolved(problem) => 4 + problem as u8,
+            AncestryState::Unresolved(problem) => {
+                4 + ROLE_ISSUES
+                    .iter()
+                    .position(|&known| known == problem)
+                    .context("metadata ancestry issue lacks a wire code")? as u8
+            }
         };
-        if let Some(resident) = &mut self.resident {
-            *resident
-                .bytes
-                .get_mut(usize::try_from(row)?)
-                .context("resident ancestry address differs")? = byte;
-        } else {
-            self.file.seek(SeekFrom::Start(row))?;
-            self.file.write_all(&[byte])?;
+        match &mut self.storage {
+            StateStorage::Memory(resident) => {
+                *resident
+                    .bytes
+                    .get_mut(usize::try_from(row)?)
+                    .context("resident ancestry address differs")? = byte;
+            }
+            StateStorage::Disk { file, .. } => {
+                file.seek(SeekFrom::Start(row))?;
+                file.write_all(&[byte])?;
+            }
         }
         Ok(())
     }
-    fn checkpoint(&mut self) -> Result<()> {
-        // This file is private transient DFS workspace, never the authenticated
-        // preparation guard or recovery authority. Publish its complete state
-        // once before writing the derived classified-record store.
-        if let Some(resident) = &self.resident {
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(&resident.bytes)?;
-            self.file.sync_all()?;
+}
+
+fn state_from_byte(byte: u8) -> Result<AncestryState> {
+    Ok(match byte {
+        0 => AncestryState::Unseen,
+        1 => AncestryState::Visiting,
+        2 => AncestryState::OutsideExtend,
+        3 => AncestryState::WithinExtend,
+        n => AncestryState::Unresolved(
+            *ROLE_ISSUES
+                .get(usize::from(n - 4))
+                .context("invalid ancestry state byte")?,
+        ),
+    })
+}
+
+fn classified_role(
+    record: u64,
+    byte: u8,
+    legacy: bool,
+) -> Result<(MetadataRole, Option<MetadataRoleIssue>)> {
+    use AncestryState as State;
+    let state = state_from_byte(byte)?;
+    let (role, problem) = match state {
+        State::OutsideExtend => (MetadataRole::OutsideExtendCandidate, None),
+        State::WithinExtend => (MetadataRole::ExtendDescendantCandidate, None),
+        State::Unresolved(problem) => (MetadataRole::Unresolved, Some(problem)),
+        State::Unseen | State::Visiting => {
+            anyhow::bail!("FILE {record} has unfinished metadata ancestry")
         }
-        Ok(())
+    };
+    if record < 16 {
+        Ok((
+            MetadataRole::ReservedSystemRecord,
+            if record == 5 || (record == 11 && !legacy) {
+                problem
+            } else {
+                None
+            },
+        ))
+    } else {
+        Ok((role, problem))
     }
+}
+
+pub(super) fn apply_role(file: &mut FileInventory, byte: u8, legacy: bool) -> Result<()> {
+    let (role, issue) = classified_role(file.record_number, byte, legacy)?;
+    file.metadata_role = role;
+    file.metadata_role_issue = issue;
+    file.is_metadata = matches!(
+        role,
+        MetadataRole::ReservedSystemRecord | MetadataRole::ExtendDescendantCandidate
+    );
+    Ok(())
 }
 struct Frame {
     ordinal: u64,
@@ -156,7 +212,7 @@ fn push(stack: &mut Vec<Frame>, ordinal: u64, scratch: &SourceScratch) -> Result
     Ok(())
 }
 pub(super) fn classify(
-    files: &mut PagedRawFiles,
+    files: &PagedRawFiles,
     root: &Path,
     scratch: &SourceScratch,
     windows_link_counter_hint: bool,
@@ -164,7 +220,7 @@ pub(super) fn classify(
     // like 12 to 15, unless Windows has made it the $Extend directory.
     legacy: bool,
     mut blocked: impl FnMut(InspectionBlocker) -> Result<()>,
-) -> Result<()> {
+) -> Result<SourcePagePin> {
     use AncestryState as State;
     use MetadataRoleIssue as Issue;
     files.revalidate()?;
@@ -284,69 +340,28 @@ pub(super) fn classify(
             }
         }
     }
-    states.checkpoint()?;
-    let mut output =
-        SortedRecordWriter::new(&root.join("classified-files"), *b"N2RFILE1", scratch)?;
-    // Each row is serialized on a worker while the next is classified, and
-    // kept as it was written where rows written are kept, for the opening
-    // of the classified store.
-    let mut rows_ahead =
-        RowsAhead::new(scratch, scratch.budget().record_bytes, files.written_rows());
+    let mut output = scratch.writer(&root.join("file-roles.pages"), PURPOSE)?;
     for ordinal in 0..files.file_count() {
-        // The row is classified, and only then handed over to be written.
-        let row = (|| -> Result<FileInventory> {
-            let state = states.get(ordinal)?;
-            let mut file = files.take_file(ordinal)?;
-            let problem = if file.record_number < 16 {
-                file.metadata_role = MetadataRole::ReservedSystemRecord;
-                match (file.record_number, state) {
-                    (5, State::Unresolved(problem)) => Some(problem),
-                    (11, State::Unresolved(problem)) if !legacy => Some(problem),
-                    _ => None,
-                }
-            } else {
-                file.metadata_role = match state {
-                    State::OutsideExtend => MetadataRole::OutsideExtendCandidate,
-                    State::WithinExtend => MetadataRole::ExtendDescendantCandidate,
-                    _ => MetadataRole::Unresolved,
-                };
-                match state {
-                    State::Unresolved(problem) => Some(problem),
-                    State::Unseen | State::Visiting => {
-                        anyhow::bail!("incomplete metadata ancestry traversal")
-                    }
-                    _ => None,
-                }
-            };
-            file.metadata_role_issue = problem;
-            file.is_metadata = matches!(
-                file.metadata_role,
-                MetadataRole::ReservedSystemRecord | MetadataRole::ExtendDescendantCandidate
-            );
+        let byte = states.get_byte(ordinal)?;
+        // Only unresolved states need the file number to decide whether the
+        // legacy system-record exception applies and to report the object.
+        if byte >= 4 {
+            let record = files.record_number_at(ordinal)?;
+            let (_, problem) = classified_role(record, byte, legacy)?;
             if let Some(problem) = problem {
                 blocked(InspectionBlocker {
                     code: "metadata_role_ancestry_unresolved".into(),
                     message: format!("MFT metadata role has unresolved ancestry: {problem:?}"),
-                    file_record_number: Some(file.record_number),
+                    file_record_number: Some(record),
                 })?;
             }
-            Ok(file)
-        })();
-        let file = match row {
-            Ok(file) => file,
-            Err(error) => {
-                // The rows before this one are written first: a row of
-                // theirs that cannot be is the error met first, as when
-                // each row was written before the next was classified.
-                rows_ahead.write_ready(&mut output, true)?;
-                return Err(error);
-            }
-        };
-        let record_number = file.record_number;
-        rows_ahead.push(&mut output, record_number, file)?;
+        } else if byte < 2 {
+            anyhow::bail!(
+                "FILE {} has unfinished metadata ancestry",
+                files.record_number_at(ordinal)?
+            );
+        }
+        output.write_all(&[byte])?;
     }
-    let written = rows_ahead.finish(&mut output)?;
-    drop(_rows);
-    files.replace_files(&output.finish()?, written)?;
-    files.revalidate()
+    output.finish()
 }

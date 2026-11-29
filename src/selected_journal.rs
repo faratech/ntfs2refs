@@ -46,6 +46,45 @@ const SOURCE_FREE_FORMAT: u32 = 5;
 const REDUNDANT_SOURCE_FREE_FORMAT: u32 = 6;
 const FREE_DIGEST: u64 = 16;
 
+#[cfg(windows)]
+fn journal_wire_bytes(
+    body_offset: u64,
+    ranges: u64,
+    record_size: usize,
+    stored_old: u64,
+    literal: u64,
+    source_free: u64,
+) -> Result<u64> {
+    body_offset
+        .checked_add(HEADER as u64)
+        .and_then(|n| n.checked_add(ranges.checked_mul(record_size as u64)?))
+        .and_then(|n| n.checked_add(stored_old))
+        .and_then(|n| n.checked_add(literal))
+        .and_then(|n| n.checked_add((source_free / GRANULE).checked_mul(FREE_DIGEST)?))
+        .and_then(|n| n.checked_add(FOOTER as u64))
+        .context("resource journal total size overflow")
+}
+
+/// Bound the wire size of a batch that capture has classified. Leave room
+/// for the largest descriptor and both lifecycle-marker copies even when
+/// the eventual journal uses a smaller format.
+#[cfg(windows)]
+pub(crate) fn projected_capture_journal_bytes(
+    ranges: u64,
+    stored_old: u64,
+    literal: u64,
+    source_free: u64,
+) -> Result<u64> {
+    journal_wire_bytes(
+        REDUNDANT_BODY,
+        ranges,
+        OLD_ZERO_RECORD,
+        stored_old,
+        literal,
+        source_free,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedRange {

@@ -8,8 +8,8 @@
 //! A block is the JSON array of its rows, cut into chunks that fit a page of
 //! [`crate::metadata_pages`]. Each chunk is one record, keyed by the block
 //! number and the chunk number (both big-endian, so the records of a block
-//! follow one another in the file), whose payload is the chunk in lowercase
-//! hexadecimal as a JSON string. The record after a block's last chunk is
+//! follow one another in the file), whose payload is a NUL tag followed by
+//! the original JSON bytes. The record after a block's last chunk is
 //! its end: the same block number with chunk number `u32::MAX`, and the
 //! counts of the block's chunks, bytes and rows.
 use super::super::ObjectReport;
@@ -20,13 +20,12 @@ use std::{
     path::Path,
 };
 
-const PURPOSE: [u8; 8] = *b"N2RROW01";
+const PURPOSE: [u8; 8] = *b"N2RROW02";
 /// The chunk number of the record that ends a block.
 const END: u32 = u32::MAX;
 const KEY_BYTES: usize = 12;
-/// What a chunk's record takes of its page besides the chunk in hexadecimal:
-/// the page's frame, the record's two lengths, its key and two quotes.
-const CHUNK_OVERHEAD: u32 = 64 + 8 + KEY_BYTES as u32 + 2;
+/// The frame, record lengths, key, and raw chunk tag in one page.
+const CHUNK_OVERHEAD: u32 = 64 + 8 + KEY_BYTES as u32 + 1;
 /// The smallest page that holds the longest end record and its key.
 const MIN_PAGE_BYTES: u32 = 256;
 
@@ -45,7 +44,7 @@ fn chunk_bytes(budget: PageBudget) -> io::Result<usize> {
             budget.max_page_bytes
         )
     })?;
-    Ok(((budget.max_page_bytes - CHUNK_OVERHEAD) / 2) as usize)
+    Ok((budget.max_page_bytes - CHUNK_OVERHEAD) as usize)
 }
 fn key(block: u64, chunk: u32) -> [u8; KEY_BYTES] {
     let mut key = [0; KEY_BYTES];
@@ -109,11 +108,8 @@ pub(super) struct RowsFileSummary {
 pub(super) struct RowsFileWriter {
     writer: Writer,
     chunk_bytes: usize,
-    // One chunk of a block's JSON and its record's payload, made once and
-    // used for every chunk: writing a block allocates only what serde does
-    // for a row and, for every block, one entry of the index.
+    // One raw record buffer, reused across chunks and blocks.
     chunk: Vec<u8>,
-    payload: Vec<u8>,
     index: RowsFileIndex,
     rows: u64,
     row_bytes: u64,
@@ -128,23 +124,57 @@ impl RowsFileWriter {
         let chunk_bytes = chunk_bytes(budget)?;
         let mut chunk = Vec::new();
         chunk
-            .try_reserve_exact(chunk_bytes)
-            .map_err(io::Error::other)?;
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(2 * chunk_bytes + 2)
+            .try_reserve_exact(chunk_bytes + 1)
             .map_err(io::Error::other)?;
         Ok(Self {
             writer: Writer::new(path, PURPOSE, budget)?,
             chunk_bytes,
             chunk,
-            payload,
             index: RowsFileIndex::default(),
             rows: 0,
             row_bytes: 0,
             records: 0,
             poisoned: false,
         })
+    }
+
+    pub(super) fn projected_file_bytes(&self) -> io::Result<u64> {
+        self.writer.projected_file_bytes()
+    }
+
+    pub(super) fn set_file_limit(&mut self, bytes: u64) -> io::Result<()> {
+        self.writer.set_file_limit(bytes)
+    }
+
+    /// Measure the serialized rows without allocating their JSON. Charging
+    /// a separate page for each record covers any previous pending page.
+    pub(super) fn measured_block_bound(&self, rows: &[ObjectReport]) -> io::Result<u64> {
+        #[derive(Default)]
+        struct Length(u64);
+        impl Write for Length {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = add(self.0, bytes.len() as u64)?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut length = Length::default();
+        serde_json::to_writer(&mut length, rows).map_err(io::Error::other)?;
+        let chunks =
+            u32::try_from(length.0.div_ceil(self.chunk_bytes as u64)).map_err(io::Error::other)?;
+        let end = BlockEnd {
+            chunks,
+            bytes: length.0,
+            rows: rows.len() as u64,
+        };
+        let end_bytes = serde_json::to_vec(&end).map_err(io::Error::other)?.len() as u64;
+        let overhead = Writer::record_overhead(KEY_BYTES as u64);
+        add(
+            add(length.0, u64::from(chunks) * (overhead + 1))?,
+            overhead + end_bytes,
+        )
     }
 
     /// Writes the rows of `block`, which may be none. A block number that is
@@ -169,12 +199,12 @@ impl RowsFileWriter {
             writer: &mut self.writer,
             chunk_bytes: self.chunk_bytes,
             chunk: &mut self.chunk,
-            payload: &mut self.payload,
             block,
             chunks: 0,
             bytes: 0,
         };
         sink.chunk.clear();
+        sink.chunk.push(0);
         serde_json::to_writer(&mut sink, rows).map_err(|error| {
             let error = io::Error::from(error);
             io::Error::new(
@@ -182,7 +212,7 @@ impl RowsFileWriter {
                 format!("block {block} of the rows file could not be written: {error}"),
             )
         })?;
-        if !sink.chunk.is_empty() {
+        if sink.chunk.len() > 1 {
             sink.emit()?;
         }
         let end = BlockEnd {
@@ -239,7 +269,6 @@ struct ChunkSink<'a> {
     writer: &'a mut Writer,
     chunk_bytes: usize,
     chunk: &'a mut Vec<u8>,
-    payload: &'a mut Vec<u8>,
     block: u64,
     chunks: u32,
     bytes: u64,
@@ -252,15 +281,11 @@ impl ChunkSink<'_> {
                 self.block
             )
         })?;
-        self.payload.clear();
-        self.payload.resize(2 * self.chunk.len() + 2, b'"');
-        let hex_end = self.payload.len() - 1;
-        hex::encode_to_slice(&*self.chunk, &mut self.payload[1..hex_end])
-            .map_err(io::Error::other)?;
         self.writer
-            .push(&key(self.block, self.chunks), &self.payload[..])?;
+            .push(&key(self.block, self.chunks), self.chunk)?;
         self.chunks += 1;
         self.chunk.clear();
+        self.chunk.push(0);
         Ok(())
     }
 }
@@ -269,10 +294,10 @@ impl Write for ChunkSink<'_> {
         let length = bytes.len();
         self.bytes = add(self.bytes, length as u64)?;
         while !bytes.is_empty() {
-            let count = bytes.len().min(self.chunk_bytes - self.chunk.len());
+            let count = bytes.len().min(self.chunk_bytes + 1 - self.chunk.len());
             self.chunk.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
-            if self.chunk.len() == self.chunk_bytes {
+            if self.chunk.len() == self.chunk_bytes + 1 {
                 self.emit()?;
             }
         }
@@ -371,25 +396,15 @@ impl RowsFileReader {
                         .map(Some)
                         .map_err(|error| differs(&format!("has no readable end: {error}")));
                 }
-                let hex = payload
-                    .strip_prefix(b"\"")
-                    .and_then(|rest| rest.strip_suffix(b"\""))
-                    .filter(|hex| {
-                        chunk == chunks
-                            && last_full
-                            && !hex.is_empty()
-                            && hex.len() % 2 == 0
-                            && hex.len() / 2 <= *chunk_bytes
-                            && hex
-                                .iter()
-                                .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+                let raw = payload
+                    .strip_prefix(&[0])
+                    .filter(|raw| {
+                        chunk == chunks && last_full && !raw.is_empty() && raw.len() <= *chunk_bytes
                     })
                     .ok_or_else(|| differs(&format!("has a chunk {chunk} that was not written")))?;
-                let at = text.len();
-                text.try_reserve(hex.len() / 2).map_err(io::Error::other)?;
-                text.resize(at + hex.len() / 2, 0);
-                hex::decode_to_slice(hex, &mut text[at..]).map_err(io::Error::other)?;
-                last_full = hex.len() / 2 == *chunk_bytes;
+                text.try_reserve(raw.len()).map_err(io::Error::other)?;
+                text.extend_from_slice(raw);
+                last_full = raw.len() == *chunk_bytes;
                 Ok(None)
             })?;
             match end {
@@ -652,7 +667,7 @@ mod tests {
                     attributes: 0x10,
                 },
             ],
-            source_candidate: Some(CandidateReport {
+            source_candidate: Some(Box::new(CandidateReport {
                 legacy: candidate(seed),
                 metadata_inclusive: candidate(seed.wrapping_add(1)),
                 legacy_page_proof: bitmap_proof(
@@ -663,7 +678,7 @@ mod tests {
                     seed,
                     crate::bitmap_paging::AssemblyProfile::OneTiB,
                 ),
-            }),
+            })),
             ..plain
         }
     }
@@ -721,6 +736,29 @@ mod tests {
     }
 
     #[test]
+    fn optional_candidate_memory_is_paid_where_the_evidence_exists() {
+        use super::super::super::report_memory::row_bytes;
+        use std::mem::size_of;
+
+        let mut report = full_row("candidate", 4, 32);
+        let with = row_bytes(&report).unwrap();
+        let candidate = report.source_candidate.take().unwrap();
+        let without = row_bytes(&report).unwrap();
+        assert!(with - without > size_of::<CandidateReport>() as u64);
+        assert_eq!(
+            size_of::<Option<Box<CandidateReport>>>(),
+            size_of::<usize>()
+        );
+        report.source_candidate = Some(candidate);
+        assert_eq!(row_bytes(&report).unwrap(), with);
+        println!(
+            "ROW-LAYOUT: {} bytes of row slots, {} bytes removed from each empty candidate slot",
+            size_of::<ObjectReport>(),
+            size_of::<Option<CandidateReport>>() - size_of::<Option<Box<CandidateReport>>>(),
+        );
+    }
+
+    #[test]
     fn a_row_with_a_constant_it_was_not_written_with_is_refused() {
         let json = serde_json::to_string(&full_row("a.txt", 7, 3)).unwrap();
         serde_json::from_str::<ObjectReport>(&json).unwrap();
@@ -754,7 +792,8 @@ mod tests {
         // The long row is many pages, so its block is many chunk records.
         let long = json(&blocks[2].1).len();
         assert!(long > 20 * BUDGET.max_page_bytes as usize);
-        assert!(summary.records > (long / (BUDGET.max_page_bytes as usize / 2)) as u64);
+        assert!(summary.records > (long / chunk_bytes(BUDGET).unwrap()) as u64);
+        assert!(summary.bytes < summary.row_bytes + summary.row_bytes / 10);
         println!(
             "ROW-SIZES: full row {} bytes of JSON, plain row {} bytes, row with five 20,000-byte fields {} bytes; file {} bytes for {} bytes of JSON",
             json(&[full_row("a.txt", 7, 3)]).len() - 2,

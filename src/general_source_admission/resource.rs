@@ -1492,7 +1492,13 @@ impl ResourceSourceContext {
             )?;
             *phase = "source-observation-selectors";
             n2r_win32::perf::step("select objects and check target security");
-            let selectors = PagedObservationRequest::new(&raw, &binding, budget, policy)?;
+            let selectors = PagedObservationRequest::new(
+                &raw,
+                &binding,
+                budget,
+                policy,
+                cached_origin.map(|(origin, _)| origin.resource_admission),
+            )?;
             let admission = selectors.admission();
             if binding.layout_profile
                 == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows

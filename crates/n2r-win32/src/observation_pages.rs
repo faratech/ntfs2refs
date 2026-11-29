@@ -191,12 +191,121 @@ struct FileRow {
     request: NativeRequestRow,
     observation: Observation,
     logical: LogicalFile,
+    #[serde(default)]
+    repeated: u8,
 }
+
+const SNAPSHOT_REPEATED: u8 = 1;
+const STREAMS_REPEATED: u8 = 2;
+const HASHES_REPEATED: u8 = 4;
+const REPEATED_MARKER: u8 = b' ';
+
+impl FileRow {
+    fn expand(mut self, marked: bool) -> io::Result<Self> {
+        require(
+            self.repeated & !(SNAPSHOT_REPEATED | STREAMS_REPEATED | HASHES_REPEATED) == 0
+                && marked == (self.repeated != 0),
+            "native file row repetition marker differs",
+        )?;
+        if self.repeated & SNAPSHOT_REPEATED != 0 {
+            require(
+                self.observation.before.is_some() && self.observation.after.is_none(),
+                "native file row cannot repeat its metadata snapshot",
+            )?;
+            self.observation.after.clone_from(&self.observation.before);
+        }
+        if self.repeated & STREAMS_REPEATED != 0 {
+            require(
+                self.observation.streams_before.is_some()
+                    && self.observation.streams_after.is_none(),
+                "native file row cannot repeat its stream observations",
+            )?;
+            self.observation
+                .streams_after
+                .clone_from(&self.observation.streams_before);
+        }
+        if self.repeated & HASHES_REPEATED != 0 {
+            require(
+                !self.logical.before.is_empty() && self.logical.after.is_empty(),
+                "native file row cannot repeat its logical observations",
+            )?;
+            self.logical.after.clone_from(&self.logical.before);
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Serialize)]
 struct BorrowedFileRow<'a> {
     request: &'a NativeRequestRow,
-    observation: &'a Observation,
-    logical: &'a LogicalFile,
+    observation: BorrowedObservation<'a>,
+    logical: BorrowedLogical<'a>,
+    #[serde(skip_serializing_if = "zero")]
+    repeated: u8,
+}
+
+fn zero(value: &u8) -> bool {
+    *value == 0
+}
+
+#[derive(Serialize)]
+struct BorrowedObservation<'a> {
+    identity: &'a FileIdentity,
+    open_error: Option<i32>,
+    before: &'a Option<Snapshot>,
+    after: Option<&'a Snapshot>,
+    streams_before: &'a Option<StreamCapture>,
+    streams_after: Option<&'a StreamCapture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    case_only_fallback: Option<&'a DirectoryCaseFallback>,
+}
+
+#[derive(Serialize)]
+struct BorrowedLogical<'a> {
+    identity: &'a FileIdentity,
+    before: &'a [StreamHash],
+    after: &'a [StreamHash],
+}
+
+impl<'a> BorrowedFileRow<'a> {
+    fn new(
+        request: &'a NativeRequestRow,
+        observation: &'a Observation,
+        logical: &'a LogicalFile,
+    ) -> Self {
+        let snapshot = observation.before.is_some() && observation.before == observation.after;
+        let streams = observation.streams_before.is_some()
+            && observation.streams_before == observation.streams_after;
+        let hashes = !logical.before.is_empty() && logical.before == logical.after;
+        Self {
+            request,
+            observation: BorrowedObservation {
+                identity: &observation.identity,
+                open_error: observation.open_error,
+                before: &observation.before,
+                after: if snapshot {
+                    None
+                } else {
+                    observation.after.as_ref()
+                },
+                streams_before: &observation.streams_before,
+                streams_after: if streams {
+                    None
+                } else {
+                    observation.streams_after.as_ref()
+                },
+                case_only_fallback: observation.case_only_fallback.as_ref(),
+            },
+            logical: BorrowedLogical {
+                identity: &logical.identity,
+                before: &logical.before,
+                after: if hashes { &[] } else { &logical.after },
+            },
+            repeated: u8::from(snapshot) * SNAPSHOT_REPEATED
+                | u8::from(streams) * STREAMS_REPEATED
+                | u8::from(hashes) * HASHES_REPEATED,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,7 +378,7 @@ impl NativePageWriter {
         self.beyond_window = Some((accountant, window_row));
     }
     fn row(&mut self, phase: u8, ordinal: u64, value: &impl Serialize) -> io::Result<()> {
-        self.row_at(phase, ordinal, 0, value)
+        self.row_at(phase, ordinal, 0, value, false)
     }
     fn row_at(
         &mut self,
@@ -277,6 +386,7 @@ impl NativePageWriter {
         ordinal: u64,
         chunk: u64,
         value: &impl Serialize,
+        repeated: bool,
     ) -> io::Result<()> {
         require(!self.poisoned, "native page writer is incomplete")?;
         self.poisoned = true;
@@ -297,6 +407,11 @@ impl NativePageWriter {
                 .map_or(u64::MAX, |(_, window_row)| *window_row),
             beyond: Vec::new(),
         };
+        if repeated {
+            // JSON permits this leading space. The index reads it before
+            // decoding and funds expansion of the omitted copies.
+            sink.write_all(&[REPEATED_MARKER])?;
+        }
         serde_json::to_writer(&mut sink, value).map_err(io::Error::other)?;
         sink.emit()?; // Always a short final chunk, including exact multiples.
         self.total = add(self.total, sink.bytes)?;
@@ -319,15 +434,8 @@ impl NativePageWriter {
                 && observation.identity == logical.identity,
             "native observation row identity or order differs",
         )?;
-        self.row(
-            0,
-            self.files,
-            &BorrowedFileRow {
-                request,
-                observation,
-                logical,
-            },
-        )?;
+        let row = BorrowedFileRow::new(request, observation, logical);
+        self.row_at(0, self.files, 0, &row, row.repeated != 0)?;
         self.add_resources(measured_row_resources(
             self.resources.profile,
             Some(observation),
@@ -397,7 +505,7 @@ impl NativePageWriter {
             evidence_bytes: used as u64,
         };
         self.poisoned = false;
-        self.row_at(1, self.namespace, DIRECTORY_METADATA, &row)?;
+        self.row_at(1, self.namespace, DIRECTORY_METADATA, &row, false)?;
         self.add_resources(measured_row_resources(
             self.resources.profile,
             None,
@@ -421,6 +529,19 @@ impl NativePageWriter {
 
     pub(crate) fn supports_paged_namespace(&self) -> bool {
         directory_query_window(self.budget) >= crate::namespace_layout::CAPACITY
+    }
+    pub(crate) fn finish_accounted(
+        mut self,
+        header: &Report,
+        memory: &memory::Memory,
+    ) -> io::Result<Summary> {
+        // Collection has finished and its lease still covers both the header
+        // and the bounded writer buffers. Charge any actual excess header
+        // heap once. The object-row workspace rules have already been applied
+        // to every object row and need not charge the encoded header again.
+        let _extra = memory.reserve_extra_header(header)?;
+        self.beyond_window = None;
+        self.finish(header)
     }
     pub(crate) fn finish(mut self, header: &Report) -> io::Result<Summary> {
         require(
@@ -499,8 +620,8 @@ impl Write for ChunkSink<'_> {
                         io::Error::new(
                             error.kind(),
                             format!(
-                                "row {} of the observation of the source through Windows is longer than {} bytes, and the memory to hold it was refused: {error}",
-                                self.ordinal, self.paid
+                                "row {} of phase {} in the observation of the source through Windows is longer than {} bytes, and the memory to hold it was refused: {error}",
+                                self.ordinal, self.phase, self.paid
                             ),
                         )
                     })?;
@@ -529,6 +650,19 @@ struct RowIndex {
     first: u64,
     records: u64,
     bytes: u64,
+}
+
+impl RowIndex {
+    // The file-length budget is in the signed offset range. A row cannot
+    // contain this many physical records.
+    const REPEATED: u64 = 1 << 63;
+
+    fn records(self) -> u64 {
+        self.records & !Self::REPEATED
+    }
+    fn repeats(self) -> bool {
+        self.records & Self::REPEATED != 0
+    }
 }
 
 pub(crate) struct DirectoryQueries<'a> {
@@ -781,9 +915,14 @@ impl PagedNativeObservation {
             }
         };
         while at < reader.len() {
-            let ((phase, ordinal, chunk), paged_directory) = reader
-                .with_record(at, |key, payload| {
-                    Ok((decode_key(key)?, is_directory_query(payload)))
+            let ((phase, ordinal, chunk), paged_directory, repeated) =
+                reader.with_record(at, |key, payload| {
+                    let key = decode_key(key)?;
+                    Ok((
+                        key,
+                        is_directory_query(payload),
+                        key.0 == 0 && payload.starts_with(&[RAW_CHUNK_TAG, REPEATED_MARKER]),
+                    ))
                 })?;
             require(
                 chunk == 0
@@ -912,7 +1051,12 @@ impl PagedNativeObservation {
                 "native observation index budget exceeded",
             )?;
             match phase {
-                0 => files.push(index),
+                0 => {
+                    if repeated {
+                        index.records |= RowIndex::REPEATED;
+                    }
+                    files.push(index);
+                }
                 1 => namespace.push(index),
                 _ => {
                     header_index = Some(index);
@@ -1014,9 +1158,9 @@ impl PagedNativeObservation {
         let _decode = self
             .memory
             .as_ref()
-            .map(|m| m.decode(self.budget, row.bytes, 0))
+            .map(|m| m.decode_file(self.budget, row, 0))
             .transpose()?;
-        decode_row(&mut self.reader.borrow_mut(), row, self.budget)
+        decode_file_row(&mut self.reader.borrow_mut(), row, self.budget)
     }
     fn namespace_row(
         &self,
@@ -1029,7 +1173,7 @@ impl PagedNativeObservation {
             self.namespace.get(i - 1)
         }
         .ok_or_else(|| io::Error::other("native namespace predecessor absent"))?;
-        let start = add(preceding.first, preceding.records)?;
+        let start = add(preceding.first, preceding.records())?;
         require(start <= row.first, "native namespace query range differs")?;
         let mut reader = self.namespace_reader.borrow_mut();
         if start == row.first {
@@ -1241,10 +1385,10 @@ impl NativeObservationDomain for PagedNativeObservation {
         let memory = self
             .memory
             .as_ref()
-            .map(|m| m.decode(self.budget, file_index.bytes, namespace_index.bytes))
+            .map(|m| m.decode_file(self.budget, file_index, namespace_index.bytes))
             .transpose()?
             .flatten();
-        let file: FileRow = decode_row(&mut self.reader.borrow_mut(), file_index, self.budget)?;
+        let file = decode_file_row(&mut self.reader.borrow_mut(), file_index, self.budget)?;
         let (namespace, queries) = self.namespace_row(i, namespace_index)?;
         Ok(NativeObservationRow::new(
             Cow::Owned(file.request),
@@ -1331,7 +1475,7 @@ impl Read for ChunkReader<'_> {
             return Ok(0);
         }
         while self.position == self.buffer.len() {
-            if self.next == self.row.records {
+            if self.next == self.row.records() {
                 return Ok(0);
             }
             let record = self.reader.get(self.row.first + self.next)?;
@@ -1345,6 +1489,14 @@ impl Read for ChunkReader<'_> {
         Ok(n)
     }
 }
+fn decode_file_row(
+    reader: &mut Reader,
+    row: RowIndex,
+    budget: NativeObservationBudget,
+) -> io::Result<FileRow> {
+    decode_row::<FileRow>(reader, row, budget)?.expand(row.repeats())
+}
+
 fn decode_row<T: serde::de::DeserializeOwned>(
     reader: &mut Reader,
     row: RowIndex,
@@ -1354,7 +1506,7 @@ fn decode_row<T: serde::de::DeserializeOwned>(
     // Decode its bounded JSON slice directly instead of feeding every byte
     // through Read. Keep the same chunk validation and actual row-byte bound;
     // the caller's existing decode lease already pays this buffer.
-    if row.records == 1 {
+    if row.records() == 1 {
         return reader.with_record(row.first, |_, payload| {
             let bytes = decode_chunk(payload, budget.chunk_bytes())?;
             require(
@@ -1384,7 +1536,264 @@ fn decode_row<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+
+    #[test]
+    fn repeated_file_evidence_round_trips_equal_values_and_preserves_differences() -> io::Result<()>
+    {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("repeated.pages");
+        let budget = NativeObservationBudget {
+            pages: PageBudget {
+                max_page_bytes: 4096,
+                max_records_per_page: 8,
+                max_records: 1024,
+                max_pages: 1024,
+                max_file_bytes: 16 << 20,
+            },
+            max_row_bytes: 1 << 20,
+            max_total_row_bytes: 16 << 20,
+            max_index_bytes: 1024,
+        };
+        let id = FileIdentity {
+            record_number: 42,
+            sequence_number: 1,
+        };
+        let request = NativeRequestRow {
+            identity: id.clone(),
+            extent_identity_streams: Vec::new(),
+        };
+        let before = Snapshot {
+            queries: vec![Query {
+                class: 0,
+                bytes: vec![17; 40],
+                native_error: None,
+            }],
+            security: vec![1; 2048],
+            security_error: None,
+            kernel_security: None,
+            extended_attributes: None,
+            extended_attributes_error: None,
+            reparse: None,
+            directory_case_sensitivity: None,
+        };
+        let stream_capture = StreamCapture {
+            enumeration: Query {
+                class: 22,
+                bytes: vec![5; 128],
+                native_error: None,
+            },
+            parse_error: None,
+            streams: Vec::new(),
+        };
+        let mut observation = Observation {
+            identity: id.clone(),
+            open_error: None,
+            before: Some(before.clone()),
+            after: Some(before),
+            streams_before: Some(stream_capture.clone()),
+            streams_after: Some(stream_capture),
+            case_only_fallback: None,
+        };
+        let hash = StreamHash {
+            name_utf16: Vec::new(),
+            logical_size: 8,
+            identity_before: None,
+            identity_after: None,
+            standard_before: None,
+            standard_after: None,
+            outcome: crate::logical_hash::Outcome {
+                status: crate::logical_hash::Status::Complete,
+                bytes_read: 8,
+                eof_confirmed: true,
+                sha256: Some(crate::content_digest::of(b"contents")),
+                native_error: None,
+                detail: None,
+            },
+            valid_data: None,
+        };
+        let logical = LogicalFile {
+            identity: id,
+            before: vec![hash.clone()],
+            after: vec![hash],
+        };
+        let mut writer =
+            NativePageWriter::new(&path, budget, ResourceProfile::ExperimentalStreamingTreeV2)?;
+        writer.file(&request, &observation, &logical)?;
+        // The metadata page reader can inspect the private row without a full
+        // native observation header or any claim of source authority.
+        let bytes = writer.total;
+        let file = writer.writer.finish()?;
+        let mut reader = Reader::open(&path, &file.sha256, PURPOSE, budget.pages)?;
+        reader.with_record(0, |_, payload| {
+            assert!(payload.starts_with(&[RAW_CHUNK_TAG, REPEATED_MARKER]));
+            Ok(())
+        })?;
+        let index = RowIndex {
+            first: 0,
+            records: file.records | RowIndex::REPEATED,
+            bytes,
+        };
+        assert!(
+            decode_file_row(
+                &mut reader,
+                RowIndex {
+                    records: file.records,
+                    ..index
+                },
+                budget
+            )
+            .is_err()
+        );
+        let recovered = decode_file_row(&mut reader, index, budget)?;
+        assert_eq!(
+            recovered.repeated,
+            SNAPSHOT_REPEATED | STREAMS_REPEATED | HASHES_REPEATED
+        );
+        assert_eq!(recovered.observation.before, observation.before);
+        assert_eq!(recovered.observation.after, observation.after);
+        assert_eq!(
+            recovered.observation.streams_after,
+            observation.streams_after
+        );
+        assert_eq!(recovered.logical.after, logical.after);
+
+        observation.after.as_mut().unwrap().security[0] = 2;
+        let bytes = serde_json::to_vec(&BorrowedFileRow::new(&request, &observation, &logical))?;
+        let recovered = serde_json::from_slice::<FileRow>(&bytes)?.expand(true)?;
+        assert_eq!(recovered.repeated, STREAMS_REPEATED | HASHES_REPEATED);
+        assert_eq!(recovered.observation.after, observation.after);
+        Ok(())
+    }
     use crate::namespace_layout::{CONTINUE, END, RESTART};
+
+    #[test]
+    fn writing_a_prepaid_header_does_not_reserve_an_object_row_again() -> io::Result<()> {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        use std::sync::Arc;
+
+        let temporary = tempfile::tempdir()?;
+        let budget = NativeObservationBudget {
+            pages: PageBudget {
+                max_page_bytes: 4096,
+                max_records_per_page: 8,
+                max_records: 4096,
+                max_pages: 4096,
+                max_file_bytes: 16 << 20,
+            },
+            max_row_bytes: 4 << 20,
+            max_total_row_bytes: 16 << 20,
+            max_index_bytes: INDEX_BYTES,
+        };
+        let header = Report {
+            schema_version: 15,
+            resources: None,
+            request: Request {
+                schema_version: 1,
+                resource_profile: None,
+                source_inspection_sha256: String::new(),
+                volume: String::new(),
+                disk_number: 0,
+                partition_offset: 0,
+                partition_length: 0,
+                ntfs_serial: 0,
+                files: Vec::new(),
+                extent_identity_streams: Vec::new(),
+            },
+            volume_extents_before: vec![0; 600 * 1024],
+            volume_extents_after: Vec::new(),
+            ntfs_data_before: Vec::new(),
+            ntfs_data_after: Vec::new(),
+            disk_attributes_before: Vec::new(),
+            disk_attributes_after: Vec::new(),
+            write_protect_error_before: 0,
+            write_protect_error_after: 0,
+            privileges_restored: true,
+            privilege_states: Vec::new(),
+            files: Vec::new(),
+            conversion_qualified: false,
+            allocation: None,
+            logical_data: Some(LogicalData {
+                audit: crate::logical_hash::Audit {
+                    limit_bytes: 0,
+                    reserved_bytes: 0,
+                    bytes_read: 0,
+                    read_calls: 0,
+                    eof_probes: 0,
+                },
+                files: Vec::new(),
+            }),
+            namespace: Some(NamespaceData { files: Vec::new() }),
+            content_passes: 1,
+            content_reads_skipped: None,
+        };
+        let path = temporary.path().join("native.pages");
+        let payer = Arc::new(Counted::with_limit(114 << 20));
+        let memory = memory::Memory::new(payer.clone(), budget, 0, &path)?;
+        let prepaid = payer.held();
+        let profile = ResourceProfile::ExperimentalStreamingTreeV2;
+        let mut as_object = NativePageWriter::new(&path, budget, profile)?;
+        as_object.pay_beyond_window(payer.clone(), memory.window_row());
+        let refused = as_object.finish(&header).unwrap_err();
+        assert!(refused.to_string().contains("row 0 of phase 2"));
+
+        let path = temporary.path().join("accounted.pages");
+        let mut writer = NativePageWriter::new(&path, budget, profile)?;
+        writer.pay_beyond_window(payer.clone(), memory.window_row());
+        let summary = writer.finish_accounted(&header, &memory)?;
+        assert!(summary.bytes > memory.window_row());
+        assert_eq!(payer.held(), prepaid);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_observations_can_use_the_paid_file_space_and_still_stop_at_its_limit() -> io::Result<()>
+    {
+        let temporary = tempfile::tempdir()?;
+        let pages = PageBudget {
+            max_page_bytes: 4096,
+            max_records_per_page: 2,
+            max_records: 8,
+            max_pages: 8,
+            max_file_bytes: 8192,
+        };
+        let legacy = NativeObservationBudget {
+            pages,
+            max_row_bytes: 2048,
+            max_total_row_bytes: pages.max_file_bytes / 2,
+            max_index_bytes: INDEX_BYTES,
+        };
+        let raw = NativeObservationBudget {
+            max_total_row_bytes: pages.max_file_bytes,
+            ..legacy
+        };
+        let profile = ResourceProfile::ExperimentalStreamingTreeV2;
+        let entry = "x".repeat(1700);
+        let mut old_writer =
+            NativePageWriter::new(&temporary.path().join("old.pages"), legacy, profile)?;
+        old_writer.row(0, 0, &entry)?;
+        old_writer.row(0, 1, &entry)?;
+        let exhausted = old_writer.row(0, 2, &entry).unwrap_err();
+        assert!(
+            exhausted
+                .to_string()
+                .contains("native observation total budget exhausted")
+        );
+        assert!(old_writer.poisoned);
+
+        let mut writer = NativePageWriter::new(&temporary.path().join("raw.pages"), raw, profile)?;
+        for ordinal in 0..4 {
+            writer.row(0, ordinal, &entry)?;
+        }
+        assert!(writer.total > legacy.max_total_row_bytes);
+        let exhausted = writer.row(0, 4, &entry).unwrap_err();
+        assert!(
+            exhausted
+                .to_string()
+                .contains("metadata file/page budget exhausted")
+        );
+        assert!(writer.poisoned);
+        Ok(())
+    }
 
     #[test]
     fn stored_directory_queries_stream_each_pass_and_require_eof() -> io::Result<()> {

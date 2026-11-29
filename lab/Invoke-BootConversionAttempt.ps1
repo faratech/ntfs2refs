@@ -79,6 +79,8 @@ param(
     # -NoConvert it is the control: the unconverted Windows, used the same way.
     [switch]$Acceptance,
     [ValidateSet('resume', 'rollback', 'none')][string]$RecoverMode = 'resume',
+    # Apply a memory ceiling to the new worker even when conversion used a different one.
+    [ValidateRange(256, 16777216)][int]$RecoveryMemoryLimitMiB,
     # Before recovery runs, leave the journal's handoff marker as a write that
     # stopped part-way leaves it (its first 512-byte sector written, its last
     # one clear). The lab cannot cut power to the storage; this is the image
@@ -123,6 +125,9 @@ param(
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
+if ($RecoveryMemoryLimitMiB -and -not ($InterruptAt -and $RecoverMode -ne 'none')) {
+    throw '-RecoveryMemoryLimitMiB requires an interrupted conversion that runs recovery'
+}
 $scratchHost = $null
 if ($ScratchHostDirectory) {
     if ($Recover) { throw 'A recovery uses the scratch disk held by its checkpoint' }
@@ -1041,6 +1046,7 @@ try {
         if (-not $printed) { $verdict.outcome = 'interrupted-without-recovery-command'; Say 'the interrupted run printed no "To recover:" line'; Remove-PSSession $session; return }
         $recoverArguments = @('--recover', $printed.Matches[0].Groups[1].Value, '--recovery-sha256', $printed.Matches[0].Groups[2].Value)
         if ($RecoverMode -eq 'rollback') { $recoverArguments += '--rollback' }
+        if ($RecoveryMemoryLimitMiB) { $recoverArguments += "--memory-limit=$RecoveryMemoryLimitMiB" }
         if ($TearMarker) {
             $torn = Invoke-Command -Session $session -ArgumentList "$($printed.Matches[0].Groups[1].Value)\selected.journal", $TearMarker, $InterruptAt -ScriptBlock {
                 param($journal, $marker, $point)

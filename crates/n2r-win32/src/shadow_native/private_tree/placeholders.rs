@@ -10,7 +10,10 @@
 //! its key and where its state is (sixteen bytes); the state of a closed
 //! placeholder is a record in the run's working storage (or in memory, on a
 //! payer that has none), and a window of placeholders is open, as many as
-//! the run's memory has room for, the one used longest ago closed first.
+//! the run's memory and the admission's handles have room for, the one
+//! used longest ago closed first. Where a reservation the run needs finds
+//! no room, the window gives up placeholders as a last resort
+//! ([`crate::evict::register_last_resort`]).
 //!
 //! A closed placeholder is opened again by its 128-bit file ID, with the
 //! access, flags and sharing it was made with, and held to the volume
@@ -21,16 +24,19 @@
 //!
 //! What is never closed: a named stream's placeholder (a file ID opens the
 //! file's unnamed stream) and a carrier (it is retired through its handle);
-//! a placeholder an observation holds ([`Held`]); and those of a batch on
-//! the calling thread ([`Placeholders::batch_mut`]). A move is made and
-//! recorded within one call on an open placeholder, so no file is closed
-//! between a submitted move and the record of its result. A tree without a
-//! payer, or one whose shadow root could not be held, closes nothing.
+//! a placeholder an observation holds ([`Held`]) or pins
+//! ([`Placeholders::pin`]); one handed out to be changed, until the store
+//! is used again; and those of a batch on the calling thread
+//! ([`Placeholders::batch_mut`]). A move is made and recorded within one
+//! call on an open placeholder, so no file is closed between a submitted
+//! move and the record of its result. A tree without a payer, or one whose
+//! shadow root could not be held, closes nothing.
 use super::*;
 use crate::shadow_native::report_memory::{
     ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource,
 };
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use unwritten::{PlaceholderState, PrivatePlaceholder};
 
@@ -47,6 +53,9 @@ const NOT_WRITTEN: u64 = u64::MAX;
 const HANDLE_BYTES: u64 = 4096;
 /// The least a record store in memory grows by at a time.
 const MEMORY_LOG_STEP: u64 = 1024 * 1024;
+/// The most streams a pass holds open at once where nothing else bounds
+/// it (a tree without an admission's handle budget).
+const UNBOUNDED_ROUND: usize = 4096;
 
 /// A stream: its object and its name (0 for the unnamed stream, otherwise
 /// one more than its place in `names`). The streams are kept in key order.
@@ -63,6 +72,9 @@ struct Slot {
     closable: bool,
     // Held open for the batch the calling thread is making.
     batch: bool,
+    // Handed out to be changed ([`Placeholders::get_mut`]): not closed, and
+    // not looked into by the last resort, until the store is used again.
+    lent: bool,
     // Changed since its record was written (or never written): only such
     // a placeholder's state is written when it is closed, so that passes
     // that only read do not grow the records.
@@ -80,6 +92,7 @@ struct Slot {
 /// record in memory has [`IN_MEMORY`] in its place).
 #[derive(Default)]
 struct Log {
+    spill: Option<Box<dyn SpillSource>>,
     // Made with the first record; `None` where the payer offers no storage.
     file: Option<FileLog>,
     file_tried: bool,
@@ -105,6 +118,12 @@ struct Window {
     order: BTreeMap<u64, StreamKey>,
     clock: u64,
     batch: Vec<StreamKey>,
+    lent: Vec<StreamKey>,
+    // Records the last resort wrote, which has no key order to place them
+    // in: placed at the next use of the store.
+    pending: Vec<(StreamKey, u64)>,
+    // The most placeholders open at once, from the admission's handles.
+    handle_limit: Option<usize>,
     log: Log,
     // The first failure of a reopen or of working storage: every later
     // use of the placeholders reports it.
@@ -118,13 +137,21 @@ struct Reopen {
     root: crate::file_storage::HeldVolumeRoot,
 }
 
+/// What the store and its last resort share.
+struct Shared {
+    window: Mutex<Window>,
+    payer: Option<Arc<dyn ReportMemoryAccountant>>,
+    // Closed placeholders can be opened again.
+    reopenable: AtomicBool,
+    // When the window was last used, on the thread's eviction clock.
+    used: AtomicU64,
+}
+
 pub(super) struct Placeholders {
     keys: Vec<Key>,
     names: Vec<Vec<u16>>,
-    window: Mutex<Window>,
-    payer: Option<Arc<dyn ReportMemoryAccountant>>,
+    shared: Arc<Shared>,
     reopen: Option<Reopen>,
-    spill: Option<Box<dyn SpillSource>>,
 }
 
 /// The parts of [`Placeholders`] outside its lock, borrowed beside it.
@@ -133,11 +160,16 @@ struct Parts<'a> {
     names: &'a [Vec<u16>],
     payer: Option<&'a Arc<dyn ReportMemoryAccountant>>,
     reopen: Option<&'a Reopen>,
-    spill: Option<&'a dyn SpillSource>,
 }
 
 fn poisoned_lock() -> io::Error {
     invalid("private placeholder window lock poisoned")
+}
+
+fn unusable(message: &str) -> io::Error {
+    invalid(&format!(
+        "the private placeholders are unusable after an earlier failure: {message}"
+    ))
 }
 
 fn read_at(file: &File, mut offset: u64, mut buffer: &mut [u8]) -> io::Result<()> {
@@ -170,6 +202,229 @@ fn write_at(file: &File, mut offset: u64, mut buffer: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The working file of the records, where the payer offers storage.
+fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let Ok(spill) = source.create() else {
+        return Ok(None);
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(0x0020_0000)
+        .open(spill.path())
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "private placeholder records: working file {:?} could not be made: {error}",
+                    spill.path()
+                ),
+            )
+        })?;
+    Ok(Some(FileLog {
+        file,
+        spill: Some(spill),
+        end: 0,
+        refused: false,
+    }))
+}
+
+/// Appends the record of `state` and says where it is.
+fn write_record(
+    log: &mut Log,
+    payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+    state: &PlaceholderState,
+) -> io::Result<u64> {
+    let mut body = Vec::new();
+    state.encode(&mut body)?;
+    let length = u32::try_from(body.len())
+        .map_err(|_| invalid("placeholder record exceeds four gigabytes"))?;
+    let mut record = Vec::with_capacity(body.len() + 12);
+    record.extend_from_slice(&length.to_le_bytes());
+    record.extend_from_slice(&body);
+    record.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
+    if !log.file_tried {
+        log.file_tried = true;
+        let made = make_file(log.spill.as_deref())?;
+        log.file = made;
+    }
+    if let Some(file) = log.file.as_mut().filter(|file| !file.refused) {
+        let room = match file.spill.as_mut() {
+            Some(spill) => spill.extend(record.len() as u64),
+            None => Ok(()),
+        };
+        match room {
+            Ok(()) => {
+                let offset = file.end;
+                if offset
+                    .checked_add(record.len() as u64)
+                    .is_none_or(|end| end >= IN_MEMORY)
+                {
+                    return Err(invalid("placeholder record file exceeds its address space"));
+                }
+                write_at(&file.file, offset, &record)?;
+                file.end += record.len() as u64;
+                return Ok(offset);
+            }
+            // The working storage has no more room: what is written from
+            // here on is kept in memory, paid for as it is.
+            Err(_) => file.refused = true,
+        }
+    }
+    let offset = log.memory.len() as u64;
+    let needed = offset + record.len() as u64;
+    if needed > log.reserved {
+        let more = (needed - log.reserved)
+            .max(MEMORY_LOG_STEP)
+            .max(log.reserved);
+        if let Some(payer) = payer {
+            log.leases.push(payer.reserve(more)?);
+        }
+        log.memory
+            .try_reserve_exact(more as usize)
+            .map_err(io::Error::other)?;
+        log.reserved += more;
+    }
+    log.memory.extend_from_slice(&record);
+    Ok(IN_MEMORY | offset)
+}
+
+/// The state the record at `offset` holds.
+fn read_record(
+    log: &Log,
+    payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+    offset: u64,
+) -> io::Result<PlaceholderState> {
+    let damaged = || invalid("placeholder record in working storage is damaged");
+    let body = if offset & IN_MEMORY != 0 {
+        let start = usize::try_from(offset & !IN_MEMORY).map_err(|_| damaged())?;
+        let bytes = &log.memory;
+        let length = bytes
+            .get(start..start + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .ok_or_else(damaged)?;
+        let body = bytes
+            .get(start + 4..start + 4 + length)
+            .ok_or_else(damaged)?;
+        let sum = bytes
+            .get(start + 4 + length..start + 12 + length)
+            .ok_or_else(damaged)?;
+        if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+            return Err(damaged());
+        }
+        return PlaceholderState::decode(body, payer);
+    } else {
+        let file = log.file.as_ref().ok_or_else(damaged)?;
+        let mut length = [0u8; 4];
+        if offset.checked_add(4).is_none_or(|n| n > file.end) {
+            return Err(damaged());
+        }
+        read_at(&file.file, offset, &mut length)?;
+        let length = u32::from_le_bytes(length) as u64;
+        if (offset + 12).checked_add(length).is_none_or(|n| n > file.end) {
+            return Err(damaged());
+        }
+        let mut body = vec![0u8; length as usize + 8];
+        read_at(&file.file, offset + 4, &mut body)?;
+        body
+    };
+    let (body, sum) = body.split_at(body.len() - 8);
+    if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+        return Err(damaged());
+    }
+    PlaceholderState::decode(body, payer)
+}
+
+/// Closes the placeholder used longest ago that nothing holds, pins, has
+/// handed out or batches, and writes its state where it changed. Says
+/// which it closed and the place of its new record, if one was written.
+fn close_oldest(
+    window: &mut Window,
+    payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+) -> io::Result<Option<(StreamKey, Option<u64>)>> {
+    let mut chosen = None;
+    for (&used, key) in &window.order {
+        let slot = &window.open[key];
+        // A placeholder handed out to be changed is not looked into.
+        if slot.lent || slot.batch {
+            continue;
+        }
+        if Arc::strong_count(&slot.file) == 1 && Arc::strong_count(&slot.pins) == 1 {
+            chosen = Some(used);
+            break;
+        }
+    }
+    let Some(used) = chosen else {
+        return Ok(None);
+    };
+    let key = window.order.remove(&used).expect("chosen open placeholder");
+    let slot = window.open.remove(&key).expect("chosen open placeholder");
+    let Ok(file) = Arc::try_unwrap(slot.file) else {
+        return Err(invalid("closed placeholder is still held"));
+    };
+    let state = file.into_state();
+    if !slot.dirty {
+        drop(slot._lease);
+        return Ok(Some((key, None)));
+    }
+    let offset = write_record(&mut window.log, payer, &state).map_err(|error| {
+        let message = format!(
+            "private placeholder of object {}, path {:?}: writing its state to working \
+             storage when its file was closed failed: {error}",
+            key.object_index, state.path
+        );
+        window.failed.get_or_insert_with(|| message.clone());
+        io::Error::new(error.kind(), message)
+    })?;
+    drop(slot._lease);
+    Ok(Some((key, Some(offset))))
+}
+
+/// The window as the run's last resort ([`crate::evict`]): asked, on the
+/// thread that made the tree, to give up memory when a reservation it
+/// cannot do without finds no room, it closes the placeholder used longest
+/// ago that nothing holds, writing its record. It never waits for the
+/// window: a reservation made while the store is being used finds it held.
+struct LastResort(std::sync::Weak<Shared>);
+impl crate::evict::Evict for LastResort {
+    fn evict(&self) -> bool {
+        let Some(shared) = self.0.upgrade() else {
+            return false;
+        };
+        if !shared.reopenable.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut window) = shared.window.try_lock() else {
+            return false;
+        };
+        if window.failed.is_some() {
+            return false;
+        }
+        match close_oldest(&mut window, shared.payer.as_ref()) {
+            Ok(Some((key, Some(offset)))) => {
+                window.pending.push((key, offset));
+                true
+            }
+            Ok(Some((_, None))) => true,
+            _ => false,
+        }
+    }
+    fn last_used(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |shared| shared.used.load(Ordering::Relaxed))
+    }
+}
+thread_local! {
+    static LAST_RESORTS: std::cell::RefCell<Vec<std::rc::Rc<LastResort>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl<'a> Parts<'a> {
     fn key_of(&self, key: Key) -> StreamKey {
         StreamKey {
@@ -198,6 +453,22 @@ impl<'a> Parts<'a> {
         })
     }
 
+    /// Ends what an earlier use left: placeholders handed out to be
+    /// changed (their borrow of the store has ended, since the store is in
+    /// use again), and the records the last resort wrote.
+    fn settle(&self, window: &mut Window) {
+        for key in std::mem::take(&mut window.lent) {
+            if let Some(slot) = window.open.get_mut(&key) {
+                slot.lent = false;
+            }
+        }
+        for (key, offset) in std::mem::take(&mut window.pending) {
+            if let Ok(position) = self.position(&key) {
+                window.records[position] = offset;
+            }
+        }
+    }
+
     /// What one open placeholder of `state` is charged: itself, its node
     /// in the window's maps, and its handle.
     fn open_bytes(&self, state: &PlaceholderState, key: &StreamKey) -> io::Result<u64> {
@@ -219,16 +490,23 @@ impl<'a> Parts<'a> {
 
     /// The lease of a placeholder about to be held open.
     ///
-    /// The window grows while the run has memory to spare: a closable
-    /// placeholder is then held as spare memory, which the ledger grants
-    /// only while room stays for what the run cannot do without. Where it
-    /// refuses, the placeholder used longest ago is closed to make way for
-    /// this one, and where the run is short of memory (what it cannot do
-    /// without is half of what it may hold) a second one is closed too, so
-    /// the window shrinks as the run needs its memory. A placeholder that
-    /// cannot be closed, or one for which nothing could be closed, is
-    /// memory the run cannot do without.
+    /// The window is held to the admission's handles: where as many are
+    /// open as it may hold, the one used longest ago is closed first. It
+    /// grows while the run has memory to spare: a closable placeholder is
+    /// then held as spare memory, which the ledger grants only while room
+    /// stays for what the run cannot do without. Where it refuses, the
+    /// placeholder used longest ago is closed to make way for this one,
+    /// and where the run is short of memory (what it cannot do without is
+    /// half of what it may hold) a second one is closed too, so the window
+    /// shrinks as the run needs its memory. A placeholder that cannot be
+    /// closed, or one for which nothing could be closed, is memory the run
+    /// cannot do without.
     fn lease(&self, window: &mut Window, bytes: u64, closable: bool) -> io::Result<Option<Lease>> {
+        if self.reopen.is_some()
+            && let Some(limit) = window.handle_limit
+        {
+            while window.open.len() >= limit && self.close_one(window)? {}
+        }
         let Some(payer) = self.payer else {
             return Ok(None);
         };
@@ -246,175 +524,19 @@ impl<'a> Parts<'a> {
     }
 
     /// Closes the placeholder used longest ago that nothing holds, and
-    /// writes its state. `false` where every open one is held.
+    /// records its state where it changed. `false` where none can be.
     fn close_one(&self, window: &mut Window) -> io::Result<bool> {
-        let mut chosen = None;
-        for (&used, key) in &window.order {
-            let slot = &window.open[key];
-            if !slot.batch
-                && Arc::strong_count(&slot.file) == 1
-                && Arc::strong_count(&slot.pins) == 1
-            {
-                chosen = Some(used);
-                break;
+        match close_oldest(window, self.payer)? {
+            None => Ok(false),
+            Some((_, None)) => Ok(true),
+            Some((key, Some(offset))) => {
+                let position = self
+                    .position(&key)
+                    .map_err(|_| invalid("open placeholder has no stream"))?;
+                window.records[position] = offset;
+                Ok(true)
             }
         }
-        let Some(used) = chosen else {
-            return Ok(false);
-        };
-        let key = window.order.remove(&used).expect("chosen open placeholder");
-        let slot = window.open.remove(&key).expect("chosen open placeholder");
-        let Ok(file) = Arc::try_unwrap(slot.file) else {
-            return Err(invalid("closed placeholder is still held"));
-        };
-        let position = self
-            .position(&key)
-            .map_err(|_| invalid("open placeholder has no stream"))?;
-        let state = file.into_state();
-        if !slot.dirty && window.records[position] != NOT_WRITTEN {
-            drop(slot._lease);
-            return Ok(true);
-        }
-        let offset = self.write(window, &state).map_err(|error| {
-            let message = format!(
-                "private placeholder of object {}, path {:?}: writing its state to working \
-                 storage when its file was closed failed: {error}",
-                key.object_index, state.path
-            );
-            window.failed.get_or_insert_with(|| message.clone());
-            io::Error::new(error.kind(), message)
-        })?;
-        window.records[position] = offset;
-        drop(slot._lease);
-        Ok(true)
-    }
-
-    /// Appends the record of `state` and says where it is.
-    fn write(&self, window: &mut Window, state: &PlaceholderState) -> io::Result<u64> {
-        let mut body = Vec::new();
-        state.encode(&mut body)?;
-        let length = u32::try_from(body.len())
-            .map_err(|_| invalid("placeholder record exceeds four gigabytes"))?;
-        let mut record = Vec::with_capacity(body.len() + 12);
-        record.extend_from_slice(&length.to_le_bytes());
-        record.extend_from_slice(&body);
-        record.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
-        let log = &mut window.log;
-        if !log.file_tried {
-            log.file_tried = true;
-            log.file = self.make_file()?;
-        }
-        if let Some(file) = log.file.as_mut().filter(|file| !file.refused) {
-            let room = match file.spill.as_mut() {
-                Some(spill) => spill.extend(record.len() as u64),
-                None => Ok(()),
-            };
-            match room {
-                Ok(()) => {
-                    let offset = file.end;
-                    if offset.checked_add(record.len() as u64).is_none_or(|end| end >= IN_MEMORY) {
-                        return Err(invalid("placeholder record file exceeds its address space"));
-                    }
-                    write_at(&file.file, offset, &record)?;
-                    file.end += record.len() as u64;
-                    return Ok(offset);
-                }
-                // The working storage has no more room: what is written
-                // from here on is kept in memory, paid for as it is.
-                Err(_) => file.refused = true,
-            }
-        }
-        let offset = log.memory.len() as u64;
-        let needed = offset + record.len() as u64;
-        if needed > log.reserved {
-            let more = (needed - log.reserved)
-                .max(MEMORY_LOG_STEP)
-                .max(log.reserved);
-            if let Some(payer) = self.payer {
-                log.leases.push(payer.reserve(more)?);
-            }
-            log.memory
-                .try_reserve_exact(more as usize)
-                .map_err(io::Error::other)?;
-            log.reserved += more;
-        }
-        log.memory.extend_from_slice(&record);
-        Ok(IN_MEMORY | offset)
-    }
-
-    /// The working file of the records, where the payer offers storage.
-    fn make_file(&self) -> io::Result<Option<FileLog>> {
-        let Some(source) = self.spill else {
-            return Ok(None);
-        };
-        let Ok(spill) = source.create() else {
-            return Ok(None);
-        };
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .share_mode(0)
-            .custom_flags(0x0020_0000)
-            .open(spill.path())
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "private placeholder records: working file {:?} could not be made: {error}",
-                        spill.path()
-                    ),
-                )
-            })?;
-        Ok(Some(FileLog {
-            file,
-            spill: Some(spill),
-            end: 0,
-            refused: false,
-        }))
-    }
-
-    /// The state the record at `offset` holds.
-    fn read(&self, window: &Window, offset: u64) -> io::Result<PlaceholderState> {
-        let damaged = || invalid("placeholder record in working storage is damaged");
-        let log = &window.log;
-        let body = if offset & IN_MEMORY != 0 {
-            let start = usize::try_from(offset & !IN_MEMORY).map_err(|_| damaged())?;
-            let bytes = &log.memory;
-            let length = bytes
-                .get(start..start + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                .ok_or_else(damaged)?;
-            let body = bytes
-                .get(start + 4..start + 4 + length)
-                .ok_or_else(damaged)?;
-            let sum = bytes
-                .get(start + 4 + length..start + 12 + length)
-                .ok_or_else(damaged)?;
-            if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-                return Err(damaged());
-            }
-            return PlaceholderState::decode(body, self.payer);
-        } else {
-            let file = log.file.as_ref().ok_or_else(damaged)?;
-            let mut length = [0u8; 4];
-            if offset.checked_add(4).is_none_or(|n| n > file.end) {
-                return Err(damaged());
-            }
-            read_at(&file.file, offset, &mut length)?;
-            let length = u32::from_le_bytes(length) as u64;
-            if (offset + 12).checked_add(length).is_none_or(|n| n > file.end) {
-                return Err(damaged());
-            }
-            let mut body = vec![0u8; length as usize + 8];
-            read_at(&file.file, offset + 4, &mut body)?;
-            body
-        };
-        let (body, sum) = body.split_at(body.len() - 8);
-        if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-            return Err(damaged());
-        }
-        PlaceholderState::decode(body, self.payer)
     }
 
     /// The open placeholder of `key`, opened again where it was closed;
@@ -422,9 +544,7 @@ impl<'a> Parts<'a> {
     /// held open for the calling thread's batch.
     fn load(&self, window: &mut Window, key: &StreamKey, batch: bool) -> io::Result<Option<Held>> {
         if let Some(message) = &window.failed {
-            return Err(invalid(&format!(
-                "the private placeholders are unusable after an earlier failure: {message}"
-            )));
+            return Err(unusable(message));
         }
         if window.open.contains_key(key) {
             window.clock += 1;
@@ -454,7 +574,7 @@ impl<'a> Parts<'a> {
                 key.object_index
             )));
         }
-        let state = self.read(window, offset).map_err(|error| {
+        let state = read_record(&window.log, self.payer, offset).map_err(|error| {
             let message = format!(
                 "private placeholder of object {}: reading its state from working storage \
                  failed: {error}",
@@ -475,9 +595,9 @@ impl<'a> Parts<'a> {
             Err(error) => {
                 // The placeholder stays poisoned in its record, and the
                 // tree is unusable from here on.
-                if let Ok(mut state) = self.read(window, offset) {
+                if let Ok(mut state) = read_record(&window.log, self.payer, offset) {
                     state.poison();
-                    if let Ok(poisoned) = self.write(window, &state) {
+                    if let Ok(poisoned) = write_record(&mut window.log, self.payer, &state) {
                         window.records[position] = poisoned;
                     }
                 }
@@ -499,6 +619,7 @@ impl<'a> Parts<'a> {
                 used,
                 closable: true,
                 batch,
+                lent: false,
                 dirty: false,
                 pins: Arc::new(()),
                 _lease: lease,
@@ -517,26 +638,36 @@ impl Placeholders {
         Self {
             keys: Vec::new(),
             names: Vec::new(),
-            window: Mutex::new(Window {
-                records: Vec::new(),
-                open: BTreeMap::new(),
-                order: BTreeMap::new(),
-                clock: 0,
-                batch: Vec::new(),
-                log: Log::default(),
-                failed: None,
+            shared: Arc::new(Shared {
+                window: Mutex::new(Window {
+                    records: Vec::new(),
+                    open: BTreeMap::new(),
+                    order: BTreeMap::new(),
+                    clock: 0,
+                    batch: Vec::new(),
+                    lent: Vec::new(),
+                    pending: Vec::new(),
+                    handle_limit: None,
+                    log: Log {
+                        spill,
+                        ..Log::default()
+                    },
+                    failed: None,
+                }),
+                payer,
+                reopenable: AtomicBool::new(false),
+                used: AtomicU64::new(0),
             }),
-            payer,
             reopen: None,
-            spill,
         }
     }
 
     /// Lets placeholders be closed: `volume` is the shadow volume they are
     /// opened again on, `shadow_volume` its GUID path (`\\?\Volume{...}`).
-    /// Only where there is a payer for what is held open.
+    /// Only where there is a payer for what is held open. The window is
+    /// then the last resort of the calling thread's reservations.
     pub(super) fn bind(&mut self, volume: &File, shadow_volume: &str) -> io::Result<()> {
-        if self.payer.is_none() || self.reopen.is_some() {
+        if self.shared.payer.is_none() || self.reopen.is_some() {
             return Ok(());
         }
         let root =
@@ -555,34 +686,58 @@ impl Placeholders {
             volume: volume.try_clone()?,
             root,
         });
+        self.shared.reopenable.store(true, Ordering::Release);
+        let last_resort = std::rc::Rc::new(LastResort(Arc::downgrade(&self.shared)));
+        crate::evict::register_last_resort(&last_resort);
+        LAST_RESORTS.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            kept.retain(|kept| kept.0.strong_count() != 0);
+            kept.push(last_resort);
+        });
         Ok(())
     }
 
-    fn parts_and_window(&mut self) -> (Parts<'_>, &mut Window) {
-        let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
-        (
-            Parts {
-                keys: &self.keys,
-                names: &self.names,
-                payer: self.payer.as_ref(),
-                reopen: self.reopen.as_ref(),
-                spill: self.spill.as_deref(),
-            },
-            window,
-        )
+    /// Holds the window to `limit` open placeholders: the handles the
+    /// admission leaves for them once everything else the tree and its
+    /// helpers hold is counted. Placeholders that cannot be closed (named
+    /// streams, carriers) count among them.
+    pub(super) fn set_handle_limit(&mut self, limit: usize) -> io::Result<()> {
+        // Where more are open, those used longest ago are closed now.
+        let (parts, mut window) = self.locked()?;
+        window.handle_limit = Some(limit);
+        if parts.reopen.is_some() {
+            while window.open.len() > limit && parts.close_one(&mut window)? {}
+        }
+        Ok(())
     }
-    fn parts(&self) -> io::Result<(Parts<'_>, MutexGuard<'_, Window>)> {
-        let window = self.window.lock().map_err(|_| poisoned_lock())?;
-        Ok((
-            Parts {
-                keys: &self.keys,
-                names: &self.names,
-                payer: self.payer.as_ref(),
-                reopen: self.reopen.as_ref(),
-                spill: self.spill.as_deref(),
-            },
-            window,
-        ))
+
+    /// How many streams a pass may hold open together (a round of queries
+    /// on helper threads): what the window's handle limit leaves beside
+    /// the placeholders that are never closed, at least one.
+    pub(super) fn round_limit(&self) -> usize {
+        let Ok(window) = self.shared.window.lock() else {
+            return 1;
+        };
+        let Some(limit) = window.handle_limit else {
+            return UNBOUNDED_ROUND;
+        };
+        let fixed = window.open.values().filter(|slot| !slot.closable).count();
+        limit.saturating_sub(fixed).clamp(1, UNBOUNDED_ROUND)
+    }
+
+    fn locked(&self) -> io::Result<(Parts<'_>, MutexGuard<'_, Window>)> {
+        let mut window = self.shared.window.lock().map_err(|_| poisoned_lock())?;
+        let parts = Parts {
+            keys: &self.keys,
+            names: &self.names,
+            payer: self.shared.payer.as_ref(),
+            reopen: self.reopen.as_ref(),
+        };
+        parts.settle(&mut window);
+        self.shared
+            .used
+            .store(crate::evict::now(), Ordering::Relaxed);
+        Ok((parts, window))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -595,9 +750,8 @@ impl Placeholders {
         Parts {
             keys: &self.keys,
             names: &self.names,
-            payer: self.payer.as_ref(),
+            payer: self.shared.payer.as_ref(),
             reopen: self.reopen.as_ref(),
-            spill: self.spill.as_deref(),
         }
     }
     /// Every stream with a placeholder, in key order.
@@ -642,7 +796,8 @@ impl Placeholders {
     }
     /// How many placeholders are open now: the handles they hold.
     pub(super) fn open_handles(&self) -> usize {
-        self.window
+        self.shared
+            .window
             .lock()
             .map_or(self.keys.len(), |window| window.open.len())
     }
@@ -661,16 +816,16 @@ impl Placeholders {
             }
             Err(position) => position,
         };
-        let (parts, window) = self.parts_and_window();
-        if let Some(message) = &window.failed {
-            return Err(invalid(&format!(
-                "the private placeholders are unusable after an earlier failure: {message}"
-            )));
-        }
-        let bytes = parts.open_bytes(&file, &key)?;
-        let lease = parts.lease(window, bytes, closable)?;
-        // Closing one may have moved nothing in the key order: records of
-        // other streams keep their places.
+        let lease = {
+            let (parts, mut window) = self.locked()?;
+            if let Some(message) = &window.failed {
+                return Err(unusable(message));
+            }
+            let bytes = parts.open_bytes(&file, &key)?;
+            parts.lease(&mut window, bytes, closable)?
+        };
+        // Closing one moved nothing in the key order: records of other
+        // streams keep their places.
         let name = if key.name_utf16.is_empty() {
             0
         } else {
@@ -679,7 +834,7 @@ impl Placeholders {
                 .map_err(|_| invalid("private named stream count exceeds 32 bits"))?
         };
         self.keys.insert(position, Key { object, name });
-        let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
+        let mut window = self.shared.window.lock().map_err(|_| poisoned_lock())?;
         window.records.insert(position, NOT_WRITTEN);
         window.clock += 1;
         let used = if closable { window.clock } else { 0 };
@@ -693,6 +848,7 @@ impl Placeholders {
                 used,
                 closable,
                 batch: false,
+                lent: false,
                 dirty: true,
                 pins: Arc::new(()),
                 _lease: lease,
@@ -704,68 +860,99 @@ impl Placeholders {
     /// The open placeholder of `key`, opened again where it was closed, or
     /// `None` where the tree has none. It is not closed while it is held.
     pub(super) fn get(&self, key: &StreamKey) -> io::Result<Option<Held>> {
-        let (parts, mut window) = self.parts()?;
+        let (parts, mut window) = self.locked()?;
         parts.load(&mut window, key, false)
     }
 
     /// A pin that keeps the placeholder of `key` open while a duplicate of
     /// its handle lives, without keeping it from being changed.
     pub(super) fn pin(&self, key: &StreamKey) -> io::Result<Option<Arc<()>>> {
-        let (parts, mut window) = self.parts()?;
+        let (parts, mut window) = self.locked()?;
         if parts.load(&mut window, key, false)?.is_none() {
             return Ok(None);
         }
         Ok(window.open.get(key).map(|slot| Arc::clone(&slot.pins)))
     }
 
-    /// The open placeholder of `key` to change, opened again where it was
-    /// closed, or `None` where the tree has none.
-    pub(super) fn get_mut(&mut self, key: &StreamKey) -> io::Result<Option<&mut PrivatePlaceholder>> {
-        let (parts, window) = self.parts_and_window();
-        if parts.load(window, key, false)?.is_none() {
-            return Ok(None);
-        }
-        let slot = window.open.get_mut(key).expect("loaded placeholder");
-        slot.dirty = true;
+    /// The placeholder of `key` in its slot, to be changed: marked lent and
+    /// changed, and checked to be held by nobody else.
+    fn lend(window: &mut Window, key: &StreamKey) -> io::Result<*mut PrivatePlaceholder> {
+        let slot = window
+            .open
+            .get_mut(key)
+            .ok_or_else(|| invalid("loaded placeholder is not open"))?;
         let path = slot.file.path.clone();
-        Arc::get_mut(&mut slot.file).map(Some).ok_or_else(|| {
+        let file = Arc::get_mut(&mut slot.file).ok_or_else(|| {
             invalid(&format!(
                 "private placeholder of object {}, path {path:?}, is held by an observation \
                  while it is to be changed",
                 key.object_index
             ))
-        })
+        })? as *mut PrivatePlaceholder;
+        slot.dirty = true;
+        if !slot.lent {
+            slot.lent = true;
+            window.lent.push(key.clone());
+        }
+        Ok(file)
+    }
+
+    /// The open placeholder of `key` to change, opened again where it was
+    /// closed, or `None` where the tree has none.
+    pub(super) fn get_mut(&mut self, key: &StreamKey) -> io::Result<Option<&mut PrivatePlaceholder>> {
+        let file = {
+            let (parts, mut window) = self.locked()?;
+            if parts.load(&mut window, key, false)?.is_none() {
+                return Ok(None);
+            }
+            Self::lend(&mut window, key)?
+        };
+        // SAFETY: the placeholder is in its own allocation (an `Arc` held
+        // only by its slot, checked above), which nothing moves or frees
+        // while the slot is lent: closing skips a lent slot without looking
+        // into it, and every other way to drop or reach it is a use of this
+        // store, which the returned borrow of `self` excludes until it ends
+        // and which then ends the lending (`Parts::settle`). The last
+        // resort that may run meanwhile on this thread touches the window
+        // under its lock and never this placeholder.
+        Ok(Some(unsafe { &mut *file }))
     }
 
     /// Takes the placeholder of `key` out of the tree, open.
     pub(super) fn remove(&mut self, key: &StreamKey) -> io::Result<Option<PrivatePlaceholder>> {
-        let (parts, window) = self.parts_and_window();
-        let Ok(position) = parts.position(key) else {
-            return Ok(None);
+        let file = {
+            let (parts, mut window) = self.locked()?;
+            let Ok(position) = parts.position(key) else {
+                return Ok(None);
+            };
+            drop(parts.load(&mut window, key, false)?);
+            let slot = window
+                .open
+                .remove(key)
+                .ok_or_else(|| invalid("loaded placeholder is not open"))?;
+            if slot.closable {
+                window.order.remove(&slot.used);
+            }
+            window.batch.retain(|batched| batched != key);
+            window.records.remove(position);
+            let file = Arc::try_unwrap(slot.file).map_err(|_| {
+                invalid(&format!(
+                    "private placeholder of object {} is held by an observation while it is taken",
+                    key.object_index
+                ))
+            })?;
+            (position, file)
         };
-        drop(parts.load(window, key, false)?);
-        let slot = window
-            .open
-            .remove(key)
-            .ok_or_else(|| invalid("loaded placeholder is not open"))?;
-        if slot.closable {
-            window.order.remove(&slot.used);
-        }
-        window.batch.retain(|batched| batched != key);
-        window.records.remove(position);
-        let file = Arc::try_unwrap(slot.file).map_err(|_| {
-            invalid(&format!(
-                "private placeholder of object {} is held by an observation while it is taken",
-                key.object_index
-            ))
-        })?;
-        self.keys.remove(position);
-        Ok(Some(file))
+        self.keys.remove(file.0);
+        Ok(Some(file.1))
     }
 
-    /// Closes and drops every placeholder, and gives the records' working file back to its storage, checked.
+    /// Closes and drops every placeholder, and gives the records' working
+    /// file back to its storage, checked.
     pub(super) fn clear(&mut self) -> io::Result<()> {
-        let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
+        let mut window = self.shared.window.lock().map_err(|_| poisoned_lock())?;
+        window.lent.clear();
+        window.pending.clear();
         window.open.clear();
         window.order.clear();
         window.batch.clear();
@@ -817,18 +1004,16 @@ impl Placeholders {
         &self,
         mut observe: impl FnMut(&StreamKey, &PlaceholderState) -> io::Result<()>,
     ) -> io::Result<()> {
-        let (parts, window) = self.parts()?;
+        let (parts, window) = self.locked()?;
         if let Some(message) = &window.failed {
-            return Err(invalid(&format!(
-                "the private placeholders are unusable after an earlier failure: {message}"
-            )));
+            return Err(unusable(message));
         }
         for (position, key) in parts.keys.iter().enumerate() {
             let key = parts.key_of(*key);
             if let Some(slot) = window.open.get(&key) {
                 observe(&key, &slot.file)?;
             } else {
-                let state = parts.read(&window, window.records[position])?;
+                let state = read_record(&window.log, parts.payer, window.records[position])?;
                 observe(&key, &state)?;
             }
         }
@@ -841,12 +1026,11 @@ impl Placeholders {
         &mut self,
         mut change: impl FnMut(&StreamKey, &mut PlaceholderState, bool) -> io::Result<()>,
     ) -> io::Result<()> {
-        let (parts, window) = self.parts_and_window();
+        let (parts, mut window) = self.locked()?;
         if let Some(message) = &window.failed {
-            return Err(invalid(&format!(
-                "the private placeholders are unusable after an earlier failure: {message}"
-            )));
+            return Err(unusable(message));
         }
+        let window = &mut *window;
         for position in 0..parts.keys.len() {
             let key = parts.key_of(parts.keys[position]);
             if let Some(slot) = window.open.get_mut(&key) {
@@ -860,9 +1044,9 @@ impl Placeholders {
                 })?;
                 change(&key, file.state_mut(), true)?;
             } else {
-                let mut state = parts.read(window, window.records[position])?;
+                let mut state = read_record(&window.log, parts.payer, window.records[position])?;
                 change(&key, &mut state, false)?;
-                window.records[position] = parts.write(window, &state)?;
+                window.records[position] = write_record(&mut window.log, parts.payer, &state)?;
             }
         }
         Ok(())
@@ -878,41 +1062,34 @@ impl Placeholders {
             return Err(invalid("a placeholder batch is not in key order"));
         }
         self.end_batch();
-        let (parts, window) = self.parts_and_window();
-        for key in keys {
-            if parts.load(window, key, true)?.is_none() {
-                return Err(invalid(&format!(
-                    "private placeholder of object {} is absent from its batch",
-                    key.object_index
-                )));
+        let files = {
+            let (parts, mut window) = self.locked()?;
+            for key in keys {
+                if parts.load(&mut window, key, true)?.is_none() {
+                    return Err(invalid(&format!(
+                        "private placeholder of object {} is absent from its batch",
+                        key.object_index
+                    )));
+                }
             }
-        }
-        let mut wanted = keys.iter().peekable();
-        let mut files = Vec::with_capacity(keys.len());
-        for (key, slot) in window.open.iter_mut() {
-            if wanted.peek() != Some(&key) {
-                continue;
+            let mut files = Vec::with_capacity(keys.len());
+            for key in keys {
+                files.push(Self::lend(&mut window, key)?);
             }
-            wanted.next();
-            slot.dirty = true;
-            let path = slot.file.path.clone();
-            files.push(Arc::get_mut(&mut slot.file).ok_or_else(|| {
-                invalid(&format!(
-                    "private placeholder of object {}, path {path:?}, is held by an observation \
-                     while its batch is changed",
-                    key.object_index
-                ))
-            })?);
-        }
-        if files.len() != keys.len() {
-            return Err(invalid("a placeholder batch lost a member"));
-        }
-        Ok(files)
+            files
+        };
+        // SAFETY: as in `get_mut`, for each placeholder of the batch: each
+        // is held only by its own slot, distinct keys are distinct slots
+        // and allocations, and each is lent and batched until this store
+        // is used again.
+        Ok(files.into_iter().map(|file| unsafe { &mut *file }).collect())
     }
 
     /// The placeholders of the last batch may be closed again.
     pub(super) fn end_batch(&mut self) {
-        let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut window) = self.shared.window.lock() else {
+            return;
+        };
         for key in std::mem::take(&mut window.batch) {
             if let Some(slot) = window.open.get_mut(&key) {
                 slot.batch = false;
@@ -926,7 +1103,10 @@ impl Placeholders {
 /// holds, which its storage checks. Later records are kept in memory.
 fn close_log(log: &mut Log) -> io::Result<()> {
     log.file_tried = true;
-    let Some(FileLog { mut file, spill, .. }) = log.file.take() else {
+    let Some(FileLog {
+        mut file, spill, ..
+    }) = log.file.take()
+    else {
         return Ok(());
     };
     file.set_len(0)?;
@@ -940,7 +1120,12 @@ fn close_log(log: &mut Log) -> io::Result<()> {
 
 impl Drop for Placeholders {
     fn drop(&mut self) {
-        let window = self.window.get_mut().unwrap_or_else(|p| p.into_inner());
+        self.shared.reopenable.store(false, Ordering::Release);
+        let mut window = match self.shared.window.lock() {
+            Ok(window) => window,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        window.lent.clear();
         window.open.clear();
         window.order.clear();
         // A failure here is reported where the tree is cleared

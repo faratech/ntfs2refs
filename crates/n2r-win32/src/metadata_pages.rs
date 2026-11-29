@@ -103,9 +103,33 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
+/// `bytes.len()` bytes from `at`, in one positional call where the file
+/// answers whole (a short answer is read on from where it stopped). On a
+/// synchronous Windows handle a positional read also moves the file
+/// position, so the file is left at `at + bytes.len()`, as a seek and a
+/// read left it.
 fn read_at(file: &mut File, at: u64, bytes: &mut [u8]) -> io::Result<()> {
-    file.seek(SeekFrom::Start(at))?;
-    file.read_exact(bytes)
+    read_exact_at(file, at, bytes)
+}
+pub(crate) fn read_exact_at(file: &File, mut at: u64, mut bytes: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        match file.seek_read(bytes, at) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                bytes = &mut bytes[n..];
+                at += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 fn valid_json(bytes: &[u8]) -> io::Result<()> {
     // A leading 0x00 byte marks a raw binary chunk (e.g. observation_pages);

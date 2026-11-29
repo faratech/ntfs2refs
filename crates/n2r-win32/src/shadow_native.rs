@@ -4995,7 +4995,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
                 (&stream.before, &stream.after)
             };
             let path = streams::path(&root, &object.components, name)?;
-            let mut file = open_protected_readonly(&path, false)?;
+            let file = open_protected_readonly(&path, false)?;
             let id: [u8; 16] = query_bytes(before_stream, 18, 24)?[8..24]
                 .try_into()
                 .map_err(|_| invalid("paged residual file identity length differs"))?;
@@ -5010,12 +5010,18 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
                     "paged residual identity/metadata changed before read",
                 ));
             }
-            file.seek(SeekFrom::Start(expected.logical_offset))?;
-            // A residual is shorter than one target cluster.
+            // A residual is shorter than one target cluster. Positional
+            // reads: the offset travels with each call; the end-of-file
+            // read after the residual is kept.
             let mut buffer = vec![0u8; expected.length as usize];
-            file.read_exact(&mut buffer)?;
+            crate::metadata_pages::read_exact_at(&file, expected.logical_offset, &mut buffer)?;
             let mut eof_probe = [0u8; 1];
-            if file.read(&mut eof_probe)? != 0 {
+            if std::os::windows::fs::FileExt::seek_read(
+                &file,
+                &mut eof_probe,
+                expected.logical_offset.saturating_add(expected.length),
+            )? != 0
+            {
                 return Err(invalid("paged residual expected EOF absent"));
             }
             let sha = hex::encode(Sha256::digest(&buffer));
@@ -7296,7 +7302,6 @@ fn run_role_content_domain_accounted(
                     static RESIDUAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
                         const { std::cell::RefCell::new(Vec::new()) };
                 }
-                file.seek(SeekFrom::Start(offset))?;
                 RESIDUAL_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
                     let want = length + 1;
@@ -7304,8 +7309,14 @@ fn run_role_content_domain_accounted(
                         scratch.resize(want, 0);
                     }
                     let mut got = 0usize;
+                    // Positional reads: the offset travels with each call,
+                    // and the read that returns nothing at the end is kept.
                     while got < want {
-                        let n = file.read(&mut scratch[got..want])?;
+                        let n = std::os::windows::fs::FileExt::seek_read(
+                            &*file,
+                            &mut scratch[got..want],
+                            offset + got as u64,
+                        )?;
                         if n == 0 {
                             break;
                         }

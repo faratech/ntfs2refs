@@ -4928,11 +4928,14 @@ impl Read for GeneralFrozenLane {
         // time is that thread's.
         let _timed = crate::perf::scope(crate::perf::Point::LaneRead);
         crate::perf::add_bytes(crate::perf::Point::LaneRead, count as u64);
-        crate::perf::add_call(crate::perf::Point::Seeks);
-        self.file.seek(SeekFrom::Start(
+        // One call: the offset travels with the read (nothing on this lane
+        // uses the handle's own file position), so there is no seek to
+        // count.
+        let read = std::os::windows::fs::FileExt::seek_read(
+            &self.file,
+            &mut self.buffer.bytes_mut()[..count],
             self.binding.identity.partition_offset + aligned,
-        ))?;
-        let read = self.file.read(&mut self.buffer.bytes_mut()[..count])?;
+        )?;
         if read != count {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

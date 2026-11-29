@@ -1103,10 +1103,16 @@ impl PrivatePlaceholder {
             .verification_read_bytes
             .checked_add(output.len() as u64)
             .ok_or_else(|| invalid("private verification read accounting overflow"))?;
-        self.file.seek(SeekFrom::Start(offset))?;
+        // Positional reads: the offset travels with each call. On this
+        // synchronous handle they also leave the file position at the end
+        // of what was read, as the seek and read did.
         let mut read = 0;
         while read < output.len() {
-            let n = self.file.read(&mut output[read..])?;
+            let n = std::os::windows::fs::FileExt::seek_read(
+                &self.file,
+                &mut output[read..],
+                offset + read as u64,
+            )?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,

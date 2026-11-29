@@ -3413,7 +3413,43 @@ impl PagedExpectedTree {
         &self,
         resources: crate::ntfs_admission::ResourceProfile,
     ) -> Result<()> {
-        super::validate_expected_domain(self, resources)
+        let storage = self.validation_storage()?;
+        super::validate_expected_domain_with_storage(self, resources, storage.as_ref())
+    }
+    /// Working storage for the validation of this tree's indexes where
+    /// they would not fit the admitted memory: the run's auxiliary group,
+    /// where this tree belongs to the run's arena and that group is
+    /// reserved, in a fresh directory beside the tree's file. None
+    /// otherwise; the validation then holds its indexes in memory or is
+    /// refused, as before.
+    pub(crate) fn validation_storage(&self) -> Result<Option<super::ValidationStorage>> {
+        let (Some(arena), Some(admission)) = (&self.arena, self.resource_admission) else {
+            return Ok(None);
+        };
+        let budget =
+            crate::ntfs_inspect::SourceMetadataBudget::from_resource_budget(admission.budget)?;
+        let Ok(group) = arena.retained_group(
+            crate::artifact_arena::ArtifactGroup::Auxiliary,
+            budget.scratch_bytes,
+        ) else {
+            return Ok(None);
+        };
+        let file = std::path::PathBuf::from(self.final_path());
+        let parent = file
+            .parent()
+            .context("expected tree file has no parent directory")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        Ok(Some(super::ValidationStorage {
+            scratch: crate::ntfs_inspect::paged_storage::SourceScratch::new_auxiliary_in_arena(
+                budget, group,
+            )?,
+            directory: parent.join(format!(
+                "expected-validation-{}-{stamp}",
+                std::process::id()
+            )),
+        }))
     }
 }
 
@@ -3448,6 +3484,9 @@ impl ExpectedObjectDomain for PagedExpectedTree {
     }
     fn revalidate_domain(&self) -> Result<()> {
         self.revalidate()
+    }
+    fn validation_storage(&self) -> Result<Option<super::ValidationStorage>> {
+        PagedExpectedTree::validation_storage(self)
     }
     fn require_paged_metadata(&self, budget: PageBudget, semantic: u64) -> Result<()> {
         ensure!(
@@ -3519,6 +3558,12 @@ impl ExpectedObjectDomain for ExpectedTreeView<'_> {
         match self {
             Self::Inline(_) => Ok(()),
             Self::Paged(tree) => tree.revalidate(),
+        }
+    }
+    fn validation_storage(&self) -> Result<Option<super::ValidationStorage>> {
+        match self {
+            Self::Inline(_) => Ok(None),
+            Self::Paged(tree) => tree.validation_storage(),
         }
     }
     fn require_paged_metadata(&self, budget: PageBudget, semantic: u64) -> Result<()> {

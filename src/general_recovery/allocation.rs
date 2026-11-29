@@ -470,7 +470,12 @@ fn recover_allocation_inner(
         _ => anyhow::bail!("recovery expectation ownership is ambiguous"),
     };
     use crate::shadow_tree::ExpectedObjectDomain as _;
-    crate::shadow_tree::validate_expected_domain(&expectation, resources)?;
+    let storage = expectation.validation_storage()?;
+    crate::shadow_tree::validate_expected_domain_with_storage(
+        &expectation,
+        resources,
+        storage.as_ref(),
+    )?;
     expectation.revalidate_domain()?;
     ensure!(
         !expectation.has_extent_only_streams()? || request.verification_policy.is_fast(),

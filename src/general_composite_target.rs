@@ -1430,7 +1430,8 @@ fn protected_prefix(
         (None, Some(inline)) => shadow_tree::ExpectedTreeView::Inline(inline),
         _ => anyhow::bail!("protected target expectation ownership is ambiguous"),
     };
-    shadow_tree::validate_expected_domain(&expected, resources)?;
+    let storage = shadow_tree::ExpectedObjectDomain::validation_storage(&expected)?;
+    shadow_tree::validate_expected_domain_with_storage(&expected, resources, storage.as_ref())?;
     let limits = resources.limits();
     let mut residual_budget = ntfs_inspect::StreamTransferBudget::new(
         limits.maximum_stream_bytes,

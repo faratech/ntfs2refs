@@ -4,6 +4,10 @@
 pub mod pages;
 #[cfg(windows)]
 pub mod source_pages;
+#[cfg(windows)]
+mod spilled_validation;
+#[cfg(windows)]
+pub use spilled_validation::ValidationStorage;
 use crate::{ntfs_admission, ntfs_inspect as ntfs, ntfs_security, ntfs_stream_plan};
 use anyhow::{Context, Result, ensure};
 pub use n2r_win32::sparse_layout::{LogicalRange, SparseLayout};
@@ -287,6 +291,14 @@ pub trait ExpectedObjectDomain: Serialize + expected_domain_sealed::Sealed {
     fn revalidate_domain(&self) -> Result<()> {
         Ok(())
     }
+    /// Working storage the validation of this domain may spill its indexes
+    /// to where they would not fit the admitted memory
+    /// ([`validate_expected_domain_with_storage`]). None by default: a
+    /// domain without the run's arena has none.
+    #[cfg(windows)]
+    fn validation_storage(&self) -> Result<Option<ValidationStorage>> {
+        Ok(None)
+    }
     #[cfg(windows)]
     fn require_paged_metadata(
         &self,
@@ -329,6 +341,20 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
     domain: &T,
     resources: ntfs_admission::ResourceProfile,
 ) -> Result<()> {
+    validate_expected_domain_with_storage(domain, resources, None)
+}
+
+/// [`validate_expected_domain`], which spills its identity, path and range
+/// indexes to `storage` where they would not fit the admitted share of the
+/// run's memory and storage is given (`spilled_validation`). Where they fit,
+/// or no storage is given, it is that validation exactly.
+pub(crate) fn validate_expected_domain_with_storage<T: ExpectedObjectDomain>(
+    domain: &T,
+    resources: ntfs_admission::ResourceProfile,
+    #[cfg_attr(not(windows), allow(unused_variables))] storage: Option<
+        &spilled_validation::ValidationStorage,
+    >,
+) -> Result<()> {
     let limits = resources.limits();
     let object_limit = resources.maximum_objects();
     let count = domain.object_count();
@@ -339,9 +365,19 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
         "expected general tree profile or root differs"
     );
     let resource_admission = resources.resource_admission()?;
+    let mut spill: Option<spilled_validation::Spill<'_>> = None;
     let resource_ranges = if let Some(admission) = resource_admission {
         domain.require_resource_metadata(admission)?;
-        Some(preflight_resource_indexes(domain, admission)?)
+        let (ranges, held) = preflight_resource_index_bytes(domain, admission, storage.is_none())?;
+        let fits = held.is_some_and(|n| n <= admission.budget.retained_index_bytes);
+        match storage {
+            Some(storage) if !fits => spill = Some(spilled_validation::Spill::begin(storage)?),
+            _ => ensure!(
+                fits,
+                "expected path/identity/physical-range indexes exceed admitted RAM"
+            ),
+        }
+        Some(ranges)
     } else {
         None
     };
@@ -355,7 +391,8 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
     // complete pass retains the old global reparse-ancestor check without
     // loading every object's streams or descriptors into memory.
     let mut reparse_paths = BTreeSet::new();
-    for index in 0..count {
+    // Spilled, a lookup of a parent finds whether it is a reparse object.
+    for index in 0..if spill.is_some() { 0 } else { count } {
         let object = domain.object(index)?;
         if object.reparse.is_some() {
             reparse_paths.insert(destination_key(&object.path, resources));
@@ -372,7 +409,7 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
     let drops = n2r_win32::plain_ledger::declared();
     let mut drops_met = BTreeSet::new();
     let mut source_ranges = Vec::new();
-    if let Some(ranges) = resource_ranges {
+    if let Some(ranges) = resource_ranges.filter(|_| spill.is_none()) {
         source_ranges.try_reserve_exact(ranges)?;
     }
     for index in 0..count {
@@ -489,11 +526,29 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
                     == 0
                 && (object.attributes & 16 != 0) == object.directory
                 && (object.attributes & 0x400 != 0) == object.reparse.is_some()
-                && identities.insert((object.record_number, object.sequence_number))
-                && !paths.contains_key(&path_key),
+                && match &mut spill {
+                    Some(spill) => spill.primary(
+                        index,
+                        object.record_number,
+                        object.sequence_number,
+                        &path_key,
+                        object.directory,
+                        object.reparse.is_some(),
+                    )?,
+                    None =>
+                        identities.insert((object.record_number, object.sequence_number))
+                            && !paths.contains_key(&path_key),
+                },
             "expected general tree object is invalid or duplicated"
         );
-        if !object.path.is_empty() {
+        if let Some(spill) = &mut spill {
+            if !object.path.is_empty() {
+                spill.parent(&destination_key(
+                    &object.path[..object.path.len() - 1],
+                    resources,
+                ))?;
+            }
+        } else if !object.path.is_empty() {
             ensure!(
                 (1..object.path.len()).all(|depth| !reparse_paths
                     .contains(&destination_key(&object.path[..depth], resources))),
@@ -505,7 +560,9 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
                 "expected tree parent is missing, is not a directory, or follows its child"
             );
         }
-        paths.insert(path_key, object.directory);
+        if spill.is_none() {
+            paths.insert(path_key, object.directory);
+        }
         ensure!(
             !object.directory || object.additional_names.is_empty(),
             "directory hard links are unsupported"
@@ -538,6 +595,13 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
                         .all(|part| valid_component_with_resources(part, resources)),
                 "expected additional file name is invalid or collides"
             );
+            if let Some(spill) = &mut spill {
+                spill.alias(
+                    &destination_key(alias, resources),
+                    &destination_key(&alias[..alias.len() - 1], resources),
+                )?;
+                continue;
+            }
             ensure!(
                 (1..alias.len())
                     .all(|depth| !reparse_paths
@@ -651,14 +715,25 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
                 .checked_add(stream.length)
                 .context("named stream byte overflow")?;
         }
-        for stream in object.data_streams() {
-            validate_stream_source(stream, &mut source_ranges)?;
+        if let Some(spill) = &mut spill {
+            let mut ranges = Vec::new();
+            for stream in object.data_streams() {
+                validate_stream_source(stream, &mut ranges)?;
+            }
+            spill.ranges(&ranges)?;
+        } else {
+            for stream in object.data_streams() {
+                validate_stream_source(stream, &mut source_ranges)?;
+            }
         }
     }
     // Additional names are created after all canonical objects. Their
     // directory parents may therefore occur later than the file's primary
     // path, but must still be real canonical directories, never aliases.
-    for index in 0..count {
+    if let Some(spill) = &mut spill {
+        spill.finish_names()?;
+    }
+    for index in 0..if spill.is_some() { 0 } else { count } {
         let owned = domain.object(index)?;
         let object = owned.as_ref();
         for alias in &object.additional_names {
@@ -683,12 +758,19 @@ pub(crate) fn validate_expected_domain<T: ExpectedObjectDomain>(
     );
     // Every object a drop is declared for is one of this tree's.
     drops.require_met(&drops_met).map_err(anyhow::Error::msg)?;
-    validate_source_overlap(&mut source_ranges)?;
+    let counted = match spill.take() {
+        Some(spill) => {
+            let counted = spill.range_count();
+            spill.finish_ranges()?;
+            usize::try_from(counted)?
+        }
+        None => {
+            validate_source_overlap(&mut source_ranges)?;
+            source_ranges.len()
+        }
+    };
     if let Some(ranges) = resource_ranges {
-        ensure!(
-            source_ranges.len() == ranges,
-            "expected source-range count changed"
-        );
+        ensure!(counted == ranges, "expected source-range count changed");
     }
     ensure!(
         bytes == domain.logical_bytes() && bytes <= limits.maximum_logical_bytes,
@@ -737,10 +819,11 @@ pub(crate) fn expected_path_fits(path: &[String], resource_based: bool) -> bool 
 /// budget. This pass reads pages, not payload data, and never materializes the
 /// whole tree. B-tree node/allocator overhead and UTF-8 case expansion are
 /// conservatively included in addition to the physical-range vector capacity.
-fn preflight_resource_indexes(
+fn preflight_resource_index_bytes(
     domain: &impl ExpectedObjectDomain,
     admission: n2r_win32::tree_resources::SourceResourceAdmission,
-) -> Result<usize> {
+    refuse: bool,
+) -> Result<(usize, Option<u64>)> {
     admission.validate()?;
     let mut bytes = 4096u64;
     let mut ranges = 0usize;
@@ -782,15 +865,22 @@ fn preflight_resource_indexes(
         let range_bytes = u64::try_from(ranges)?
             .checked_mul(32)
             .context("expected physical-range index overflow")?;
+        // Without working storage the indexes are held in memory: refused
+        // at the object they would grow beyond the admitted share at.
         ensure!(
-            bytes
-                .checked_add(range_bytes)
-                .is_some_and(|n| n <= admission.budget.retained_index_bytes),
+            !refuse
+                || bytes
+                    .checked_add(range_bytes)
+                    .is_some_and(|n| n <= admission.budget.retained_index_bytes),
             "expected path/identity/physical-range indexes exceed admitted RAM"
         );
     }
+    let range_bytes = u64::try_from(ranges)?
+        .checked_mul(32)
+        .context("expected physical-range index overflow")?;
     domain.revalidate_domain()?;
-    Ok(ranges)
+    // What the indexes would hold in memory (None: beyond u64).
+    Ok((ranges, bytes.checked_add(range_bytes)))
 }
 
 pub fn derive(raw: &ntfs::NtfsInspection) -> Result<Tree> {

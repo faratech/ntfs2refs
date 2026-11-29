@@ -1436,7 +1436,8 @@ fn validate_map_header(
         "recovery map facts require the pinned streaming resource profile"
     );
     expected.revalidate_domain()?;
-    shadow_tree::validate_expected_domain(expected, resources)?;
+    let storage = expected.validation_storage()?;
+    shadow_tree::validate_expected_domain_with_storage(expected, resources, storage.as_ref())?;
     let (selected_bytes, journal_bytes) = plan.validate_marker_profile(ticket.marker_profile)?;
     ensure!(
         expected.has_extent_only_streams()?

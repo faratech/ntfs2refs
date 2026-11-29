@@ -21,7 +21,8 @@ fn validate_expected_owner(
     resources: crate::ntfs_admission::ResourceProfile,
 ) -> Result<()> {
     expected.revalidate_domain()?;
-    shadow_tree::validate_expected_domain(expected, resources)?;
+    let storage = expected.validation_storage()?;
+    shadow_tree::validate_expected_domain_with_storage(expected, resources, storage.as_ref())?;
     if let Some(admission) = resources
         .count_admission()?
         .filter(|a| a.requires_paged_metadata())

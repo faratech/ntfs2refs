@@ -329,7 +329,10 @@ fn read_staged(
     stage: mpsc::SyncSender<Staged>,
     journal_path: &Path,
 ) -> Result<StagedRead> {
-    let send = |item: Staged| stage.send(item).map_err(|_| WriterStopped);
+    let send = |item: Staged| {
+        n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyReaderWait, || stage.send(item))
+            .map_err(|_| WriterStopped)
+    };
     let mut cuts = Cuts::new(WRITE);
     let mut staging: Option<Stage> = None;
     let mut staged_bytes = 0u64;
@@ -378,7 +381,10 @@ fn read_staged(
                 staging = Some(Stage {
                     offset,
                     length: 0,
-                    bytes: free.recv().map_err(|_| WriterStopped)?,
+                    bytes: n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyReaderWait, || {
+                        free.recv()
+                    })
+                    .map_err(|_| WriterStopped)?,
                     first: ordinal,
                     last: ordinal,
                 });
@@ -427,7 +433,9 @@ fn write_staged(
     if overlapped_depth >= 2 && target.io_profile().queue_depth >= 2 {
         if let Ok(mut queue) = target.open_overlapped_writer(overlapped_depth) {
             let mut writes = 0u64;
-            for item in staged {
+            while let Ok(item) =
+                n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || staged.recv())
+            {
                 let Stage {
                     offset,
                     length,
@@ -462,7 +470,9 @@ fn write_staged(
         }
     }
     let mut writes = 0u64;
-    for item in staged {
+    while let Ok(item) =
+        n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || staged.recv())
+    {
         let Stage {
             offset,
             length,

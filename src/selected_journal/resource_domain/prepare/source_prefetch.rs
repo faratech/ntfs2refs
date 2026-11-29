@@ -185,10 +185,10 @@ impl<'a, R: ReadSeek> PrefetchedSource<'a, R> {
             }
             let span = self.pending.pop_front().unwrap();
             self.recycle_current();
-            let buffer = self.lanes[span.lane]
-                .results
-                .recv()
-                .map_err(|_| io::Error::other("journal source prefetch lane stopped"))??;
+            let buffer = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceWait, || {
+                self.lanes[span.lane].results.recv()
+            })
+            .map_err(|_| io::Error::other("journal source prefetch lane stopped"))??;
             self.current = Some(ActiveSpan {
                 start: span.start,
                 length: span.length,
@@ -279,7 +279,11 @@ fn lane_loop<L: Read + Seek>(
 ) {
     let _sampled = n2r_win32::stack_sampler::helper();
     while let Ok((offset, length)) = jobs.recv() {
-        let Ok(mut buffer) = free.recv() else {
+        let Ok(mut buffer) =
+            n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceLaneWait, || {
+                free.recv()
+            })
+        else {
             return;
         };
         let res = reader
@@ -287,7 +291,12 @@ fn lane_loop<L: Read + Seek>(
             .and_then(|_| reader.read_exact(&mut buffer[..length]))
             .map(|()| buffer);
         let failed = res.is_err();
-        if results.send(res).is_err() || failed {
+        if n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceLaneWait, || {
+            results.send(res)
+        })
+        .is_err()
+            || failed
+        {
             return;
         }
     }

@@ -107,8 +107,44 @@ points! {
     Controls => "controls",
     Seeks => "seeks",
     ThreadStarts => "thread starts",
+    // Time a thread of a byte mover was blocked on one side of its bounded
+    // channel ([`wait`]): the threads' time added up, not wall clock. A side
+    // that waits a long time is the faster one; the other sets the pace.
+    // The capture's read lanes waiting for a free buffer or for room for
+    // what they read, and the comparison waiting for a lane's next chunk.
+    CaptureLaneSendWait => "capture lane send wait",
+    CaptureTakeWait => "capture take wait",
+    // The journal's source reads: its lanes waiting for room, and the
+    // journal waiting for the source bytes of its next rows.
+    JournalSourceLaneWait => "journal source lane send wait",
+    JournalSourceWait => "journal source wait",
+    // A reader waiting for a digest worker to take its bytes or to give a
+    // buffer back.
+    JournalDigestWait => "journal digest wait",
+    // The apply's writer waiting for the next staged write, and its reader
+    // waiting for the writer to take one or to give a buffer back.
+    ApplyWriterWait => "apply writer wait",
+    ApplyReaderWait => "apply reader wait",
+    // The process's processor time, as Windows counts it, written as running
+    // totals at the same boundaries as the counts above: the time is all
+    // threads' added up, and the calls are the times it was read.
+    UserCpu => "user CPU",
+    KernelCpu => "kernel CPU",
 }
 const COUNT: usize = LABELS.len();
+
+/// The points of the `threads:` line, in its order.
+const THREAD_POINTS: [Point; 9] = [
+    Point::CaptureLaneSendWait,
+    Point::CaptureTakeWait,
+    Point::JournalSourceLaneWait,
+    Point::JournalSourceWait,
+    Point::JournalDigestWait,
+    Point::ApplyWriterWait,
+    Point::ApplyReaderWait,
+    Point::UserCpu,
+    Point::KernelCpu,
+];
 
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static NANOS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
@@ -141,6 +177,19 @@ pub fn scope(point: Point) -> Scope {
         point,
         started: Instant::now(),
     }
+}
+
+/// Time a thread is blocked on a channel, under one of the wait points:
+/// one call, and the time until the returned scope is dropped.
+pub fn wait(point: Point) -> Scope {
+    scope(point)
+}
+
+/// `blocking()` timed under the wait point `point`: for a receive or a send
+/// that is an expression of its own (`let Ok(x) = waited(..) else {..}`).
+pub fn waited<T>(point: Point, blocking: impl FnOnce() -> T) -> T {
+    let _waiting = wait(point);
+    blocking()
 }
 
 pub fn add_bytes(point: Point, bytes: u64) {
@@ -227,6 +276,14 @@ fn sample_os() -> [u64; 4] {
             CALLS[point as usize].fetch_max(calls, Relaxed);
             BYTES[point as usize].fetch_max(bytes, Relaxed);
         }
+        // Windows counts processor time in units of 100 ns.
+        for (point, units) in [
+            (Point::UserCpu, process.user_time_100ns),
+            (Point::KernelCpu, process.kernel_time_100ns),
+        ] {
+            CALLS[point as usize].fetch_add(1, Relaxed);
+            NANOS[point as usize].fetch_max(units.saturating_mul(100), Relaxed);
+        }
     }
     [
         Point::ProcessReads,
@@ -285,6 +342,45 @@ fn ops_between(from: Ops, to: Ops) -> Ops {
 
 fn ops_add(total: Ops, more: Ops) -> Ops {
     std::array::from_fn(|index| total[index].saturating_add(more[index]))
+}
+
+/// The `threads:` line of a phase: how long the byte movers' threads were
+/// blocked on each side of their channels, and the processor time the
+/// process used. Nothing when none of it moved.
+fn threads_line(name: &str, from: &[Row; COUNT], to: &[Row; COUNT]) -> Option<String> {
+    let mut text = format!("threads: {name}");
+    let mut any = false;
+    for point in THREAD_POINTS {
+        let index = point as usize;
+        let calls = to[index].0.saturating_sub(from[index].0);
+        let nanos = to[index].1.saturating_sub(from[index].1);
+        if calls == 0 && nanos == 0 {
+            continue;
+        }
+        any = true;
+        text.push_str(&format!(
+            " | {} {:.1}s x{calls}",
+            LABELS[index],
+            nanos as f64 / 1e9
+        ));
+    }
+    any.then_some(text)
+}
+
+/// Prints the lines of a phase that ended with the counters at `now`.
+fn print_phase(previous: &Current, now: &[Row; COUNT]) {
+    eprintln!(
+        "{}",
+        line(
+            &previous.name,
+            previous.started.elapsed().as_secs_f64(),
+            &previous.at_start,
+            now
+        )
+    );
+    if let Some(threads) = threads_line(&previous.name, &previous.at_start, now) {
+        eprintln!("{threads}");
+    }
 }
 
 struct Steps {
@@ -442,15 +538,7 @@ pub fn phase(name: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(previous) = current.take() {
-        eprintln!(
-            "{}",
-            line(
-                &previous.name,
-                previous.started.elapsed().as_secs_f64(),
-                &previous.at_start,
-                &now
-            )
-        );
+        print_phase(&previous, &now);
         finish_steps(&previous.name, ops);
     }
     *current = Some(Current {
@@ -646,15 +734,7 @@ pub fn finish() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     if let Some(previous) = previous {
-        eprintln!(
-            "{}",
-            line(
-                &previous.name,
-                previous.started.elapsed().as_secs_f64(),
-                &previous.at_start,
-                &now
-            )
-        );
+        print_phase(&previous, &now);
         finish_steps(&previous.name, ops);
     }
     let started = PROCESS_START
@@ -861,6 +941,51 @@ mod tests {
             ops_steps_line("apply", &steps.done),
             "ops-steps: apply | walk r15 w11 o10 pf10 | place r1 w0 o0 pf6"
         );
+    }
+
+    /// The `threads:` line has the wait points and the processor time that
+    /// moved in the phase, in a fixed order, and nothing else.
+    #[test]
+    fn the_threads_line_has_the_waits_and_the_processor_time() {
+        let from = [(0, 0, 0); COUNT];
+        let mut to = [(0, 0, 0); COUNT];
+        assert_eq!(threads_line("apply", &from, &to), None);
+        to[Point::KernelCpu as usize] = (2, 1_500_000_000, 0);
+        to[Point::ApplyWriterWait as usize] = (7, 2_000_000_000, 0);
+        to[Point::Opens as usize] = (9, 0, 0);
+        assert_eq!(
+            threads_line("apply", &from, &to).as_deref(),
+            Some("threads: apply | apply writer wait 2.0s x7 | kernel CPU 1.5s x2")
+        );
+    }
+
+    #[test]
+    fn a_wait_is_one_call_with_its_time() {
+        let before = snapshot();
+        let answer = waited(Point::CaptureTakeWait, || 42);
+        assert_eq!(answer, 42);
+        let after = snapshot();
+        let index = Point::CaptureTakeWait as usize;
+        assert!(after[index].0 > before[index].0);
+    }
+
+    /// The process's processor time is read with its other counts, in
+    /// nanoseconds.
+    #[test]
+    fn the_processor_time_is_read_as_a_running_total() {
+        let before = snapshot();
+        let spin = Instant::now();
+        let mut sum = 0u64;
+        while spin.elapsed().as_millis() < 50 {
+            sum = sum.wrapping_add(std::hint::black_box(1));
+        }
+        assert!(sum > 0);
+        sample_os();
+        let after = snapshot();
+        let user = Point::UserCpu as usize;
+        assert!(after[user].0 > before[user].0);
+        assert!(after[user].1 >= before[user].1);
+        assert!(after[user].1 > 0, "{:?}", after[user]);
     }
 
     #[test]

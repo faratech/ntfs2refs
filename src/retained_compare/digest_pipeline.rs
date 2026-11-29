@@ -150,12 +150,16 @@ impl Pipeline {
                 self.spare -= 1;
                 Vec::with_capacity(self.chunk_bytes)
             }
-            Err(TryRecvError::Empty) => match recycled.recv() {
-                Ok(buffer) => buffer,
-                Err(_) => {
-                    return Err(self.worker_stopped("digest worker stopped before recycling"));
+            Err(TryRecvError::Empty) => {
+                match n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+                    recycled.recv()
+                }) {
+                    Ok(buffer) => buffer,
+                    Err(_) => {
+                        return Err(self.worker_stopped("digest worker stopped before recycling"));
+                    }
                 }
-            },
+            }
             Err(TryRecvError::Disconnected) => {
                 return Err(self.worker_stopped("digest worker stopped before recycling"));
             }
@@ -173,13 +177,11 @@ impl Pipeline {
             self.filling = Some(filling);
             return Ok(());
         }
-        if self
-            .input
-            .as_ref()
-            .context("closed digest input channel")?
-            .send(filling)
-            .is_err()
-        {
+        let input = self.input.as_ref().context("closed digest input channel")?;
+        let sent = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            input.send(filling)
+        });
+        if sent.is_err() {
             return Err(self.worker_stopped("digest worker stopped before accepting input"));
         }
         Ok(())
@@ -422,11 +424,14 @@ impl RecordDigests {
             Err(TryRecvError::Empty) => {
                 // The record's end may still be gathered here.
                 self.hand_over()?;
-                let received = self
+                let digests = self
                     .digests
                     .as_ref()
-                    .context("closed record digest channel")?
-                    .recv();
+                    .context("closed record digest channel")?;
+                let received =
+                    n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+                        digests.recv()
+                    });
                 match received {
                     Ok(digest) => digest,
                     Err(_) => {
@@ -458,14 +463,18 @@ impl RecordDigests {
                 self.second = true;
                 RecordChunk::new(self.chunk_bytes)
             }
-            Err(TryRecvError::Empty) => match recycled.recv() {
-                Ok(chunk) => chunk,
-                Err(_) => {
-                    return Err(
-                        self.worker_stopped("record digest worker stopped before recycling")
-                    );
+            Err(TryRecvError::Empty) => {
+                match n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+                    recycled.recv()
+                }) {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        return Err(
+                            self.worker_stopped("record digest worker stopped before recycling")
+                        );
+                    }
                 }
-            },
+            }
             Err(TryRecvError::Disconnected) => {
                 return Err(self.worker_stopped("record digest worker stopped before recycling"));
             }
@@ -484,13 +493,14 @@ impl RecordDigests {
             self.filling = Some(filling);
             return Ok(());
         }
-        if self
+        let input = self
             .input
             .as_ref()
-            .context("closed record digest input channel")?
-            .send(filling)
-            .is_err()
-        {
+            .context("closed record digest input channel")?;
+        let sent = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            input.send(filling)
+        });
+        if sent.is_err() {
             return Err(self.worker_stopped("record digest worker stopped before accepting input"));
         }
         Ok(())

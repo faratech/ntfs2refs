@@ -244,6 +244,7 @@ impl HashedBehind {
     }
 
     fn hand_over(&mut self) -> io::Result<()> {
+        let _waiting = crate::perf::wait(crate::perf::Point::JournalDigestWait);
         let next = match self.free.as_ref().map(std::sync::mpsc::Receiver::recv) {
             Some(Ok(next)) => next,
             _ => return Err(self.stopped()),

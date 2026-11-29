@@ -186,7 +186,7 @@ impl CopyPrefetch {
         let Some(ahead) = self.ahead.take() else {
             return Ok(None);
         };
-        let (lanes, batch) = ahead.join().map_err(|_| {
+        let (lanes, batch) = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceWait, || ahead.join()).map_err(|_| {
             io::Error::other(
                 "journal preparation: the thread reading COPY rows' source bytes ahead, through read lanes of the frozen source, panicked",
             )

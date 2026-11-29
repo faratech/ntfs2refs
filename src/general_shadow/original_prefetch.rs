@@ -275,7 +275,10 @@ impl OriginalPrefetch {
                         }
                         if span.chunk_count == 1 {
                             let (offset, length) = chunks[span.first_chunk];
-                            let Ok(mut buffer) = free_rx.recv() else {
+                            let Ok(mut buffer) = n2r_win32::perf::waited(
+                                n2r_win32::perf::Point::CaptureLaneSendWait,
+                                || free_rx.recv(),
+                            ) else {
                                 return;
                             };
                             buffer.resize(length, 0);
@@ -289,7 +292,13 @@ impl OriginalPrefetch {
                                     bytes: buffer,
                                 });
                             let stop = result.is_err();
-                            if filled_tx.send(result).is_err() || stop {
+                            if n2r_win32::perf::waited(
+                                n2r_win32::perf::Point::CaptureLaneSendWait,
+                                || filled_tx.send(result),
+                            )
+                            .is_err()
+                                || stop
+                            {
                                 return;
                             }
                         } else {
@@ -300,7 +309,10 @@ impl OriginalPrefetch {
                                 for &(offset, length) in
                                     &chunks[span.first_chunk..span.first_chunk + span.chunk_count]
                                 {
-                                    let Ok(mut buffer) = free_rx.recv() else {
+                                    let Ok(mut buffer) = n2r_win32::perf::waited(
+                                        n2r_win32::perf::Point::CaptureLaneSendWait,
+                                        || free_rx.recv(),
+                                    ) else {
                                         return;
                                     };
                                     let rel = (offset - span.start) as usize;
@@ -312,7 +324,12 @@ impl OriginalPrefetch {
                                             .then(|| crate::parallel_digest::xxh3_128(&buffer)),
                                         bytes: buffer,
                                     };
-                                    if filled_tx.send(Ok(item)).is_err() {
+                                    if n2r_win32::perf::waited(
+                                        n2r_win32::perf::Point::CaptureLaneSendWait,
+                                        || filled_tx.send(Ok(item)),
+                                    )
+                                    .is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -323,7 +340,10 @@ impl OriginalPrefetch {
                                 for &(offset, length) in
                                     &chunks[span.first_chunk..span.first_chunk + span.chunk_count]
                                 {
-                                    let Ok(mut buffer) = free_rx.recv() else {
+                                    let Ok(mut buffer) = n2r_win32::perf::waited(
+                                        n2r_win32::perf::Point::CaptureLaneSendWait,
+                                        || free_rx.recv(),
+                                    ) else {
                                         return;
                                     };
                                     buffer.resize(length, 0);
@@ -337,7 +357,13 @@ impl OriginalPrefetch {
                                             bytes: buffer,
                                         });
                                     let stop = result.is_err();
-                                    if filled_tx.send(result).is_err() || stop {
+                                    if n2r_win32::perf::waited(
+                                        n2r_win32::perf::Point::CaptureLaneSendWait,
+                                        || filled_tx.send(result),
+                                    )
+                                    .is_err()
+                                        || stop
+                                    {
                                         return;
                                     }
                                 }
@@ -362,11 +388,11 @@ impl OriginalPrefetch {
     pub(crate) fn next(&mut self, offset: u64, count: usize) -> Result<PrefetchedChunk> {
         let turn = self.next;
         let lane = self.lanes.get(turn).context("prefetch has ended")?;
-        let chunk = lane
-            .filled
-            .recv()
-            .map_err(|_| anyhow::anyhow!("prefetch stopped early"))?
-            .with_context(|| format!("reading {count} bytes at partition offset {offset} ahead"))?;
+        let chunk = n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureTakeWait, || {
+            lane.filled.recv()
+        })
+        .map_err(|_| anyhow::anyhow!("prefetch stopped early"))?
+        .with_context(|| format!("reading {count} bytes at partition offset {offset} ahead"))?;
         self.last = turn;
         self.span_left = self.span_left.saturating_sub(1);
         if self.span_left == 0 {
@@ -568,7 +594,9 @@ impl LaneReads {
             if let Some(result) = self.arrived.remove(&ticket) {
                 return result;
             }
-            match self.results.recv() {
+            match n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureTakeWait, || {
+                self.results.recv()
+            }) {
                 Ok((arrived, result)) => {
                     self.arrived.insert(arrived, result);
                 }

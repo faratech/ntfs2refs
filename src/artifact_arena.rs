@@ -1735,12 +1735,10 @@ impl ArtifactArena {
         ensure!(
             admission.budget == self.0.budget
                 && admission.native_pages == expected
-                && admission.schema_version
-                    == (if state.windows_native_allocation {
-                        2
-                    } else {
-                        1
-                    })
+                // Schema 2 pins the Windows allocation and 1 the other;
+                // schema 3 pins either by its pages.
+                && matches!(admission.schema_version, 1..=3)
+                && admission.windows_native_allocation() == state.windows_native_allocation
                 && (!state.windows_native_allocation
                     || !state.groups.contains_key(&ArtifactGroup::LegacyExpectation)),
             "native observation admission differs from its actual arena allocation"

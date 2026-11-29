@@ -9,6 +9,7 @@ mod enrollment;
 mod memory;
 pub(super) mod metadata;
 pub(in crate::shadow_native) mod object_handles;
+mod parallel;
 mod placeholders;
 use placeholders::StreamSlots;
 mod placement;
@@ -2742,10 +2743,40 @@ fn allocate_domain_with_memory(
     // Its descriptor is constant rather than derived from source ACLs.
     let sd = private_descriptor()?;
     let mut system_directory_indices = Vec::new();
+    // Directories and ordinary files made ahead (`parallel`), taken here in
+    // index order. Off without a payer, or switched off.
+    let create_payer = memory
+        .as_ref()
+        .map(|m| m.payer())
+        .zip(parallel::create_helpers());
+    let mut ahead = parallel::Ahead::default();
     (|| -> io::Result<()> {
         for index in 0..input.len() {
             failing_object.set(index);
             allocation_progress(1, index as u64);
+            if let Some((payer, helpers)) = &create_payer
+                && ahead.wants_look_at(index)
+            {
+                ahead = parallel::look_ahead(
+                    index,
+                    input,
+                    &root,
+                    pair.shadow.identity.partition_bytes,
+                    payer.as_ref(),
+                    *helpers,
+                    files.round_limit(),
+                    |at| {
+                        failing_object.set(at);
+                        input.before_mutation(0)
+                    },
+                    |at, item| {
+                        failing_object.set(at);
+                        input.before_mutation(0)?;
+                        make_private_directory(&root, item, &sd, at)
+                    },
+                )?;
+                failing_object.set(index);
+            }
             let owner = input.object(index)?;
             let item = owner.input();
             let row_memory = memory
@@ -2872,37 +2903,16 @@ fn allocate_domain_with_memory(
                 continue;
             }
             if item.directory {
-                let private = Input {
-                    components: item.components,
-                    additional_names: &[],
-                    directory: true,
-                    times: item.times,
-                    attributes: 16,
-                    security: &sd,
-                    expected_api_security: None,
-                    extended_attributes: None,
-                    reparse: None,
-                    // The directory is made with its source's mark, while
-                    // it is empty: what is made inside it afterwards may
-                    // depend on the mark.
-                    case_sensitive: item.case_sensitive,
-                    payload: &[],
-                    expected_length: None,
-                    expected_sha256: None,
-                    source_offset: None,
-                    source_runs: vec![],
-                    named_streams: Vec::new(),
-                    sparse: None,
+                // A directory made ahead had its mutation check before it
+                // was made.
+                let handle = match ahead.take_directory(index) {
+                    Some(made) => made?,
+                    None => {
+                        input.before_mutation(0)?;
+                        make_private_directory(&root, &item, &sd, index)?
+                    }
                 };
-                input.before_mutation(0)?;
-                metadata_targets.insert(
-                    index,
-                    create_directory_with_handle(
-                        &format!("{root}{}", item.components.join("\\")),
-                        &private,
-                        index,
-                    )?,
-                );
+                metadata_targets.insert(index, handle);
                 // A directory's named streams, made beside it as a file's
                 // are: their data is placed and supplied like any other
                 // named stream's. (Admitted only where they are carried.)
@@ -2944,7 +2954,11 @@ fn allocate_domain_with_memory(
                 }
             } else {
                 let key = StreamKey::unnamed(index);
-                input.before_mutation(0)?;
+                // A file made ahead had its mutation check before it was made.
+                let made = ahead.take(index);
+                if made.is_none() {
+                    input.before_mutation(0)?;
+                }
                 if let Some(layout) = item.sparse {
                     let target = sparse_stream::Target::create(
                         &root,
@@ -2964,15 +2978,16 @@ fn allocate_domain_with_memory(
                         pair.shadow.identity.partition_bytes,
                     )?;
                 } else {
-                    files.insert(
-                        key.clone(),
-                        unwritten::PrivatePlaceholder::allocate_named(
+                    let placeholder = match made {
+                        Some(made) => made?,
+                        None => unwritten::PrivatePlaceholder::allocate_named(
                             &root,
                             item.components,
                             item.logical_length(),
                             pair.shadow.identity.partition_bytes,
                         )?,
-                    )?;
+                    };
+                    files.insert(key.clone(), placeholder)?;
                 }
                 for named in &item.named_streams {
                     input.before_mutation(0)?;
@@ -3123,6 +3138,41 @@ fn allocate_domain_with_memory(
     drop(sd);
     drop(global_query_memory);
     Ok(tree)
+}
+
+/// A directory of the user namespace, made fresh with the private
+/// descriptor and its source's case-sensitive mark, while it is empty: what
+/// is made inside it afterwards may depend on the mark.
+fn make_private_directory(
+    root: &str,
+    item: &Input<'_>,
+    sd: &[u8],
+    index: usize,
+) -> io::Result<File> {
+    let private = Input {
+        components: item.components,
+        additional_names: &[],
+        directory: true,
+        times: item.times,
+        attributes: 16,
+        security: sd,
+        expected_api_security: None,
+        extended_attributes: None,
+        reparse: None,
+        case_sensitive: item.case_sensitive,
+        payload: &[],
+        expected_length: None,
+        expected_sha256: None,
+        source_offset: None,
+        source_runs: vec![],
+        named_streams: Vec::new(),
+        sparse: None,
+    };
+    create_directory_with_handle(
+        &format!("{root}{}", item.components.join("\\")),
+        &private,
+        index,
+    )
 }
 
 pub(super) fn private_descriptor() -> io::Result<Vec<u8>> {

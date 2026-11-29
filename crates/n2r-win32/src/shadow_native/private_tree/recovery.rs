@@ -823,7 +823,7 @@ fn adopt_recovery_domain(
         metadata::input_digest_domain(input)?
     };
     let token = Arc::new(());
-    let tree = PrivateTree {
+    let mut tree = PrivateTree {
         files,
         stream_slots,
         sparse_targets,
@@ -860,6 +860,7 @@ fn adopt_recovery_domain(
         construction_enrollment: Some(observation),
         memory: Some(memory),
     };
+    tree.bound_placeholder_handles()?;
     tree.require_source_excluded()?;
     tree.require_dedicated_shadow_boundary()?;
     placement::audit_recovered_maps(&tree, remaining_bytes, remaining_submissions)?;

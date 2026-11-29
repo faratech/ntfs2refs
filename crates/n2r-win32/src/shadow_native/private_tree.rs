@@ -1725,6 +1725,37 @@ impl PrivateTree {
         result
     }
 
+    /// The handles the admission leaves for open placeholders: its slots,
+    /// less what the fences count beside them (sparse targets, metadata
+    /// handles, the carrier directory, the dedicated source, the shadow's
+    /// root and the eight for the volume, privileges and control opens),
+    /// the two the placeholders' own reopening holds (a duplicate of the
+    /// volume and the shadow's root), and what the helpers of two supply
+    /// batches at once may hold (three for each available core, as
+    /// `supply_snapshot::handles_admit_helpers` admits them).
+    fn placeholder_handle_limit(&self) -> Option<usize> {
+        let admission = self.metadata_resource_admission?;
+        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get()) as u64;
+        let beside = (self.sparse_targets.len() as u64)
+            .saturating_add(self.metadata_targets.len() as u64)
+            .saturating_add(u64::from(self.carrier_directory.is_some()))
+            .saturating_add(u64::from(self.dedicated_source.is_some()))
+            .saturating_add(1)
+            .saturating_add(8)
+            .saturating_add(2)
+            .saturating_add(threads.saturating_mul(3 * 2));
+        Some(usize::try_from(admission.budget.handle_slots.saturating_sub(beside)).unwrap_or(usize::MAX))
+    }
+
+    /// Holds the placeholders' window to the admission's handles
+    /// ([`Self::placeholder_handle_limit`]), closing what is beyond.
+    fn bound_placeholder_handles(&mut self) -> io::Result<()> {
+        match self.placeholder_handle_limit() {
+            Some(limit) => self.files.set_handle_limit(limit),
+            None => Ok(()),
+        }
+    }
+
     fn require_source_excluded_now(&self) -> io::Result<()> {
         let _timed = crate::perf::scope(crate::perf::Point::Fence);
         if let Some(admission) = self.metadata_resource_admission {
@@ -3048,7 +3079,7 @@ fn allocate_domain_with_memory(
         let _digest_memory = memory.as_ref().map(|m| m.metadata_digest()).transpose()?;
         metadata::input_digest_domain(input)?
     };
-    let tree = PrivateTree {
+    let mut tree = PrivateTree {
         files,
         stream_slots,
         sparse_targets,
@@ -3081,6 +3112,7 @@ fn allocate_domain_with_memory(
         construction_enrollment,
         memory,
     };
+    tree.bound_placeholder_handles()?;
     tree.require_source_excluded()?;
     tree.require_dedicated_shadow_boundary()?;
     if let Some(memory) = &tree.memory {

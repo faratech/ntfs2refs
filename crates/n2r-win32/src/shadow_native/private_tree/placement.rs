@@ -2102,7 +2102,9 @@ impl<'p> TrackingQueries<'p> {
         self.runs = Vec::new();
         self._lists = None;
         self.start = position;
-        self.end = position.saturating_add(TRACKING_ROUND).min(slots.len());
+        // No more than the placeholders' window may hold open at once.
+        let round = TRACKING_ROUND.min(tree.files.round_limit());
+        self.end = position.saturating_add(round).min(slots.len());
         let count = self.end - self.start;
         let wanted = std::thread::available_parallelism()
             .map_or(1, |cores| cores.get())
@@ -3175,7 +3177,9 @@ fn run_domain_inner(
     // The streams are taken a round at a time, each round's placeholders
     // held open together while its helpers compare them: never every
     // stream of the tree open at once.
-    for round in indexes.chunks(FINAL_COMPARISON_ROUND) {
+    // No more than the placeholders' window may hold open at once.
+    let round_streams = FINAL_COMPARISON_ROUND.min(tree.files.round_limit());
+    for round in indexes.chunks(round_streams) {
         let files: Vec<(usize, super::placeholders::Held)> = round
             .iter()
             .map(|&index| tree.file_by_slot(index).map(|file| (index, file)))

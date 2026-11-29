@@ -337,7 +337,12 @@ fn prepare_batch<'tree>(
 ) -> Option<Prepared<'tree>> {
     let payer = payer_beside(tree, batches)?;
     let mut ready: Vec<Ready<'_>> = Vec::new();
-    for (slot, request) in streams.iter().enumerate() {
+    // Each stream's placeholder is held open until its helper has observed
+    // it: a batch takes no more than the placeholders' window leaves for
+    // it beside the other batches that may observe at once. The streams
+    // beyond are taken by themselves or handed over again.
+    let most = (tree.files.round_limit() / batches.max(1)).max(1);
+    for (slot, request) in streams.iter().take(most).enumerate() {
         match prepare(
             tree,
             payer.as_ref(),

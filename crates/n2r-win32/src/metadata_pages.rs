@@ -861,15 +861,20 @@ fn entry(file: &mut File, index: u64, page: u64) -> io::Result<Entry> {
         )?,
         &mut raw,
     )?;
+    parse_entry(&raw)
+}
+/// One page's entry of an index whose bytes are at hand: read from the file
+/// ([`entry`]) or kept in memory ([`IndexEntries`]), with the same check.
+fn parse_entry(raw: &[u8; 64]) -> io::Result<Entry> {
     require(
         raw[24..32] == [0; 8],
         "metadata index reserved bytes differ",
     )?;
     Ok(Entry {
-        offset: u64_at(&raw, 0),
-        bytes: u32_at(&raw, 8),
-        count: u32_at(&raw, 12),
-        first: u64_at(&raw, 16),
+        offset: u64_at(raw, 0),
+        bytes: u32_at(raw, 8),
+        count: u32_at(raw, 12),
+        first: u64_at(raw, 16),
         sha: raw[32..].try_into().unwrap(),
     })
 }
@@ -892,7 +897,7 @@ fn load_page(
     require(
         e.bytes as u64 > FRAME
             && e.bytes <= budget.max_page_bytes
-            && (e.bytes as u64 - FRAME) <= body_limit as u64
+            && e.bytes as u64 <= body_limit as u64
             && e.offset >= HEADER
             && add(e.offset, e.bytes as u64)? <= data_end
             && e.count > 0
@@ -902,19 +907,21 @@ fn load_page(
     let _timed = crate::perf::scope(crate::perf::Point::PageLoad);
     crate::perf::add_bytes(crate::perf::Point::PageLoad, e.bytes as u64);
     crate::perf::add_page_load(purpose, e.bytes as u64);
-    let mut frame = [0; 64];
-    read_at(file, e.offset, &mut frame)?;
+    // The frame and the body in one read: `body` holds the frame first
+    // ([`payload`] is the body after it), and the frame is held to the
+    // index entry before anything in the body is used.
+    body.resize(e.bytes as usize, 0);
+    read_at(file, e.offset, body)?;
+    let (frame, body) = body.split_at(FRAME as usize);
     require(
         frame[..8] == PAGE_MAGIC
-            && u32_at(&frame, 8) as u64 == e.bytes as u64 - FRAME
-            && u32_at(&frame, 12) == e.count
-            && u64_at(&frame, 16) == e.first
+            && u32_at(frame, 8) as u64 == e.bytes as u64 - FRAME
+            && u32_at(frame, 12) == e.count
+            && u64_at(frame, 16) == e.first
             && frame[24..32] == [0; 8]
             && frame[32..] == e.sha,
         "metadata page/index association differs",
     )?;
-    body.resize(e.bytes as usize - FRAME as usize, 0);
-    file.read_exact(body)?;
     statistics.page_loads = statistics.page_loads.saturating_add(1);
     if let Some(known) = known_sum {
         return require(
@@ -931,6 +938,10 @@ fn load_page(
         page_digest(algorithm, body)? == e.sha,
         "metadata page digest differs",
     )
+}
+/// The body of a page [`load_page`] loaded, after its frame.
+fn payload(loaded: &[u8]) -> &[u8] {
+    &loaded[FRAME as usize..]
 }
 fn record_at(body: &[u8], at: usize) -> io::Result<(usize, &[u8], &[u8])> {
     require(
@@ -989,6 +1000,56 @@ struct CachedPage {
     starts: Vec<u32>,
 }
 
+/// A page slot after the first one, the most recently used first in
+/// `Reader::others`.
+enum Slot {
+    /// Paid for by the reader's owner ([`Reader::install_second_page_cache`])
+    /// for as long as the reader lives.
+    Prepaid(CachedPage),
+    /// Paid for from the run's ledger when a miss made it
+    /// ([`crate::evict::pay_for_cache`]), and given up with its payment when
+    /// memory is short. The entry is kept beside it, so finding a page asks
+    /// no slot for its contents (which would count as a use).
+    Leased {
+        entry: Option<Entry>,
+        page: crate::evict::Evictable<LeasedPage>,
+    },
+}
+struct LeasedPage {
+    record: Option<(u64, usize, usize)>,
+    body: Vec<u8>,
+    starts: Vec<u32>,
+    _paid: Box<dyn std::any::Any + Send>,
+}
+impl Slot {
+    /// The page this slot holds, unless it was given up.
+    fn entry(&self) -> Option<Entry> {
+        match self {
+            Slot::Prepaid(page) => page.entry,
+            Slot::Leased { entry, page } => entry.filter(|_| page.is_held()),
+        }
+    }
+    fn is_held(&self) -> bool {
+        match self {
+            Slot::Prepaid(_) => true,
+            Slot::Leased { page, .. } => page.is_held(),
+        }
+    }
+}
+/// The most page slots a reader adds by itself, each paid for from the
+/// run's ledger on a miss that is not the next page of a forward pass.
+const LEASED_PAGE_SLOTS: usize = 6;
+
+/// The page index of a file, kept in memory after it was read and held to
+/// the footer's digest when the reader opened: a lookup then reads one page,
+/// not the index entries of a binary search first. Paid for from the run's
+/// ledger and given up with its payment when memory is short; the index is
+/// then read from the file again.
+struct IndexEntries {
+    raw: Vec<[u8; 64]>,
+    _paid: Option<Box<dyn std::any::Any + Send>>,
+}
+
 /// The largest file a reader will decide by itself to hold in memory.
 const AUTO_RESIDENT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -1021,10 +1082,17 @@ pub struct Reader {
     // Whose they are: the writer's, or a reader's.
     page_sums_written: bool,
     body_limit: usize,
-    // Optional second authenticated page, supplied by an explicitly prepaid
-    // caller. The primary slot is most recently used; swaps retain each page's
-    // own record cursor and never share buffers across Reader/file ownership.
-    secondary: Option<CachedPage>,
+    // The page slots after the first, most recently used first: a second
+    // authenticated page supplied by an explicitly prepaid caller, and the
+    // slots the reader adds itself while the run's ledger pays for them
+    // (none for a reader read page by page). The primary slot is most
+    // recently used; swaps retain each page's own record cursor and never
+    // share buffers across Reader/file ownership.
+    others: Vec<Slot>,
+    // The page loaded last, to tell a forward pass from other access.
+    last_loaded: Option<u64>,
+    // The verified page index in memory, while the ledger pays for it.
+    index_entries: Option<crate::evict::Evictable<IndexEntries>>,
     // Every authenticated page, with each record's start offset. When present,
     // lookups do no file I/O, no re-hash and no in-page scan.
     // Every page, held in memory while the run's ledger has room for it:
@@ -1067,16 +1135,17 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 impl Reader {
-    /// Pre-allocation body bound for an actual held ordinary file length.
-    /// This is sizing only; open still authenticates the exact file, format,
-    /// purpose, pinned budget and complete SHA before returning any record.
+    /// Pre-allocation body bound for an actual held ordinary file length:
+    /// one page with its frame, which is read with it. This is sizing only;
+    /// open still authenticates the exact file, format, purpose, pinned
+    /// budget and complete SHA before returning any record.
     pub fn body_capacity_for_file(budget: PageBudget, actual_file_bytes: u64) -> io::Result<usize> {
         budget.validate()?;
         require(
             (HEADER + FOOTER..=budget.max_file_bytes).contains(&actual_file_bytes),
             "metadata file size exceeds pinned budget",
         )?;
-        usize::try_from((u64::from(budget.max_page_bytes) - FRAME).min(actual_file_bytes))
+        usize::try_from(u64::from(budget.max_page_bytes).min(actual_file_bytes))
             .map_err(io::Error::other)
     }
 
@@ -1177,16 +1246,36 @@ impl Reader {
                 .ok_or_else(|| io::Error::other("metadata index byte length overflow"))?,
         )
         .map_err(|_| io::Error::other("metadata index exceeds address space"))?;
-        let mut index_buf = vec![0u8; index_bytes.min(64 * 1024)];
-        if index_bytes != 0 {
-            file.seek(SeekFrom::Start(index))?;
-            let mut remaining = index_bytes;
-            while remaining != 0 {
-                let n = remaining.min(index_buf.len());
-                file.read_exact(&mut index_buf[..n])?;
-                index_hash.update(&index_buf[..n]);
-                remaining -= n;
+        // The index is kept in memory as it is hashed, under the check-once
+        // policy, where the run's ledger pays for it (a tool or a test
+        // without one keeps it, as it keeps a resident file). Without it
+        // every lookup reads index entries from the file first.
+        let mut held_index: Option<IndexEntries> = None;
+        if index_bytes != 0 && crate::verify_policy::checks_once() {
+            let paid = match crate::evict::pay_for_cache(index_bytes as u64) {
+                crate::evict::CachePayment::Paid(paid) => Some(Some(paid)),
+                crate::evict::CachePayment::NoLedger => Some(None),
+                crate::evict::CachePayment::Refused => None,
+            };
+            if let Some(paid) = paid {
+                let mut raw = Vec::new();
+                if raw.try_reserve_exact(index_bytes / INDEX as usize).is_ok() {
+                    held_index = Some(IndexEntries { raw, _paid: paid });
+                }
             }
+        }
+        let mut index_buf = vec![0u8; index_bytes.min(64 * 1024)];
+        let mut done = 0;
+        while done != index_bytes {
+            let n = (index_bytes - done).min(index_buf.len());
+            read_exact_at(&file, add(index, done as u64)?, &mut index_buf[..n])?;
+            index_hash.update(&index_buf[..n]);
+            if let Some(IndexEntries { raw, .. }) = &mut held_index {
+                // A whole number of entries: the index and the chunk are
+                // both multiples of 64 bytes.
+                raw.extend_from_slice(index_buf[..n].as_chunks::<64>().0);
+            }
+            done += n;
         }
         require(
             &footer[48..80] == index_hash.finalize().as_slice(),
@@ -1203,7 +1292,15 @@ impl Reader {
         let mut cached = None;
         let mut statistics = PageCacheStatistics::default();
         for page in 0..pages {
-            let e = entry(&mut file, index, page)?;
+            let e = match &held_index {
+                Some(IndexEntries { raw, .. }) => parse_entry(
+                    usize::try_from(page)
+                        .ok()
+                        .and_then(|page| raw.get(page))
+                        .ok_or_else(|| io::Error::other("metadata index entry absent"))?,
+                )?,
+                None => entry(&mut file, index, page)?,
+            };
             require(
                 e.offset == cursor && e.first == count && add(cursor, e.bytes as u64)? <= index,
                 "metadata page index has a gap/overlap or missing records",
@@ -1228,9 +1325,10 @@ impl Reader {
                 algorithm,
                 purpose,
             )?;
+            let page_body = payload(&body);
             let mut at = 0;
             for _ in 0..e.count {
-                let (end, key, payload) = record_at(&body, at)?;
+                let (end, key, payload) = record_at(page_body, at)?;
                 require(
                     previous.as_ref().is_none_or(|last| last.as_slice() < key),
                     "metadata binary keys are not strictly ordered and unique",
@@ -1240,12 +1338,12 @@ impl Reader {
                 at = end;
             }
             require(
-                at == body.len(),
+                at == page_body.len(),
                 "metadata page has unindexed trailing records/bytes",
             )?;
             // Of the bytes that have just passed their digest and parsed.
             if let Some(sums) = &mut read_sums {
-                sums.push(xxhash_rust::xxh3::xxh3_64(&body));
+                sums.push(xxhash_rust::xxh3::xxh3_64(page_body));
             }
             cursor = add(cursor, e.bytes as u64)?;
             count = add(count, e.count as u64)?;
@@ -1281,7 +1379,9 @@ impl Reader {
             page_sums: page_sums.filter(|sums| sums.len() as u64 == pages),
             page_sums_written,
             body_limit,
-            secondary: None,
+            others: Vec::new(),
+            last_loaded: None,
+            index_entries: held_index.map(crate::evict::Evictable::new),
             resident: None,
             resident_asked_again_after: 0,
             page_by_page: false,
@@ -1360,9 +1460,9 @@ impl Reader {
             .try_reserve_exact(usize::try_from(self.pages).map_err(io::Error::other)?)
             .map_err(io::Error::other)?;
         for page in 0..self.pages {
-            let e = entry(&mut self.file, self.index, page)?;
+            let e = self.entry_of(page)?;
             let mut body = Vec::new();
-            body.try_reserve_exact(e.bytes as usize - FRAME as usize)
+            body.try_reserve_exact(e.bytes as usize)
                 .map_err(io::Error::other)?;
             let known_sum = self.known_sum(page);
             load_page(
@@ -1384,9 +1484,12 @@ impl Reader {
             let mut at = 0;
             for _ in 0..e.count {
                 starts.push(u32::try_from(at).map_err(io::Error::other)?);
-                at = record_at(&body, at)?.0;
+                at = record_at(payload(&body), at)?.0;
             }
-            require(at == body.len(), "resident metadata page length differs")?;
+            require(
+                at == payload(&body).len(),
+                "resident metadata page length differs",
+            )?;
             pages.push(ResidentPage {
                 first: e.first,
                 starts,
@@ -1462,13 +1565,19 @@ impl Reader {
     pub fn byte_len(&self) -> u64 {
         self.snapshot.bytes
     }
-    /// Actual retained allocation, for the caller's prepaid bound check.
+    /// Actual retained allocation, for the caller's prepaid bound check: the
+    /// first page and the one the caller paid for. The slots the reader
+    /// adds itself are paid for by their own leases.
     pub fn body_capacity(&self) -> usize {
         self.body.capacity()
             + self
-                .secondary
-                .as_ref()
-                .map_or(0, |page| page.body.capacity())
+                .others
+                .iter()
+                .map(|slot| match slot {
+                    Slot::Prepaid(page) => page.body.capacity(),
+                    Slot::Leased { .. } => 0,
+                })
+                .sum::<usize>()
     }
     /// Opt in without allocating inside this generic reader. The caller must
     /// reserve the actual additional capacity before allocating this empty
@@ -1476,16 +1585,120 @@ impl Reader {
     /// open/open_held callers continue to retain exactly one page buffer.
     pub fn install_second_page_cache(&mut self, body: Vec<u8>) -> io::Result<()> {
         require(
-            self.secondary.is_none() && body.is_empty() && body.capacity() == self.body_limit,
+            !self
+                .others
+                .iter()
+                .any(|slot| matches!(slot, Slot::Prepaid(_)))
+                && body.is_empty()
+                && body.capacity() == self.body_limit,
             "second metadata cache must be fresh and exactly bounded by the held file",
         )?;
-        self.secondary = Some(CachedPage {
+        self.others.push(Slot::Prepaid(CachedPage {
             entry: None,
             record: None,
             body,
             starts: Vec::new(),
-        });
+        }));
         Ok(())
+    }
+    /// The index entry of page `page`: from the index in memory while it is
+    /// held, otherwise from the file.
+    fn entry_of(&mut self, page: u64) -> io::Result<Entry> {
+        if let Some(held) = &self.index_entries
+            && let Some(entries) = held.get()
+        {
+            return parse_entry(
+                usize::try_from(page)
+                    .ok()
+                    .and_then(|page| entries.raw.get(page))
+                    .ok_or_else(|| io::Error::other("metadata index entry absent"))?,
+            );
+        }
+        // Given up (or never held): from the file from now on.
+        self.index_entries = None;
+        entry(&mut self.file, self.index, page)
+    }
+    /// Exchange the first page slot with slot `slot` of `others`. False,
+    /// and nothing exchanged, when that slot was given up.
+    fn swap_with_first(&mut self, slot: usize) -> bool {
+        let Self {
+            cached,
+            cached_record,
+            body,
+            starts,
+            others,
+            ..
+        } = self;
+        match &mut others[slot] {
+            Slot::Prepaid(page) => {
+                std::mem::swap(cached, &mut page.entry);
+                std::mem::swap(cached_record, &mut page.record);
+                std::mem::swap(body, &mut page.body);
+                std::mem::swap(starts, &mut page.starts);
+                true
+            }
+            Slot::Leased { entry, page } => match page.get_mut() {
+                Some(mut held) => {
+                    let held = &mut *held;
+                    std::mem::swap(cached, entry);
+                    std::mem::swap(cached_record, &mut held.record);
+                    std::mem::swap(body, &mut held.body);
+                    std::mem::swap(starts, &mut held.starts);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+    /// Before page `page` is loaded into the first slot, move the page it
+    /// holds to another slot: a new one where the run's ledger pays for it
+    /// (this is not a forward pass, and the reader is not read page by
+    /// page), otherwise the one used longest ago, whose page is dropped.
+    fn make_room_for(&mut self, page: u64) {
+        self.others.retain(Slot::is_held);
+        let leased = self
+            .others
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Leased { .. }))
+            .count();
+        if self.cached.is_some()
+            && !self.page_by_page
+            && leased < LEASED_PAGE_SLOTS
+            && self
+                .last_loaded
+                .is_some_and(|last| page != last.saturating_add(1))
+        {
+            let starts = (u64::from(self.budget.max_records_per_page) / START_STRIDE + 1) * 4;
+            if let crate::evict::CachePayment::Paid(paid) =
+                crate::evict::pay_for_cache(self.body_limit as u64 + starts)
+            {
+                let mut fresh = Vec::new();
+                if fresh.try_reserve_exact(self.body_limit).is_ok() {
+                    let held = LeasedPage {
+                        record: self.cached_record.take(),
+                        body: std::mem::replace(&mut self.body, fresh),
+                        starts: std::mem::take(&mut self.starts),
+                        _paid: paid,
+                    };
+                    let entry = self.cached.take();
+                    self.others.insert(
+                        0,
+                        Slot::Leased {
+                            entry,
+                            page: crate::evict::Evictable::new(held),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(last) = self.others.len().checked_sub(1) {
+            if self.swap_with_first(last) {
+                self.others.rotate_right(1);
+            } else {
+                self.others.pop();
+            }
+        }
     }
     pub fn page_cache_statistics(&self) -> PageCacheStatistics {
         self.statistics
@@ -1530,7 +1743,7 @@ impl Reader {
                     .ok()
                     .and_then(|record| page.starts.get(record))
                     .ok_or_else(|| io::Error::other("metadata indexed ordinal has a gap"))?;
-                let (_, key, payload) = record_at(&page.body, *start as usize)?;
+                let (_, key, payload) = record_at(payload(&page.body), *start as usize)?;
                 return callback(key, payload);
             }
             // The resident cache was evicted by another reservation. Back off
@@ -1546,22 +1759,21 @@ impl Reader {
                 .saturating_mul(2)
                 .max(next_ask);
         }
-        if self
-            .cached
-            .is_some_and(|e| ordinal >= e.first && ordinal - e.first < e.count as u64)
-        {
-            self.statistics.hits = self.statistics.hits.saturating_add(1);
-        } else if self
-            .secondary
-            .as_ref()
-            .and_then(|page| page.entry)
-            .is_some_and(|e| ordinal >= e.first && ordinal - e.first < e.count as u64)
-        {
-            let secondary = self.secondary.as_mut().unwrap();
-            std::mem::swap(&mut self.cached, &mut secondary.entry);
-            std::mem::swap(&mut self.cached_record, &mut secondary.record);
-            std::mem::swap(&mut self.body, &mut secondary.body);
-            std::mem::swap(&mut self.starts, &mut secondary.starts);
+        let holds = |e: Option<Entry>| {
+            e.is_some_and(|e| ordinal >= e.first && ordinal - e.first < e.count as u64)
+        };
+        let mut hit = holds(self.cached);
+        if !hit && let Some(slot) = self.others.iter().position(|slot| holds(slot.entry())) {
+            if self.swap_with_first(slot) {
+                // The page the first slot held is now the most recently
+                // used of the others.
+                self.others[..=slot].rotate_right(1);
+                hit = true;
+            } else {
+                self.others.remove(slot);
+            }
+        }
+        if hit {
             self.statistics.hits = self.statistics.hits.saturating_add(1);
         } else {
             self.statistics.misses = self.statistics.misses.saturating_add(1);
@@ -1597,7 +1809,7 @@ impl Reader {
             let (mut low, mut high) = (0, self.pages);
             while low < high {
                 let mid = low + (high - low) / 2;
-                let e = entry(&mut self.file, self.index, mid)?;
+                let e = self.entry_of(mid)?;
                 if e.first <= ordinal {
                     low = mid + 1;
                 } else {
@@ -1605,20 +1817,17 @@ impl Reader {
                 }
             }
             require(low > 0, "metadata indexed ordinal absent")?;
-            let e = entry(&mut self.file, self.index, low - 1)?;
+            let e = self.entry_of(low - 1)?;
             require(
                 ordinal >= e.first && ordinal - e.first < e.count as u64,
                 "metadata indexed ordinal has a gap",
             )?;
-            // Evict the less recently used slot. Clear its advertised entry
-            // before I/O so a failed load/hash can never expose overwritten
-            // bytes under the previous page identity on a later request.
-            if let Some(secondary) = &mut self.secondary {
-                std::mem::swap(&mut self.cached, &mut secondary.entry);
-                std::mem::swap(&mut self.cached_record, &mut secondary.record);
-                std::mem::swap(&mut self.body, &mut secondary.body);
-                std::mem::swap(&mut self.starts, &mut secondary.starts);
-            }
+            // Keep the first slot's page in another slot, dropping the page
+            // used longest ago where no new slot is paid for. Clear the
+            // first slot's advertised entry before I/O so a failed load/hash
+            // can never expose overwritten bytes under the previous page
+            // identity on a later request.
+            self.make_room_for(low - 1);
             self.cached = None;
             self.cached_record = None;
             self.starts.clear();
@@ -1637,11 +1846,12 @@ impl Reader {
             )?;
             // Without its offsets the page is still read correctly, by
             // scanning; a malformed page is reported by that scan as before.
-            if sparse_starts(&self.body, e.count, &mut self.starts).is_err() {
+            if sparse_starts(payload(&self.body), e.count, &mut self.starts).is_err() {
                 self.starts.clear();
             }
             self.cached = Some(e);
             self.cached_record = None;
+            self.last_loaded = Some(low - 1);
         }
         let e = self
             .cached
@@ -1665,7 +1875,7 @@ impl Reader {
             (None, None) => (e.first, 0),
         };
         for current in first..=ordinal {
-            let (end, key, payload) = record_at(&self.body, at)?;
+            let (end, key, payload) = record_at(payload(&self.body), at)?;
             if current == ordinal {
                 self.cached_record = Some((current, at, end));
                 return callback(key, payload);

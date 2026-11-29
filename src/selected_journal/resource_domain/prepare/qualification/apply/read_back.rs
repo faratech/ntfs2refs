@@ -1,5 +1,5 @@
-//! The read-back of the changed ranges after a fresh apply, with two reads
-//! outstanding (#249).
+//! The read-back of the changed ranges after a fresh apply, with several
+//! reads outstanding (#249).
 //!
 //! After its flush the apply reads every changed range back and holds the
 //! framed digest of them to the journal's NEW digest
@@ -8,13 +8,15 @@
 //! report no seek penalty) deliver about twice as much with two reads
 //! outstanding (`io_profile`). Here the ranges are gathered into spans of up
 //! to 4 MiB (ranges with no more than [`BRIDGE`] between them, as read-ahead
-//! groups them), and the spans are read alternately through the writer's
-//! handle and through one more read-only handle on the same disk
-//! (`BorrowedPagedWriter::read_lanes`, which proves it reaches the same disk
-//! in the same state), each on its own thread. This thread hashes them, in
-//! the order of the spans: each range's frame, then its bytes, exactly as
-//! `check_selected_reaching` hashes them, so the digest is the same. The
-//! bytes between ranges that a span reads are not hashed.
+//! groups them), and the spans are read in turn through the writer's handle
+//! and through up to [`MOST_HANDLES`] - 1 more read-only handles on the same
+//! disk (`BorrowedPagedWriter::read_lanes`, which proves each reaches the
+//! same disk in the same state), each on its own thread. How many spans are
+//! outstanding follows the measured throughput (`io_profile::DepthTuner`),
+//! from the disk's reported depth up to the buffers held. This thread hashes
+//! them, in the order of the spans: each range's frame, then its bytes,
+//! exactly as `check_selected_reaching` hashes them, so the digest is the
+//! same. The bytes between ranges that a span reads are not hashed.
 //!
 //! Both handles are unbuffered: every byte comes from the device, after the
 //! flush, as through read-ahead off. The pass writes nothing.
@@ -31,16 +33,24 @@ const SPAN: usize = n2r_win32::BorrowedPagedWriter::MAX_WRITE;
 /// Spans each reader may hold, read or being read, beside those hashed.
 const AHEAD: usize = 2;
 
-/// The memory the pass holds beyond the caller's: each reader's buffers,
-/// the extra handle's own aligned buffer, and the digest worker's two buffers.
-const WORKSPACE: u64 = ((2 * AHEAD + 3) * SPAN) as u64;
+/// The most handles the read-back reads through, the writer's among them.
+const MOST_HANDLES: usize = 4;
 
-/// What a read-back with two reads outstanding holds: the spare memory that
-/// pays for it, both readers' buffers, and the second read handle.
-pub(super) struct TwoHandles {
+/// The memory the pass holds beyond the caller's with `readers` handles:
+/// each reader's buffers, each extra handle's own aligned buffer, and the
+/// digest worker's two buffers.
+fn workspace(readers: usize) -> u64 {
+    ((readers * AHEAD + (readers - 1) + 2) * SPAN) as u64
+}
+
+/// What a read-back with several reads outstanding holds: the spare memory
+/// that pays for it, every reader's buffers, and the extra read handles.
+pub(super) struct ReadHandles {
     _lease: crate::artifact_arena::ArenaRamLease,
     buffers: Vec<Vec<u8>>,
-    lane: n2r_win32::GeneralFrozenLane,
+    lanes: Vec<n2r_win32::GeneralFrozenLane>,
+    /// The disk's reported depth: the spans outstanding to begin with.
+    depth: usize,
 }
 
 /// Why the read-back reads through the writer's handle alone, with the OS
@@ -74,9 +84,16 @@ impl OneHandle {
 }
 
 /// Both readers' buffers, or `None` where Windows has no memory for them.
+#[cfg(test)]
 fn reader_buffers() -> Option<Vec<Vec<u8>>> {
-    let mut buffers = Vec::with_capacity(2 * AHEAD);
-    for _ in 0..2 * AHEAD {
+    readers_buffers(2)
+}
+
+/// The buffers of `readers` readers, or `None` where Windows has no memory
+/// for them.
+fn readers_buffers(readers: usize) -> Option<Vec<Vec<u8>>> {
+    let mut buffers = Vec::with_capacity(readers * AHEAD);
+    for _ in 0..readers * AHEAD {
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(SPAN).ok()?;
         buffer.resize(SPAN, 0);
@@ -85,33 +102,48 @@ fn reader_buffers() -> Option<Vec<Vec<u8>>> {
     Some(buffers)
 }
 
-/// Everything a read-back with two reads outstanding needs, or why it reads
-/// through the writer's handle alone: a disk that serves one read at a time
-/// (`io_profile`), spare memory or Windows memory refused, or a second
-/// handle that could not be opened or did not reach the same disk in the
-/// same state. They only buy speed, and the boot granule is already on the
-/// source: none of them is a reason for the run to stop. The read-back then
-/// reads one range at a time through the writer's handle, as before.
+/// Everything a read-back with several reads outstanding needs, or why it
+/// reads through the writer's handle alone: a disk that serves one read at
+/// a time (`io_profile`), spare memory or Windows memory refused even for
+/// two handles, or no second handle that could be opened and reached the
+/// same disk in the same state. They only buy speed, and the boot granule
+/// is already on the source: none of them is a reason for the run to stop.
+/// The read-back then reads one range at a time through the writer's
+/// handle, as before. Handles are asked for from twice the disk's depth (at
+/// most [`MOST_HANDLES`]) down to two, while spare memory is refused; fewer
+/// extra handles than asked for are used as they are.
 pub(super) fn prepare(
     target: &n2r_win32::BorrowedPagedWriter<'_>,
     arena: &crate::artifact_arena::ArtifactArena,
     events: &mut Vec<n2r_win32::NativeEvent>,
-) -> Result<TwoHandles, OneHandle> {
+) -> Result<ReadHandles, OneHandle> {
     let depth = target.io_profile().queue_depth;
     if depth < 2 {
         return Err(OneHandle::because(format!(
             "the disk serves one read at a time (queue depth {depth})"
         )));
     }
-    let lease = arena.reserve_spare_ram(WORKSPACE).map_err(|error| {
-        OneHandle::because(format!("no spare memory for its buffers: {error:#}"))
-    })?;
-    let buffers = reader_buffers()
-        .ok_or_else(|| OneHandle::because("Windows has no memory for its buffers"))?;
-    let lane = match target.read_lanes(1, events) {
-        Ok(mut lanes) => lanes
-            .pop()
-            .ok_or_else(|| OneHandle::because("no second read handle was opened"))?,
+    let wanted = (2 * depth).clamp(2, MOST_HANDLES);
+    let mut refused = None;
+    let mut granted = None;
+    for readers in (2..=wanted).rev() {
+        match arena.reserve_spare_ram(workspace(readers)) {
+            Ok(lease) => {
+                granted = Some((readers, lease));
+                break;
+            }
+            Err(error) => refused = Some(error),
+        }
+    }
+    let Some((readers, lease)) = granted else {
+        return Err(OneHandle::because(format!(
+            "no spare memory for its buffers: {:#}",
+            refused.unwrap_or_else(|| anyhow::anyhow!("none asked"))
+        )));
+    };
+    let lanes = match target.read_lanes(readers - 1, events) {
+        Ok(lanes) if !lanes.is_empty() => lanes,
+        Ok(_) => return Err(OneHandle::because("no second read handle was opened")),
         Err(error) => {
             return Err(OneHandle {
                 reason: format!("the second read handle could not be opened: {error}"),
@@ -119,10 +151,13 @@ pub(super) fn prepare(
             });
         }
     };
-    Ok(TwoHandles {
+    let buffers = readers_buffers(lanes.len() + 1)
+        .ok_or_else(|| OneHandle::because("Windows has no memory for its buffers"))?;
+    Ok(ReadHandles {
         _lease: lease,
         buffers,
-        lane,
+        lanes,
+        depth,
     })
 }
 
@@ -251,17 +286,18 @@ fn read_spans<R: Read + Seek>(
 }
 
 /// Hashes the oldest span outstanding, when its reader has read it: each
-/// range's frame where the range begins, then the range's bytes.
+/// range's frame where the range begins, then the range's bytes. Returns
+/// the bytes the span read.
 fn hash_next(
     aggregate: &mut n2r_win32::bulk_digest::HashedBehind,
     lanes: &[Lane],
     pending: &mut VecDeque<Span>,
     consumed: &mut u64,
-) -> Result<()> {
+) -> Result<u64> {
     let span = pending
         .pop_front()
         .context("apply read-back: no span is outstanding")?;
-    let side = usize::from(*consumed % 2 == 1);
+    let side = (*consumed % lanes.len() as u64) as usize;
     let buffer = lanes[side]
         .results
         .recv()
@@ -278,31 +314,36 @@ fn hash_next(
     // A reader that stopped needs no buffer back.
     let _ = lanes[side].free.send(buffer);
     *consumed += 1;
-    Ok(())
+    Ok(span.length() as u64)
 }
 
 /// The framed digest of every changed range of `domain`, read back through
-/// `target` and the second handle of `two` with a read outstanding on each,
-/// held to `expected` as `check_selected_reaching` holds it. `Ok(Err(_))`
-/// where its reading threads could not be started: nothing was read or
-/// hashed, and the caller reads back through `target` alone. A read that
-/// fails on either handle, and a digest that differs, end the pass.
-pub(super) fn check_selected_two_handles(
+/// `target` and the extra handles of `handles` with reads outstanding on
+/// each, held to `expected` as `check_selected_reaching` holds it.
+/// `Ok(Err(_))` where its reading threads could not be started: nothing was
+/// read or hashed, and the caller reads back through `target` alone. A read
+/// that fails on any handle, and a digest that differs, end the pass.
+pub(super) fn check_selected_on_handles(
     target: &mut n2r_win32::BorrowedPagedWriter<'_>,
-    two: TwoHandles,
+    handles: ReadHandles,
     domain: &ResourceJournalDomain<'_>,
     algorithm: n2r_win32::bulk_digest::Algorithm,
     expected: [u8; 32],
 ) -> Result<Result<[u8; 32], OneHandle>> {
-    let TwoHandles {
+    let ReadHandles {
         _lease,
         buffers,
-        mut lane,
-    } = two;
+        mut lanes,
+        depth,
+    } = handles;
     let mut aggregate = n2r_win32::bulk_digest::HashedBehind::new(algorithm, SPAN)?;
-    if let Some(one) = hash_two_readers(
+    if let Some(one) = hash_readers(
         (target, "writer's handle"),
-        (&mut lane, "second read handle"),
+        lanes
+            .iter_mut()
+            .map(|lane| (lane, "extra read handle"))
+            .collect(),
+        depth,
         u64::from(domain.facts.range_count),
         |ordinal| {
             domain
@@ -324,28 +365,53 @@ pub(super) fn check_selected_two_handles(
     Ok(Ok(digest))
 }
 
-/// Frames and hashes into `aggregate` the `range_count` ranges `range`
-/// gives (offset and length, ascending), read in spans alternately through
-/// `first` and `second`, each on a thread of its own, into `buffers` (both
-/// readers', [`reader_buffers`]). `Ok(Some(_))` where a reading thread could
-/// not be started: nothing was read or hashed then.
+/// [`hash_readers`] through two readers, from two spans outstanding.
+#[cfg(test)]
 fn hash_two_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
     first: (&mut A, &'static str),
     second: (&mut B, &'static str),
+    range_count: u64,
+    range: impl FnMut(u64) -> Result<(u64, u64)>,
+    buffers: Vec<Vec<u8>>,
+    aggregate: &mut n2r_win32::bulk_digest::HashedBehind,
+) -> Result<Option<OneHandle>> {
+    hash_readers(
+        first,
+        vec![second],
+        2,
+        range_count,
+        range,
+        buffers,
+        aggregate,
+    )
+}
+
+/// Frames and hashes into `aggregate` the `range_count` ranges `range`
+/// gives (offset and length, ascending), read in spans in turn through
+/// `first` and each of `others`, each on a thread of its own, into
+/// `buffers` (every reader's, [`readers_buffers`]). From `depth` spans
+/// outstanding, as many as the measured throughput rewards, up to every
+/// buffer. `Ok(Some(_))` where a reading thread could not be started:
+/// nothing was read or hashed then.
+fn hash_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
+    first: (&mut A, &'static str),
+    others: Vec<(&mut B, &'static str)>,
+    depth: usize,
     range_count: u64,
     mut range: impl FnMut(u64) -> Result<(u64, u64)>,
     buffers: Vec<Vec<u8>>,
     aggregate: &mut n2r_win32::bulk_digest::HashedBehind,
 ) -> Result<Option<OneHandle>> {
-    if buffers.len() != 2 * AHEAD || buffers.iter().any(|buffer| buffer.len() < SPAN) {
+    let count = others.len() + 1;
+    if buffers.len() != count * AHEAD || buffers.iter().any(|buffer| buffer.len() < SPAN) {
         return Ok(Some(OneHandle::because(
-            "the read buffers are not those of two readers",
+            "the read buffers are not those of its readers",
         )));
     }
     let mut buffers = buffers.into_iter();
-    let mut lanes = Vec::with_capacity(2);
-    let mut readers = Vec::with_capacity(2);
-    for _ in 0..2 {
+    let mut lanes = Vec::with_capacity(count);
+    let mut readers = Vec::with_capacity(count);
+    for _ in 0..count {
         let (jobs, queue) = mpsc::sync_channel::<(u64, usize)>(AHEAD);
         let (results, read) = mpsc::sync_channel::<Result<Vec<u8>>>(AHEAD);
         let (free, held) = mpsc::channel::<Vec<u8>>();
@@ -366,31 +432,37 @@ fn hash_two_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
     };
     std::thread::scope(|scope| -> Result<Option<OneHandle>> {
         let mut readers = readers.into_iter();
+        let mut started = Vec::with_capacity(count);
         let (queue, results, held) = readers.next().context("apply read-back: no reader")?;
         let (reader, name) = first;
-        let first = match std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("n2r-read-back".into())
             .spawn_scoped(scope, move || {
                 read_spans(reader, name, queue, results, held);
             }) {
-            Ok(first) => first,
+            Ok(first) => started.push(first),
             Err(error) => return Ok(Some(not_started(error))),
-        };
-        let (queue, results, held) = readers.next().context("apply read-back: no reader")?;
-        let (reader, name) = second;
-        let second = match std::thread::Builder::new()
-            .name("n2r-read-back".into())
-            .spawn_scoped(scope, move || {
-                read_spans(reader, name, queue, results, held);
-            }) {
-            Ok(second) => second,
-            Err(error) => {
-                // The first reader has been given nothing: it ends here.
-                drop(lanes);
-                let _ = first.join();
-                return Ok(Some(not_started(error)));
+        }
+        for (reader, name) in others {
+            let (queue, results, held) = readers.next().context("apply read-back: no reader")?;
+            match std::thread::Builder::new()
+                .name("n2r-read-back".into())
+                .spawn_scoped(scope, move || {
+                    read_spans(reader, name, queue, results, held);
+                }) {
+                Ok(reader) => started.push(reader),
+                Err(error) => {
+                    // The readers started have been given nothing: they end
+                    // here.
+                    drop(lanes);
+                    for reader in started {
+                        let _ = reader.join();
+                    }
+                    return Ok(Some(not_started(error)));
+                }
             }
-        };
+        }
+        let mut outstanding = n2r_win32::io_profile::DepthTuner::new(depth, count * AHEAD);
         let hashed = (|| -> Result<()> {
             let mut spans = Spans::new();
             let mut ready: VecDeque<Span> = VecDeque::new();
@@ -414,10 +486,11 @@ fn hash_two_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
                     }
                     continue;
                 };
-                if dispatched - consumed == 2 * AHEAD as u64 {
-                    hash_next(aggregate, &lanes, &mut pending, &mut consumed)?;
+                while dispatched - consumed >= outstanding.depth() as u64 {
+                    let read = hash_next(aggregate, &lanes, &mut pending, &mut consumed)?;
+                    outstanding.moved(read);
                 }
-                let side = usize::from(dispatched % 2 == 1);
+                let side = (dispatched % count as u64) as usize;
                 if lanes[side]
                     .jobs
                     .send((span.start(), span.length()))
@@ -440,13 +513,20 @@ fn hash_two_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
             }
             Ok(())
         })();
-        // Ends both readers: no more spans, and no buffers back.
+        // Ends every reader: no more spans, and no buffers back.
         drop(lanes);
-        let first = first.join();
-        let second = second.join();
-        if first.is_err() || second.is_err() {
+        let mut panicked = false;
+        for reader in started {
+            panicked |= reader.join().is_err();
+        }
+        if panicked {
             anyhow::bail!("apply read-back: a reading thread panicked");
         }
+        eprintln!(
+            "apply-read-back-depth: {count} handles, {} spans outstanding at the end, from {depth}, at most {}",
+            outstanding.depth(),
+            count * AHEAD
+        );
         hashed.map(|()| None)
     })
 }

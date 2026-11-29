@@ -32,12 +32,38 @@ use std::sync::mpsc;
 /// Buffers in flight: one this thread fills, one queued, one being written.
 const BUFFERS: usize = 3;
 
-/// Overlapped async write queue depth (4 KiB-aligned `WRITE` buffers) when
-/// spare memory allows.
-const OVERLAPPED_DEPTH: usize = 4;
+/// The most slots of the overlapped write queue (4 KiB-aligned `WRITE`
+/// buffers) when spare memory allows; half as many where it allows only
+/// that. How many of them are in flight follows the measured throughput
+/// (`io_profile::DepthTuner`), from the disk's reported depth.
+const OVERLAPPED_DEPTH: usize = 8;
 
-/// A small forward read window for descriptors and short NEW payloads.
-const JOURNAL_READ_WINDOW: usize = 64 * 1024;
+/// The forward read window for descriptors and NEW payloads: a row's
+/// descriptor, OLD and NEW lie together, and a window of a megabyte reads a
+/// run of small rows in one call where 64 KiB took one or two a row.
+const JOURNAL_READ_WINDOW: usize = 1024 * 1024;
+
+/// The window where spare memory does not allow the larger one.
+const SMALL_JOURNAL_READ_WINDOW: usize = 64 * 1024;
+
+/// A read of the journal at an offset, without a seek of its own.
+trait ReadAt {
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()>;
+}
+
+impl ReadAt for &mut NativeSelectedJournal {
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+        NativeSelectedJournal::read_exact_at(self, offset, bytes)
+    }
+}
+
+#[cfg(test)]
+impl<T: AsRef<[u8]>> ReadAt for std::io::Cursor<T> {
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(bytes)
+    }
+}
 
 /// The longest write: the writer's limit, one native request.
 const WRITE: usize = n2r_win32::BorrowedPagedWriter::MAX_WRITE;
@@ -62,7 +88,7 @@ struct JournalReader<R> {
     file_bytes: u64,
 }
 
-impl<R: Read + Seek> Read for JournalReader<R> {
+impl<R: Read + Seek + ReadAt> Read for JournalReader<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let count = self
             .length
@@ -82,8 +108,7 @@ impl<R: Read + Seek> Read for JournalReader<R> {
             let start = self.position / GRANULE * GRANULE;
             let length = (self.length - start).min(self.buffer.len() as u64) as usize;
             self.cached = 0..0;
-            self.file.seek(SeekFrom::Start(start))?;
-            self.file.read_exact(&mut self.buffer[..length])?;
+            self.file.read_exact_at(start, &mut self.buffer[..length])?;
             self.file_reads += 1;
             self.file_bytes += length as u64;
             self.cached = start..start + length as u64;
@@ -91,18 +116,17 @@ impl<R: Read + Seek> Read for JournalReader<R> {
             out.copy_from_slice(&self.buffer[offset..offset + count]);
             count
         } else {
-            self.file.seek(SeekFrom::Start(self.position))?;
-            let read = self.file.read(out)?;
+            self.file.read_exact_at(self.position, out)?;
             self.file_reads += 1;
-            self.file_bytes += read as u64;
-            read
+            self.file_bytes += count as u64;
+            count
         };
         self.position += read as u64;
         Ok(read)
     }
 }
 
-impl<R: Read + Seek> Seek for JournalReader<R> {
+impl<R: Read + Seek + ReadAt> Seek for JournalReader<R> {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.position = match position {
             SeekFrom::Start(position) => Some(position),
@@ -212,16 +236,15 @@ pub(super) fn reserve(
     arena: &crate::artifact_arena::ArtifactArena,
 ) -> Option<(crate::artifact_arena::ArenaRamLease, StagedBuffers)> {
     // Prefer reserving both the staging buffers and the overlapped write
-    // queue's aligned slots; fall back to staging buffers alone if tight.
-    let (lease, overlapped_depth) = arena
-        .reserve_spare_ram(u64::try_from((BUFFERS + OVERLAPPED_DEPTH) * WRITE).ok()?)
-        .ok()
-        .map(|lease| (lease, OVERLAPPED_DEPTH))
-        .or_else(|| {
+    // queue's aligned slots, as many as are granted; fall back to staging
+    // buffers alone if tight.
+    let (lease, overlapped_depth) = [OVERLAPPED_DEPTH, OVERLAPPED_DEPTH / 2, 0]
+        .into_iter()
+        .find_map(|depth| {
             arena
-                .reserve_spare_ram(u64::try_from(BUFFERS * WRITE).ok()?)
+                .reserve_spare_ram(u64::try_from((BUFFERS + depth) * WRITE).ok()?)
                 .ok()
-                .map(|lease| (lease, 0))
+                .map(|lease| (lease, depth))
         })?;
     let mut buffers = Vec::with_capacity(BUFFERS);
     for _ in 0..BUFFERS {
@@ -230,14 +253,14 @@ pub(super) fn reserve(
         buffer.resize(WRITE, 0);
         buffers.push(buffer);
     }
-    let read_ahead = arena
-        .reserve_spare_ram(JOURNAL_READ_WINDOW as u64)
-        .ok()
-        .and_then(|lease| {
+    let read_ahead = [JOURNAL_READ_WINDOW, SMALL_JOURNAL_READ_WINDOW]
+        .into_iter()
+        .find_map(|window| {
+            let lease = arena.reserve_spare_ram(window as u64).ok()?;
             let mut buffer = Vec::new();
-            buffer.try_reserve_exact(JOURNAL_READ_WINDOW).ok()?;
-            (buffer.capacity() == JOURNAL_READ_WINDOW).then(|| {
-                buffer.resize(JOURNAL_READ_WINDOW, 0);
+            buffer.try_reserve_exact(window).ok()?;
+            (buffer.capacity() == window).then(|| {
+                buffer.resize(window, 0);
                 (buffer, lease)
             })
         });
@@ -430,8 +453,13 @@ fn write_staged(
     overlapped_depth: usize,
 ) -> Result<u64> {
     let _sampled = n2r_win32::stack_sampler::helper();
-    if overlapped_depth >= 2 && target.io_profile().queue_depth >= 2 {
+    let reported = target.io_profile().queue_depth;
+    if overlapped_depth >= 2 && reported >= 2 {
         if let Ok(mut queue) = target.open_overlapped_writer(overlapped_depth) {
+            // From the disk's reported depth, as many in flight as the
+            // measured throughput rewards, never more than the slots leased.
+            let mut depth = n2r_win32::io_profile::DepthTuner::new(reported, queue.slots());
+            queue.set_limit(depth.depth());
             let mut writes = 0u64;
             while let Ok(item) =
                 n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || staged.recv())
@@ -461,11 +489,17 @@ fn write_staged(
                     .submit(offset, &bytes[..length])
                     .with_context(context)?;
                 writes += 1;
+                queue.set_limit(depth.moved(length as u64));
                 let _ = recycle.send(bytes);
             }
             queue
                 .drain()
                 .context("apply: draining overlapped writes at end of pass")?;
+            eprintln!(
+                "apply-write-depth: {} writes in flight at the end, from {reported}, at most {}",
+                depth.depth(),
+                queue.slots()
+            );
             return Ok(writes);
         }
     }

@@ -737,6 +737,9 @@ pub struct OverlappedPagedWriter<'w, 's> {
     slots: Vec<OverlappedSlot>,
     free: Vec<usize>,
     in_flight: std::collections::VecDeque<usize>,
+    /// The most writes kept in flight, at most the slots: a pass that
+    /// follows its measured throughput sets it (`set_limit`).
+    limit: usize,
 }
 
 impl<'w, 's> OverlappedPagedWriter<'w, 's> {
@@ -787,7 +790,20 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
             slots,
             free,
             in_flight: std::collections::VecDeque::with_capacity(depth),
+            limit: depth,
         })
+    }
+
+    /// Keeps at most `limit` writes in flight from the next one on (between
+    /// one and the slots opened). The writes, their bytes and their order
+    /// are the same; only how many wait at once changes.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.clamp(1, self.slots.len());
+    }
+
+    /// The slots opened: the most writes that can be in flight.
+    pub fn slots(&self) -> usize {
+        self.slots.len()
     }
 
     fn wait_oldest(&mut self) -> io::Result<()> {
@@ -895,7 +911,10 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
             .partition_offset
             .checked_add(relative_offset)
             .ok_or_else(|| invalid("fresh paged disk offset overflow"))?;
-        if self.free.is_empty() {
+        while self.free.is_empty() || self.in_flight.len() >= self.limit {
+            if self.in_flight.is_empty() {
+                break;
+            }
             self.wait_oldest()?;
         }
         let slot_idx = self

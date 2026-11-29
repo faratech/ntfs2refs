@@ -632,9 +632,9 @@ impl<'journal, 'domain, 'capture, 'proof, 'scope, 'expected>
         let two_handles = if n2r_win32::verify_policy::verifies_once() {
             Some(
                 match read_back::prepare(&target, self.prepared.closure.arena(), events) {
-                    Ok(two) => read_back::check_selected_two_handles(
+                    Ok(handles) => read_back::check_selected_on_handles(
                         &mut target,
-                        two,
+                        handles,
                         domain,
                         ticket.digest_algorithm(),
                         ticket.new_selected_sha256,

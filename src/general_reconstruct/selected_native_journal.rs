@@ -1216,6 +1216,31 @@ impl DurableIo for NativeSelectedJournal {
 }
 
 impl NativeSelectedJournal {
+    /// Reads exactly `bytes.len()` bytes at `offset`: one positional read a
+    /// time through a plain handle, where a seek and a read were two calls;
+    /// otherwise a seek and a read. Either way the journal is left after
+    /// them.
+    pub(crate) fn read_exact_at(&mut self, offset: u64, mut bytes: &mut [u8]) -> io::Result<()> {
+        if let Storage::Buffered(file) = &mut self.storage {
+            use std::os::windows::fs::FileExt;
+            let mut at = offset;
+            while !bytes.is_empty() {
+                let count = file.seek_read(bytes, at)?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "journal ended before the bytes asked for",
+                    ));
+                }
+                bytes = &mut bytes[count..];
+                at += count as u64;
+            }
+            return Ok(());
+        }
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(bytes)
+    }
+
     /// Actual sealed-body bridge only; the RW File is never returned to Root.
     pub(crate) fn qualify_sealed_partition_apply(
         &mut self,

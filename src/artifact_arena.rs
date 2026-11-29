@@ -448,11 +448,60 @@ pub struct ArenaRamLease {
     site: RamSite,
 }
 
-/// The place in the code a reservation was made at: file and line.
-type RamSite = (&'static str, u32);
+/// The place in the code a reservation was made at. It is keyed by the
+/// address of the caller's `Location`, which the compiler emits once per
+/// call site, so that a reservation compares one word rather than a path
+/// and a line; what the ledger prints still names the file and line. Should
+/// one call site be emitted twice (inlined into two units), the printing
+/// adds the two up again.
+#[derive(Clone, Copy, Debug)]
+struct RamSite(&'static std::panic::Location<'static>);
+
+impl RamSite {
+    /// The site of the caller of the function that calls this.
+    #[track_caller]
+    fn here() -> Self {
+        Self(std::panic::Location::caller())
+    }
+    fn address(self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+}
+
+impl PartialEq for RamSite {
+    fn eq(&self, other: &Self) -> bool {
+        self.address() == other.address()
+    }
+}
+impl Eq for RamSite {}
+impl PartialOrd for RamSite {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RamSite {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.address().cmp(&other.address())
+    }
+}
+
+/// The file and line a site names, as the ledger prints it.
+trait SiteName: Ord {
+    fn file_line(&self) -> (&'static str, u32);
+}
+impl SiteName for RamSite {
+    fn file_line(&self) -> (&'static str, u32) {
+        (self.0.file(), self.0.line())
+    }
+}
+impl SiteName for (&'static str, u32) {
+    fn file_line(&self) -> (&'static str, u32) {
+        *self
+    }
+}
 
 /// What `site` holds less `bytes` (a lease returned, or shrunk).
-fn release_site(held: &mut BTreeMap<RamSite, u64>, site: RamSite, bytes: u64) {
+fn release_site<S: Ord>(held: &mut BTreeMap<S, u64>, site: S, bytes: u64) {
     if let Some(total) = held.get_mut(&site) {
         *total = total.saturating_sub(bytes);
         if *total == 0 {
@@ -480,23 +529,25 @@ fn note_ledger(state: &State, limit: u64) {
 /// without them it says how much is held and not by what. A cache is
 /// marked as one: where the ledger ran out beside one, it was in use at
 /// that moment or another thread's.
-fn largest_sites(held: &BTreeMap<RamSite, u64>, caches: &BTreeSet<RamSite>) -> String {
-    let mut sites: Vec<(&RamSite, &u64)> = held.iter().collect();
-    sites.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+fn largest_sites<S: SiteName>(held: &BTreeMap<S, u64>, caches: &BTreeSet<S>) -> String {
+    // By file and line: one call site may be two keys (see `RamSite`).
+    let mut named: BTreeMap<(&'static str, u32), (u64, bool)> = BTreeMap::new();
+    for (site, bytes) in held {
+        let entry = named.entry(site.file_line()).or_default();
+        entry.0 += *bytes;
+        entry.1 |= caches.contains(site);
+    }
+    let mut sites: Vec<_> = named.iter().collect();
+    sites.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
     sites
         .iter()
         .take(6)
-        .map(|(site, bytes)| {
-            let (file, line) = site;
+        .map(|((file, line), (bytes, cache))| {
             format!(
                 "{} MiB at {}:{line}{}",
-                **bytes / (1024 * 1024),
+                *bytes / (1024 * 1024),
                 file.rsplit(['/', '\\']).next().unwrap_or(file),
-                if caches.contains(site) {
-                    " (a cache)"
-                } else {
-                    ""
-                }
+                if *cache { " (a cache)" } else { "" }
             )
         })
         .collect::<Vec<_>>()
@@ -1931,8 +1982,7 @@ impl ArtifactArena {
     /// budget, beside them.)
     #[track_caller]
     pub fn reserve_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
         self.follow_the_machine();
         let mut refused = match self.reserve_ram_at(bytes, site, true) {
             Ok(granted) => return Ok(granted),
@@ -2129,9 +2179,9 @@ impl ArtifactArena {
     /// instead of a working file): no cache is given up for it.
     #[track_caller]
     pub fn reserve_ram_if_room(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
+        let site = RamSite::here();
         self.sample_machine(false);
-        self.reserve_ram_at(bytes, (caller.file(), caller.line()), false)
+        self.reserve_ram_at(bytes, site, false)
     }
     fn reserve_ram_at(
         &self,
@@ -2162,8 +2212,12 @@ impl ArtifactArena {
             state.optional_ram_bytes,
             state.index_bytes,
             bytes,
-            site.0.rsplit(['/', '\\']).next().unwrap_or(site.0),
-            site.1,
+            site.0
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(site.0.file()),
+            site.0.line(),
             self.needed_ceiling(&state),
             {
                 let commit = self
@@ -2313,8 +2367,7 @@ impl ArtifactArena {
     }
     #[track_caller]
     fn reserve_spare_for(&self, bytes: u64, temporary: bool) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
         self.sample_machine(false);
         if !temporary {
             self.give_up_stale_caches_for_spare(bytes);
@@ -2422,8 +2475,7 @@ impl ArtifactArena {
     /// given up for it, one at a time.
     #[track_caller]
     pub fn reserve_cache_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
         self.follow_the_machine();
         let mut refused = match self.reserve_cache_ram_at(bytes, site) {
             Ok(granted) => return Ok(granted),
@@ -2670,8 +2722,7 @@ impl ArtifactArena {
     /// (What [`Self::reserve_cache_ram`] granted counts for neither.)
     #[track_caller]
     pub fn reserve_optional_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
         self.sample_machine(false);
         let mut state = self
             .0
@@ -4547,7 +4598,7 @@ mod ram_site_tests {
 
     #[test]
     fn a_ledger_that_runs_out_names_what_holds_the_most() {
-        let mut held: BTreeMap<RamSite, u64> = BTreeMap::new();
+        let mut held: BTreeMap<(&'static str, u32), u64> = BTreeMap::new();
         held.insert(("src/first.rs", 10), 3 << 30);
         held.insert(("src/second.rs", 20), 5 << 30);
         held.insert(("src/third.rs", 30), 1 << 20);
@@ -4811,7 +4862,7 @@ mod cache_tests {
         let arena =
             ArtifactArena::new_with_reserve(directory.path(), budget, &[], 0, Some(96 * MIB))
                 .unwrap();
-        let site = ("capped growth", 1);
+        let site = RamSite::here();
         let registry = arena.0.state.lock().unwrap().index_bytes;
         let initial = arena.reserve_ram_at(LIMIT - registry, site, true).unwrap();
         arena.0.commit_ceiling.store(80 * MIB, Relaxed);
@@ -4833,7 +4884,7 @@ mod cache_tests {
     fn a_run_that_fits_the_machine_goes_beyond_its_budget_while_windows_has_the_memory() {
         const MIB: u64 = 1024 * 1024;
         let (_directory, arena) = ledger();
-        let site = ("test", 1);
+        let site = RamSite::here();
         let held_already = arena.reserve_ram(LIMIT - MIB).unwrap();
         // The ledger is full: a process that keeps to its budget (this one
         // never asked to fit the machine) is refused, as ever.

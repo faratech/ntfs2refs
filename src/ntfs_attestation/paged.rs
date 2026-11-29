@@ -91,10 +91,19 @@ impl<'a> PagedObservationRequest<'a> {
         let pin_bytes: [u8; 32] = hex::decode(&pin)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("paged source pin length differs"))?;
-        let new_admission = if windows_paths {
-            SourceResourceAdmission::new_windows
-        } else {
-            SourceResourceAdmission::new
+        // A new run is admitted on what it holds (schema 3); the Windows
+        // native allocation is pinned by its pages, as schema 2 pinned it.
+        let new_admission = |sha, mft, raw, files, directories, streams, budget| {
+            SourceResourceAdmission::new_held(
+                sha,
+                mft,
+                raw,
+                files,
+                directories,
+                streams,
+                budget,
+                windows_paths,
+            )
         };
         let admit = |files, directories, streams| -> io::Result<_> {
             let fresh = new_admission(

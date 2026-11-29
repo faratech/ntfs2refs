@@ -234,6 +234,104 @@ impl SourceResourceAdmission {
         value.validate()?;
         Ok(value)
     }
+    /// Schema 3: the admission of a new run, which counts the handles a
+    /// run actually holds and the per-object indexes it actually leases
+    /// ([`Self::held_handles`], [`Self::leased_index_bytes`]) rather than a
+    /// handle for every object and stream and 384 bytes an object
+    /// (schemas 1 and 2, whose arithmetic recorded publications keep).
+    /// `windows` pins the Windows native allocation as schema 2 does; its
+    /// pages tell a schema-3 admission's purpose
+    /// ([`Self::windows_native_allocation`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_held(
+        source_inspection_sha256: [u8; 32],
+        mft_records: u64,
+        raw_identities: u64,
+        files: u64,
+        directories: u64,
+        data_streams: u64,
+        budget: ResourceBudget,
+        windows: bool,
+    ) -> io::Result<Self> {
+        let pages = budget.page_budget()?;
+        let value = Self {
+            schema_version: 3,
+            source_inspection_sha256,
+            mft_records,
+            raw_identities,
+            files,
+            directories,
+            data_streams,
+            budget,
+            source_pages: pages,
+            native_pages: if windows {
+                budget.windows_native_page_budget()?
+            } else {
+                pages
+            },
+            expected_pages: pages,
+            map_pages: pages,
+            native_row_accounting: NativeRowAccounting::RawChunks,
+            expected_digest_encoding: ExpectedDigestEncoding::CompactJsonV1,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+    /// Whether this admission pins the Windows native allocation: schema 2,
+    /// or schema 3 with the Windows native pages. (The two native page
+    /// budgets never coincide: a workable budget's scratch is at least
+    /// 3,584 bytes, and an eighth of it equals three sixteenths only below
+    /// 32.)
+    pub fn windows_native_allocation(self) -> bool {
+        match self.schema_version {
+            2 => true,
+            3 => self
+                .budget
+                .windows_native_page_budget()
+                .is_ok_and(|windows| self.native_pages == windows),
+            _ => false,
+        }
+    }
+    /// The data-stream handles a schema-3 run is projected to hold at once:
+    /// a window of the handle slots, a quarter of them, never more than
+    /// there are files. The constructor holds a file's handles while it
+    /// writes it, not for the whole run.
+    pub fn data_stream_handle_window(self) -> u64 {
+        self.files.min(self.budget.handle_slots / 4)
+    }
+    /// The handles a schema-3 run is projected to hold at once: every
+    /// directory and named-stream carrier, which stay open, the window of
+    /// data-stream handles, and the eight the volume's fences count. The
+    /// carriers are counted as the named streams (`data_streams - files`),
+    /// one each at most; a sparse stream's target is not counted here (the
+    /// admission has no count of them): the tree holds every handle it
+    /// opens to the same slots as it opens it.
+    pub fn held_handles(self) -> io::Result<u64> {
+        let overflow = || io::Error::other("source owned handle count overflow");
+        let named = self.data_streams.checked_sub(self.files).ok_or_else(overflow)?;
+        self.directories
+            .checked_add(named)
+            .and_then(|n| n.checked_add(self.data_stream_handle_window()))
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(overflow)
+    }
+    /// The per-object indexes a schema-3 run leases: the native
+    /// observation's two row directories (24 bytes a row each, a row a raw
+    /// identity) and the expected tree's object directory (24 bytes an
+    /// object). What else a run holds of an object it holds in working
+    /// storage, through a window of the ledger.
+    pub fn leased_index_bytes(self) -> io::Result<u64> {
+        self.raw_identities
+            .checked_mul(48)
+            .and_then(|n| {
+                self.objects()
+                    .ok()
+                    .and_then(|o| o.checked_mul(24))
+                    .and_then(|o| n.checked_add(o))
+            })
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| io::Error::other("source index byte count overflow"))
+    }
     pub fn objects(self) -> io::Result<u64> {
         self.files
             .checked_add(self.directories)
@@ -257,17 +355,33 @@ impl SourceResourceAdmission {
         let native_pages = match self.schema_version {
             1 => pages,
             2 => self.budget.windows_native_page_budget()?,
+            // Either share; which one says the run's purpose.
+            3 if self.windows_native_allocation() => self.budget.windows_native_page_budget()?,
+            3 => pages,
             _ => return Err(io::Error::other("unknown source resource admission schema")),
         };
-        // Per-entry state covers scalar source/native identity indexes and
-        // target/map ordinal indexes. Large bytes remain in paged records.
-        let indexes = self.raw_identities.checked_mul(256).and_then(|n| {
-            self.objects()
-                .ok()
-                .and_then(|o| o.checked_add(self.data_streams))
-                .and_then(|o| o.checked_mul(64))
-                .and_then(|o| n.checked_add(o))
-        });
+        // Schemas 1 and 2: per-entry state covers scalar source/native
+        // identity indexes and target/map ordinal indexes, and a handle is
+        // projected for every object and two for every stream. Schema 3:
+        // what the run leases per object and the handles it holds at once.
+        let (indexes, handles) = if self.schema_version == 3 {
+            // More files than streams is refused below with the rest.
+            (
+                self.leased_index_bytes().ok(),
+                self.held_handles().unwrap_or(u64::MAX),
+            )
+        } else {
+            (
+                self.raw_identities.checked_mul(256).and_then(|n| {
+                    self.objects()
+                        .ok()
+                        .and_then(|o| o.checked_add(self.data_streams))
+                        .and_then(|o| o.checked_mul(64))
+                        .and_then(|o| n.checked_add(o))
+                }),
+                self.projected_handles()?,
+            )
+        };
         if self.source_inspection_sha256 == [0; 32]
             || self.directories == 0
             || self.raw_identities == 0
@@ -276,7 +390,7 @@ impl SourceResourceAdmission {
             || self.objects()? > self.raw_identities
             || self.files > self.data_streams
             || !indexes.is_some_and(|n| n <= self.budget.retained_index_bytes)
-            || self.projected_handles()? > self.budget.handle_slots
+            || handles > self.budget.handle_slots
             || self.source_pages != pages
             || self.native_pages != native_pages
             || self.expected_pages != pages

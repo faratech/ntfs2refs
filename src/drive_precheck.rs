@@ -674,7 +674,8 @@ fn read(
     } else {
         resources
     };
-    let admission = SourceResourceAdmission::new(
+    // As the run admits it (`PagedObservationRequest`): on what it holds.
+    let admission = SourceResourceAdmission::new_held(
         sha,
         header.mft_record_count,
         raw.file_count(),
@@ -685,6 +686,7 @@ fn read(
             conversion_resources,
             Some(estimate.projected_handles()?),
         ),
+        false,
     );
     match admission {
         Err(error) => {

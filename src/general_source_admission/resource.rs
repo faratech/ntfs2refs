@@ -2964,7 +2964,7 @@ impl ResourceSourceContext {
     pub fn revalidate_evidence(&self) -> Result<()> {
         self.admission.validate()?;
         ensure!(
-            (self.admission.schema_version == 2) == self.raw.is_windows_conversion(),
+            self.admission.windows_native_allocation() == self.raw.is_windows_conversion(),
             "source purpose differs from the selected native artifact allocation"
         );
         if let Some(arena) = &self.arena {

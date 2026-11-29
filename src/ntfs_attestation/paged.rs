@@ -750,6 +750,10 @@ fn compare_domain_with_header(
     // memory it cannot do without is reserved before the spare memory of the
     // batches (and held for the check below).
     native.reserve_deferred_validation()?;
+    // A batching pass of the source's comparison, open to its end: it
+    // declares the floor, and what it needs raises the figure at once;
+    // what earlier phases needed does not narrow its batches.
+    let _pass = source.metadata_scratch().begin_batching_pass(0);
     // The largest batch the ledger grants, down to sixteen rows (the least
     // the helpers take a batch for); below that, one row at a time.
     let (_batch_spare, batch_limit) = match source.metadata_scratch().lease_spare_units(

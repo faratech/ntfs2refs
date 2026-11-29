@@ -3103,6 +3103,30 @@ impl PagedExpectedTree {
             _more: more_ram,
         })
     }
+    /// The largest workspace [`Self::object_leased`] reserves to decode one
+    /// object of the tree, from the in-memory directory: eight times the
+    /// largest compact object, three pages and the decoded allowance.
+    pub fn largest_decode_bytes(&self) -> u64 {
+        let compact = self
+            .directory
+            .iter()
+            .map(|entry| entry.bytes)
+            .max()
+            .unwrap_or(0);
+        compact
+            .saturating_mul(8)
+            .saturating_add(u64::from(self.budget.max_page_bytes) * 3)
+            .saturating_add(DECODED_OBJECT_ALLOWANCE)
+    }
+    /// Opens a batching pass of the tree's ledger
+    /// (`ArtifactArena::begin_batching_pass`) for a pass over its objects
+    /// in batches, which cannot do without one object's decoding
+    /// ([`Self::largest_decode_bytes`]) or `beside`, whichever is larger.
+    /// `None` without a shared ledger. Begin it above the pass's loop.
+    pub fn begin_batching_pass(&self, beside: u64) -> Option<crate::artifact_arena::BatchingPass> {
+        let arena = self.arena.as_ref()?;
+        Some(arena.begin_batching_pass(self.largest_decode_bytes().max(beside)))
+    }
     /// Snapshot only: no file reads, allocations or per-record logging. These
     /// counters are diagnostic and never replace authentication/owner checks.
     pub fn page_cache_statistics(&self) -> n2r_win32::metadata_pages::PageCacheStatistics {

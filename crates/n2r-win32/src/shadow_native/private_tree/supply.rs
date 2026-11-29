@@ -103,6 +103,69 @@ pub(super) fn batch_workspace_bytes(
         crate::retrieval_paging::returned_bytes_for_stream,
     )
 }
+/// At least the largest [`workspace_bytes`] of any stream of the tree:
+/// what a supply pass that takes its streams in batches declares it may
+/// need for one stream by itself (`begin_batching_pass`). It is made of
+/// the largest figures of every term rather than of every stream's own,
+/// which would open every closed placeholder again.
+pub(super) fn largest_workspace_bytes(tree: &PrivateTree) -> io::Result<u64> {
+    let overflow = || invalid("stream supply working RAM overflow");
+    let largest = tree.files.largest();
+    let path = tree
+        .sparse_targets
+        .values()
+        .map(|target| target.path.len())
+        .max()
+        .unwrap_or(0)
+        .max(largest.path);
+    let name = tree
+        .sparse_targets
+        .keys()
+        .map(|key| key.name_utf16.len())
+        .max()
+        .unwrap_or(0)
+        .max(largest.name);
+    let references = tree
+        .original_coordinates
+        .iter()
+        .map(|(_, pieces)| pieces.len())
+        .max()
+        .unwrap_or(0);
+    let mut bytes = (crate::retrieval_paging::returned_bytes_for_stream(largest.length) as u64)
+        .checked_mul(32)
+        .and_then(|n| n.checked_add(4 * 1024 * 1024))
+        .and_then(|n| n.checked_add((path as u64 + 4096).checked_mul(16)?))
+        .and_then(|n| n.checked_add((name as u64).checked_mul(32)?))
+        .and_then(|n| {
+            n.checked_add(
+                (references as u64)
+                    .checked_mul(2 * std::mem::size_of::<(u64, u64, u64)>() as u64)?,
+            )
+        })
+        .ok_or_else(overflow)?;
+    if let Some(islands) = tree
+        .sparse_targets
+        .values()
+        .map(|target| target.islands.len())
+        .max()
+    {
+        let row = tree
+            .metadata_resource_admission
+            .ok_or_else(|| invalid("resource supply working admission absent"))?
+            .budget
+            .max_row_bytes;
+        bytes = bytes
+            .max(row.checked_mul(8).ok_or_else(overflow)?)
+            .checked_add(
+                (islands as u64)
+                    .max(4)
+                    .checked_mul(2 * std::mem::size_of::<sparse_stream::Island>() as u64)
+                    .ok_or_else(overflow)?,
+            )
+            .ok_or_else(overflow)?;
+    }
+    Ok(bytes)
+}
 fn workspace_bytes_with(
     tree: &PrivateTree,
     index: usize,

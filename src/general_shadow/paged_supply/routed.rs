@@ -410,6 +410,24 @@ fn observes_at_once(
         .map(|group| group.arena().clone())
 }
 
+/// The batching pass of a supply pass that hands its streams to helpers
+/// (`arena` from [`observes_at_once`]), open for the whole pass: what it
+/// cannot do without for one object is its decoding or one stream's
+/// workspace taken by itself, whichever is larger. `None` without `arena`.
+fn supply_batching_pass(
+    expected: &PagedExpectedTree,
+    template: &PrivateTree,
+    arena: Option<&crate::artifact_arena::ArtifactArena>,
+) -> Option<crate::artifact_arena::BatchingPass> {
+    let arena = arena?;
+    // A tree that cannot say declares the decoding alone; a larger stream
+    // raises the figure when it is taken by itself.
+    let stream = template
+        .largest_supply_stream_workspace_bytes()
+        .unwrap_or(0);
+    Some(arena.begin_batching_pass(expected.largest_decode_bytes().max(stream)))
+}
+
 /// The objects a pass takes next, from `first` on: one, or with `at_once`
 /// as many as have [`SUPPLY_BATCH_STREAMS`] streams to supply between them
 /// and the ledger has spare room for, and never more objects than that
@@ -971,6 +989,7 @@ fn scan_plan(
     // by helper threads, a batch of objects at a time ([`StreamsAtOnce`]);
     // without one `held` is one object and nothing is handed to a batch.
     let arena = observes_at_once(bytes, template, at_once);
+    let _pass = supply_batching_pass(expected, template, arena.as_ref());
     let announce = |index: usize| {
         failing_object.set(index);
         supply_progress(
@@ -1909,6 +1928,9 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
         .artifact_group()
         .map(|group| group.arena().clone());
     let tail_arena = ahead.as_ref().and(supply_arena.as_ref());
+    // Batches are taken only with lanes: the pass then declares one
+    // object's decoding, for all its batches.
+    let _pass = tail_arena.map(|arena| arena.begin_batching_pass(expected.largest_decode_bytes()));
     // One batch of objects from `first` on: as many as one batch of tails
     // takes where the tails are read ahead, one otherwise.
     let lease_batch = |first: usize, lanes: bool| -> Result<Vec<LeasedExpectedObject>> {
@@ -2471,6 +2493,7 @@ impl RoutedSupplyOwner<'_, '_, '_> {
         // taken here in order. Otherwise `held` is one object and nothing is
         // handed to a batch.
         let arena = observes_at_once(self.bytes, self.template, self.at_once && !reread);
+        let _pass = supply_batching_pass(self.expected, self.template, arena.as_ref());
         // When `reread` is false under `verifies_once()`, no bytes are read or
         // written between the opening and closing stream checks, so repeating
         // the exact same retrieval-pointer and metadata queries on the same

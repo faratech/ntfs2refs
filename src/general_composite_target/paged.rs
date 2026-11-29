@@ -294,6 +294,9 @@ impl SourceTailProvider {
         } else {
             tails_ahead(bytes, scratch.artifact_group(), "n2r-source-tails-ahead")?
         };
+        // Batches are taken only with lanes: the pass declares one object's
+        // decoding, for all its batches.
+        let _pass = ahead.as_ref().and_then(|_| expected.begin_batching_pass(0));
         let mut first = 0usize;
         while first < expected.len() {
             let held = if ahead.is_some() {

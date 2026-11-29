@@ -7480,12 +7480,20 @@ fn run_role_content_domain_accounted(
         // failure reported (a batch's own, after the batches before it are
         // taken) are as before.
         const BATCH: usize = PARALLEL_BATCH;
+        // One batching pass for the whole walk. The largest row workspace
+        // is not known without decoding every object, so the walk declares
+        // the floor and raises the figure with every row it pays for: the
+        // largest item workspace it has met, kept for all its batches.
+        let walk_pass = memory_accountant.map_or_else(report_memory::BatchingPass::none, |payer| {
+            payer.begin_batching_pass(0)
+        });
         let pay = |start: usize, item: &Input<'_>, first: bool| {
             let peak = if memory_accountant.is_some() {
                 report_memory::row_peak(item, sd_limit.unwrap_or(0), can_page_directories)?
             } else {
                 0
             };
+            walk_pass.raise(peak);
             memory_accountant
                 .map(|payer| {
                     if first {

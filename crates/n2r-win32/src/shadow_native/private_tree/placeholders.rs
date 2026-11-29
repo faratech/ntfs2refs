@@ -156,6 +156,17 @@ pub(super) struct Placeholders {
     names: Vec<Vec<u16>>,
     shared: Arc<Shared>,
     reopen: Option<Reopen>,
+    // The longest stream, path and stream name any placeholder was made
+    // with: what a pass declares it may need for one stream
+    // (`supply::largest_workspace_bytes`) without opening every closed one.
+    largest: Largest,
+}
+/// The largest figures of the placeholders made ([`Placeholders::largest`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Largest {
+    pub length: u64,
+    pub path: usize,
+    pub name: usize,
 }
 
 /// The parts of [`Placeholders`] outside its lock, borrowed beside it.
@@ -670,7 +681,14 @@ impl Placeholders {
                 used: AtomicU64::new(0),
             }),
             reopen: None,
+            largest: Largest::default(),
         }
+    }
+
+    /// The longest stream, path and stream name any placeholder was made
+    /// with, open or closed.
+    pub(super) fn largest(&self) -> Largest {
+        self.largest
     }
 
     /// Lets placeholders be closed: `volume` is the shadow volume they are
@@ -835,6 +853,11 @@ impl Placeholders {
             }
             let bytes = parts.open_bytes(&file, &key)?;
             parts.lease(&mut window, bytes, closable)?
+        };
+        self.largest = Largest {
+            length: self.largest.length.max(file.logical_length()),
+            path: self.largest.path.max(file.path.len()),
+            name: self.largest.name.max(key.name_utf16.len()),
         };
         // Closing one moved nothing in the key order: records of other
         // streams keep their places.

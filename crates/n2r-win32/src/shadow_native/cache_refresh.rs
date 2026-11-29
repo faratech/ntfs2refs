@@ -2198,6 +2198,12 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // reads all of it back here.
     // `read_back` was computed before Pass 0 (`recovering || !verifies_once()`).
     let mut next = if read_back { 0usize } else { input.len() };
+    // One batching pass for the whole read-back: it declares the floor and
+    // raises the figure with every object's workspace it asks for.
+    let read_back_pass = match enumeration_payer {
+        Some(payer) if next < input.len() => payer.begin_batching_pass(0),
+        _ => report_memory::BatchingPass::none(),
+    };
     while next < input.len() {
         metadata_progress(8, next as u64);
         let end = (next + READ_BACK_BATCH).min(input.len());
@@ -2257,7 +2263,12 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             enumeration_payer,
             &items,
             |(_, item)| {
-                read_back_limit.and_then(|limit| report_memory::row_peak(item, limit, false).ok())
+                let workspace = read_back_limit
+                    .and_then(|limit| report_memory::row_peak(item, limit, false).ok());
+                if let Some(bytes) = workspace {
+                    read_back_pass.raise(bytes);
+                }
+                workspace
             },
             &read_one,
         );

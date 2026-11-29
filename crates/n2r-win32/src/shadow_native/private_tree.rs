@@ -984,6 +984,12 @@ impl PrivateTree {
     ) -> io::Result<u64> {
         supply::workspace_bytes(self, object_index, name)
     }
+    /// At least the largest [`Self::supply_stream_workspace_bytes`] of any
+    /// stream of the tree, without opening any: what a supply pass declares
+    /// when it opens a batching pass.
+    pub fn largest_supply_stream_workspace_bytes(&self) -> io::Result<u64> {
+        supply::largest_workspace_bytes(self)
+    }
 
     /// Observe one live private stream in logical order, including sparse holes.
     /// No whole-tree plan or retained callback row collection is constructed.

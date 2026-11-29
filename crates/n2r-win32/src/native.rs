@@ -1190,10 +1190,11 @@ pub(crate) fn general_disk_state(
         // disk is offline, so none can be added; the answer (four WMI
         // queries) is asked once in each step of the run and once inside
         // the gate, rather than on every state query (it was every fifteen
-        // seconds). Without `check_once`, on every query.
+        // seconds, as it still is outside `--verify fast`). Without
+        // `check_once`, on every query.
         static PACED: crate::verify_policy::Paced = crate::verify_policy::Paced::new();
         static LAST_FULL: crate::verify_policy::LastFull = crate::verify_policy::LastFull::new();
-        if PACED.due_once_per_step(&LAST_FULL) {
+        if PACED.due_once_per_step(15_000, &LAST_FULL) {
             let _timed = crate::perf::scope(crate::perf::Point::DetachedRoles);
             offline_windows::require_detached_roles(disk, binding, events)?;
             PACED.passed();

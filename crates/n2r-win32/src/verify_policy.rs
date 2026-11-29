@@ -317,30 +317,46 @@ impl Paced {
     /// Whether the check should be made now, for a check of state that is
     /// frozen while the run holds it: once in each phase or step of the run
     /// ([`step_began`]) and, as [`Self::due_once_per_gate`], once inside
-    /// each open [`Gate`]. Without [`check_once`], on every call.
-    pub fn due_once_per_step(&self, last_full: &LastFull) -> bool {
+    /// each open [`Gate`]. Only where each thing is verified once
+    /// ([`verifies_once`], `--verify fast`): otherwise it is
+    /// [`Self::due_once_per_gate`] with `interval_ms`, as before.
+    pub fn due_once_per_step(&self, interval_ms: u64, last_full: &LastFull) -> bool {
+        if !VERIFY_ONCE.load(SeqCst) {
+            return self.due_once_per_gate(interval_ms, last_full);
+        }
         if !ONCE.load(SeqCst) {
             return true;
         }
         if GATE.load(SeqCst) != 0 {
             return decide(true, GATE.load(SeqCst), last_full);
         }
-        // Never zero, which means "has not passed yet".
-        self.1.load(SeqCst) != STEP.load(SeqCst) + 1
+        self.passed_in_step() != STEP.load(SeqCst) + 1
     }
     /// As [`Self::due`], once in each phase or step of the run in place of
-    /// once per interval: on every call inside a [`Gate`] and without
-    /// [`check_once`].
-    pub fn due_each_step(&self) -> bool {
+    /// once per `interval_ms`, where each thing is verified once
+    /// ([`verifies_once`]); on every call inside a [`Gate`] and without
+    /// [`check_once`]. Otherwise it is [`Self::due`], as before.
+    pub fn due_each_step(&self, interval_ms: u64) -> bool {
+        if !VERIFY_ONCE.load(SeqCst) {
+            return self.due(interval_ms);
+        }
         if !ONCE.load(SeqCst) || GATE.load(SeqCst) != 0 {
             return true;
         }
-        self.1.load(SeqCst) != STEP.load(SeqCst) + 1
+        self.passed_in_step() != STEP.load(SeqCst) + 1
     }
-    /// Records that the check just passed.
+    /// The step the check last passed in, plus one; 0 for none.
+    fn passed_in_step(&self) -> u64 {
+        self.1.load(SeqCst)
+    }
+    /// Records that the check just passed. Its step is recorded only once
+    /// each thing is verified once: a check made before the run chose that
+    /// (on the disk while it was still online) stands for nothing later.
     pub fn passed(&self) {
         self.0.store(Self::now(), SeqCst);
-        self.1.store(STEP.load(SeqCst) + 1, SeqCst);
+        if VERIFY_ONCE.load(SeqCst) {
+            self.1.store(STEP.load(SeqCst) + 1, SeqCst);
+        }
     }
 }
 

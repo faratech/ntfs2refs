@@ -414,14 +414,15 @@ impl CheckedMftDomain {
         // list, and hashes the whole MFT bitmap three times. It was done once
         // for every file, several times over. The source is frozen: keep what
         // one open established and repeat the open once in each step of the
-        // run, and always inside the gate before the first source write. A
-        // volume still in use (the preparation's inspection) is opened again
-        // once a second, as before.
+        // run under `--verify fast` (once a second otherwise), and always
+        // inside the gate before the first source write. A volume still in
+        // use (the preparation's inspection) is opened again once a second,
+        // as before.
         let source_pin = source.canonical_sha256()?;
         let due = if source.is_preparation_only() {
             ROOT_PACED.due(1000)
         } else {
-            ROOT_PACED.due_each_step()
+            ROOT_PACED.due_each_step(1000)
         };
         if !due {
             let known = VERIFIED_ROOT.with(|cache| {

@@ -279,9 +279,12 @@ fn visit(
     Ok(count)
 }
 
-struct HashSink {
-    hash: Sha256,
-    bytes: u64,
+/// One native row as the map's writer serialized it, held to compare its
+/// readback with: no longer than the admitted row (the map's workspace
+/// reservation pays for one).
+struct RowSink<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: u64,
 }
 
 // A conservative one-page-per-record upper bound. The format header/footer,
@@ -306,13 +309,15 @@ fn projected_chunk_bytes(raw: u64, key_bytes: u64) -> Result<u64> {
         key_bytes.checked_add(8).context("V4 chunk key overflow")?,
     )
 }
-impl Write for HashSink {
+impl Write for RowSink<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes = self
-            .bytes
+        let length = (self.bytes.len() as u64)
             .checked_add(bytes.len() as u64)
-            .ok_or_else(|| io::Error::other("V4 map hash length overflow"))?;
-        self.hash.update(bytes);
+            .ok_or_else(|| io::Error::other("V4 map row length overflow"))?;
+        if length > self.limit {
+            return Err(io::Error::other("V4 map row readback exceeds limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -482,21 +487,27 @@ impl V4RecoveryMaps {
             "V4 map header readback differs"
         );
         let mut record = 1u64;
+        // The row as serialized, compared with its readback byte for byte:
+        // both are in memory, so neither is hashed (two digests a row before).
+        let mut serialized = Vec::new();
         let checked = visit(proof, expected, |key, entry| {
-            let mut expected_hash = HashSink {
-                hash: Sha256::new(),
-                bytes: 0,
-            };
-            serde_json::to_writer(&mut expected_hash, entry)?;
+            serialized.clear();
+            serde_json::to_writer(
+                RowSink {
+                    bytes: &mut serialized,
+                    limit: admission.budget.max_row_bytes,
+                },
+                entry,
+            )?;
+            let row_bytes = serialized.len() as u64;
             ensure!(
-                expected_hash.bytes > 0 && expected_hash.bytes <= admission.budget.max_row_bytes,
+                row_bytes > 0 && row_bytes <= admission.budget.max_row_bytes,
                 "V4 map row readback exceeds limit"
             );
-            let expected_digest = expected_hash.hash.finalize();
-            let mut hash = Sha256::new();
             let mut bytes = 0u64;
             let mut ordinal = 0u64;
-            while bytes < expected_hash.bytes {
+            let mut same = true;
+            while bytes < row_bytes {
                 let row = reader.get(record)?;
                 ensure!(
                     row.key == chunk_key(&key, ordinal),
@@ -505,11 +516,12 @@ impl V4RecoveryMaps {
                 let text: &str = serde_json::from_slice(&row.payload)?;
                 let data = decode_base64(text, chunk_capacity(budget, key.len())?)?;
                 ensure!(!data.is_empty(), "V4 map chunk cannot be empty");
+                let start = bytes as usize;
                 bytes = bytes
                     .checked_add(data.len() as u64)
-                    .filter(|n| *n <= expected_hash.bytes)
+                    .filter(|n| *n <= row_bytes)
                     .context("V4 map chunk length differs")?;
-                hash.update(&data);
+                same &= serialized[start..bytes as usize] == data[..];
                 ordinal = ordinal
                     .checked_add(1)
                     .context("V4 map chunk count overflow")?;
@@ -517,10 +529,7 @@ impl V4RecoveryMaps {
                     .checked_add(1)
                     .context("V4 map record count overflow")?;
             }
-            ensure!(
-                hash.finalize() == expected_digest,
-                "V4 map native row readback differs"
-            );
+            ensure!(same, "V4 map native row readback differs");
             Ok(())
         })?;
         ensure!(

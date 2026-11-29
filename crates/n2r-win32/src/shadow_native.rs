@@ -5198,7 +5198,9 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
             {
                 return Err(invalid("paged residual expected EOF absent"));
             }
-            let sha = hex::encode(Sha256::digest(&buffer));
+            // Windows' SHA-256 (CNG): the same digest, several times as
+            // fast on a processor without SHA instructions.
+            let sha = hex::encode(crate::sha256_native::digest(&buffer)?);
             if sha != expected.sha256
                 || (!crate::verify_policy::verifies_once()
                     && repeat_snapshot(&file, after_stream) != *after_stream)

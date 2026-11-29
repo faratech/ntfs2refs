@@ -1616,7 +1616,14 @@ impl PagedMetadataRange {
         // it is decoded only to be held in memory, and not hashed.
         let written_here = reader.written_by_this_process();
         if !written_here || resident.is_some() {
-            let mut hash = (!written_here).then(Sha256::new);
+            // Windows' SHA-256 (CNG): on a processor without SHA
+            // instructions it is several times the compiled-in one's speed,
+            // and the digest is the same.
+            let mut hash = if written_here {
+                None
+            } else {
+                Some(n2r_win32::sha256_native::Sha256::new()?)
+            };
             let mut total = 0u64;
             for ordinal in 0..footer.chunks {
                 let chunk = reader.with_record(ordinal + 1, |key, payload| {
@@ -1632,16 +1639,17 @@ impl PagedMetadataRange {
                     "source range has a short interior chunk"
                 );
                 if let Some(hash) = &mut hash {
-                    hash.update(&chunk);
+                    hash.update(&chunk)?;
                 }
                 if let Some(cache) = &mut resident {
                     cache.bytes.extend_from_slice(&chunk);
                 }
                 total += chunk.len() as u64;
             }
+            let logical = hash.map(|hash| hash.finish()).transpose()?;
             ensure!(
                 total == footer.logical_bytes
-                    && hash.is_none_or(|hash| hex::encode(hash.finalize()) == pin.logical_sha256),
+                    && logical.is_none_or(|logical| hex::encode(logical) == pin.logical_sha256),
                 "complete source range logical SHA differs"
             );
         }

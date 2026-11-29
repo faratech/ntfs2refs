@@ -409,7 +409,10 @@ pub fn verify_private_hybrid_contents_domain(
                             );
                             copied.update(offset.to_le_bytes());
                             copied.update((n as u64).to_le_bytes());
-                            copied.update(Sha256::digest(&target_buffer[..n]));
+                            // The window's digest by Windows (CNG), the
+                            // same value at several times the speed on a
+                            // processor without SHA instructions.
+                            copied.update(n2r_win32::sha256_native::digest(&target_buffer[..n])?);
                         }
                     }
                     if stream.sha256.is_some() {

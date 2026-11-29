@@ -131,8 +131,11 @@ impl Memory {
             mul(u64::from(budget.pages.max_page_bytes), 12)?,
         )?;
         let header = accountant.reserve(working)?;
+        // The file and namespace directories, `rows` entries each, reserved
+        // at their exact length (`open_accounted` makes them so); twice that
+        // was prepaid, 96 bytes an object, until `close` gave half back.
         let index_reserved = add(
-            mul(rows as u64, 4 * mem::size_of::<RowIndex>() as u64)?,
+            mul(rows as u64, 2 * mem::size_of::<RowIndex>() as u64)?,
             256,
         )?;
         let index = accountant.reserve(index_reserved)?;

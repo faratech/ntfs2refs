@@ -292,6 +292,21 @@ impl SourceResourceAdmission {
             _ => false,
         }
     }
+    /// Whether `other` admits the very same resources as this one: the same
+    /// source pin, counts, budget, page shares (the Windows native
+    /// allocation among them) and artifact formats, whichever of the
+    /// Windows schemas (2, or 3 with the Windows pages) each was recorded
+    /// with. A cache made under schema 2 is the same contract as a
+    /// schema-3 admission of the same facts; any fact that differs is not.
+    pub fn same_windows_resources_as(self, other: Self) -> bool {
+        let mut neutral = self;
+        neutral.schema_version = other.schema_version;
+        matches!(self.schema_version, 2 | 3)
+            && matches!(other.schema_version, 2 | 3)
+            && self.windows_native_allocation()
+            && other.windows_native_allocation()
+            && neutral == other
+    }
     /// The data-stream handles a schema-3 run is projected to hold at once:
     /// a window of the handle slots, a quarter of them, never more than
     /// there are files. The constructor holds a file's handles while it

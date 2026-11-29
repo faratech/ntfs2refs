@@ -55,8 +55,8 @@ impl ExpectedBindingFacts {
                     "strict-user-refresh-and-current-projection-v1"
                         | "exact-current-source-and-current-projection-v1"
                 )
-                && self.original_admission.windows_native_allocation()
-                && rebound == admission
+                // Recorded under schema 2 or 3: the same facts either way.
+                && rebound.same_windows_resources_as(admission)
                 && self.effective_admission == admission
                 && self.body_file_sha256 == file_sha
                 && self.body_semantic_sha256 == semantic_sha
@@ -2622,7 +2622,7 @@ impl PagedExpectedTree {
             let mut rebound = original;
             rebound.source_inspection_sha256 = current.source_inspection_sha256;
             ensure!(
-                original.windows_native_allocation() && rebound == current,
+                rebound.same_windows_resources_as(current),
                 "cached expected original/current shape or wire bounds differ"
             );
             Some(original)

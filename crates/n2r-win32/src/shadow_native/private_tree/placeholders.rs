@@ -63,6 +63,10 @@ struct Slot {
     closable: bool,
     // Held open for the batch the calling thread is making.
     batch: bool,
+    // Changed since its record was written (or never written): only such
+    // a placeholder's state is written when it is closed, so that passes
+    // that only read do not grow the records.
+    dirty: bool,
     // Held by an owner of a duplicate of the handle, which outlives any
     // `Held` and would keep the file object (made without sharing) open:
     // the placeholder is not closed while it is held, and it does not keep
@@ -259,6 +263,10 @@ impl<'a> Parts<'a> {
             .position(&key)
             .map_err(|_| invalid("open placeholder has no stream"))?;
         let state = file.into_state();
+        if !slot.dirty && window.records[position] != NOT_WRITTEN {
+            drop(slot._lease);
+            return Ok(true);
+        }
         let offset = self.write(window, &state).map_err(|error| {
             let message = format!(
                 "private placeholder of object {}, path {:?}: writing its state to working \
@@ -482,6 +490,7 @@ impl<'a> Parts<'a> {
                 used,
                 closable: true,
                 batch,
+                dirty: false,
                 pins: Arc::new(()),
                 _lease: lease,
             },
@@ -675,6 +684,7 @@ impl Placeholders {
                 used,
                 closable,
                 batch: false,
+                dirty: true,
                 pins: Arc::new(()),
                 _lease: lease,
             },
@@ -707,6 +717,7 @@ impl Placeholders {
             return Ok(None);
         }
         let slot = window.open.get_mut(key).expect("loaded placeholder");
+        slot.dirty = true;
         let path = slot.file.path.clone();
         Arc::get_mut(&mut slot.file).map(Some).ok_or_else(|| {
             invalid(&format!(
@@ -824,6 +835,7 @@ impl Placeholders {
         for position in 0..parts.keys.len() {
             let key = parts.key_of(parts.keys[position]);
             if let Some(slot) = window.open.get_mut(&key) {
+                slot.dirty = true;
                 let file = Arc::get_mut(&mut slot.file).ok_or_else(|| {
                     invalid(&format!(
                         "private placeholder of object {} is held by an observation while it \
@@ -867,6 +879,7 @@ impl Placeholders {
                 continue;
             }
             wanted.next();
+            slot.dirty = true;
             let path = slot.file.path.clone();
             files.push(Arc::get_mut(&mut slot.file).ok_or_else(|| {
                 invalid(&format!(

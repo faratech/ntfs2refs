@@ -2142,6 +2142,61 @@ impl ArtifactArena {
             site,
         })
     }
+    /// Spare memory for a batch of up to `ideal` units of `unit` bytes each
+    /// beside `fixed` bytes, granted as the largest batch, halving from
+    /// `ideal` down to `floor`, that the ledger grants. `None` where not
+    /// even `floor` units are granted: the caller works one at a time.
+    ///
+    /// A batch was either its full size or one object: under a memory limit
+    /// a pass that could have run sixty-four at a time ran one at a time
+    /// (the closing walk of 100,000 files took 341 s instead of 164).
+    #[track_caller]
+    pub fn reserve_spare_units(
+        &self,
+        fixed: u64,
+        unit: u64,
+        ideal: usize,
+        floor: usize,
+    ) -> Option<(ArenaRamLease, usize)> {
+        let floor = floor.max(1);
+        let mut units = ideal.max(floor);
+        loop {
+            let bytes = (units as u64).checked_mul(unit)?.checked_add(fixed)?;
+            if self.would_grant_spare(bytes) {
+                if let Ok(lease) = self.reserve_spare_ram(bytes) {
+                    return Some((lease, units));
+                }
+            }
+            if units <= floor {
+                // Asked once, counted once, as before.
+                return self
+                    .reserve_spare_ram((floor as u64).checked_mul(unit)?.checked_add(fixed)?)
+                    .ok()
+                    .map(|lease| (lease, floor));
+            }
+            units = (units / 2).max(floor);
+        }
+    }
+    /// Whether a spare request of `bytes` would be granted now, with nothing
+    /// reserved or counted.
+    fn would_grant_spare(&self, bytes: u64) -> bool {
+        self.sample_machine(false);
+        self.0.state.lock().is_ok_and(|state| {
+            let Ok(held) = add(state.leased_ram_bytes, state.index_bytes) else {
+                return false;
+            };
+            let budget = self.speed_budget();
+            let beside = state.spare.largest_beside.max(state.spare.largest_since);
+            !state.ram_poisoned
+                && held.checked_add(bytes).is_some_and(|total| total <= budget)
+                && spare_fits(
+                    budget,
+                    held.saturating_sub(state.optional_ram_bytes),
+                    bytes,
+                    beside,
+                )
+        })
+    }
     /// Memory for doing more at once: the workspace of one more object of a
     /// batch that helper threads work through. The pass can do without it
     /// (the object then waits its turn), so it must never be what leaves a
@@ -2323,6 +2378,14 @@ impl ArtifactArena {
             0 => {
                 let basis = self.0.budget.ram_bytes.min(self.0.cache_basis_bytes);
                 basis - basis / 8
+            }
+            // Under an explicit limit the machine's sample can allow the
+            // whole cap: caches then filled it and every batch's spare
+            // request was refused. An eighth stays free of caches, as it
+            // does before the first sample.
+            fitted if n2r_win32::resource_native::memory_limit().is_some() => {
+                let cap = self.0.capped_ram;
+                fitted.min(cap - cap / 8)
             }
             fitted => fitted,
         }
@@ -4005,6 +4068,14 @@ impl SpareMemory {
     /// Spare memory was returned, or kept and is spare no longer.
     fn returned(&mut self, bytes: u64) {
         self.held = self.held.saturating_sub(bytes);
+        // A pass that worked in batches has ended. What it reserved beside
+        // them is remembered at half its weight for the next pass, so that a
+        // single large reservation early in a run does not hold every later
+        // pass's batches to one object; a pass that asks for it again
+        // restores its full weight at once.
+        if self.held == 0 {
+            self.largest_beside /= 2;
+        }
     }
 }
 

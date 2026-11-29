@@ -1926,11 +1926,16 @@ impl SourceExpectedDomain {
         // Parallelize JSON serialization and case-folded NameRow generation in
         // spare-RAM batches of up to 256 objects, falling back to single-object
         // inline encoding if spare RAM is unavailable.
-        let _serialize_spare = scratch.lease_spare_ram(SERIALIZE_BATCH_SPARE_BYTES).ok();
-        let serialize_batch_limit = if _serialize_spare.is_some() {
-            SERIALIZE_BATCH
-        } else {
-            1
+        // The largest batch the ledger grants, down to sixteen objects;
+        // below that, one at a time.
+        let (_serialize_spare, serialize_batch_limit) = match scratch.lease_spare_units(
+            0,
+            SERIALIZE_BATCH_SPARE_BYTES / SERIALIZE_BATCH as u64,
+            SERIALIZE_BATCH,
+            16,
+        ) {
+            Some((lease, units)) => (Some(lease), units),
+            None => (None, 1),
         };
         let serialize_workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
@@ -1999,14 +2004,21 @@ impl SourceExpectedDomain {
         let declared = n2r_win32::plain_ledger::declared();
         let mut left_out = std::collections::BTreeSet::new();
         let at_once = match (compared, once.as_ref()) {
+            // The batch being built and the one being read beside it, each
+            // of the largest size the ledger grants down to an eighth.
             (Some(rows), Some(once)) if helpers >= 1 => scratch
-                // The batch being built and the one being read beside it.
-                .lease_spare_ram(AT_ONCE_SPARE_BYTES)
-                .ok()
-                .map(|workspace| (rows, once, workspace)),
+                .lease_spare_units(
+                    2 * AT_ONCE_OBJECT_BYTES,
+                    2 * (AT_ONCE_BATCH_BYTES / 16),
+                    16,
+                    2,
+                )
+                .map(|(workspace, units)| {
+                    (rows, once, workspace, units as u64 * (AT_ONCE_BATCH_BYTES / 16))
+                }),
             _ => None,
         };
-        if let Some((rows, once, _workspace)) = at_once {
+        if let Some((rows, once, _workspace, at_once_batch_bytes)) = at_once {
             let end = source.file_count();
             let mut next = 0u64;
             let mut stopped = false;
@@ -2018,7 +2030,7 @@ impl SourceExpectedDomain {
                     while !stopped
                         && next < end
                         && batch.len() < AT_ONCE_OBJECTS
-                        && bytes < AT_ONCE_BATCH_BYTES
+                        && bytes < at_once_batch_bytes
                     {
                         let ordinal = next;
                         next += 1;
@@ -2179,9 +2191,13 @@ impl SourceExpectedDomain {
             // each is decoded and pushed in turn, as before.
             let record_limit = scratch.budget().record_bytes;
             let at_once = (n2r_win32::verify_policy::verifies_once() && helpers >= 1)
-                .then(|| scratch.lease_spare_ram(ALIAS_SPARE_BYTES).ok())
+                .then(|| {
+                    scratch.lease_spare_units(0, ALIAS_SPARE_BYTES / 16, 16, 2).map(
+                        |(workspace, units)| (workspace, units as u64 * (ALIAS_BATCH_BYTES / 16)),
+                    )
+                })
                 .flatten();
-            if let Some(_workspace) = at_once {
+            if let Some((_workspace, alias_batch_bytes)) = at_once {
                 let end = aliases.len();
                 let mut next = 0u64;
                 let mut stopped = false;
@@ -2193,7 +2209,7 @@ impl SourceExpectedDomain {
                         while !stopped
                             && next < end
                             && batch.len() < ALIAS_BATCH
-                            && bytes < ALIAS_BATCH_BYTES
+                            && bytes < alias_batch_bytes
                         {
                             let ordinal = next;
                             next += 1;

@@ -649,6 +649,33 @@ impl SourceScratch {
             _arena_ram: Some(arena_ram),
         })
     }
+    /// Spare memory for the largest batch, of up to `ideal` units and no
+    /// fewer than `floor`, that the run's ledger grants now
+    /// (`ArtifactArena::reserve_spare_units`), and how many units it is.
+    pub fn lease_spare_units(
+        &self,
+        fixed: u64,
+        unit: u64,
+        ideal: usize,
+        floor: usize,
+    ) -> Option<(SourceRamLease, usize)> {
+        let permit = {
+            let ledger = self.0.borrow();
+            if ledger.poisoned {
+                return None;
+            }
+            ledger.arena.clone()?
+        };
+        let (arena_ram, units) = permit.arena().reserve_spare_units(fixed, unit, ideal, floor)?;
+        Some((
+            SourceRamLease {
+                scratch: self.clone(),
+                bytes: 0,
+                _arena_ram: Some(arena_ram),
+            },
+            units,
+        ))
+    }
     #[track_caller]
     pub(crate) fn try_lease_temporary_ram(&self, bytes: u64) -> Result<Option<SourceRamLease>> {
         ensure!(!self.is_poisoned(), "source scratch is poisoned");

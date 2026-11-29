@@ -741,14 +741,16 @@ fn compare_domain_with_header(
     // memory it cannot do without is reserved before the spare memory of the
     // batches (and held for the check below).
     native.reserve_deferred_validation()?;
-    let _batch_spare = source
-        .metadata_scratch()
-        .lease_spare_ram(COMPARE_BATCH_SPARE_BYTES)
-        .ok();
-    let batch_limit = if _batch_spare.is_some() {
-        COMPARE_BATCH
-    } else {
-        1
+    // The largest batch the ledger grants, down to sixteen rows (the least
+    // the helpers take a batch for); below that, one row at a time.
+    let (_batch_spare, batch_limit) = match source.metadata_scratch().lease_spare_units(
+        0,
+        COMPARE_BATCH_SPARE_BYTES / COMPARE_BATCH as u64,
+        COMPARE_BATCH,
+        16,
+    ) {
+        Some((lease, units)) => (Some(lease), units),
+        None => (None, 1),
     };
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())

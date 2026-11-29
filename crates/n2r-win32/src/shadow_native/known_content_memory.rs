@@ -218,17 +218,46 @@ fn helper_workspace_bytes(maximum: u64) -> io::Result<u64> {
     .try_fold(0u64, add)
 }
 impl Check<'_> {
+    /// Whether a stream of `item` is held to its type from the basic
+    /// information of the snapshot taken first through its handle, not from a
+    /// query of its own as it is opened: on a volume held read-only, in a run
+    /// that verifies once, as the walk does for its object (a named stream is
+    /// opened as a file whatever its object is). The type is then checked
+    /// with [`Self::check_type`].
+    fn type_from_snapshot(&self, item: &Input<'_>, named: bool) -> bool {
+        self.protected && (named || item.reparse.is_none()) && crate::verify_policy::verifies_once()
+    }
     fn open_unnamed(&self, item: &Input<'_>) -> io::Result<File> {
         let path = streams::path(self.root, item.components, &[])?;
-        open_input(&path, item, self.protected)
+        if self.type_from_snapshot(item, false) {
+            open_protected_unchecked(&path, PROTECTED_READ_ACCESS)
+        } else {
+            open_input(&path, item, self.protected)
+        }
     }
     fn open_named(&self, item: &Input<'_>, name: &[u16]) -> io::Result<File> {
         let path = streams::path(self.root, item.components, name)?;
-        if self.protected {
+        if self.type_from_snapshot(item, true) {
+            open_protected_unchecked(&path, PROTECTED_READ_ACCESS)
+        } else if self.protected {
             open_protected_readonly(&path, false)
         } else {
             open(&path, false, false)
         }
+    }
+    /// The type check [`Self::open_unnamed`] or [`Self::open_named`] left to
+    /// the first snapshot of the handle; nothing where the open made it.
+    fn check_type(
+        &self,
+        item: &Input<'_>,
+        named: bool,
+        file: &File,
+        before: &Snapshot,
+    ) -> io::Result<()> {
+        if self.type_from_snapshot(item, named) {
+            validate_open_type_from(file, before, !named && item.directory)?;
+        }
+        Ok(())
     }
     /// The query memory of one stream read on the calling thread. If it is
     /// refused while helpers hold workspaces, they give them up and it is
@@ -276,7 +305,9 @@ impl Check<'_> {
             )?;
             let mut file = self.open_unnamed(item)?;
             let actual = rows.with(index, |object| {
-                if metadata_snapshot_with_limit(&file, item, Some(maximum)) != *object.before {
+                let before = metadata_snapshot_with_limit(&file, item, Some(maximum));
+                self.check_type(item, false, &file, &before)?;
+                if before != *object.before {
                     return Err(invalid("known-content file identity or metadata changed"));
                 }
                 let actual = hash_exact_stream(&mut file, item.logical_length())?;
@@ -314,7 +345,9 @@ impl Check<'_> {
                     )?,
                 )?;
                 let mut file = self.open_named(item, stream.name_utf16)?;
-                if named_snapshot(&file, &named.before, maximum)? != named.before {
+                let before = named_snapshot(&file, &named.before, maximum)?;
+                self.check_type(item, true, &file, &before)?;
+                if before != named.before {
                     return Err(invalid("known named-stream identity or metadata changed"));
                 }
                 let actual = hash_exact_stream(&mut file, stream.expected_length)?;
@@ -391,11 +424,14 @@ impl Check<'_> {
     /// fails: the stream is then read again in its object's turn.
     fn stream_ahead(
         &self,
+        item: &Input<'_>,
+        named: bool,
         mut file: File,
         length: u64,
         snapshot: impl Fn(&File) -> io::Result<Snapshot>,
     ) -> Option<StreamAhead> {
         let before = snapshot(&file).ok()?;
+        self.check_type(item, named, &file, &before).ok()?;
         let digest = hash_exact_stream(&mut file, length).ok()?;
         let after = if crate::verify_policy::verifies_once() {
             before.clone()
@@ -432,6 +468,8 @@ impl Check<'_> {
         let maximum = self.maximum;
         let unnamed = if !item.directory && item.logical_sha256().is_some() {
             Some(self.stream_ahead(
+                item,
+                false,
                 self.open_unnamed(item).ok()?,
                 item.logical_length(),
                 |file| Ok(metadata_snapshot_with_limit(file, item, Some(maximum))),
@@ -453,6 +491,8 @@ impl Check<'_> {
             // as it is in the object's turn.
             let before = std::cell::Cell::new(true);
             named.push(Some(self.stream_ahead(
+                item,
+                true,
                 self.open_named(item, stream.name_utf16).ok()?,
                 stream.expected_length,
                 |file| {

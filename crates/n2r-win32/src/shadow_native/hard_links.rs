@@ -211,9 +211,20 @@ pub(super) fn observe(
     let mut result = Vec::with_capacity(item.additional_names.len());
     for path in item.additional_names {
         let name = format!("{root}{}", path.join("\\"));
-        // Only the name's metadata is read through this handle.
-        let file = open_input_metadata(&name, item, protected)?;
+        // Only the name's metadata is read through this handle. Where the
+        // walk takes its object's type from its snapshot, so does each name:
+        // the same attributes of the same handle, asked for once.
+        let type_from_snapshot =
+            protected && item.reparse.is_none() && crate::verify_policy::verifies_once();
+        let file = if type_from_snapshot {
+            open_protected_unchecked(&name, PROTECTED_METADATA_ACCESS)?
+        } else {
+            open_input_metadata(&name, item, protected)?
+        };
         let before = repeat_snapshot(&file, canonical);
+        if type_from_snapshot {
+            validate_open_type_from(&file, &before, item.directory)?;
+        }
         // On a volume held read-only (`protected`), in a run that verifies
         // once, the name is read once, as the walk reads its object once:
         // nothing can change it between two reads back to back.

@@ -12,18 +12,26 @@ struct Metadata {
     security: Vec<u8>,
 }
 impl Metadata {
-    fn capture(file: &File) -> io::Result<Self> {
-        validate_open_type(file, false)?;
+    /// `identity`: the FILE_ID_INFO the caller has just read through `file`
+    /// with only queries since (the duplicate's own, read as it was made),
+    /// which is then not asked for again. The type is held to the basic
+    /// information read here, not asked for by itself first.
+    fn capture(file: &File, identity: Option<[u8; 24]>) -> io::Result<Self> {
+        let basic: [u8; 40] = info(file, 0, 40)?
+            .try_into()
+            .map_err(|_| invalid("supply basic size differs"))?;
+        validate_open_type_basic(&basic, false)?;
         let value = Self {
-            basic: info(file, 0, 40)?
-                .try_into()
-                .map_err(|_| invalid("supply basic size differs"))?,
+            basic,
             standard: info(file, 1, 24)?
                 .try_into()
                 .map_err(|_| invalid("supply standard size differs"))?,
-            identity: info(file, 18, 24)?
-                .try_into()
-                .map_err(|_| invalid("supply identity size differs"))?,
+            identity: match identity {
+                Some(identity) => identity,
+                None => info(file, 18, 24)?
+                    .try_into()
+                    .map_err(|_| invalid("supply identity size differs"))?,
+            },
             tag: info(file, 9, 8)?
                 .try_into()
                 .map_err(|_| invalid("supply tag size differs"))?,
@@ -53,14 +61,22 @@ impl NativeFile {
         placeholder: Option<&unwritten::PrivatePlaceholder>,
         prepaid: bool,
     ) -> io::Result<Self> {
-        let duplicate = crate::file_storage::duplicate_readonly(file)?;
+        // The duplicate's identity is read as it is made, and held there to
+        // its owner's: the snapshot and the mapping's comparison of the two
+        // take it from there.
+        let crate::file_storage::ReadonlyDuplicate {
+            file: duplicate,
+            identity,
+        } = crate::file_storage::duplicate_readonly_observed(file)?;
         crate::file_storage::require_readonly_access(&duplicate)?;
-        let metadata = Metadata::capture(&duplicate)?;
+        let metadata = Metadata::capture(&duplicate, Some(identity))?;
         let mapping = placeholder
-            .map(|p| p.readonly_supply_mapping_fingerprint(&duplicate, prepaid))
+            .map(|p| p.readonly_supply_mapping_fingerprint(&duplicate, prepaid, true))
             .transpose()?
             .flatten();
-        if !crate::verify_policy::verifies_once() && Metadata::capture(&duplicate)? != metadata {
+        if !crate::verify_policy::verifies_once()
+            && Metadata::capture(&duplicate, None)? != metadata
+        {
             return Err(invalid(
                 "supply snapshot metadata changed during map capture",
             ));
@@ -76,12 +92,12 @@ impl NativeFile {
         placeholder: Option<&unwritten::PrivatePlaceholder>,
         prepaid: bool,
     ) -> io::Result<()> {
-        let before = Metadata::capture(&self.file)?;
+        let before = Metadata::capture(&self.file, None)?;
         let mapping = placeholder
-            .map(|p| p.readonly_supply_mapping_fingerprint(&self.file, prepaid))
+            .map(|p| p.readonly_supply_mapping_fingerprint(&self.file, prepaid, false))
             .transpose()?
             .flatten();
-        let after = Metadata::capture(&self.file)?;
+        let after = Metadata::capture(&self.file, None)?;
         if before != self.metadata || after != self.metadata || mapping != self.mapping {
             return Err(invalid(
                 "readonly supply snapshot metadata/security/complete map changed",

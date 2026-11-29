@@ -1722,15 +1722,21 @@ impl PrivatePlaceholder {
     /// With `prepaid` the query runs under a workspace its caller holds
     /// already ([`Self::mapping_workspace_bytes`]), as a helper thread of a
     /// batch asks for it; otherwise the workspace is reserved here.
+    ///
+    /// `duplicated`: `readonly` is a duplicate of this file's own handle made
+    /// with only queries since, by [`crate::file_storage::duplicate_readonly_observed`],
+    /// which asked both handles for their identity after making it and found
+    /// it the same. The two are then not asked for it again.
     pub(in crate::shadow_native) fn readonly_supply_mapping_fingerprint(
         &self,
         readonly: &File,
         prepaid: bool,
+        duplicated: bool,
     ) -> io::Result<Option<[u8; 32]>> {
         if self.state.poisoned {
             return Err(invalid("poisoned private supply mapping"));
         }
-        if super::info(readonly, 18, 24)? != super::info(&self.file, 18, 24)? {
+        if !duplicated && super::info(readonly, 18, 24)? != super::info(&self.file, 18, 24)? {
             return Err(invalid(
                 "readonly supply query differs from actual private file",
             ));

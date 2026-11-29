@@ -171,6 +171,10 @@ pub struct StorageUse {
 /// Stable volume/file identity from the caller's already-held handle. No path
 /// reopen, payload I/O or permission changes occur here.
 pub fn file_id_info(file: &std::fs::File) -> io::Result<String> {
+    Ok(hex::encode(file_id_bytes(file)?))
+}
+/// [`file_id_info`] as the 24 bytes of FILE_ID_INFO Windows returns.
+pub fn file_id_bytes(file: &std::fs::File) -> io::Result<[u8; 24]> {
     let mut info = [0u64; 3];
     crate::perf::add_call(crate::perf::Point::Queries);
     // SAFETY: live handle and aligned initialized FILE_ID_INFO buffer.
@@ -180,11 +184,11 @@ pub fn file_id_info(file: &std::fs::File) -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(hex::encode(
-        info.iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    ))
+    let mut bytes = [0u8; 24];
+    for (chunk, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(info) {
+        *chunk = value.to_le_bytes();
+    }
+    Ok(bytes)
 }
 /// Actual GUID-volume path of this retained file or directory handle.
 /// No pathname reopen, probe file or device mutation occurs.
@@ -482,12 +486,26 @@ pub fn number_of_links(file: &std::fs::File) -> io::Result<u32> {
 /// retains the same file object/sharing exclusion; it grants FILE_GENERIC_READ
 /// only. The caller must flush writes before handing off and drop its writer.
 pub fn duplicate_readonly(file: &std::fs::File) -> io::Result<std::fs::File> {
+    duplicate_readonly_observed(file).map(|duplicate| duplicate.file)
+}
+
+/// A read-only duplicate, with the identity [`duplicate_readonly`] read of it.
+pub struct ReadonlyDuplicate {
+    pub file: std::fs::File,
+    /// The FILE_ID_INFO of the duplicate, which is that of its owner: both
+    /// were asked for it after the duplicate was made, and answered the same.
+    pub identity: [u8; 24],
+}
+
+/// [`duplicate_readonly`], returning the identity it read of the duplicate,
+/// for a caller that would otherwise ask the same handle for it again.
+pub fn duplicate_readonly_observed(file: &std::fs::File) -> io::Result<ReadonlyDuplicate> {
     use std::os::windows::io::FromRawHandle;
     let before = file.metadata()?;
     if !before.is_file() || before.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("ordinary live file owner required"));
     }
-    let id = file_id_info(file)?;
+    let id = file_id_bytes(file)?;
     let mut duplicated = std::ptr::null_mut();
     crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: current-process pseudo handles, caller's live file handle, and an
@@ -510,8 +528,8 @@ pub fn duplicate_readonly(file: &std::fs::File) -> io::Result<std::fs::File> {
     // SAFETY: successful DuplicateHandle transferred one new owned handle.
     let readonly = unsafe { std::fs::File::from_raw_handle(duplicated) };
     let after = readonly.metadata()?;
-    if file_id_info(&readonly)? != id
-        || file_id_info(file)? != id
+    if file_id_bytes(&readonly)? != id
+        || file_id_bytes(file)? != id
         || !after.is_file()
         || before.file_attributes() != after.file_attributes()
         || before.len() != after.len()
@@ -521,7 +539,10 @@ pub fn duplicate_readonly(file: &std::fs::File) -> io::Result<std::fs::File> {
             "same-owner read-only duplicate identity changed",
         ));
     }
-    Ok(readonly)
+    Ok(ReadonlyDuplicate {
+        file: readonly,
+        identity: id,
+    })
 }
 
 /// Mark only this already-held ordinary file for deletion when its owner

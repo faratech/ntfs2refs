@@ -107,45 +107,39 @@ pub(super) fn security(file: &File) -> io::Result<Vec<u8>> {
     // Owner/group/DACL only: the private constructor's original data handle
     // has READ_CONTROL; final source SACL preservation is a separate phase.
     const INFORMATION: u32 = 7;
-    let mut required = 0u32;
-    let ok = unsafe {
-        windows_sys::Win32::Security::GetKernelObjectSecurity(
-            file.as_raw_handle(),
-            INFORMATION,
-            ptr::null_mut(),
-            0,
-            &mut required,
-        )
-    };
-    if ok == 0 && io::Error::last_os_error().raw_os_error() != Some(122) {
-        return Err(io::Error::last_os_error());
-    }
-    if !(20..=crate::attestation::MAX_SECURITY_BYTES as u32).contains(&required) {
-        return Err(bad(
-            "private routed prefix security exceeds its constructor profile",
-        ));
-    }
-    let mut words = vec![0u64; (required as usize).div_ceil(8)];
-    let mut used = 0u32;
-    if unsafe {
-        windows_sys::Win32::Security::GetKernelObjectSecurity(
-            file.as_raw_handle(),
-            INFORMATION,
-            words.as_mut_ptr().cast(),
-            required,
-            &mut used,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if used < 20 || used > required {
-        return Err(bad("private routed prefix security query length differs"));
-    }
-    let bytes =
-        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), used as usize) }.to_vec();
-    crate::security_descriptor::validate(&bytes)?;
-    Ok(bytes)
+    const MAXIMUM: usize = crate::attestation::MAX_SECURITY_BYTES;
+    // One call, answered into this thread's query buffer at the largest size
+    // the profile allows, as `attestation_native` asks for the complete
+    // descriptor: not a call for the size and then a second for the bytes.
+    crate::query_scratch::with(MAXIMUM, |storage| {
+        let mut used = 0u32;
+        // SAFETY: live handle and an aligned, initialized output of MAXIMUM
+        // bytes that this thread holds until the call returns.
+        let ok = unsafe {
+            windows_sys::Win32::Security::GetKernelObjectSecurity(
+                file.as_raw_handle(),
+                INFORMATION,
+                storage.as_mut_ptr().cast(),
+                MAXIMUM as u32,
+                &mut used,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(122) {
+                return Err(bad(
+                    "private routed prefix security exceeds its constructor profile",
+                ));
+            }
+            return Err(error);
+        }
+        if !(20..=MAXIMUM as u32).contains(&used) {
+            return Err(bad("private routed prefix security query length differs"));
+        }
+        let bytes = storage[..used as usize].to_vec();
+        crate::security_descriptor::validate(&bytes)?;
+        Ok(bytes)
+    })
 }
 /// Whether `file` is the object `path` names: through the shadow's held
 /// root where one is given, otherwise by opening the root for the query.

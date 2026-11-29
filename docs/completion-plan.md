@@ -1750,6 +1750,33 @@ two-million-object result belongs to the larger guest profile.
 - Gate cases: a recovery held to the conversion's limit, and 50,000 files
   on 8 GiB.
 
+Per-file memory, toward two million files on a 2 GiB machine:
+
+- The shadow constructor keeps its placeholders in a window. A closed
+  placeholder's record is in a working file of the capture group, and the
+  file is reopened by its 128-bit ID (a named stream by its base file's ID
+  and its name) with its identity, path and length checked. The window
+  follows the ledger and the admission's handle budget and gives memory
+  back as a last resort. Metadata completion holds directories and system
+  objects open as namespace anchors and windows the file objects' handles.
+  The owner approved this window on 2026-11-29; it gives up holding every
+  file open, and denying its deletion, from creation to capture.
+- Retained coordinates and materialized tails are compact sorted indexes;
+  placement derives its slots from the placeholders.
+- Walk rows keep their identities with their blocks. The walk's identity
+  and name checks, the expected tree's validation, the cached expected
+  equality index and the recovery maps' indexes go through sorted runs in
+  working storage when their memory is refused.
+- The native observation keeps no identity map where each row's own check
+  decides it.
+- New admissions use schema 3: handles counted as held, and indexes as
+  leased. Recorded schemas 1 and 2 keep their arithmetic.
+- `--check` estimates 192 bytes an object and 64 a stream beside a fixed
+  256 MiB: about 1.2 GiB of free memory for two million files.
+
+None of this has run in the lab. The first round has to show reopening by
+file ID on ReFS, the spilled checks, and two million files on 2 GiB.
+
 ## Execution and verification
 
 - Preserve the Windows-built shadow, source ownership and read-only boundaries, prewrite checks, byte comparison, strict manifests, and journal flush and readback order. Use the authenticated marker bytes and recorded lifecycle to decide rollback eligibility.

@@ -263,7 +263,7 @@ pub fn check_line(path: &str, probe: &Result<Status, String>) -> String {
             listed: Listed::Hidden(said),
             ..
         }) => format!(
-            "Microsoft Defender: real-time protection is on; whether it excludes {path} is not shown ({said}); --defender-exclusion add would exclude this program's process until the run ends and then remove it."
+            "Microsoft Defender: real-time protection is on; whether it excludes {path} is not shown ({said}), so --defender-exclusion add would add nothing (an exclusion that may have been there before is never added over or removed)."
         ),
     }
 }
@@ -413,13 +413,20 @@ mod native {
 
     /// Writes the record in place of the last one: a new file renamed over
     /// it, so that an interruption leaves one whole record or the other.
-    fn save(file: &Path, record: &Record) -> Result<(), String> {
+    pub(super) fn save(file: &Path, record: &Record) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
         let partial = file.with_extension("json.partial");
-        std::fs::write(&partial, &bytes)
-            .and_then(|()| std::fs::File::open(&partial)?.sync_all())
-            .and_then(|()| std::fs::rename(&partial, file))
-            .map_err(|error| format!("{} could not be written ({error})", file.display()))
+        (|| {
+            use std::io::Write;
+            // Flushed through the handle that wrote it: Windows flushes a
+            // file only through a handle open for writing.
+            let mut out = std::fs::File::create(&partial)?;
+            out.write_all(&bytes)?;
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(&partial, file)
+        })()
+        .map_err(|error| format!("{} could not be written ({error})", file.display()))
     }
 
     /// `--check`: one line, and no change.
@@ -482,6 +489,18 @@ mod native {
                 );
                 return Ok(None);
             }
+            Ok(Status {
+                listed: Listed::Hidden(said),
+                ..
+            }) => {
+                // An exclusion that may have been there before is never
+                // added over, so that the run never removes one it did
+                // not add.
+                println!(
+                    "Microsoft Defender exclusion: not added, because Defender does not show whether it already excludes {path} ({said}), and one that was there before must not be removed after the run. The run goes on without one."
+                );
+                return Ok(None);
+            }
             Ok(_) => {}
         }
         if decision == Decision::Ask {
@@ -491,10 +510,17 @@ mod native {
             // exclusion is never added on `--yes` alone. `decide` asked
             // only with no `--yes` and a terminal.
             let mut answer = String::new();
-            {
+            let read = {
                 use std::io::{BufRead, Write};
-                std::io::stdout().flush()?;
-                std::io::stdin().lock().take(65).read_line(&mut answer)?;
+                std::io::stdout()
+                    .flush()
+                    .and_then(|()| std::io::stdin().lock().take(65).read_line(&mut answer))
+            };
+            if let Err(error) = read {
+                println!(
+                    "Microsoft Defender exclusion: none, because the answer could not be read ({error}). Defender scans the files this run opens."
+                );
+                return Ok(None);
             }
             let yes = answer.len() < 65
                 && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
@@ -851,5 +877,19 @@ mod tests {
             .contains("off")
         );
         assert!(check_line(EXE, &Err("no PowerShell".into())).contains("not available"));
+        assert!(on(Listed::Hidden("N/A".into())).contains("would add nothing"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_record_is_replaced_whole_and_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(RECORD_FILE);
+        let mut record = Record::new(EXE, true);
+        native::save(&file, &record).unwrap();
+        record.added_utc = Some("2026-11-29 10:00:00 UTC".into());
+        native::save(&file, &record).unwrap();
+        assert_eq!(Record::parse(&std::fs::read(&file).unwrap()), Ok(record));
+        assert!(!file.with_extension("json.partial").exists());
     }
 }

@@ -93,6 +93,7 @@ function Read-ScaleWorkerSamples([string]$Trace, [string]$Conversion, [string]$R
         # last count sampled. A trace written before they were sampled has none.
         foreach ($counter in 'handles', 'working_set_bytes', 'private_bytes', 'page_faults', 'read_operations', 'write_operations', 'other_operations') {
             $peak = "peak_$counter"
+            if (!$sample.PSObject.Properties[$counter]) { continue }
             if ($null -ne $sample.$counter -and ($null -eq $worker[$peak] -or $sample.$counter -gt $worker[$peak])) {
                 $worker[$peak] = $sample.$counter
             }

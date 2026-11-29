@@ -534,6 +534,45 @@ schtasks /Change /TN "\Microsoft\Windows\Defrag\ScheduledDefrag" /Disable
 schtasks /Change /TN "\Microsoft\Windows\Defrag\ScheduledDefrag" /Enable
 ```
 
+### Microsoft Defender
+
+A conversion opens every file of the volume, often millions of them, and
+Microsoft Defender's real-time protection scans each file a program opens
+unless that program is excluded. A run can exclude its own process for as long
+as it lasts, and only with your agreement:
+
+- **What is excluded:** this executable's process, named by its full path
+  (`Add-MpPreference -ExclusionProcess '<path of ntfs2refs.exe>'`). Only the
+  files this program opens go unscanned; no folder, volume or other program is
+  excluded.
+- **When it is asked:** once the volume is confirmed, a run at a terminal asks
+  one yes/no question. `--defender-exclusion add` agrees without the
+  question and `--defender-exclusion skip` declines it. An unattended run
+  (`--yes`, or no terminal) without the option adds nothing: `--yes` does not
+  agree to it.
+- **For how long:** from the moment the run's folder exists until the run
+  ends. It is removed when the run returns, whether it converted, was
+  refused or failed, and the run says so.
+- **After an interruption:** a run whose process is ended (Ctrl+C, a crash, a
+  power cut) cannot remove it. It wrote `defender-exclusion.json` in its run
+  folder before it added the exclusion, and `--recover` on that run (the
+  printed command, with or without `--rollback`, which is also how a cut-off
+  preparation is cancelled) removes the exclusion first, if Defender still
+  lists it. By hand, as administrator: `Remove-MpPreference -ExclusionProcess
+  '<path>'`, with the path the run printed.
+- **An exclusion that was there before** (the same path, or the bare name
+  `ntfs2refs.exe`) is left alone: nothing is added and nothing is removed.
+- **Where nothing is added:** where Defender's PowerShell module does not
+  answer (another antivirus, a Windows without Defender, the recovery
+  environment), where real-time protection is off, and on the routes that
+  convert after a restart (`--drive C`, `--restart-media`). A refusal by
+  tamper protection, a group policy or access rights is said in one line, and
+  the run goes on with Defender scanning.
+
+`--check` says in one line whether real-time protection is on, whether
+Defender already excludes the executable, and what `--defender-exclusion add`
+would do; it changes nothing.
+
 ### How large a volume can be
 
 There is no fixed limit. Memory and working storage decide how many files,
@@ -929,6 +968,7 @@ differences it accepts.
 | `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
 | `--target-cluster-bytes 4096\|65536` | ReFS cluster size |
 | `--target-format dev-drive\|standard` | How Windows formats the new file system; standard is the default on Windows Server, dev-drive elsewhere |
+| `--defender-exclusion add\|skip` | Excludes this program's process from Microsoft Defender scanning until the run ends, or not; without it a run at a terminal asks. See "Microsoft Defender" |
 | `--short-names refuse\|drop` | What to do with a data volume's 8.3 short names: convert without them and keep a list (the default; said before the question), or refuse the volume |
 | `--accept-plain <sha256>` | With `--yes`: agrees to the list of objects converted to plain files, by its SHA-256 as `--check` prints it |
 | `--leave-out-cloud <sha256>` | With `--yes --accept-plain`, agrees to omit the exact placeholders listed by `--check`. Retrieval of omitted content depends on the provider or storage manager |

@@ -132,6 +132,15 @@ pub struct DriveArgs {
     /// clusters most data is copied through the working storage instead.
     #[arg(long, requires = "drive", value_parser = ["4096", "65536"])]
     pub target_cluster_bytes: Option<String>,
+    /// Exclude this program's own process from Microsoft Defender real-time
+    /// scanning until the run ends (`add`), or not (`skip`). Without it a
+    /// run at a terminal asks once the volume is confirmed, and an
+    /// unattended one (--yes, no terminal) adds nothing. Only an exclusion
+    /// this run added is removed: when the run ends, or by --recover after
+    /// an interruption. With --check, says what `add` would do.
+    #[arg(long, requires = "drive", value_enum, value_name = "add|skip",
+        conflicts_with_all = ["list", "recover"])]
+    pub defender_exclusion: Option<crate::defender_exclusion::Choice>,
     /// Finish an interrupted run from its conversion directory, as printed
     /// in its "To recover:" line. With --rollback, undo it instead.
     // (The checksum is asked for where the directory is read: the folder of
@@ -1102,6 +1111,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 std::path::absolute(&directory)
                     .with_context(|| format!("resolving the folder {}", directory.display()))?
             };
+            // Whatever the recovery finds: the Defender exclusion an
+            // interrupted run added goes now, before anything can stop it.
+            crate::defender_exclusion::settle_interrupted(&named);
             if let Some(run) = crate::resource_partition_alpha::recognise_run(&named)? {
                 ensure!(
                     args.recovery_sha256.is_none() && args.resume_workspace.is_none(),
@@ -1297,6 +1309,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             None
         };
         if selected.partition.contains_running_windows == Some(true) {
+            not_on_a_restart_route(args.defender_exclusion);
             return running_windows_route(&args, &inventory, &selected, mode);
         }
         // Inventory is routing only. The partition path independently probes
@@ -1365,6 +1378,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 !n2r_win32::mbr_layout::is_mbr_disk(&before.binding.identity.disk_guid),
                 "the selected volume's disk is MBR, and the converter takes volumes on GPT disks only. Nothing was changed."
             );
+            not_on_a_restart_route(args.defender_exclusion);
             return super::partition::convert(&args, selected, before, windows, &authority);
         }
         ensure!(
@@ -1718,7 +1732,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             current.binding == before.binding && current.filesystem == "NTFS",
             "selected drive identity changed while awaiting confirmation"
         );
-        convert_selected(
+        let defender = crate::defender_exclusion::offer(args.defender_exclusion)?;
+        // Added once the run's folder exists, and removed here whichever
+        // way the run returns; a process that is ended leaves it to
+        // --recover, by the record in that folder.
+        let mut exclusion = None;
+        let result = convert_selected(
             args.scratch_directory,
             before,
             selected,
@@ -1729,7 +1748,24 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             boot_geometry,
             listing_root,
             observed_handles,
-        )
+            defender,
+            &mut exclusion,
+        );
+        if let Some(exclusion) = exclusion {
+            exclusion.finish();
+        }
+        result
+    }
+    /// What a run that converts after a restart says of
+    /// `--defender-exclusion add`: the conversion runs in Windows' recovery
+    /// environment, where Defender does not run, and a restart is an end of
+    /// this process that nothing here could remove an exclusion at.
+    fn not_on_a_restart_route(choice: Option<crate::defender_exclusion::Choice>) {
+        if choice == Some(crate::defender_exclusion::Choice::Add) {
+            println!(
+                "Microsoft Defender exclusion: not added, because this volume is converted after a restart, in Windows' recovery environment, where Defender does not scan."
+            );
+        }
     }
     /// What a run says, before it asks, of the partitions that share the
     /// source's disk: which they are, and what happens to their volumes.
@@ -2166,6 +2202,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 n2r_win32::windows_build::lab_builds()
             );
         }
+        // What `--defender-exclusion add` would do, from Defender's own
+        // answers; nothing is changed.
+        println!("{}", crate::defender_exclusion::check());
         let (os_root, work_root, journal) =
             working_volume(args.scratch_directory.as_deref(), &before)?;
         let parent = working_directory(args.scratch_directory.clone(), &os_root, &work_root)?;
@@ -2236,6 +2275,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // The drive root to list before and after, for --compare-listing.
         compare_listing: Option<String>,
         observed_handles: Option<u64>,
+        defender: Option<crate::defender_exclusion::Offer>,
+        exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
     ) -> Result<u8> {
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
@@ -2265,6 +2306,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             &run.join(super::left_behind::TOKEN_RECORD),
             &super::left_behind::TokenRecord::of_this_process(token),
         )?;
+        // Before the run opens the volume's files; its record is in `run`.
+        *exclusion = defender.and_then(|offer| offer.add_for_run(&run));
         let mut selection = serde_json::json!({"selected":selected,"source":before,"confirmation":"interactive affirmative","journal_budget_bytes":journal_bytes,"requested_target_format":target_format,"explicit_trust_or_filter_configuration_requested":false,"source_write_authority":false,"lab_hold_point":n2r_win32::lab_hold::armed()});
         if crate::review::chosen() {
             // Read back only to refuse resuming this run's preparation
@@ -3010,6 +3053,40 @@ mod tests {
         );
         assert!(said.contains("--recovery-sha256 ab --rollback"), "{said}");
         assert!(said.contains("writable"), "{said}");
+    }
+
+    #[test]
+    fn a_defender_exclusion_is_asked_for_by_name_and_said_by_a_check() {
+        use crate::defender_exclusion::Choice;
+        assert_eq!(parse(&[]).unwrap().defender_exclusion, None);
+        assert_eq!(
+            parse(&["--defender-exclusion", "add"])
+                .unwrap()
+                .defender_exclusion,
+            Some(Choice::Add)
+        );
+        assert_eq!(
+            parse(&["--defender-exclusion", "skip", "--yes"])
+                .unwrap()
+                .defender_exclusion,
+            Some(Choice::Skip)
+        );
+        // A check takes it, to say what a run with it would do.
+        assert!(parse(&["--defender-exclusion", "add", "--check"]).is_ok());
+        assert!(parse(&["--defender-exclusion", "always"]).is_err());
+        // Not without a volume, and not with a recovery, which removes an
+        // exclusion its run added by that run's record.
+        assert!(Cli::try_parse_from(["ntfs2refs", "--defender-exclusion", "add"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ntfs2refs",
+                "--recover",
+                "S:\\run",
+                "--defender-exclusion",
+                "add"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

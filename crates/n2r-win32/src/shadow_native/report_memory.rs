@@ -33,6 +33,16 @@ pub trait ReportMemoryAccountant: Send + Sync {
     fn reserve_spare(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
         self.reserve(bytes)
     }
+    /// Memory for doing in memory what the caller can also do in working
+    /// storage, more slowly: granted only where the ledger has room for it
+    /// now. No cache is given up for it and nothing the run holds goes to
+    /// working storage to make room; a refusal says to take the way that
+    /// needs less. By default it is [`Self::reserve`] (a payer with no
+    /// ledger to ask has room for what it grants).
+    #[track_caller]
+    fn reserve_if_room(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+        self.reserve(bytes)
+    }
     /// Whether the run has memory to spare: what it cannot do without is
     /// under half of what it may hold. A caller that can keep something in
     /// working storage instead of memory does so when this says no, before

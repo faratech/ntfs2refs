@@ -34,6 +34,14 @@ impl ReportMemoryAccountant for ArenaReportMemory {
             self.0.reserve_spare_ram(bytes).map_err(io::Error::other)?,
         )))
     }
+    #[track_caller]
+    fn reserve_if_room(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+        Ok(Box::new(ArenaReportLease(
+            self.0
+                .reserve_ram_if_room(bytes)
+                .map_err(io::Error::other)?,
+        )))
+    }
     fn has_memory_to_spare(&self) -> bool {
         self.0.needs_under_half()
     }
@@ -83,6 +91,10 @@ impl ReportMemoryAccountant for ArenaReportStorage {
     }
     fn reserve_spare(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
         self.memory.reserve_spare(bytes)
+    }
+    #[track_caller]
+    fn reserve_if_room(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+        self.memory.reserve_if_room(bytes)
     }
     fn has_memory_to_spare(&self) -> bool {
         self.memory.has_memory_to_spare()

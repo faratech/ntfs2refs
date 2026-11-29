@@ -480,10 +480,6 @@ impl PlaceholderState {
             .and_then(|n| n.checked_add(if self.resource.is_some() { 1024 } else { 0 }))
             .ok_or_else(|| invalid("private placeholder RAM overflow"))
     }
-    /// A carrier made to be retired, which is opened with DELETE access.
-    pub(super) fn is_carrier(&self) -> bool {
-        self.retire_identity.is_some()
-    }
     /// Marks the placeholder unusable for supply and placement, in its
     /// record too.
     pub(super) fn poison(&mut self) {
@@ -768,52 +764,98 @@ impl PrivatePlaceholder {
                 },
             },
         };
-        // SAFETY: an initialized descriptor and a live handle on the shadow
-        // volume; the access and flags the placeholder was made with, and no
-        // sharing, as at its creation.
-        let handle = unsafe {
-            OpenFileById(
-                volume.as_raw_handle(),
-                &descriptor,
-                state.access,
-                0,
-                ptr::null(),
-                state.flags,
-            )
+        // A named stream is not opened by a file ID, which names its file's
+        // unnamed stream. Its file is: with attribute access only, sharing
+        // read and write but not DELETE (so it cannot be renamed or removed
+        // while held), checked to be the file and the path recorded; then
+        // the stream is opened by its name under that path, with the access
+        // and flags it was made with and no sharing, and held to the same
+        // file ID. A carrier or an unnamed stream is opened by its file ID.
+        let stream = state
+            .path
+            .rfind('\\')
+            .and_then(|slash| state.path[slash..].find(':').map(|colon| slash + colon))
+            .map(|colon| &state.path[..colon]);
+        let open_by_id = |access: u32, share: u32| -> io::Result<File> {
+            // SAFETY: an initialized descriptor and a live handle on the
+            // shadow volume; the access, sharing and flags given.
+            let handle = unsafe {
+                OpenFileById(
+                    volume.as_raw_handle(),
+                    &descriptor,
+                    access,
+                    share,
+                    ptr::null(),
+                    state.flags,
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: sole ownership of the handle just opened.
+            Ok(unsafe { File::from_raw_handle(handle) })
         };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            let error = io::Error::last_os_error();
-            return Err(failed(
-                "reopen by file ID",
-                format!("OpenFileById failed: {error}"),
-                error.kind(),
-            ));
-        }
-        // SAFETY: sole ownership of the handle just opened.
-        let file = unsafe { File::from_raw_handle(handle) };
-        let actual = super::info(&file, 18, 24)
-            .map_err(|error| failed("identity query after reopen", error.to_string(), error.kind()))?;
-        if actual.as_slice() != expected.as_slice() {
-            return Err(failed(
-                "identity check after reopen",
-                format!(
-                    "the file opened has volume serial {} and file ID {}",
-                    hex::encode(&actual[..8]),
-                    hex::encode(&actual[8..24.min(actual.len())]),
-                ),
-                io::ErrorKind::InvalidData,
-            ));
-        }
-        let held = root
-            .held_at_guid_path(&file, &state.path)
-            .map_err(|error| failed("path check after reopen", error.to_string(), error.kind()))?;
-        if !held {
-            return Err(failed(
-                "path check after reopen",
-                "the file opened by its ID is not at its recorded path".into(),
-                io::ErrorKind::InvalidData,
-            ));
-        }
+        let check_identity = |file: &File, phase: &str| -> io::Result<()> {
+            let actual = super::info(file, 18, 24)
+                .map_err(|error| failed(phase, error.to_string(), error.kind()))?;
+            if actual.as_slice() != expected.as_slice() {
+                return Err(failed(
+                    phase,
+                    format!(
+                        "the file opened has volume serial {} and file ID {}",
+                        hex::encode(&actual[..8.min(actual.len())]),
+                        hex::encode(actual.get(8..).unwrap_or(&[])),
+                    ),
+                    io::ErrorKind::InvalidData,
+                ));
+            }
+            Ok(())
+        };
+        let check_path = |file: &File, path: &str| -> io::Result<()> {
+            let held = root
+                .held_at_guid_path(file, path)
+                .map_err(|error| failed("path check after reopen", error.to_string(), error.kind()))?;
+            if !held {
+                return Err(failed(
+                    "path check after reopen",
+                    format!("the file opened by its ID is not at {path:?}"),
+                    io::ErrorKind::InvalidData,
+                ));
+            }
+            Ok(())
+        };
+        let (file, _base) = match stream {
+            Some(base_path) => {
+                let base = open_by_id(0x80, 3).map_err(|error| {
+                    failed("reopen of the stream's file by file ID", error.to_string(), error.kind())
+                })?;
+                check_identity(&base, "identity check of the stream's file")?;
+                check_path(&base, base_path)?;
+                use std::os::windows::fs::OpenOptionsExt;
+                let file = File::options()
+                    .access_mode(state.access)
+                    .share_mode(0)
+                    .custom_flags(state.flags)
+                    .open(&state.path)
+                    .map_err(|error| {
+                        failed("reopen of the named stream", error.to_string(), error.kind())
+                    })?;
+                check_identity(&file, "identity check of the named stream")?;
+                (file, Some(base))
+            }
+            None => {
+                let file = open_by_id(state.access, 0).map_err(|error| {
+                    failed(
+                        "reopen by file ID",
+                        format!("OpenFileById failed: {error}"),
+                        error.kind(),
+                    )
+                })?;
+                check_identity(&file, "identity check after reopen")?;
+                check_path(&file, &state.path)?;
+                (file, None)
+            }
+        };
         let standard = super::info(&file, 1, 24)
             .map_err(|error| failed("length query after reopen", error.to_string(), error.kind()))?;
         if crate::layout::u64_at(&standard, 8)? != state.bytes || standard[20] != 0 {

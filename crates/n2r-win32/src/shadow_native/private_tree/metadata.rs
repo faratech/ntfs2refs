@@ -436,7 +436,6 @@ fn complete_domain_body(
     // placeholders' window allows. The streams are taken in key order, the
     // placeholders' and the finished sparse streams' together, an object's
     // streams in one item of a batch, as before.
-    let mut named_guards = BTreeMap::new();
     let total = (tree.files.len() + sparse_files.len()) as u64;
     // A file object's metadata handle is one of a window, not held to the
     // end of completion: its identity is recorded and it is opened again by
@@ -599,7 +598,12 @@ fn complete_domain_body(
                     .ok_or_else(|| invalid("metadata file handles absent"))?
                     .insert(key.object_index, handle)?;
             } else {
-                named_guards.insert(key, handle);
+                // A named stream's metadata handle was held, unused, to
+                // the end of completion: one for every named stream. It is
+                // closed once taken and checked; completion holds each
+                // file's list of streams to its input in its shape check,
+                // and the closing walk reads every stream again.
+                drop((key, handle));
             }
         }
         if let Some((key, _, _)) = streams.next() {

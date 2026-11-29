@@ -22,9 +22,10 @@
 //! check, or of working storage, ends every later use of the placeholders:
 //! the tree is unusable from then on, as after any other identity failure.
 //!
-//! What is never closed: a named stream's placeholder (a file ID opens the
-//! file's unnamed stream) and a carrier (it is retired through its handle);
-//! a placeholder an observation holds ([`Held`]) or pins
+//! A named stream's placeholder is opened again through its file, by the
+//! file's ID, and then by its name under the file's checked path; a carrier
+//! by its ID, with the DELETE access it is retired with. What is never
+//! closed: a placeholder an observation holds ([`Held`]) or pins
 //! ([`Placeholders::pin`]); one handed out to be changed, until the store
 //! is used again; and those of a batch on the calling thread
 //! ([`Placeholders::batch_mut`]). A move is made and recorded within one
@@ -815,7 +816,10 @@ impl Placeholders {
     pub(super) fn insert(&mut self, key: StreamKey, file: PrivatePlaceholder) -> io::Result<()> {
         let object = u32::try_from(key.object_index)
             .map_err(|_| invalid("private placeholder object index exceeds 32 bits"))?;
-        let closable = key.name_utf16.is_empty() && !file.is_carrier();
+        // Every placeholder can be closed: an unnamed stream or a carrier is
+        // opened again by its file ID, a named stream by its file's ID and
+        // its name (`PrivatePlaceholder::reopen_by_id`).
+        let closable = true;
         let position = match self.view().position(&key) {
             Ok(_) => {
                 return Err(invalid(&format!(

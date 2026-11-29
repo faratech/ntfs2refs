@@ -1728,6 +1728,28 @@ they exceed 2 GiB before any workspace or OS memory. Qualifying this count
 on a 2 GiB guest requires bounding those owners and indexes. The retained
 two-million-object result belongs to the larger guest profile.
 
+### Changes after the 2026-11-29 adaptive run (not yet run in the lab)
+
+- A failed memory query keeps the ledger's last ceilings (#343). Walk rows
+  kept in RAM after the walk can still be given up (#344).
+- Placement scratch is taken from the top of the volume, away from where
+  ReFS allocates its own metadata, and the re-plan limit counts plans in a
+  row without progress, with a volume flush before each fresh view (#345).
+  Each drift prints a `placement-drift:` line.
+- Finalization, recovery, review, prealignment, partition preparation and
+  partition recovery can grow required memory to `--memory-limit`.
+- Every required writer waits for working storage on one allowance per
+  ledger (thirty minutes in all, five per wait), and only for a real
+  shortage. The capture draws from the shared pool, and every free-space
+  check counts the journal the capture will need.
+- Batches step down under pressure instead of falling to one object; an
+  eighth of the limit stays free of caches.
+- New timing: waits for working storage, rows spilled and read back, store
+  chunk decodes, temporary-RAM refusals, batches cut short, the live
+  ceiling and largest single request per phase, last-resort evictions.
+- Gate cases: a recovery held to the conversion's limit, and 50,000 files
+  on 8 GiB.
+
 ## Execution and verification
 
 - Preserve the Windows-built shadow, source ownership and read-only boundaries, prewrite checks, byte comparison, strict manifests, and journal flush and readback order. Use the authenticated marker bytes and recorded lifecycle to decide rollback eligibility.

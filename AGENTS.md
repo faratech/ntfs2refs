@@ -201,11 +201,12 @@ reorder the work:
    Qualify the version 2 WinRE late handoff. Direct live partition apply
    needs its own late-handoff protocol and native qualification before
    public use.
-2. Walk rows already spill. A 500,511-object conversion passed on an 8 GB VM
-   under memory pressure (#129). Constructor handles, identities and
-   validation indexes still scale with object count. Measure conversion and
-   recovery at two million files before moving a validation index to working
-   storage. Batch workspaces take spare memory (`ArtifactArena::reserve_spare_ram`).
+2. Two million files on a 2 GiB machine (owner, 2026-11-29). Walk rows
+   spill; every phase's ledger follows `--memory-limit`; batches step down
+   (`ArtifactArena::reserve_spare_units`). Per-file state moves to working
+   storage behind a leased window, and the constructor's shadow handles are
+   windowed and reopened by file ID (owner, 2026-11-29). Lab qualification
+   of that count is still owed.
 3. Speed (#140, `docs/performance.md`). More threads help where a pass
    opens and queries, not where it changes ReFS metadata; measure with
    undisturbed runs and rank steps by `timing-steps:`.

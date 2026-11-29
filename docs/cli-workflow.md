@@ -589,21 +589,32 @@ Windows conversion uses the conversion's configured ceiling. Older staged
 sessions retain their recorded recovery behavior, including an automatic
 retry under the default budget.
 
-During preparation the converter samples available physical memory and
-commit, including when a memory ceiling is set. Native walk blocks can
+Every phase samples available physical memory and commit, including when
+a memory ceiling is set. Under `--memory-limit`, preparation, finalization,
+recovery and the partition route can each grow what they cannot do without
+to the limit once caches are given up; an eighth of the limit stays free of
+caches. Work done in batches steps down to smaller batches when memory is
+short instead of falling to one object at a time. Native walk blocks can
 stay in leased RAM when scratch is tight, spill when disk space returns,
 and stay in RAM again when memory pressure subsides. Fresh conversions
-share a metadata pool on the selected working volume. Files draw from
-it as they grow and return unused reservations when verified or retired.
-The aggregate working-storage budget and each file's format limit are
-set at the start of the run. Space freed later can fund a reservation
-within those limits. A merge can move a small, verified sort input into
-leased RAM to reclaim its temporary data file.
-During capture a temporary literal batch can stay in RAM if its
-disk allocation is refused. The full journal and recovery reserve must
-still fit on persistent storage. Before a required preparation metadata
-write or capture batch, the converter can wait up to five minutes for
-capacity and reports the shortage if the wait expires.
+share one pool on the selected working volume: metadata files and the
+capture's working files draw from it as they grow and return unused
+reservations when verified or retired. Each free-space check also counts
+the journal the capture will need, so the two never count on the same
+free space. The aggregate working-storage budget and each file's format
+limit are set at the start of the run. Space freed later can fund a
+reservation within those limits. A merge can move a small, verified sort
+input into leased RAM to reclaim its temporary data file. During capture
+a temporary literal batch can stay in RAM if its disk allocation is
+refused. The full journal and recovery reserve must still fit on
+persistent storage.
+
+Before any required write, in any phase, the converter waits while another
+program holds the working volume's free space: up to five minutes for one
+write and thirty minutes for the run's ledger in all. It waits only for a
+real shortage of free space, not for one of the run's own shares, and
+reports the shortage if the wait expires. Each wait is timed on the
+`timing:` line as "wait for working storage".
 
 ## A partition on the Windows disk
 

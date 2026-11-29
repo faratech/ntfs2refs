@@ -434,7 +434,7 @@ impl n2r_win32::evict::CachePayer for ArenaCachePayer {
 }
 /// A live share of the arena's aggregate working-memory budget.
 pub struct ArenaRamLease {
-    arena: ArtifactArena,
+    arena: LeaseArena,
     bytes: u64,
     // Taken by `reserve_optional_ram` or `reserve_cache_ram`: counted in the
     // optional total as well.
@@ -446,6 +446,26 @@ pub struct ArenaRamLease {
     spare: bool,
     // Where in the code it was taken: what the ledger names when it runs out.
     site: RamSite,
+}
+
+/// The ledger a lease is counted in. What the run cannot do without holds
+/// its ledger. A cache, or anything held only to go faster, holds it weakly:
+/// such a lease can be kept anywhere (a thread's pool of idle buffers, a
+/// store held across phases), and holding the ledger would keep it, and the
+/// working files its state holds open (the journal among them), alive after
+/// its phase. Where the ledger is gone, returning the lease has nothing to
+/// return to.
+enum LeaseArena {
+    Held(ArtifactArena),
+    Weak(std::sync::Weak<Inner>),
+}
+impl LeaseArena {
+    fn inner(&self) -> Option<Arc<Inner>> {
+        match self {
+            Self::Held(arena) => Some(Arc::clone(&arena.0)),
+            Self::Weak(inner) => inner.upgrade(),
+        }
+    }
 }
 
 /// The place in the code a reservation was made at. It is keyed by the
@@ -564,9 +584,12 @@ impl ArenaRamLease {
             bytes <= self.bytes,
             "arena RAM lease cannot grow by shrinking"
         );
-        let mut state = self
-            .arena
-            .0
+        let Some(inner) = self.arena.inner() else {
+            // The ledger is gone: there is nothing left to return to it.
+            self.bytes = bytes;
+            return Ok(());
+        };
+        let mut state = inner
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
@@ -2244,7 +2267,7 @@ impl ArtifactArena {
         *state.ram_by_site.entry(site).or_default() += bytes;
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::Held(self.clone()),
             bytes,
             optional: false,
             cache: false,
@@ -2404,7 +2427,7 @@ impl ArtifactArena {
         *state.ram_by_site.entry(site).or_default() += bytes;
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::Held(self.clone()),
             bytes,
             optional: false,
             cache: false,
@@ -2705,7 +2728,7 @@ impl ArtifactArena {
         state.cache_sites.insert(site);
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::Weak(Arc::downgrade(&self.0)),
             bytes,
             optional: true,
             cache: true,
@@ -2750,7 +2773,7 @@ impl ArtifactArena {
         state.cache_sites.insert(site);
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::Weak(Arc::downgrade(&self.0)),
             bytes,
             optional: true,
             cache: false,
@@ -3645,7 +3668,10 @@ impl ArtifactGroupPermit {
 }
 impl Drop for ArenaRamLease {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.arena.0.state.lock() {
+        let Some(inner) = self.arena.inner() else {
+            return;
+        };
+        if let Ok(mut state) = inner.state.lock() {
             if let Some(remaining) = state.leased_ram_bytes.checked_sub(self.bytes) {
                 state.leased_ram_bytes = remaining;
             } else {

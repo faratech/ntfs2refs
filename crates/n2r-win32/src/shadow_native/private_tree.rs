@@ -197,7 +197,7 @@ pub struct PrivateTree {
     privileges: Privileges,
     reparse_privileges: Option<Privileges>,
     original_coordinates: placeholders::Coordinates,
-    materialized_tails: BTreeMap<StreamKey, MaterializedTail>,
+    materialized_tails: placeholders::Tails,
     placement_started: bool,
     placement_complete: bool,
     recovery_origin: Option<std::sync::Arc<()>>,
@@ -346,25 +346,19 @@ impl PrivateTree {
         sha256: String,
         native_file_id: Vec<u8>,
     ) -> io::Result<()> {
-        let prefix = crate::target_cluster::floor(logical_length);
-        if let Some(memory) = &self.memory {
-            memory.tail(key)?;
+        // A stream's entry is charged once, when it is first made; one
+        // taken back and recorded again keeps its place.
+        let charge = self
+            .memory
+            .as_ref()
+            .map(|memory| memory.working(placeholders::Tails::entry_bytes(key)))
+            .transpose()?;
+        let new = self
+            .materialized_tails
+            .insert(key, logical_length, &sha256, &native_file_id)?;
+        if let (Some(memory), Some(charge), true) = (&self.memory, charge, new) {
+            memory.retain(charge, placeholders::Tails::entry_bytes(key))?;
         }
-        self.materialized_tails.insert(
-            key.clone(),
-            MaterializedTail {
-                scope: "constructor-owned-plain-tail-materialization-v1",
-                object_index: key.object_index,
-                stream_name_utf16: key.name_utf16.clone(),
-                logical_length,
-                offset: prefix,
-                bytes: logical_length - prefix,
-                sha256,
-                readback_verified: true,
-                native_file_id,
-                source_prefix_contents_verified: false,
-            },
-        );
         Ok(())
     }
 
@@ -3086,7 +3080,7 @@ fn allocate_domain_with_memory(
         privileges,
         reparse_privileges,
         original_coordinates: placeholders::Coordinates::new(),
-        materialized_tails: BTreeMap::new(),
+        materialized_tails: placeholders::Tails::default(),
         placement_started: false,
         placement_complete: false,
         recovery_origin: None,

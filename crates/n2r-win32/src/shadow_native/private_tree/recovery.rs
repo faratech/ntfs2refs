@@ -831,7 +831,7 @@ fn adopt_recovery_domain(
             None
         },
         original_coordinates: placeholders::Coordinates::new(),
-        materialized_tails: BTreeMap::new(),
+        materialized_tails: placeholders::Tails::default(),
         placement_started: true,
         placement_complete: false,
         recovery_origin: Some(token.clone()),

@@ -14,7 +14,6 @@ const POOL_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct Owner {
     payer: Arc<dyn ReportMemoryAccountant>,
-    tails: RefCell<BTreeSet<StreamKey>>,
     guards: RefCell<Vec<Box<dyn ReportMemoryLease>>>,
     // The lease what objects keep is taken from while it lasts, and what
     // is left of it ([`Owner::retain`]).
@@ -147,7 +146,6 @@ impl Owner {
         guards.try_reserve_exact(count).map_err(io::Error::other)?;
         Ok(Self {
             payer,
-            tails: RefCell::new(BTreeSet::new()),
             guards: RefCell::new(guards),
             pool: RefCell::new(None),
             base: RefCell::new(base),
@@ -406,22 +404,6 @@ impl Owner {
             add(mul(bytes as u64, 8)?, mul(islands as u64, 1024)?)?,
             32 * 1024 * 1024,
         )?)
-    }
-    pub(super) fn tail(&self, k: &StreamKey) -> io::Result<()> {
-        if self.tails.borrow().contains(k) {
-            return Ok(());
-        }
-        let bytes = add(
-            add(
-                node::<StreamKey, MaterializedTail>()?,
-                node::<StreamKey, ()>()?,
-            )?,
-            add(mul(key(k)?, 3)?, 256)?,
-        )?;
-        let guard = self.working(bytes)?;
-        self.retain(guard, bytes)?;
-        self.tails.borrow_mut().insert(k.clone());
-        Ok(())
     }
 }
 pub(super) fn object_bytes(

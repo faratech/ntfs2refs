@@ -1396,3 +1396,124 @@ impl Coordinates {
             .ok_or_else(|| invalid("retained coordinate RAM overflow"))
     }
 }
+
+/// The plain tails the constructor materialized, by stream: what metadata
+/// completion holds a digest-free partial stream's tail to. They were a map
+/// node and a record of strings and vectors a stream, and a second set of
+/// keys to charge each once (some 500 bytes a stream with a tail); here a
+/// stream's tail is one entry of an index sorted by key, its digest and
+/// identity in place. An entry taken back stays, marked absent, so that a
+/// tail recorded again for the stream is not charged again.
+#[derive(Default)]
+pub(super) struct Tails {
+    entries: Vec<TailEntry>,
+    names: Vec<Vec<u16>>,
+}
+struct TailEntry {
+    object: u32,
+    name: u32,
+    present: bool,
+    logical_length: u64,
+    sha256: [u8; 32],
+    native_file_id: [u8; 24],
+}
+impl Tails {
+    fn name_of(&self, entry: &TailEntry) -> &[u16] {
+        match entry.name {
+            0 => &[],
+            n => &self.names[n as usize - 1],
+        }
+    }
+    fn position(&self, key: &StreamKey) -> Result<usize, usize> {
+        let Ok(object) = u32::try_from(key.object_index) else {
+            return Err(self.entries.len());
+        };
+        self.entries.binary_search_by(|entry| {
+            (entry.object, self.name_of(entry)).cmp(&(object, key.name_utf16.as_slice()))
+        })
+    }
+    /// What one stream's entry holds, for its charge: twice its slot (the
+    /// index doubles as it grows) and its name.
+    pub(super) fn entry_bytes(key: &StreamKey) -> u64 {
+        2 * std::mem::size_of::<TailEntry>() as u64
+            + 2 * std::mem::size_of::<Vec<u16>>() as u64
+            + 2 * 2 * key.name_utf16.len() as u64
+    }
+    /// Records the tail of `key`, a stream of `logical_length` bytes, with
+    /// the SHA-256 (hex) of its bytes and its file's identity. Says whether
+    /// the stream had no entry before (and is to be charged).
+    pub(super) fn insert(
+        &mut self,
+        key: &StreamKey,
+        logical_length: u64,
+        sha256: &str,
+        native_file_id: &[u8],
+    ) -> io::Result<bool> {
+        let sha256: [u8; 32] = hex::decode(sha256)
+            .ok()
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or_else(|| invalid("materialized tail digest is not a SHA-256"))?;
+        let native_file_id: [u8; 24] = native_file_id
+            .try_into()
+            .map_err(|_| invalid("materialized tail file identity has another length"))?;
+        match self.position(key) {
+            Ok(at) => {
+                let entry = &mut self.entries[at];
+                entry.present = true;
+                entry.logical_length = logical_length;
+                entry.sha256 = sha256;
+                entry.native_file_id = native_file_id;
+                Ok(false)
+            }
+            Err(at) => {
+                let object = u32::try_from(key.object_index)
+                    .map_err(|_| invalid("materialized tail object index exceeds 32 bits"))?;
+                let name = if key.name_utf16.is_empty() {
+                    0
+                } else {
+                    self.names.push(key.name_utf16.clone());
+                    u32::try_from(self.names.len())
+                        .map_err(|_| invalid("materialized tail name count exceeds 32 bits"))?
+                };
+                self.entries.insert(
+                    at,
+                    TailEntry {
+                        object,
+                        name,
+                        present: true,
+                        logical_length,
+                        sha256,
+                        native_file_id,
+                    },
+                );
+                Ok(true)
+            }
+        }
+    }
+    /// The record of `key`'s tail, where one is held.
+    pub(super) fn get(&self, key: &StreamKey) -> Option<super::MaterializedTail> {
+        let entry = &self.entries[self.position(key).ok()?];
+        if !entry.present {
+            return None;
+        }
+        let prefix = crate::target_cluster::floor(entry.logical_length);
+        Some(super::MaterializedTail {
+            scope: "constructor-owned-plain-tail-materialization-v1",
+            object_index: entry.object as usize,
+            stream_name_utf16: self.name_of(entry).to_vec(),
+            logical_length: entry.logical_length,
+            offset: prefix,
+            bytes: entry.logical_length - prefix,
+            sha256: hex::encode(entry.sha256),
+            readback_verified: true,
+            native_file_id: entry.native_file_id.to_vec(),
+            source_prefix_contents_verified: false,
+        })
+    }
+    /// Takes back the record of `key`'s tail.
+    pub(super) fn remove(&mut self, key: &StreamKey) {
+        if let Ok(at) = self.position(key) {
+            self.entries[at].present = false;
+        }
+    }
+}

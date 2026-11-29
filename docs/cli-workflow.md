@@ -995,11 +995,13 @@ plain").
     checked when its copy is planned and not again when the copy is
     verified: the source stays offline and read-only, and its metadata is
     read again at the gate before the first write.
-  - **Placing the new volume's extents.** After each move only the mapping
-    of the moved range is read, to see that it landed where it was sent.
-    Each file's complete mapping is compared with every piece placed for it
-    once, when placement ends, instead of after every move. Both views of
-    the destination's allocation are still read before every move.
+  - **Placing the new volume's extents.** A move that Windows reports as
+    done is not read back on its own. Each file's complete mapping is
+    compared with every piece placed for it once, when placement ends, and
+    again whenever its validity is advanced or its payload supplied. Both
+    views of the destination's
+    allocation are read when a move fails, to tell a destination that was
+    taken in the meantime from any other refusal.
   - **Writing the changes.** Each changed range is held to its old contents
     once, before the apply marker, then written and read back against its
     new contents. It is not read again immediately before it is written.

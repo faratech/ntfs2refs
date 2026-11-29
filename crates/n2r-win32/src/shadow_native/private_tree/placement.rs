@@ -317,12 +317,13 @@ fn progress(
 /// What a move's proof holds of its file's mapping, as the report and the
 /// progress artifact name it. `complete-file-mapping`: every proof has the
 /// whole mapping after the move (`retrieval_paging::ENCODING`).
-/// `moved-range-v1`, on the resource route of a run that verifies each thing
-/// once: the proof of a move that landed has the mapping of the range it
-/// moved (`retrieval_paging::RANGE_ENCODING`); any other proof still has the
-/// whole mapping. Each proof's `mapping_page_proof.encoding` says which of
-/// the two it is (a range that starts at VCN 0 has the complete form's
-/// layout, so the encoding is what tells them apart). The complete mapping of
+/// `moved-range-v1` (the recorded name is kept), on the resource route of a
+/// run that verifies each thing once: the proof of a move that landed holds
+/// no mapping (`retrieval_paging::DEFERRED_ENCODING`; PR #262 deferred the
+/// per-move query to the end of placement); records written before then
+/// hold the moved range (`retrieval_paging::RANGE_ENCODING`). Any other
+/// proof still has the whole mapping. Each proof's
+/// `mapping_page_proof.encoding` says which form it is. The complete mapping of
 /// every stream is compared with its tracked pieces once, when placement
 /// ends. Nothing reads a move's mapping back from the records: an
 /// interrupted placement is recovered, and a recovered one audited

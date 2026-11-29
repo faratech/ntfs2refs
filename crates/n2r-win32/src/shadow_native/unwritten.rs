@@ -1356,9 +1356,10 @@ impl PrivatePlaceholder {
         // placing the full Windows volume's extents. A route that checks
         // once makes this comparison before a file's first move only.
         //
-        // A run that verifies each thing once (`--verify fast`) holds a
-        // move that landed to the mapping of the range it moved, below, so
-        // its previous move did not compare every piece either. What stands
+        // A run that verifies each thing once (`--verify fast`) reads no
+        // mapping after a move that landed (its proof records
+        // `retrieval_paging::DEFERRED_ENCODING`, below; PR #262), so its
+        // previous move did not compare every piece either. What stands
         // for both is the comparison of the file's complete mapping with
         // every tracked piece when placement ends
         // (`check_placements`, for every stream, before anything is derived

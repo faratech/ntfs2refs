@@ -85,6 +85,13 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   per-run pinned helper scripts (PIDs, hashes, sizes).
 - Keep every check that protects the source before the first write, and the
   journal/apply protocol. Do not weaken a check to make a run pass.
+  For speed (owner, 2026-11-29) a repeated observation may be dropped from
+  `--verify fast` where the volume is frozen, read-only or held by this
+  process alone, both observations are of one handle or file object with
+  only queries between them, and another kept check still observes the fact
+  once. A fact taken from another source instead is decided case by case.
+  `--verify thorough` and `--recheck-everything` keep every check; the guide
+  lists what fast mode skips.
 - One commit per code change, with a message saying what changed and why.
   No commits that only record run state.
 - Ask before deleting anything under `.lab`.

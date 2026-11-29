@@ -385,6 +385,18 @@ impl n2r_win32::shadow_native::report_memory::ReportMemoryAccountant for SourceN
                 .map_err(io::Error::other)?,
         )))
     }
+    /// The source walk declares the floor: a sixteenth of the budget is
+    /// kept free beside its batches until it needs more itself, which then
+    /// raises the pass's figure at once. What earlier phases needed does
+    /// not narrow its batches.
+    fn begin_batching_pass(
+        &self,
+        _largest_required: u64,
+    ) -> n2r_win32::shadow_native::report_memory::BatchingPass {
+        n2r_win32::shadow_native::report_memory::BatchingPass::new(Box::new(
+            crate::general_composite_target::paged_memory::ArenaPass(self.0.begin_batching_pass(0)),
+        ))
+    }
     fn lease_heap_bytes(&self) -> u64 {
         std::mem::size_of::<SourceNativeMemoryLease>() as u64
     }

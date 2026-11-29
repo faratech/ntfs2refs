@@ -2233,6 +2233,36 @@ impl ArtifactArena {
             units = (units / 2).max(floor);
         }
     }
+    /// Opens a batching pass: a pass that works through its objects in
+    /// batches paid for with spare memory, and that cannot do without at
+    /// most `largest_required` bytes in one reservation (what it takes
+    /// for an object by itself). While the guard lives, a spare request
+    /// leaves room for twice the larger of that and the largest
+    /// reservation needed while the pass is open, never less than a
+    /// sixteenth of the budget ([`spare_fits`]); nothing of it is forgotten
+    /// between the pass's batches. What is needed inside the pass does not
+    /// count against later passes' batches, and what earlier passes needed
+    /// does not count against this one's. Outside every pass the rule is
+    /// the run-wide one. A declaration that falls short is raised at once
+    /// by the first larger reservation the pass needs.
+    ///
+    /// A run under a memory limit made 410,670 one-at-a-time passes because
+    /// one phase's large request bound every later batch.
+    pub fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        let id = self.0.state.lock().ok().map(|mut state| {
+            let id = state.spare.next_pass;
+            state.spare.next_pass += 1;
+            state.spare.passes.push(OpenPass {
+                id,
+                largest: largest_required,
+            });
+            id
+        });
+        BatchingPass {
+            arena: self.clone(),
+            id,
+        }
+    }
     /// Whether a spare request of `bytes` would be granted now, with nothing
     /// reserved or counted.
     fn would_grant_spare(&self, bytes: u64) -> bool {
@@ -2242,7 +2272,7 @@ impl ArtifactArena {
                 return false;
             };
             let budget = self.speed_budget();
-            let beside = state.spare.largest_beside.max(state.spare.largest_since);
+            let beside = state.spare.beside();
             !state.ram_poisoned
                 && held.checked_add(bytes).is_some_and(|total| total <= budget)
                 && spare_fits(
@@ -2402,11 +2432,7 @@ impl ArtifactArena {
     /// reserved and nothing counted.
     pub fn spare_would_fit_beside(&self, needed: u64, largest: u64, spare: u64) -> bool {
         self.0.state.lock().is_ok_and(|state| {
-            let beside = state
-                .spare
-                .largest_beside
-                .max(state.spare.largest_since)
-                .max(largest);
+            let beside = state.spare.beside().max(largest);
             !state.ram_poisoned
                 && state
                     .leased_ram_bytes
@@ -3529,6 +3555,42 @@ impl Drop for ArenaRamLease {
         }
     }
 }
+
+/// A batching pass of the ledger ([`ArtifactArena::begin_batching_pass`]),
+/// open until this is dropped.
+#[must_use = "the pass ends when its guard is dropped"]
+pub struct BatchingPass {
+    arena: ArtifactArena,
+    // None where the ledger's lock was poisoned: no pass was opened.
+    id: Option<u64>,
+}
+impl BatchingPass {
+    /// The pass will need up to `bytes` in one reservation: as a
+    /// reservation of that much would, it raises the pass's figure. For a
+    /// workspace the pass pays as spare memory and also, for the first
+    /// object of a batch, as memory it cannot do without.
+    pub fn raise(&self, bytes: u64) {
+        let Some(id) = self.id else {
+            return;
+        };
+        if let Ok(mut state) = self.arena.0.state.lock()
+            && let Some(pass) = state.spare.passes.iter_mut().find(|pass| pass.id == id)
+        {
+            pass.largest = pass.largest.max(bytes);
+        }
+    }
+}
+impl Drop for BatchingPass {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        if let Ok(mut state) = self.arena.0.state.lock() {
+            state.spare.passes.retain(|pass| pass.id != id);
+        }
+    }
+}
+
 impl ArtifactPathPermit {
     pub(crate) fn extend_preparation_metadata(&mut self, bytes: u64) -> Result<()> {
         // The fast path borrows the owned path without cloning it. Retry only
@@ -4144,14 +4206,43 @@ struct SpareMemory {
     largest_beside: u64,
     // The largest since spare memory was last asked for.
     largest_since: u64,
+    // The batching passes open now ([`ArtifactArena::begin_batching_pass`]).
+    passes: Vec<OpenPass>,
+    next_pass: u64,
+}
+/// A batching pass that is open: what it declared it cannot do without at
+/// most, raised by every larger reservation it needs while it is open.
+struct OpenPass {
+    id: u64,
+    largest: u64,
 }
 impl SpareMemory {
     /// The ledger was asked for `bytes` the conversion cannot do without.
+    ///
+    /// Inside a batching pass it raises the pass's figure, and only that:
+    /// what one pass needs stops binding the batches of every later pass
+    /// (251,704 of 288,082 headroom refusals of a run were in one phase).
     fn needed(&mut self, bytes: u64) {
         n2r_win32::perf::note_needed_request(bytes);
+        if !self.passes.is_empty() {
+            for pass in &mut self.passes {
+                pass.largest = pass.largest.max(bytes);
+            }
+            return;
+        }
         self.largest_since = self.largest_since.max(bytes);
         if self.held != 0 {
             self.largest_beside = self.largest_beside.max(bytes);
+        }
+    }
+    /// The largest single reservation a spare request has to leave room
+    /// for twice ([`spare_fits`]): inside a batching pass, the largest any
+    /// open pass declared or needed; outside, what was needed beside spare
+    /// memory, at any time or since spare memory was last asked for.
+    fn beside(&self) -> u64 {
+        match self.passes.iter().map(|pass| pass.largest).max() {
+            Some(largest) => largest,
+            None => self.largest_beside.max(self.largest_since),
         }
     }
     /// The ledger, of `budget` bytes and holding `held`, was asked for
@@ -4166,7 +4257,7 @@ impl SpareMemory {
     /// headroom for needed reservations is measured against `held - caches`
     /// because `reserve_ram` evicts caches before failing.
     fn asked_with_caches(&mut self, budget: u64, held: u64, caches: u64, bytes: u64) -> bool {
-        let beside = self.largest_beside.max(self.largest_since);
+        let beside = self.beside();
         self.largest_since = 0;
         let non_cache = held.saturating_sub(caches);
         let within_budget = held.checked_add(bytes).is_some_and(|total| total <= budget);

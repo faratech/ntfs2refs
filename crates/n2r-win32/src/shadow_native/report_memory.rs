@@ -51,6 +51,17 @@ pub trait ReportMemoryAccountant: Send + Sync {
     fn has_memory_to_spare(&self) -> bool {
         true
     }
+    /// Opens a batching pass of the payer's ledger: a pass that works
+    /// through its objects in batches paid with [`Self::reserve_spare`]
+    /// and cannot do without at most `largest_required` bytes in one
+    /// reservation. While it is open the pass's spare requests leave room
+    /// for that and for the largest reservation needed inside it, and not
+    /// for what other passes needed. It stays open while the returned
+    /// guard lives: begin it above the pass's loop, not per batch. A payer
+    /// with no shared ledger opens nothing.
+    fn begin_batching_pass(&self, _largest_required: u64) -> BatchingPass {
+        BatchingPass::none()
+    }
     /// Where the caller may make files in the run's working storage for
     /// what has no room in memory, accounted for like the run's other
     /// working files; it is kept and may be used after this payer is out
@@ -61,6 +72,32 @@ pub trait ReportMemoryAccountant: Send + Sync {
     }
     /// Actual adapter allocation, excluding the Box pointer stored by the SDK.
     fn lease_heap_bytes(&self) -> u64;
+}
+/// What keeps a payer's batching pass open
+/// ([`ReportMemoryAccountant::begin_batching_pass`]).
+pub trait BatchingPassGuard: Send + Sync {
+    /// The pass will need up to `bytes` in one reservation.
+    fn raise(&self, bytes: u64);
+}
+/// A batching pass, open until this is dropped; or none.
+#[must_use = "the pass ends when its guard is dropped"]
+pub struct BatchingPass(Option<Box<dyn BatchingPassGuard>>);
+impl BatchingPass {
+    /// No pass: the payer's ordinary rule applies.
+    pub fn none() -> Self {
+        Self(None)
+    }
+    pub fn new(guard: Box<dyn BatchingPassGuard>) -> Self {
+        Self(Some(guard))
+    }
+    /// The pass will need up to `bytes` in one reservation (a workspace it
+    /// pays as spare memory, and as needed memory for a batch's first
+    /// object): its figure is raised to that at once.
+    pub fn raise(&self, bytes: u64) {
+        if let Some(guard) = &self.0 {
+            guard.raise(bytes);
+        }
+    }
 }
 /// Working storage a payer offers ([`ReportMemoryAccountant::spill_source`]).
 pub trait SpillSource: Send + Sync {

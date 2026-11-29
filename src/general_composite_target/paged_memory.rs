@@ -2,7 +2,8 @@
 use crate::artifact_arena::{ArenaRamLease, ArtifactArena};
 use crate::artifact_arena::{ArtifactGroupPermit, ArtifactLease, ArtifactPathPermit};
 use n2r_win32::shadow_native::report_memory::{
-    ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource,
+    BatchingPass, BatchingPassGuard, ReportMemoryAccountant, ReportMemoryLease, SpillFile,
+    SpillSource,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct ArenaReportMemory(pub ArtifactArena);
+/// A batching pass of the arena, for a pass in the native crate.
+pub(crate) struct ArenaPass(pub crate::artifact_arena::BatchingPass);
+impl BatchingPassGuard for ArenaPass {
+    fn raise(&self, bytes: u64) {
+        self.0.raise(bytes);
+    }
+}
 struct ArenaReportLease(ArenaRamLease);
 impl ReportMemoryLease for ArenaReportLease {
     fn shrink_to(&mut self, bytes: u64) -> io::Result<()> {
@@ -44,6 +52,11 @@ impl ReportMemoryAccountant for ArenaReportMemory {
     }
     fn has_memory_to_spare(&self) -> bool {
         self.0.needs_under_half()
+    }
+    fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        BatchingPass::new(Box::new(ArenaPass(
+            self.0.begin_batching_pass(largest_required),
+        )))
     }
     fn lease_heap_bytes(&self) -> u64 {
         std::mem::size_of::<ArenaReportLease>() as u64
@@ -98,6 +111,9 @@ impl ReportMemoryAccountant for ArenaReportStorage {
     }
     fn has_memory_to_spare(&self) -> bool {
         self.memory.has_memory_to_spare()
+    }
+    fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        self.memory.begin_batching_pass(largest_required)
     }
     fn spill_source(&self) -> Option<Box<dyn SpillSource>> {
         Some(Box::new(ArenaSpillSource {

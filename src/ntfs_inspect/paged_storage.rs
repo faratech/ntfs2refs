@@ -652,6 +652,23 @@ impl SourceScratch {
             _arena_ram: Some(arena_ram),
         })
     }
+    /// Opens a batching pass of the run's ledger
+    /// (`ArtifactArena::begin_batching_pass`) that cannot do without at
+    /// most `largest_required` bytes in one reservation; `None` without the
+    /// run's ledger. The pass stays open while the guard lives.
+    pub fn begin_batching_pass(
+        &self,
+        largest_required: u64,
+    ) -> Option<crate::artifact_arena::BatchingPass> {
+        let permit = {
+            let ledger = self.0.borrow();
+            if ledger.poisoned {
+                return None;
+            }
+            ledger.arena.clone()?
+        };
+        Some(permit.arena().begin_batching_pass(largest_required))
+    }
     /// Spare memory for the largest batch, of up to `ideal` units and no
     /// fewer than `floor`, that the run's ledger grants now
     /// (`ArtifactArena::reserve_spare_units`), and how many units it is.

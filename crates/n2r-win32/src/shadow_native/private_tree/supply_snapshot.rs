@@ -161,6 +161,9 @@ pub(super) struct PrepaidSnapshot {
 pub struct NativeReadOnlySupplyStreamSnapshot<'tree> {
     tree: &'tree PrivateTree,
     key: StreamKey,
+    // The stream's placeholder, held open while the snapshot exists: its
+    // duplicate below is of the same file object.
+    placeholder: Option<super::placeholders::Held>,
     primary: Option<NativeFile>,
     sparse: Option<NativeFile>,
     // The revalidation as a helper thread of a batch made it, which then
@@ -192,7 +195,7 @@ impl NativeReadOnlySupplyStreamSnapshot<'_> {
             return seen;
         }
         if let Some(file) = &self.primary {
-            file.revalidate(self.tree.files.get(&self.key), false)?;
+            file.revalidate(self.placeholder.as_deref(), false)?;
         }
         if let Some(file) = &self.sparse {
             file.revalidate(None, false)?;
@@ -203,8 +206,9 @@ impl NativeReadOnlySupplyStreamSnapshot<'_> {
 /// The handles this tree holds, with the eight its fences count for the
 /// volume, the privilege leases and temporary control opens, and the
 /// shadow's root where the tree holds it open (`PrivateTree::shadow_root`).
+/// Of the placeholders, those open now: the others hold no handle.
 fn owned_handles(tree: &PrivateTree) -> Option<u64> {
-    (tree.files.len() as u64)
+    (tree.files.open_handles() as u64)
         .checked_add(tree.sparse_targets.len() as u64)
         .and_then(|n| n.checked_add(tree.metadata_targets.len() as u64))
         .and_then(|n| n.checked_add(u64::from(tree.carrier_directory.is_some())))
@@ -397,14 +401,14 @@ pub(super) fn with_snapshot<T>(
             None => payer.reserve(work)?,
         };
         let key = tree.validate_stream_shape_metadata(index, name, components, logical)?;
-        let primary = tree.files.get(&key);
+        let placeholder = tree.files.get(&key)?;
         let sparse = tree.sparse_targets.get(&key);
         let (maximum_ranges, range_memory) = range_bound(tree, &key, name, maximum)?;
         let range_lease = match prepaid_ranges {
             Some(lease) => lease,
             None => payer.reserve(range_memory)?,
         };
-        let extra = usize::from(primary.is_some()) + usize::from(sparse.is_some());
+        let extra = usize::from(placeholder.is_some()) + usize::from(sparse.is_some());
         let handles = owned_handles(tree)
             .and_then(|n| n.checked_add(extra as u64))
             .ok_or_else(|| invalid("supply snapshot handle count overflow"))?;
@@ -415,7 +419,8 @@ pub(super) fn with_snapshot<T>(
         }
         let (primary, sparse, seen_revalidation) = match seen {
             None => (
-                primary
+                placeholder
+                    .as_deref()
                     .map(|file| NativeFile::capture(file.metadata_handle(), Some(file), false))
                     .transpose()?,
                 sparse
@@ -431,6 +436,7 @@ pub(super) fn with_snapshot<T>(
         let mut snapshot = NativeReadOnlySupplyStreamSnapshot {
             tree,
             key,
+            placeholder,
             primary,
             sparse,
             seen_revalidation: std::cell::Cell::new(seen_revalidation),

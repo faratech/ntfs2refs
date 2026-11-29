@@ -241,7 +241,7 @@ fn validate_stream_slots(tree: &PrivateTree, input: &impl InputDomain) -> io::Re
             return Err(invalid("directory carries a data placement slot"));
         }
     }
-    if tree.files.keys().any(|key| !keys.contains(key)) {
+    if tree.files.keys().any(|key| !keys.contains(&key)) {
         return Err(invalid("stream placement omits a placeholder"));
     }
     for (key, target) in &tree.sparse_targets {
@@ -1565,15 +1565,21 @@ pub(super) fn run_resource_domain(
             .as_ref()
             .ok_or_else(|| invalid("actual resource placement payer absent"))?
             .payer();
-        for file in tree.files.values_mut() {
-            file.enable_resource_placement(
+        // A closed placeholder's record is given its limits; an open one
+        // also reserves its placement's state, as before.
+        tree.files.update_states(|_, state, open| {
+            state.enable_resource_placement_closed(
                 admission,
                 limits.tracked,
                 limits.moves,
                 max_move_bytes,
                 payer.clone(),
             )?;
-        }
+            if open {
+                state.attach_resource()?;
+            }
+            Ok(())
+        })?;
         let report_memory = payer.reserve(2 * 1024 * 1024)?;
         let value = run_domain_inner(
             tree,
@@ -1631,7 +1637,12 @@ pub(super) fn run_recovered_resource_domain(
             moves,
             sink.maximum_bytes(),
         )?;
-        if tree.files.values().any(|f| !f.resource_placement_enabled()) {
+        let mut lacking = false;
+        tree.files.for_each_state(|_, state| {
+            lacking |= !state.resource_placement_enabled();
+            Ok(())
+        })?;
+        if lacking {
             return Err(invalid(
                 "recovered file lacks fresh native map/resource owner",
             ));
@@ -1998,7 +2009,7 @@ pub(super) fn audit_recovered_maps(tree: &PrivateTree, bytes: u64, moves: usize)
         }
         unwritten::recovery::require_zero_storage_vdl(&target.file, rounded)?;
     }
-    for file in tree.files.values() {
+    tree.files.for_each(|_, file| {
         file.check_placements()?;
         for (lcn, clusters) in file.current_allocated_ranges()? {
             if clusters == 0 || ranges.len() == limits.tracked {
@@ -2014,7 +2025,8 @@ pub(super) fn audit_recovered_maps(tree: &PrivateTree, bytes: u64, moves: usize)
             }
             ranges.push((lcn, lcn + clusters));
         }
-    }
+        Ok(())
+    })?;
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(invalid(
@@ -2024,6 +2036,10 @@ pub(super) fn audit_recovered_maps(tree: &PrivateTree, bytes: u64, moves: usize)
     tree.require_source_excluded()?;
     Ok(())
 }
+
+/// How many streams the final comparison of their mappings with their
+/// tracked pieces holds open and compares at a time.
+const FINAL_COMPARISON_ROUND: usize = 4096;
 
 /// How many files' first mapping queries [`TrackingQueries`] makes at a
 /// time: their runs wait here until the files are tracked.
@@ -2101,7 +2117,7 @@ impl<'p> TrackingQueries<'p> {
         }
         // The round's lists: the files, the helpers' results and what waits.
         let lists = (count
-            * (std::mem::size_of::<Option<&unwritten::PrivatePlaceholder>>()
+            * (std::mem::size_of::<Option<super::placeholders::Held>>()
                 + std::mem::size_of::<std::sync::Mutex<Option<QueriedRuns>>>()
                 + std::mem::size_of::<Option<QueriedRuns>>())) as u64
             + 4096;
@@ -2112,7 +2128,8 @@ impl<'p> TrackingQueries<'p> {
         if lists.is_none() {
             return;
         }
-        let files: Vec<Option<&unwritten::PrivatePlaceholder>> = slots[self.start..self.end]
+        // Held open while the helpers query them.
+        let files: Vec<Option<super::placeholders::Held>> = slots[self.start..self.end]
             .iter()
             .map(|&slot| tree.file_by_slot(slot).ok())
             .collect();
@@ -2343,7 +2360,7 @@ fn run_domain_inner(
     for (&index, key) in &tree.stream_slots {
         let file = tree
             .files
-            .get(key)
+            .get(key)?
             .ok_or_else(|| invalid("stream placement placeholder absent"))?;
         let owner = input.object(key.object_index)?;
         let object = owner.input();
@@ -2528,9 +2545,12 @@ fn run_domain_inner(
     let mut final_stalls = 0usize;
     'evacuation: loop {
         let _owned_memory = if limits.resource {
-            let tracked = tree.files.values().try_fold(0usize, |n, file| {
-                n.checked_add(file.tracked_mappings().len())
-                    .ok_or_else(|| invalid("tracked count overflow"))
+            let mut tracked = 0usize;
+            tree.files.for_each_state(|_, state| {
+                tracked = tracked
+                    .checked_add(state.tracked_mappings().len())
+                    .ok_or_else(|| invalid("tracked count overflow"))?;
+                Ok(())
             })?;
             if tracked > limits.tracked {
                 return Err(invalid("resource tracked extent index exhausted"));
@@ -2565,7 +2585,7 @@ fn run_domain_inner(
             for run in &desired[index] {
                 let remaining;
                 let runs = if recovered.is_some() {
-                    remaining = unfinished_runs(file, run, limits.tracked)?;
+                    remaining = unfinished_runs(&file, run, limits.tracked)?;
                     remaining.as_slice()
                 } else {
                     std::slice::from_ref(run)
@@ -2957,7 +2977,7 @@ fn run_domain_inner(
             // already at the exact desired logical/physical coordinates.
             let remaining;
             let runs = if recovered.is_some() {
-                remaining = unfinished_runs(tree.file_by_slot(index)?, run, limits.tracked)?;
+                remaining = unfinished_runs(&*tree.file_by_slot(index)?, run, limits.tracked)?;
                 remaining.as_slice()
             } else {
                 std::slice::from_ref(run)
@@ -3152,122 +3172,128 @@ fn run_domain_inner(
     // themselves move: `indexes` is every stream slot of the tree, and
     // no move follows this loop. Run read-only retrieval queries in parallel
     // across worker threads and report the first error in slot order.
-    let files: Vec<(usize, &crate::shadow_native::unwritten::PrivatePlaceholder)> = indexes
-        .iter()
-        .map(|&index| tree.file_by_slot(index).map(|file| (index, file)))
-        .collect::<io::Result<_>>()?;
-    let workers = if crate::verify_policy::verifies_once() && files.len() >= 32 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(8)
-    } else {
-        1
-    };
-    if workers > 1 {
-        let chunk_size = files.len().div_ceil(workers);
-        let first_error: Option<io::Error> = std::thread::scope(|scope| {
-            let handles: Vec<_> = files
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        for &(index, file) in chunk {
-                            if let Err(error) = file.check_placements() {
-                                return Some(io::Error::new(
-                                    error.kind(),
-                                    format!(
-                                        "extent placement, final comparison of the complete mapping: stream slot \
-                                         {index}, {} ({} tracked pieces): {error}",
-                                        file.path,
-                                        file.tracked_mappings().len()
-                                    ),
-                                ));
+    // The streams are taken a round at a time, each round's placeholders
+    // held open together while its helpers compare them: never every
+    // stream of the tree open at once.
+    for round in indexes.chunks(FINAL_COMPARISON_ROUND) {
+        let files: Vec<(usize, super::placeholders::Held)> = round
+            .iter()
+            .map(|&index| tree.file_by_slot(index).map(|file| (index, file)))
+            .collect::<io::Result<_>>()?;
+        let workers = if crate::verify_policy::verifies_once() && files.len() >= 32 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8)
+        } else {
+            1
+        };
+        if workers > 1 {
+            let chunk_size = files.len().div_ceil(workers);
+            let first_error: Option<io::Error> = std::thread::scope(|scope| {
+                let handles: Vec<_> = files
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            for (index, file) in chunk {
+                                let index = *index;
+                                if let Err(error) = file.check_placements() {
+                                    return Some(io::Error::new(
+                                        error.kind(),
+                                        format!(
+                                            "extent placement, final comparison of the complete mapping: stream slot \
+                                             {index}, {} ({} tracked pieces): {error}",
+                                            file.path,
+                                            file.tracked_mappings().len()
+                                        ),
+                                    ));
+                                }
                             }
-                        }
-                        None
+                            None
+                        })
                     })
-                })
-                .collect();
-            let mut first = None;
-            for handle in handles {
-                if let Ok(Some(err)) = handle.join()
-                    && first.is_none()
+                    .collect();
+                let mut first = None;
+                for handle in handles {
+                    if let Ok(Some(err)) = handle.join()
+                        && first.is_none()
+                    {
+                        first = Some(err);
+                    }
+                }
+                first
+            });
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+        for (index, file) in files {
+            if workers <= 1 {
+                file.check_placements().map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "extent placement, final comparison of the complete mapping: stream slot \
+                             {index}, {} ({} tracked pieces): {error}",
+                            file.path,
+                            file.tracked_mappings().len()
+                        ),
+                    )
+                })?;
+            }
+            let tracked = file.tracked_mappings();
+            // The owning file records native tracking in VCN order and sorts and
+            // coalesces each successful move. Check the entire in-memory ordering
+            // once before using a monotonic intersection cursor. This does not
+            // replace or narrow the complete live retrieval check above.
+            let mut previous_end = 0;
+            for &(v, _, n) in tracked {
+                let end = v
+                    .checked_add(u64::from(n))
+                    .ok_or_else(|| invalid("tracked placement logical end overflow"))?;
+                if n == 0 || v < previous_end {
+                    return Err(invalid("tracked placement logical order differs"));
+                }
+                previous_end = end;
+            }
+            let mut first_tracked = 0;
+            for source in &desired[&index] {
+                let wanted_vcn = source.logical_offset / cluster();
+                let wanted_lcn = source.physical_offset.unwrap() / cluster();
+                let wanted_end = wanted_vcn + source.length / cluster();
+                while tracked
+                    .get(first_tracked)
+                    .is_some_and(|&(v, _, n)| v + u64::from(n) <= wanted_vcn)
                 {
-                    first = Some(err);
+                    first_tracked += 1;
                 }
-            }
-            first
-        });
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-    }
-    for (index, file) in files {
-        if workers <= 1 {
-            file.check_placements().map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "extent placement, final comparison of the complete mapping: stream slot \
-                         {index}, {} ({} tracked pieces): {error}",
-                        file.path,
-                        file.tracked_mappings().len()
-                    ),
-                )
-            })?;
-        }
-        let tracked = file.tracked_mappings();
-        // The owning file records native tracking in VCN order and sorts and
-        // coalesces each successful move. Check the entire in-memory ordering
-        // once before using a monotonic intersection cursor. This does not
-        // replace or narrow the complete live retrieval check above.
-        let mut previous_end = 0;
-        for &(v, _, n) in tracked {
-            let end = v
-                .checked_add(u64::from(n))
-                .ok_or_else(|| invalid("tracked placement logical end overflow"))?;
-            if n == 0 || v < previous_end {
-                return Err(invalid("tracked placement logical order differs"));
-            }
-            previous_end = end;
-        }
-        let mut first_tracked = 0;
-        for source in &desired[&index] {
-            let wanted_vcn = source.logical_offset / cluster();
-            let wanted_lcn = source.physical_offset.unwrap() / cluster();
-            let wanted_end = wanted_vcn + source.length / cluster();
-            while tracked
-                .get(first_tracked)
-                .is_some_and(|&(v, _, n)| v + u64::from(n) <= wanted_vcn)
-            {
-                first_tracked += 1;
-            }
-            for &(v, l, n) in &tracked[first_tracked..] {
-                if v >= wanted_end {
-                    break;
+                for &(v, l, n) in &tracked[first_tracked..] {
+                    if v >= wanted_end {
+                        break;
+                    }
+                    let start = v.max(wanted_vcn);
+                    let end = (v + u64::from(n)).min(wanted_end);
+                    if start >= end || l + start - v != wanted_lcn + start - wanted_vcn {
+                        continue;
+                    }
+                    let logical = start * cluster();
+                    let physical = (l + start - v) * cluster();
+                    let length = (end - start) * cluster();
+                    original_coordinates
+                        .entry(index)
+                        .or_default()
+                        .push((logical, physical, length));
+                    let row = serde_json::json!({"object_index":index,"logical_offset":logical,
+                        "source_physical_offset":physical,"target_physical_offset":physical,"length":length,
+                        "source_contents_verified":false});
+                    if limits.resource {
+                        evidence.charge(&row).map_err(|e| invalid(&e))?;
+                    } else {
+                        retained.push(row);
+                    }
+                    retained_bytes = retained_bytes
+                        .checked_add(length)
+                        .ok_or_else(|| invalid("final original-coordinate byte overflow"))?;
                 }
-                let start = v.max(wanted_vcn);
-                let end = (v + u64::from(n)).min(wanted_end);
-                if start >= end || l + start - v != wanted_lcn + start - wanted_vcn {
-                    continue;
-                }
-                let logical = start * cluster();
-                let physical = (l + start - v) * cluster();
-                let length = (end - start) * cluster();
-                original_coordinates
-                    .entry(index)
-                    .or_default()
-                    .push((logical, physical, length));
-                let row = serde_json::json!({"object_index":index,"logical_offset":logical,
-                    "source_physical_offset":physical,"target_physical_offset":physical,"length":length,
-                    "source_contents_verified":false});
-                if limits.resource {
-                    evidence.charge(&row).map_err(|e| invalid(&e))?;
-                } else {
-                    retained.push(row);
-                }
-                retained_bytes = retained_bytes
-                    .checked_add(length)
-                    .ok_or_else(|| invalid("final original-coordinate byte overflow"))?;
             }
         }
     }

@@ -371,7 +371,7 @@ impl Owner {
 pub(super) fn object_bytes(
     index: usize,
     objects: &Receipts,
-    files: &BTreeMap<StreamKey, unwritten::PrivatePlaceholder>,
+    files: &super::placeholders::Placeholders,
     targets: &BTreeMap<StreamKey, sparse_stream::Target>,
     metadata: &BTreeMap<usize, File>,
 ) -> io::Result<u64> {
@@ -389,15 +389,11 @@ pub(super) fn object_bytes(
             .checked_add(1)
             .ok_or_else(|| invalid("private object index overflow"))?,
     );
-    for (k, f) in files.range(start.clone()..end.clone()) {
-        n = add(
-            n,
-            add(
-                node::<StreamKey, unwritten::PrivatePlaceholder>()?,
-                add(key(k)?, f.retained_memory_bytes()?)?,
-            )?,
-        )?;
-    }
+    // What stays in memory for the object's placeholders whether they are
+    // open or not: their keys and the places of their records. What an
+    // open placeholder holds is its window's lease
+    // (`placeholders::Placeholders`).
+    n = add(n, files.object_bytes(index))?;
     for (k, t) in targets.range(start..end) {
         n = add(
             n,
@@ -576,7 +572,11 @@ mod charge_tests {
                 "source_metadata_restoration_pending": true, "payload_supply_pending": true
             })
         };
-        let (files, targets, metadata) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (files, targets, metadata) = (
+            super::super::placeholders::Placeholders::new(None),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         let charge = |receipts: &Receipts| object_bytes(7, receipts, &files, &targets, &metadata);
         // The older routes keep the receipt and are charged for it: more
         // than a kilobyte for a small file.

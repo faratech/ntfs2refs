@@ -37,7 +37,8 @@ pub struct RoutedPrefixReady {
 /// What `observe` asks Windows about one prefix, settled from this
 /// process's own records before a helper thread of a batch is started.
 pub(super) struct Plan<'tree> {
-    file: &'tree unwritten::PrivatePlaceholder,
+    // Held open until the batch's helper has observed it.
+    file: super::placeholders::Held,
     // Whether the prefix's storage is prepared. Where it is not, `observe`
     // compares the file's mapping and then stops, with nothing observed.
     prepared: bool,
@@ -423,11 +424,12 @@ pub(super) fn plan<'tree>(
     if tree.sparse_targets.contains_key(&key) {
         return None;
     }
-    let file = tree.files.get(&key)?;
+    let file = tree.files.get(&key).ok()??;
     let path = streams::path(&tree.pair.shadow.volume_path().ok()?, components, name).ok()?;
+    let prepared = tree.placement_complete && file.valid_prefix() >= prefix;
     Some(Plan {
         file,
-        prepared: tree.placement_complete && file.valid_prefix() >= prefix,
+        prepared,
         path,
         logical,
         prefix,
@@ -558,7 +560,7 @@ pub(super) fn observe(
     tree.validate_stream_shape_observed(index, name, components, logical, seen_placements)?;
     let file = tree
         .files
-        .get(&key)
+        .get(&key)?
         .ok_or_else(|| bad("private routed prefix file absent"))?;
     if !tree.placement_complete || file.valid_prefix() < prefix {
         return Err(io::Error::new(

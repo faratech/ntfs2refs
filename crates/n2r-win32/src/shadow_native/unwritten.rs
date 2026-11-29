@@ -444,6 +444,14 @@ impl PlaceholderState {
         self.resource = Some(resource);
         Ok(())
     }
+    /// Reserves the leases of the resource placement of an open
+    /// placeholder's state (after [`Self::enable_resource_placement_closed`]).
+    pub(super) fn attach_resource(&mut self) -> io::Result<()> {
+        if let Some(resource) = self.resource.as_mut() {
+            resource.attach(self.placed.len(), self.placed.capacity())?;
+        }
+        Ok(())
+    }
     pub(super) fn resource_placement_enabled(&self) -> bool {
         self.resource.is_some()
     }
@@ -472,17 +480,12 @@ impl PlaceholderState {
             .and_then(|n| n.checked_add(if self.resource.is_some() { 1024 } else { 0 }))
             .ok_or_else(|| invalid("private placeholder RAM overflow"))
     }
-    /// The volume serial number and 128-bit file ID the file was made with.
-    pub(super) fn file_identity(&self) -> &[u8; 24] {
-        &self.identity
-    }
     /// A carrier made to be retired, which is opened with DELETE access.
     pub(super) fn is_carrier(&self) -> bool {
         self.retire_identity.is_some()
     }
-    pub(super) fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
+    /// Marks the placeholder unusable for supply and placement, in its
+    /// record too.
     pub(super) fn poison(&mut self) {
         self.poisoned = true;
     }

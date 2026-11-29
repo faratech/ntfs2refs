@@ -547,7 +547,10 @@ fn adopt_recovery_domain(
             &root_id[..8],
         )?;
     }
-    let mut files = BTreeMap::new();
+    // Placeholders are opened again by their file IDs on this volume when
+    // the run's memory has room for only some of them open.
+    let mut files = placeholders::Placeholders::new(Some(payer.clone()));
+    files.bind(&enrollment.volume, &enrollment.pair.shadow.volume_path()?)?;
     let reopen_placeholder = if payloads_ready {
         unwritten::PrivatePlaceholder::reopen_payloads
     } else if placed_ready {
@@ -738,7 +741,7 @@ fn adopt_recovery_domain(
                                 "recovered carrier has extra streams or changed EOF",
                             ));
                         }
-                        files.insert(key.clone(), file);
+                        files.insert(key.clone(), file)?;
                     }
                     sparse_targets.insert(key, target);
                 } else {
@@ -767,7 +770,7 @@ fn adopt_recovery_domain(
                     } else {
                         require_base_identity(&namespace, item.components, file.metadata_handle())?;
                     }
-                    files.insert(key, file);
+                    files.insert(key, file)?;
                 }
             }
             objects.push(|| serde_json::json!({"object_index":index,"disposition":if placed_ready {"fresh-native-placed-prefix-owner"}else{"fresh-native-unwritten-owner"},"historical_creator_claimed":false}));
@@ -803,6 +806,7 @@ fn adopt_recovery_domain(
     let mut stream_slots = BTreeMap::new();
     let mut next = input.len();
     for key in files.keys() {
+        let key = &key;
         let slot = if key.name_utf16.is_empty() {
             key.object_index
         } else {
@@ -926,7 +930,7 @@ impl PrivateTree {
         } else {
             info(
                 self.files
-                    .get(&key)
+                    .get(&key)?
                     .ok_or_else(|| invalid("recovered tail file absent"))?
                     .metadata_handle(),
                 18,

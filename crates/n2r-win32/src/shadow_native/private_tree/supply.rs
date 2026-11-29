@@ -115,30 +115,36 @@ fn workspace_bytes_with(
         object_index: index,
         name_utf16: Vec::new(),
     };
-    let file = tree
+    // The stream's placeholder, opened only where its path is asked for.
+    let file_key = tree
         .files
-        .range(lower()..)
-        .take_while(|(key, _)| key.object_index == index)
-        .find(|(key, _)| key.name_utf16.as_slice() == name);
+        .object_keys(index)
+        .into_iter()
+        .find(|key| key.name_utf16.as_slice() == name);
     let sparse = tree
         .sparse_targets
         .range(lower()..)
         .take_while(|(key, _)| key.object_index == index)
         .find(|(key, _)| key.name_utf16.as_slice() == name);
-    let key = file
-        .map(|(key, _)| key)
+    let key = file_key
+        .as_ref()
         .or_else(|| sparse.map(|(key, _)| key))
         .ok_or_else(|| invalid("private supply stream absent"))?;
     let references = tree.original_coordinates.get(key).map_or(0, Vec::len);
+    let file = match &file_key {
+        Some(key) => tree.files.get(key)?,
+        None => None,
+    };
     let path = file
-        .map(|(_, file)| file.path.len())
+        .as_ref()
+        .map(|file| file.path.len())
         .or_else(|| sparse.map(|(_, target)| target.path.len()))
         .unwrap_or(0);
     // check_placements uses the existing intrinsic retrieval capture and a
     // second parsed PreparedMapping. This is the same conservative query
     // multiplier used by the native constructor, independent of source row
     // size. Coordinate cloning and stable-sort scratch can coexist with it.
-    let mapped = file.map_or(0, |(_, file)| file.logical_length());
+    let mapped = file.as_ref().map_or(0, |file| file.logical_length());
     let mut bytes = mul(mapping_bytes(mapped) as u64, 32)?;
     bytes = add(bytes, 4 * 1024 * 1024)?;
     bytes = add(bytes, mul(path as u64 + 4096, 16)?)?;
@@ -198,7 +204,7 @@ fn visit_data_inner(
     mapping: MappingCheck,
     mut visit: impl FnMut(SupplyRange) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let Some(file) = tree.files.get(key) else {
+    let Some(file) = tree.files.get(key)? else {
         if let Some(target) = tree.sparse_targets.get(key) {
             if target.dense_length == 0 {
                 return Ok(target.logical_length);
@@ -356,7 +362,10 @@ fn stream_inner(
         .sparse_targets
         .get(key)
         .map(|t| t.logical_length)
-        .or_else(|| tree.files.get(key).map(|f| f.logical_length()))
+        .map_or_else(
+            || tree.files.get(key).map(|file| file.map(|f| f.logical_length())),
+            |length| Ok(Some(length)),
+        )?
         .ok_or_else(|| invalid("private supply stream absent"))?;
     let holes = tree
         .sparse_targets
@@ -484,6 +493,7 @@ pub(super) fn plan(tree: &PrivateTree) -> io::Result<SupplyPlan> {
         conversion_qualified: false,
     };
     for key in tree.files.keys() {
+        let key = &key;
         let logical = visit_data(tree, key, |range| {
             if range.source_physical_offset.is_some() {
                 result.source_reference_bytes += range.length;

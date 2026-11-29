@@ -547,7 +547,12 @@ pub(super) fn capture(tree: &PrivateTree, input: &[Input<'_>]) -> io::Result<Sou
     let cluster = crate::target_cluster::bytes();
     let mut entries = Vec::new();
     let mut payload_bytes = 0u64;
-    for (key, file) in &tree.files {
+    for key in tree.files.keys() {
+        let key = &key;
+        let file = tree
+            .files
+            .get(key)?
+            .ok_or_else(|| invalid("private placeholder vanished while visited"))?;
         let index = key.object_index;
         let item = streams::view(input, key)?;
         let initial = tree

@@ -2386,7 +2386,11 @@ impl<'a> SourceBackedShadow<'a> {
                         None
                     }
                 };
-                let original: &[u8] = prefetched.as_deref().unwrap_or(&original[..count]);
+                // A chunk read ahead is the first `count` bytes of its buffer.
+                let original: &[u8] = match prefetched.as_deref() {
+                    Some(buffer) => &buffer[..count],
+                    None => &original[..count],
+                };
                 if let Some(observer) = &mut self.closing_source_bytes {
                     observer.observe_original(self.source, at, original)?;
                 }

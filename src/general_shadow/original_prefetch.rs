@@ -47,10 +47,30 @@ const LANE_OPEN_BYTES: u64 = 1024 * 1024;
 pub(crate) struct PrefetchedChunk {
     /// Where on the partition the chunk begins.
     pub(crate) offset: u64,
+    /// The buffer the chunk was read into: its first `length` bytes are the
+    /// chunk. A buffer keeps its full length from one chunk to the next, so
+    /// that a longer chunk after a shorter one is not zero-filled first.
     pub(crate) bytes: Vec<u8>,
-    /// The XXH3-128 of `bytes` (`parallel_digest::xxh3_128`), where the
+    pub(crate) length: usize,
+    /// The XXH3-128 of the chunk (`parallel_digest::xxh3_128`), where the
     /// prefetch was started to hash.
     pub(crate) xxh3_128: Option<[u8; 16]>,
+}
+
+#[cfg(test)]
+impl PrefetchedChunk {
+    /// The chunk's bytes.
+    fn data(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// A buffer handed back may be shorter than a chunk (the caller's own, the
+/// first time): it is grown to a whole chunk once, and kept at that length.
+fn whole(buffer: &mut Vec<u8>, length: usize, chunk: usize) {
+    if buffer.len() < length {
+        buffer.resize(chunk.max(length), 0);
+    }
 }
 
 /// One lane's helper: the chunks it read, in its order, and the buffers it
@@ -281,15 +301,17 @@ impl OriginalPrefetch {
                             ) else {
                                 return;
                             };
-                            buffer.resize(length, 0);
+                            whole(&mut buffer, length, chunk);
                             let result = lane
                                 .seek(SeekFrom::Start(offset))
-                                .and_then(|_| lane.read_exact(&mut buffer))
+                                .and_then(|_| lane.read_exact(&mut buffer[..length]))
                                 .map(|()| PrefetchedChunk {
                                     offset,
-                                    xxh3_128: hash
-                                        .then(|| crate::parallel_digest::xxh3_128(&buffer)),
+                                    xxh3_128: hash.then(|| {
+                                        crate::parallel_digest::xxh3_128(&buffer[..length])
+                                    }),
                                     bytes: buffer,
+                                    length,
                                 });
                             let stop = result.is_err();
                             if n2r_win32::perf::waited(
@@ -316,13 +338,15 @@ impl OriginalPrefetch {
                                         return;
                                     };
                                     let rel = (offset - span.start) as usize;
-                                    buffer.resize(length, 0);
-                                    buffer.copy_from_slice(&span_buf[rel..rel + length]);
+                                    whole(&mut buffer, length, chunk);
+                                    buffer[..length].copy_from_slice(&span_buf[rel..rel + length]);
                                     let item = PrefetchedChunk {
                                         offset,
-                                        xxh3_128: hash
-                                            .then(|| crate::parallel_digest::xxh3_128(&buffer)),
+                                        xxh3_128: hash.then(|| {
+                                            crate::parallel_digest::xxh3_128(&buffer[..length])
+                                        }),
                                         bytes: buffer,
+                                        length,
                                     };
                                     if n2r_win32::perf::waited(
                                         n2r_win32::perf::Point::CaptureLaneSendWait,
@@ -346,15 +370,17 @@ impl OriginalPrefetch {
                                     ) else {
                                         return;
                                     };
-                                    buffer.resize(length, 0);
+                                    whole(&mut buffer, length, chunk);
                                     let result = lane
                                         .seek(SeekFrom::Start(offset))
-                                        .and_then(|_| lane.read_exact(&mut buffer))
+                                        .and_then(|_| lane.read_exact(&mut buffer[..length]))
                                         .map(|()| PrefetchedChunk {
                                             offset,
-                                            xxh3_128: hash
-                                                .then(|| crate::parallel_digest::xxh3_128(&buffer)),
+                                            xxh3_128: hash.then(|| {
+                                                crate::parallel_digest::xxh3_128(&buffer[..length])
+                                            }),
                                             bytes: buffer,
+                                            length,
                                         });
                                     let stop = result.is_err();
                                     if n2r_win32::perf::waited(
@@ -401,9 +427,9 @@ impl OriginalPrefetch {
             self.next = (turn + 1) % self.lanes.len();
         }
         ensure!(
-            chunk.offset == offset && chunk.bytes.len() == count,
+            chunk.offset == offset && chunk.length == count && chunk.bytes.len() >= count,
             "prefetched chunk differs from the comparison's: {} bytes at {}, not {count} at {offset}",
-            chunk.bytes.len(),
+            chunk.length,
             chunk.offset
         );
         Ok(chunk)
@@ -472,13 +498,74 @@ const SMALL_STACK_BYTES: u64 = 256 * 1024;
 /// helpers own their lanes and borrow nothing of the run; they have ended,
 /// and their lanes are closed, when the owner is dropped.
 pub(crate) struct LaneReads {
-    asks: Option<mpsc::Sender<(u64, u64, usize)>>,
+    asks: Arc<Asks>,
     results: mpsc::Receiver<(u64, io::Result<Vec<u8>>)>,
     arrived: std::collections::BTreeMap<u64, io::Result<Vec<u8>>>,
     issued: u64,
-    stop: Arc<std::sync::atomic::AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
     _paid: Option<Box<dyn std::any::Any>>,
+}
+
+/// The reads asked for and not yet taken by a helper. A helper waits on
+/// `ready` with the lock released, and takes a read with the lock held only
+/// as long as it takes to pop it: the helpers that waited for work parked on
+/// the lock of a receiver one of them held while it waited (74 s of the
+/// 85 s these helpers idled on the fixture).
+struct Asks {
+    queue: std::sync::Mutex<AskQueue>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct AskQueue {
+    reads: std::collections::VecDeque<(u64, u64, usize)>,
+    /// The owner has stopped: what is still asked is not read.
+    closed: bool,
+}
+
+impl Asks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AskQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next read for a helper, or `None` once the owner has stopped.
+    fn next(&self) -> Option<(u64, u64, usize)> {
+        let mut queue = self.lock();
+        loop {
+            if queue.closed {
+                return None;
+            }
+            if let Some(read) = queue.reads.pop_front() {
+                return Some(read);
+            }
+            queue = self
+                .ready
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Queues a read; false once the owner has stopped.
+    fn push(&self, read: (u64, u64, usize)) -> bool {
+        let mut queue = self.lock();
+        if queue.closed {
+            return false;
+        }
+        queue.reads.push_back(read);
+        drop(queue);
+        self.ready.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let mut queue = self.lock();
+        queue.closed = true;
+        queue.reads.clear();
+        drop(queue);
+        self.ready.notify_all();
+    }
 }
 
 impl LaneReads {
@@ -515,39 +602,28 @@ impl LaneReads {
         if lanes.is_empty() {
             return Err(io::Error::other("lane reads need a lane"));
         }
-        let (asks, asked) = mpsc::channel::<(u64, u64, usize)>();
-        let asked = Arc::new(std::sync::Mutex::new(asked));
+        let asks = Arc::new(Asks {
+            queue: std::sync::Mutex::new(AskQueue::default()),
+            ready: std::sync::Condvar::new(),
+        });
         let (results_tx, results) = mpsc::channel();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut started = Self {
-            asks: Some(asks),
+            asks: Arc::clone(&asks),
             results,
             arrived: std::collections::BTreeMap::new(),
             issued: 0,
-            stop: Arc::clone(&stop),
             workers: Vec::with_capacity(lanes.len()),
             _paid: paid,
         };
         for mut lane in lanes {
-            let asked = Arc::clone(&asked);
+            let asks = Arc::clone(&asks);
             let results = results_tx.clone();
-            let stop = Arc::clone(&stop);
             let worker = std::thread::Builder::new()
                 .name(name.into())
                 .stack_size(SMALL_STACK_BYTES as usize)
                 .spawn(move || {
                     let _sampled = n2r_win32::stack_sampler::helper();
-                    loop {
-                        let next = asked
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .recv();
-                        let Ok((ticket, offset, length)) = next else {
-                            return;
-                        };
-                        if stop.load(std::sync::atomic::Ordering::Acquire) {
-                            return;
-                        }
+                    while let Some((ticket, offset, length)) = asks.next() {
                         let mut buffer = Vec::new();
                         let result = match buffer.try_reserve_exact(length) {
                             Err(_) => Err(io::Error::new(
@@ -575,11 +651,7 @@ impl LaneReads {
     pub(crate) fn ask(&mut self, offset: u64, length: usize) -> u64 {
         let ticket = self.issued;
         self.issued += 1;
-        let asked = self
-            .asks
-            .as_ref()
-            .is_some_and(|asks| asks.send((ticket, offset, length)).is_ok());
-        if !asked {
+        if !self.asks.push((ticket, offset, length)) {
             self.arrived
                 .insert(ticket, Err(io::Error::other("lane reads have ended")));
         }
@@ -608,8 +680,7 @@ impl LaneReads {
     /// Ends the helpers and waits for them: what is still asked is not
     /// read.
     fn stop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.asks.take();
+        self.asks.close();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -702,7 +773,7 @@ mod tests {
                 let expected: Vec<u8> = (offset..offset + count as u64)
                     .map(|at| (at % 251) as u8)
                     .collect();
-                assert_eq!(chunk.bytes, expected, "{lanes} lanes, chunk at {offset}");
+                assert_eq!(chunk.data(), expected, "{lanes} lanes, chunk at {offset}");
                 assert_eq!(
                     chunk.xxh3_128,
                     Some(crate::parallel_digest::xxh3_128(&expected))

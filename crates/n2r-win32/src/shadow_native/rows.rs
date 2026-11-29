@@ -1786,7 +1786,16 @@ mod tests {
         walk.payer.spare.store(true, Ordering::SeqCst);
         walk.add(BLOCK_ROWS);
         walk.finish();
-        assert_eq!(walk.inner().lock().unwrap().written_blocks, written);
+        // Every block goes to the file when the rows are finished, so that
+        // one kept in memory can still be given up later (#344); the block
+        // added while memory was spare keeps its copy in memory.
+        let paged = walk.inner();
+        let state = paged.lock().unwrap();
+        assert_eq!(state.written_blocks, state.blocks.len());
+        assert!(state.written_blocks > written);
+        assert!(state.blocks.last().unwrap().held.is_some());
+        drop(state);
+        drop(paged);
         assert_eq!(text(&walk.rows), walk.expected);
     }
 

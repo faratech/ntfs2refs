@@ -1628,6 +1628,16 @@ where
                             bytes, target, expected, routes,
                         )?.with_closing_bytes(closing);
                         let mut guard = |p: CaptureProgress| -> Result<()> {
+                            // The journal this capture will need, and the
+                            // literal bytes it has already written, become
+                            // part of every later free-space check of the
+                            // run's ledger, so that the two never count
+                            // the same free space twice.
+                            arena.note_capture_demand(
+                                p.projected_journal_bytes
+                                    .saturating_add(arena.allocation_slack_bytes()),
+                                p.literal_backing_bytes,
+                            );
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
                             p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())?;
                             capture_progress.report(n2r_win32::progress::Update::new(

@@ -304,6 +304,11 @@ struct State {
     spare: SpareMemory,
     ram_poisoned: bool,
     prepared_closed: bool,
+    // While a capture runs: the journal it will need (with allocation
+    // slack), and the literal bytes it has written so far, which already
+    // took free space while their file is open and unverified.
+    capture_journal_demand: u64,
+    capture_written: u64,
 }
 struct Inner {
     capped_ram: u64,
@@ -1446,6 +1451,8 @@ impl ArtifactArena {
                 spare: SpareMemory::default(),
                 ram_poisoned: false,
                 prepared_closed: false,
+                capture_journal_demand: 0,
+                capture_written: 0,
             }),
             excluded,
             config_registry_bytes,
@@ -2498,7 +2505,7 @@ impl ArtifactArena {
         })
     }
     fn metadata_room(&self, state: &State, target: ArtifactGroup) -> Result<u64> {
-        let pool = ORDINARY_GROUPS
+        let shares = ORDINARY_GROUPS
             .iter()
             .filter(|tag| tag.elastic())
             .try_fold(0, |sum, tag| {
@@ -2507,12 +2514,29 @@ impl ArtifactArena {
                     tag.limit(self.0.budget, state.windows_native_allocation),
                 )
             })?;
+        // A pooled capture brings its declared share into the pool.
+        let pool = state
+            .groups
+            .iter()
+            .filter(|(tag, group)| group.elastic && !tag.elastic())
+            .try_fold(shares, |sum, (_, group)| add(sum, group.initial_maximum))?;
         let other = state
             .groups
             .iter()
-            .filter(|(tag, _)| tag.elastic() && **tag != target)
+            .filter(|(tag, group)| group.elastic && **tag != target)
             .try_fold(0, |sum, (_, group)| add(sum, group.maximum))?;
         Ok(pool.saturating_sub(other))
+    }
+    /// What the running capture will need for its journal and has written
+    /// of its literal so far (`CaptureProgress`), for the free-space check
+    /// of every reservation until the journal's own quota is reserved.
+    pub(crate) fn note_capture_demand(&self, journal_bytes: u64, written: u64) {
+        if let Ok(mut state) = self.0.state.lock()
+            && !state.groups.contains_key(&ArtifactGroup::NativeJournal)
+        {
+            state.capture_journal_demand = journal_bytes;
+            state.capture_written = written;
+        }
     }
     /// [`Self::reserve_group`] for a group a phase cannot do without: waits
     /// while another program holds the working volume's free space.
@@ -2543,10 +2567,27 @@ impl ArtifactArena {
             !state.prepared_closed && !state.groups.contains_key(&group),
             "artifact group already reserved; clone its real permit"
         );
-        let elastic = self.0.borrowing_reserve.is_some()
-            && group.elastic()
-            && maximum == group.limit(self.0.budget, state.windows_native_allocation);
+        // On a fresh route the capture's working files also draw from the
+        // pool as they are written: its declared share stays its ceiling
+        // and is checked to be free now, but is not held unspent from the
+        // journal and the metadata that need the room meanwhile.
+        let pooled_capture =
+            self.0.borrowing_reserve.is_some() && group == ArtifactGroup::Capture && maximum != 0;
+        let elastic = pooled_capture
+            || (self.0.borrowing_reserve.is_some()
+                && group.elastic()
+                && maximum == group.limit(self.0.budget, state.windows_native_allocation));
         let initial_maximum = maximum;
+        if group == ArtifactGroup::NativeJournal {
+            // The journal's own quota replaces the capture's projection of it.
+            state.capture_journal_demand = 0;
+            state.capture_written = 0;
+        }
+        if pooled_capture {
+            // Fail fast where the declared share is not free at all; nothing
+            // is promised by this check.
+            self.check_free(&state, maximum, false)?;
+        }
         // Hard quotas are paid at declaration. Metadata groups on a fresh
         // route pay for individual file claims as they arrive instead.
         let maximum = if elastic { 0 } else { maximum };
@@ -2706,15 +2747,26 @@ impl ArtifactArena {
             .values()
             .filter_map(|g| g.native_journal.as_ref())
             .try_fold(0u64, |n, owner| add(n, owner.observe()?.1))?;
+        // A pooled capture's written literal bytes are in its claims and have
+        // already left the free space: count them once.
+        let capture_written = state
+            .groups
+            .get(&ArtifactGroup::Capture)
+            .filter(|group| group.elastic)
+            .map_or(0, |group| state.capture_written.min(group.held));
         let actual = add(actual_files, native_credit)?;
         let pending = add(held, additional)?
             .checked_sub(actual)
             .context("artifact physical accounting underflow")?;
+        let pending =
+            add(pending.saturating_sub(capture_written), state.capture_journal_demand)?;
         let outstanding = borrowing
+            || state.capture_journal_demand != 0
             || state
                 .groups
                 .iter()
-                .any(|(tag, group)| tag.elastic() && group.maximum > group.initial_maximum);
+                .any(|(_, group)| group.elastic && group.maximum > group.initial_maximum);
+        // The reserve is kept free once, whoever borrows.
         let pending = if outstanding {
             add(pending, self.0.borrowing_reserve.unwrap_or(0))?
         } else {
@@ -3565,6 +3617,13 @@ impl ArtifactPathPermit {
         state.verified_allocated_bytes = next_allocated;
         state.verified_local_allocated_bytes = next_local_allocated;
         state.verified_identities.insert(identity);
+        // The capture's literal is now counted by its verified allocation:
+        // its written bytes are no longer credited apart.
+        if self.group.group == ArtifactGroup::Capture
+            && self.path.file_name().is_some_and(|name| name == "literal.bin")
+        {
+            state.capture_written = 0;
+        }
         self.complete = true;
         Ok(ArtifactLease {
             group: self.group.clone(),

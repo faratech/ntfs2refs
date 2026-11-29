@@ -79,6 +79,12 @@ $dataCases = @(
     # every other case, because none has this much memory for its volume.
     # It takes about nine minutes.
     'files-100k-mid|-Content minimal -Features manyfiles -FileCount 100000 -ConverterArgs --memory-limit=1240 -TimeoutMinutes 14'
+    # Interrupted under a limit and recovered by a fresh process held to the
+    # same limit: finalization and recovery ledgers follow the limit too.
+    'files-20k-limit-resume|-Content minimal -Features manyfiles -FileCount 20000 -ConverterArgs --memory-limit=480 -InterruptAt apply-seal-recorded -RecoveryMemoryLimitMiB 480'
+    # An 8 GiB volume of 50,000 files, where placement scratch met ReFS's
+    # own metadata allocations (#345).
+    'files-50k-8g|-Content minimal -Features manyfiles -FileCount 50000 -PartitionMB 8192 -Check'
     '4k-admin|-RunAs administrator -Check'
     'shared|-Siblings -Check -Acceptance'
     "shared-lived-in|-Siblings $lived -Check"

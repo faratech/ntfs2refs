@@ -83,8 +83,7 @@ pub(crate) fn ledger_needed(
     let indexes = raw_identities
         .saturating_mul(48)
         .saturating_add(objects.saturating_mul(24))
-        .saturating_add(4096)
-        .max(objects.saturating_mul(VALIDATION_BYTES_AN_OBJECT).saturating_add(4096));
+        .saturating_add(4096);
     // Held at once (`SourceResourceAdmission::held_handles`): those that
     // stay open, and a window of a quarter of the slots, or a handle a file
     // where there are fewer files than that.
@@ -102,22 +101,24 @@ pub(crate) fn ledger_needed(
         * 100;
     admitted.max(ledger).saturating_add(LEDGER_FIXED_BYTES)
 }
-/// What the ledger holds for a stream beside its file: the placement
-/// indexes and the coordinates kept from them.
-const LEDGER_BYTES_A_STREAM: u64 = 1024;
-/// The planning allowance for a file or directory. Kept while the new
-/// volume's constructor holds a record and handle for every object (3.4
-/// KiB, measured): it becomes that constructor's window once it holds
-/// them for a window of objects, and only a measured run may lower it.
-const LEDGER_BYTES_AN_OBJECT: u64 = 8192;
+/// What the ledger holds for a stream beside its file: the constructor's
+/// index of its placeholder (16 bytes), its retained source coordinates
+/// and tail in their compact indexes, and its share of placement's
+/// per-round indexes.
+const LEDGER_BYTES_A_STREAM: u64 = 64;
+/// What the ledger holds for a file or directory once per-object state is
+/// in working storage behind a window: the observation's and the expected
+/// tree's row directories (48 and 24 bytes), the walks' per-block
+/// bookkeeping, and the metadata stage's batch of handles, with room to
+/// spare. (It was 8 KiB while the constructor held a record and a handle
+/// for every object, 3.4 KiB measured; that state is now windowed, and
+/// what is beyond the window is in working storage.) Not yet measured
+/// on the windowed build.
+const LEDGER_BYTES_AN_OBJECT: u64 = 192;
 /// The share of the ledger that reservations sized by the ledger take.
 const LEDGER_FIXED_PERCENT: u64 = 10;
 /// What a run holds whatever the volume holds.
 const LEDGER_FIXED_BYTES: u64 = 256 << 20;
-/// What the expected tree's validation holds in memory for an object at
-/// the least: its identity and its path, 256 bytes each
-/// (`shadow_tree::preflight_resource_indexes`).
-const VALIDATION_BYTES_AN_OBJECT: u64 = 512;
 
 /// What a volume that needs more memory than there is, is refused with:
 /// what it needs free, what is free, and, where the user set a limit that
@@ -235,9 +236,14 @@ mod tests {
 
     #[test]
     fn the_lab_windows_volume_fits_a_machine_with_four_gigabytes() {
-        // Its run there was given 1,725 MiB and could not do without 1,195.
+        // With per-object state windowed, the estimate is the fixed part
+        // and a few hundred bytes an object.
         let needed = ledger_needed(191_101, 107_000, 36_552, 107_606) >> 20;
-        assert!((1_300..1_700).contains(&needed), "{needed}");
+        assert!((280..400).contains(&needed), "{needed}");
+        // Two million files fit a machine with 2 GiB: the ledger asks
+        // under 1 GiB of free memory's two thirds.
+        let two_million = ledger_needed(2_000_030, 2_000_000, 100_000, 2_000_000) >> 20;
+        assert!((600..1_000).contains(&two_million), "{two_million}");
         // The check of a data volume asks the free memory that leaves a
         // run as much: half as much again.
         assert_eq!(

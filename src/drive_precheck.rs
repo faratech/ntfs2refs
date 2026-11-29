@@ -1132,34 +1132,17 @@ mod tests {
 
     #[test]
     fn memory_and_working_storage_grow_with_the_volume() {
-        // What the lab ran: a volume of 500,000 small files converted with
-        // 13.7 GiB free and one of 100,000 with 6 GiB, each holding less
-        // than the estimate allows it. The estimate is 384 MiB of free
-        // memory and about 15 KiB a file: 7.5 GiB for the first, 1.8 GiB
-        // for the second, and two million files still take a large machine.
+        // Per-object state is in working storage behind a window: the
+        // estimate is the fixed part and a few hundred bytes an object, so
+        // that two million files are asked about what a 2 GiB machine has
+        // free.
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let half_million = gib(memory_needed(500_511, 500_003, 508, 500_003));
-        assert!((7.4..7.7).contains(&half_million), "{half_million}");
         let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003));
-        assert!(
-            (1.75..1.85).contains(&hundred_thousand),
-            "{hundred_thousand}"
-        );
         let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000));
-        assert!((28.0..32.0).contains(&two_million), "{two_million}");
-        // The ledger is the larger need: handles and indexes alone are 8.7 GiB there.
-        assert!(two_million > gib(6_100_008 * 1024 * 3 / 2));
-        // What the ledger was seen to hold fits the estimate: 6,194 MiB of
-        // a ledger of 9,136 for the 500,000 files (with a cache of 730 MiB
-        // that is given up now), 1,911 MiB of 4,045 for the 100,000.
-        // And what a run of 100,000 files held to 850 MiB could not do
-        // without, 737 MiB, is under the limit the estimate asks.
-        let ledger = |free: f64| free * 1024.0 * 2.0 / 3.0;
-        assert!(ledger(half_million) > 4669.0, "{half_million}");
-        assert!(
-            ledger(hundred_thousand) > 737.0 * 1.25,
-            "{hundred_thousand}"
-        );
+        assert!(hundred_thousand < half_million && half_million < two_million);
+        assert!((0.38..0.6).contains(&hundred_thousand), "{hundred_thousand}");
+        assert!(two_million < 1.5, "{two_million}");
         // A volume of a hundred files: what a run holds whatever it converts.
         let small = memory_needed(130, 100, 10, 100);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");

@@ -1777,6 +1777,16 @@ Per-file memory, toward two million files on a 2 GiB machine:
 None of this has run in the lab. The first round has to show reopening by
 file ID on ReFS, the spilled checks, and two million files on 2 GiB.
 
+Still held per object in RAM: the constructor's placeholder index (16
+bytes a stream), compact coordinate and tail indexes, the metadata handle
+window's 24 bytes a file, completion's restoration order (5 bytes an
+object) and, on read-back runs, its mappings (about 48 bytes a file).
+Recovered metadata completion, used when a preparation resumes, still
+keeps names and child counts per object. Partition finalization's walk
+has no group to spill into. Several spilled checks may now report a
+different fault first where a volume has more than one; every condition
+and message is unchanged.
+
 ## Execution and verification
 
 - Preserve the Windows-built shadow, source ownership and read-only boundaries, prewrite checks, byte comparison, strict manifests, and journal flush and readback order. Use the authenticated marker bytes and recorded lifecycle to decide rollback eligibility.

@@ -1781,9 +1781,9 @@ Still held per object in RAM: the constructor's placeholder index (16
 bytes a stream), compact coordinate and tail indexes, the metadata handle
 window's 24 bytes a file, completion's restoration order (5 bytes an
 object) and, on read-back runs, its mappings (about 48 bytes a file).
-Recovered metadata completion, used when a preparation resumes, still
-keeps names and child counts per object. Partition finalization's walk
-has no group to spill into. Several spilled checks may now report a
+Recovered metadata completion checks its namespace through a sorted,
+paged index, and partition finalization's walk spills to a small arena of
+its own beside the run's output. Several spilled checks may now report a
 different fault first where a volume has more than one; every condition
 and message is unchanged.
 

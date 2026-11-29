@@ -160,11 +160,60 @@ pub(crate) struct PartitionFinalizationResult {
     pub raw_replay_performed: bool,
 }
 
+/// Working storage for the terminal walk's rows and sorted checks.
+///
+/// The prepared arena is closed by now (`ArtifactArena::close_prepared`
+/// runs before publication): it admits no new group and no new file, and
+/// its groups are sealed. The walk paid through a plain
+/// `ArenaReportMemory`, so its rows and sorted checks could not spill. An
+/// arena of its own is opened for them beside the closed one, as a
+/// partition's recovery and finalization open theirs, on the run's output
+/// volume (never the source's or the shadow's), with a RecoveryCopy group
+/// of the working share the volume has free now (half of it at most). Its
+/// files are made, written and closed with their digests by the payer's
+/// spill files and kept to the end of the terminal step; nothing in it is
+/// read by the publication or its checks. RAM is still paid by the prepared
+/// arena's ledger. Where the arena cannot be opened (no room, or the budget
+/// it would need is not free), the walk keeps its rows in memory, as before.
+struct TerminalSpill {
+    _arena: ArtifactArena,
+    group: crate::artifact_arena::ArtifactGroupPermit,
+    root: std::path::PathBuf,
+    files: crate::general_composite_target::paged_memory::SpilledFiles,
+}
+fn terminal_spill(
+    prepared: &ArtifactArena,
+    root: &std::path::Path,
+    pair: &GeneralSourceShadowBinding,
+) -> Result<TerminalSpill> {
+    std::fs::create_dir(root)
+        .with_context(|| format!("terminal walk working storage {}", root.display()))?;
+    let available = n2r_win32::resource_native::observe_available_resources(root)?;
+    let mut budget = prepared.budget();
+    budget.scratch_bytes = budget
+        .scratch_bytes
+        .min(available.scratch_available_bytes / 2);
+    let arena =
+        ArtifactArena::new_fixed(root, budget, &[pair.source.clone(), pair.shadow.clone()])?;
+    let share =
+        crate::ntfs_inspect::SourceMetadataBudget::from_resource_budget(budget)?.scratch_bytes;
+    let group = arena.reserve_group(crate::artifact_arena::ArtifactGroup::RecoveryCopy, share)?;
+    Ok(TerminalSpill {
+        _arena: arena,
+        group,
+        root: root.to_owned(),
+        files: crate::general_composite_target::paged_memory::SpilledFiles::default(),
+    })
+}
+
 /// Finish through actual native readonly fidelity and saved map owners, then
 /// consume the SDK's original-handle HND guard to restore attrs/label/mounts.
+/// `spill_root` is a new directory on the run's output volume for the
+/// terminal walk's working files ([`terminal_spill`]).
 pub(crate) fn finalize_partition_handoff(
     resources: PartitionPreparedResources,
     pending: PartitionPendingFinalization,
+    spill_root: &std::path::Path,
     observer: &mut impl PartitionRestorationObserver,
     events: &mut Vec<NativeEvent>,
     mut checkpoint: impl FnMut(&'static str, &mut Vec<NativeEvent>) -> Result<()>,
@@ -196,6 +245,23 @@ pub(crate) fn finalize_partition_handoff(
         ..
     } = files;
     checkpoint("partition-terminal-source-owner-transfer", events)?;
+    // The walk's payer: working storage where an arena of its own could be
+    // opened for it, the prepared arena's memory alone otherwise.
+    let spill = terminal_spill(&arena, spill_root, &pair).ok();
+    let storage = spill.as_ref().map(|spill| {
+        crate::general_composite_target::paged_memory::ArenaReportStorage::new(
+            ArenaReportMemory(arena.clone()),
+            spill.group.clone(),
+            &spill.root,
+            std::sync::Arc::clone(&spill.files),
+        )
+    });
+    let memory_only = ArenaReportMemory(arena.clone());
+    let walk_payer: &dyn n2r_win32::shadow_native::report_memory::ReportMemoryAccountant =
+        match &storage {
+            Some(storage) => storage,
+            None => &memory_only,
+        };
     let result = PartitionTerminalRestorationGuard::with_fresh_handoff(
         owner,
         native_admission,
@@ -229,7 +295,7 @@ pub(crate) fn finalize_partition_handoff(
                     None,
                     |a, b| crate::ntfs_attestation::same_security(a, b).map_err(io::Error::other),
                     profile,
-                    &ArenaReportMemory(arena.clone()),
+                    walk_payer,
                     true,
                     events,
                 )?;
@@ -265,5 +331,8 @@ pub(crate) fn finalize_partition_handoff(
         },
     );
     drop(_memory);
+    // The walk's working files stay until its report is gone.
+    drop(storage);
+    drop(spill);
     result.map_err(anyhow::Error::from)
 }

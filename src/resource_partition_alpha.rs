@@ -928,6 +928,7 @@ fn run_inner(
         let finalization = finalize_partition_handoff(
             owned,
             pending,
+            &output.join("terminal-walk"),
             &mut restoration,
             &mut events,
             |phase, events| {

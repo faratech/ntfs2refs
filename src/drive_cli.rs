@@ -207,6 +207,10 @@ pub struct DriveArgs {
     /// (auto, the default); or bar, json or none.
     #[arg(long, value_enum, value_name = "auto|bar|json|none")]
     pub progress: Option<ProgressMode>,
+    /// Say why as well as what before the question: what the verification
+    /// proves, what is left to Windows and where the recovery records are.
+    #[arg(long, requires = "drive")]
+    pub explain: bool,
     /// The earlier spelling of --verify thorough, kept for scripts.
     #[arg(long, hide = true, requires = "drive")]
     pub verify_full_content: bool,
@@ -383,8 +387,10 @@ fn confirmation_prompt(mode: crate::execution_mode::ExecutionMode) -> &'static s
 fn describe_verification(policy: crate::verification_policy::VerificationPolicy) -> &'static str {
     if policy.is_full_content() {
         "Verification: thorough (--verify thorough): every stream's complete contents are read and hashed."
-    } else {
+    } else if crate::explain::on() {
         "Verification: fast, the default: data that stays in place is proven by the identity of its extents; everything else is read and checksummed. --verify thorough reads every stream in full."
+    } else {
+        "Verification: fast, the default (--verify thorough reads every stream in full)."
     }
 }
 
@@ -548,6 +554,7 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             n2r_win32::stack_sampler::start(output.clone());
         }
         crate::panic_report::install();
+        crate::explain::set(args.explain);
         n2r_win32::console::set_mode(match args.progress.unwrap_or(ProgressMode::Auto) {
             ProgressMode::Auto => None,
             ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
@@ -1589,23 +1596,33 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             n2r_win32::target_cluster::bytes() / 1024
         );
-        println!(
-            "Windows will report the converted volume's actual developer designation and trust state."
-        );
+        let explain = crate::explain::on();
+        if explain {
+            println!(
+                "Windows will report the converted volume's actual developer designation and trust state."
+            );
+        }
         let verification_policy = args.verification_policy()?;
-        println!(
-            "Mode: allocation-bounded (compares and writes only the ranges the new ReFS allocates; free space is not verified)"
-        );
+        if explain {
+            println!(
+                "Mode: allocation-bounded (compares and writes only the ranges the new ReFS allocates; free space is not verified)"
+            );
+        } else {
+            println!("Mode: allocation-bounded (free space is not verified)");
+        }
         println!("{}", describe_verification(verification_policy));
-        if verification_policy.is_fast()
+        if explain
+            && verification_policy.is_fast()
             && !args.recheck_everything
             && mode != crate::execution_mode::ExecutionMode::Diagnose
         {
             println!("{VERIFIES_ONCE}");
         }
-        println!(
-            "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
-        );
+        if explain {
+            println!(
+                "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
+            );
+        }
         if args.minimize_scratch {
             println!(
                 "Reduced scratch: rollback restores allocated NTFS data and metadata; unused-space contents may change. Volumes with VSS snapshots or hosted diff areas are refused."

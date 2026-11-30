@@ -675,11 +675,14 @@ where
     )?;
     {
         let pin = early_guard.pin();
-        println!(
-            "Preparation recovery: {}\nPreparation SHA-256: {}",
-            pin.path.display(),
-            pin.sha256
-        );
+        // The way back below names both; the two on their own only explain.
+        if crate::explain::on() {
+            println!(
+                "Preparation recovery: {}\nPreparation SHA-256: {}",
+                pin.path.display(),
+                pin.sha256
+            );
+        }
         // From here until "To recover:" is printed nothing is written to
         // the volume, but it is held offline and read-only. A run that is
         // cut off in between leaves it so; this is the way back, and the

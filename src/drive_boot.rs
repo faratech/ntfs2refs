@@ -664,9 +664,11 @@ pub(super) fn validate(
             profile.id
         ),
     }
-    println!(
-        "The running Windows disk remains excluded. EFI, MSR and WinRE partitions are preserved."
-    );
+    if crate::explain::on() {
+        println!(
+            "The running Windows disk remains excluded. EFI, MSR and WinRE partitions are preserved."
+        );
+    }
     Ok(profile)
 }
 fn ordinary(path: &Path) -> Result<File> {

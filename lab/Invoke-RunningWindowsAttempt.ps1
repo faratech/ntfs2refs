@@ -586,6 +586,21 @@ try {
                 $c = Get-Volume -DriveLetter C
                 $bcd = (& bcdedit.exe /enum '{bootmgr}' 2>&1 | Out-String)
                 $refs = (& "$env:SystemRoot\System32\fsutil.exe" fsinfo refsinfo C: 2>&1 | Out-String)
+                $refsExit = $LASTEXITCODE
+                $os = Get-CimInstance Win32_OperatingSystem
+                $revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
+                $profile = if ($c.FileSystem -eq 'ReFS' -and $refsExit -eq 0) {
+                    $policy = (& "$env:SystemRoot\System32\fsutil.exe" devdrv query C: 2>&1 | Out-String)
+                    $format = if ($LASTEXITCODE -eq 0) {
+                        if ($policy -match '(?m)^The volume is formatted as a developer volume\b') { 'dev-drive' }
+                        elseif ($policy -match '(?m)^This is not a developer volume\.\s*$') { 'standard' }
+                    }
+                    @{
+                        target_format = $format
+                        refs_version = if ($refs -match 'REFS Volume Version\s*:\s*(\d+\.\d+)') { $Matches[1] }
+                        sector_bytes = if ($refs -match '(?m)^\s*Bytes Per Sector\s*:\s*(\d+)\b') { [uint32]$Matches[1] }
+                    }
+                }
                 # Whether this Windows has the run's virtual disks attached
                 # (#182): a run folder cannot be removed while one is, and a
                 # finished run or recovery detaches its working volume. What
@@ -600,7 +615,9 @@ try {
                     catch { [pscustomobject]@{ path = $image; error = "$($_.Exception.Message)" } }
                 })
                 [pscustomobject]@{ filesystem = [string]$c.FileSystem; health = [string]$c.HealthStatus; cluster_bytes = $c.AllocationUnitSize; bootmgr = $bcd; refsinfo = $refs
-                    boot_utc = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o'); run_images = $images }
+                    boot_utc = $os.LastBootUpTime.ToUniversalTime().ToString('o'); run_images = $images
+                    windows_build = [int]$os.BuildNumber; windows_edition = [int]$os.OperatingSystemSKU; windows_revision = $revision
+                    target_profile = $profile }
             }
             $verdict.after = $after
             Say "back in Windows: C: is $($after.filesystem), health $($after.health)"

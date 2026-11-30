@@ -28,6 +28,9 @@ param(
     [int]$WaitForMemoryMinutes = 240,
     [int]$Processors = 8,
     [int]$ScratchGB = 120,
+    # Use a new scratch VHDX in this existing host directory. Records stay
+    # under the attempt directory and recovery uses its checkpoint's disks.
+    [string]$ScratchHostDirectory,
     [ValidateSet('ReFS', 'NTFS')][string]$ScratchFileSystem = 'ReFS',
     [string[]]$ConverterArgs = @(),
     # Record where the converter spends its time: stacks.txt in the attempt
@@ -76,6 +79,8 @@ param(
     # -NoConvert it is the control: the unconverted Windows, used the same way.
     [switch]$Acceptance,
     [ValidateSet('resume', 'rollback', 'none')][string]$RecoverMode = 'resume',
+    # Apply a memory ceiling to the new worker even when conversion used a different one.
+    [ValidateRange(256, 16777216)][int]$RecoveryMemoryLimitMiB,
     # Before recovery runs, leave the journal's handoff marker as a write that
     # stopped part-way leaves it (its first 512-byte sector written, its last
     # one clear). The lab cannot cut power to the storage; this is the image
@@ -120,6 +125,16 @@ param(
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
+if ($RecoveryMemoryLimitMiB -and -not ($InterruptAt -and $RecoverMode -ne 'none')) {
+    throw '-RecoveryMemoryLimitMiB requires an interrupted conversion that runs recovery'
+}
+$scratchHost = $null
+if ($ScratchHostDirectory) {
+    if ($Recover) { throw 'A recovery uses the scratch disk held by its checkpoint' }
+    if ($Name -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { throw 'A separate scratch location requires a simple attempt name' }
+    $scratchHost = Get-Item -LiteralPath $ScratchHostDirectory -ErrorAction Stop
+    if ($scratchHost -isnot [IO.DirectoryInfo]) { throw 'The scratch host path must be an existing filesystem directory' }
+}
 $verifyInArgs = @($ConverterArgs | Where-Object { $_ -like '--verify*' })
 if ($Verify -and $verifyInArgs) { throw "-Verify $Verify and $($verifyInArgs -join ' ') in -ConverterArgs: give the mode once" }
 if ($Verify -and $Recover) { throw '-Verify applies to a conversion, not to -RecoverFrom: a recovery takes the mode its run recorded' }
@@ -141,6 +156,9 @@ if ($TearMarker) {
 }
 $case = Join-Path $workspace ".lab\hyperv\attempts\$Name"
 if (Test-Path -LiteralPath $case) { throw "Attempt directory already exists: $case" }
+$scratchPath = if ($scratchHost) { Join-Path $scratchHost.FullName "$Name-scratch.vhdx" } else { Join-Path $case 'scratch.vhdx' }
+if (Test-Path -LiteralPath $scratchPath) { throw "Scratch disk path already exists: $scratchPath" }
+$ownedScratchPath = $null
 $null = New-Item -ItemType Directory -Path $case
 if (-not $Binary) { $Binary = Join-Path $workspace 'target\release\ntfs2refs.exe' }
 if (-not $ManifestBinary) { $ManifestBinary = Join-Path $workspace 'target\release\lab-volume-manifest.exe' }
@@ -380,8 +398,8 @@ function Get-HostFreeBytes { [long](Get-Volume -FilePath $case).SizeRemaining }
 function Remove-Scratch {
     # A dynamic scratch disk grows to several GB per run; left behind, they fill
     # the host volume and Hyper-V pauses the VM in the middle of a conversion.
-    $path = Join-Path $case 'scratch.vhdx'
-    if (-not (Test-Path -LiteralPath $path)) { return }
+    $path = $ownedScratchPath
+    if (!$path -or !(Test-Path -LiteralPath $path)) { return }
     try {
         $vm = Get-LabVm
         $attached = @(Get-VMHardDiskDrive -VM $vm | Where-Object Path -EQ $path)
@@ -484,7 +502,7 @@ function Start-Disk0Alone {
     $vm = Get-LabVm
     $others = @(Get-VMHardDiskDrive -VM $vm | Where-Object { -not ($_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 0) })
     # The scratch disk is this attempt's own file and is removed when it ends.
-    $returnable = @($others | Where-Object { $_.Path -ne (Join-Path $case 'scratch.vhdx') })
+    $returnable = @($others | Where-Object { $_.Path -ne $ownedScratchPath })
     Save-DetachedDisks $returnable
     $verdict.detached_for_boot = @($returnable | ForEach-Object { $_.Path })
     $others | Remove-VMHardDiskDrive
@@ -514,6 +532,7 @@ function Start-Disk0Alone {
         param($controlBoot)
         $os = Get-CimInstance Win32_OperatingSystem; $partition = Get-Partition -DriveLetter $env:SystemDrive[0]; $volume = Get-Volume -DriveLetter $env:SystemDrive[0]
         $refs = @(& "$env:SystemRoot\System32\fsutil.exe" fsinfo refsinfo "$env:SystemDrive" 2>&1)
+        $sectorBytes = if (($refs -join "`n") -match '(?m)^\s*Bytes Per Sector\s*:\s*(\d+)\b') { [uint32]$Matches[1] }
         $setup = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\Setup'
         $signatures = foreach ($relative in 'System32\winload.efi', 'System32\drivers\refs.sys') {
             $path = Join-Path $env:SystemRoot $relative
@@ -524,8 +543,10 @@ function Start-Disk0Alone {
         [pscustomobject]@{
             boot_utc = $os.LastBootUpTime.ToUniversalTime().ToString('o'); newer_than_control_boot = $os.LastBootUpTime.ToUniversalTime() -gt [DateTime]::Parse($controlBoot).ToUniversalTime()
             windows_directory = $os.WindowsDirectory; build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
+            windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
             disk = $partition.DiskNumber; partition = $partition.PartitionNumber
             partition_guid = $partition.Guid; filesystem = [string]$volume.FileSystem; cluster_bytes = $volume.AllocationUnitSize
+            sector_bytes = $sectorBytes
             health = [string]$volume.HealthStatus; refs_version = (($refs -join "`n") -replace '(?s).*REFS Volume Version\s*:\s*([\d.]+).*', '$1')
             secure_boot = (Confirm-SecureBootUEFI); setup_in_progress = $setup.SystemSetupInProgress; oobe_in_progress = $setup.OOBEInProgress
             signatures = @($signatures); disks = @(Get-Disk | Select-Object Number, Size)
@@ -732,8 +753,17 @@ try {
         $vm = Get-LabVm
     }
     if (-not $Recover) {
-        $scratchPath = Join-Path $case 'scratch.vhdx'
+        if ($scratchHost) {
+            $scratchVolume = Get-Volume -FilePath $scratchHost.FullName -ErrorAction Stop
+            $verdict.scratch_host = @{ path = $scratchPath; volume = $scratchVolume.Path
+                free_bytes_before_create = $scratchVolume.SizeRemaining; vhdx_capacity_bytes = [long]$ScratchGB * 1GB }
+            if ($scratchVolume.SizeRemaining -lt [long]$MinHostFreeGB * 1GB) {
+                throw "Scratch host directory $($scratchHost.FullName) has $([Math]::Round($scratchVolume.SizeRemaining / 1GB, 1)) GiB free. This attempt requires $MinHostFreeGB GiB."
+            }
+            Say "separate scratch: $scratchPath, $([Math]::Round($scratchVolume.SizeRemaining / 1GB, 1)) GiB free on its host volume"
+        }
         $null = New-VHD -Path $scratchPath -SizeBytes ([long]$ScratchGB * 1GB) -Dynamic
+        $ownedScratchPath = $scratchPath
         Invoke-DriveChange { Add-VMHardDiskDrive -VM (Get-LabVm) -ControllerType SCSI -ControllerNumber 0 -Path $scratchPath -ErrorAction Stop }
         $vm = Get-LabVm
     }
@@ -1016,6 +1046,7 @@ try {
         if (-not $printed) { $verdict.outcome = 'interrupted-without-recovery-command'; Say 'the interrupted run printed no "To recover:" line'; Remove-PSSession $session; return }
         $recoverArguments = @('--recover', $printed.Matches[0].Groups[1].Value, '--recovery-sha256', $printed.Matches[0].Groups[2].Value)
         if ($RecoverMode -eq 'rollback') { $recoverArguments += '--rollback' }
+        if ($RecoveryMemoryLimitMiB) { $recoverArguments += "--memory-limit=$RecoveryMemoryLimitMiB" }
         if ($TearMarker) {
             $torn = Invoke-Command -Session $session -ArgumentList "$($printed.Matches[0].Groups[1].Value)\selected.journal", $TearMarker, $InterruptAt -ScriptBlock {
                 param($journal, $marker, $point)
@@ -1282,7 +1313,7 @@ try {
     Stop-AdministratorWorker
     if (-not $KeepScratch -and -not $NoConvert) {
         Remove-Scratch
-        $verdict.cleanup_ok = -not (Test-Path -LiteralPath (Join-Path $case 'scratch.vhdx'))
+        $verdict.cleanup_ok = -not (Test-Path -LiteralPath $scratchPath)
     }
     Save-Verdict; Say "outcome: $($verdict.outcome). Records: $case"
 }

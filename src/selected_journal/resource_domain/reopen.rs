@@ -28,6 +28,11 @@ const ROW_BYTES: u64 = 32;
 const FOOTER_BYTES: u64 = 64;
 const INDEX_MAGIC: &[u8; 8] = b"N2RRIX01";
 const INDEX_END: &[u8; 8] = b"N2RRIEND";
+
+enum ObservedMarkerState {
+    ExactLifecycle,
+    TornPreparedHandoff,
+}
 /// What a pass over every byte of the journal asks the file for at once:
 /// what a conversion hashes the same body with (`bulk_digest::hash_next`).
 const SCAN_WINDOW: usize = 4 * BUFFER;
@@ -36,6 +41,36 @@ const SCAN_WINDOW: usize = 4 * BUFFER;
 /// [`InOrder`]): hundreds of the rows that store nothing. A fraction of the
 /// megabytes every observation of a journal leases for its buffers.
 const DESCRIPTOR_WINDOW: usize = 4 * 1024;
+/// The mean distance between two rows below which a pass over the
+/// descriptors alone reads through the payloads between them: a request
+/// costs more than reading this many bytes it has no use for. It is a mean,
+/// and a journal of mostly small rows with a few large ones has a mean far
+/// above its typical row: at 64 KiB the full Windows volume's journal (27 KB
+/// a row) was read whole by each of its five descriptor passes, 5.3 GB
+/// apiece, 4 s slower over the run than a request for each descriptor.
+const DENSE_STRIDE: u64 = 4 * 1024;
+
+/// The window a pass over the descriptors alone reads the journal through,
+/// from the mean distance between its rows (its length over its rows). Where
+/// rows are close together a window of 64 of them (at least
+/// [`DESCRIPTOR_WINDOW`], at most [`SCAN_WINDOW`]) is asked for at once, and
+/// [`InOrder`] passes over an eighth of it, eight rows' worth, without
+/// giving up the window: one request for dozens of descriptors where a
+/// 4 KiB window took one for each row with more than 512 bytes stored (a
+/// scan of 0.45 GiB took 46 s). Where they are far apart, each descriptor
+/// comes with a request of its own, as before. The window is paid for by
+/// the scan's own lease (`12 * BUFFER`), which a descriptor pass uses little
+/// else of: it hashes no payload.
+fn descriptor_window(ticket: &SelectedTicket) -> usize {
+    let stride = ticket.journal_length / u64::from(ticket.range_count.max(1));
+    if stride > DENSE_STRIDE {
+        return DESCRIPTOR_WINDOW;
+    }
+    usize::try_from(stride.saturating_mul(64))
+        .unwrap_or(SCAN_WINDOW)
+        .next_power_of_two()
+        .clamp(DESCRIPTOR_WINDOW, SCAN_WINDOW)
+}
 
 /// The window a pass over every byte of the journal reads it through
 /// ([`InOrder`]), and the lease that pays for it. A window only buys speed,
@@ -332,13 +367,40 @@ impl<'a> BoundJournalObservation<'a> {
         path: &Path,
         max_index_bytes: u64,
     ) -> Result<Self> {
+        Self::open_with_marker_state(
+            owner,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            ObservedMarkerState::ExactLifecycle,
+        )
+    }
+
+    fn open_with_marker_state(
+        owner: &'a mut BoundNativeRecoveryJournal,
+        ticket: &'a SelectedTicket,
+        group: &ArtifactGroupPermit,
+        scratch: &SourceScratch,
+        path: &Path,
+        max_index_bytes: u64,
+        marker_state: ObservedMarkerState,
+    ) -> Result<Self> {
         let (journal, facts) = owner.split_for_observation()?;
         ensure!(
             facts.journal_length == ticket.journal_length,
             "held native journal and diagnostic ticket lengths differ"
         );
-        let observation =
-            JournalObservation::open(journal, ticket, group, scratch, path, max_index_bytes)?;
+        let observation = JournalObservation::open_with_marker_state(
+            journal,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            marker_state,
+        )?;
         Ok(Self { observation, facts })
     }
 
@@ -570,6 +632,26 @@ impl<'a> JournalObservation<'a> {
         path: &Path,
         max_index_bytes: u64,
     ) -> Result<Self> {
+        Self::open_with_marker_state(
+            journal,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            ObservedMarkerState::ExactLifecycle,
+        )
+    }
+
+    fn open_with_marker_state(
+        journal: &'a mut NativeSelectedJournal,
+        ticket: &'a SelectedTicket,
+        group: &ArtifactGroupPermit,
+        scratch: &SourceScratch,
+        path: &Path,
+        max_index_bytes: u64,
+        marker_state: ObservedMarkerState,
+    ) -> Result<Self> {
         let _timed = n2r_win32::perf::scope(n2r_win32::perf::Point::JournalScan);
         ensure!(
             matches!(
@@ -652,7 +734,7 @@ impl<'a> JournalObservation<'a> {
                 },
             "recovery journal header differs from its ticket"
         );
-        let permit = group.reserve_file(path, bytes)?;
+        let permit = group.reserve_required_file(path, bytes)?;
         let mut builder = n2r_win32::PagedPolicyIndexBuilder::create_new(permit.path())?;
         let mut output = BufWriter::with_capacity(256 * 1024, &mut builder);
         let index_head = index_header(ticket, fmt);
@@ -692,7 +774,7 @@ impl<'a> JournalObservation<'a> {
         // file is counted by the reader, which is what the positions below
         // are held to: the file is not asked after every payload.
         let (window, spare_window) = if descriptors_only {
-            (vec![0u8; DESCRIPTOR_WINDOW], None)
+            (vec![0u8; descriptor_window(ticket)], None)
         } else {
             scan_window(group)
         };
@@ -907,9 +989,22 @@ impl<'a> JournalObservation<'a> {
         if copy_seen && !descriptors_only {
             result.validate_resolved_new(group)?;
         }
-        // Enforce all ordinary lifecycle and torn-marker refusals, but do not
-        // expose replay authority or mutate any marker.
-        let _ = sj::classify(result.journal, result.ticket)?;
+        // Ordinary opens require an exact lifecycle. The WinRE proof-only
+        // path authenticates the same journal body and admits precisely the
+        // recognized torn HND beside exact AP, with neither replay nor writes.
+        match marker_state {
+            ObservedMarkerState::ExactLifecycle => {
+                let _ = sj::classify(result.journal, result.ticket)?;
+            }
+            ObservedMarkerState::TornPreparedHandoff => {
+                ensure!(
+                    sj::find_interrupted_marker(result.journal, result.ticket)?.is_some_and(
+                        |found| found.marker == crate::interrupted_marker::Marker::Handoff
+                    ),
+                    "prepared recovery proof requires the recognized torn handoff marker"
+                );
+            }
+        }
         Ok(result)
     }
 

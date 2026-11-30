@@ -40,6 +40,33 @@ fn scattered() -> impl Iterator<Item = u64> {
 }
 
 #[test]
+fn smaller_write_limit_keeps_the_pinned_reader_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let baseline_path = directory.path().join("baseline.bin");
+    let bounded_path = directory.path().join("bounded.bin");
+    let overflow_path = directory.path().join("overflow.bin");
+    let budget = budget();
+
+    let mut baseline = Writer::new(&baseline_path, PURPOSE, budget).unwrap();
+    baseline.push(&key(0), &payload(0)).unwrap();
+    let baseline = baseline.finish().unwrap();
+
+    let mut bounded =
+        Writer::new_with_file_limit(&bounded_path, PURPOSE, budget, baseline.bytes).unwrap();
+    bounded.push(&key(0), &payload(0)).unwrap();
+    let bounded = bounded.finish().unwrap();
+    assert_eq!(bounded.sha256, baseline.sha256);
+    let mut reader = Reader::open(&bounded_path, &bounded.sha256, PURPOSE, budget).unwrap();
+    assert_eq!(reader.get(0).unwrap().payload, payload(0));
+
+    let mut overflow =
+        Writer::new_with_file_limit(&overflow_path, PURPOSE, budget, baseline.bytes).unwrap();
+    overflow.push(&key(0), &payload(0)).unwrap();
+    assert!(overflow.push(&key(1), &payload(1)).is_err());
+    assert!(overflow.finish().is_err());
+}
+
+#[test]
 fn resident_pages_answer_scattered_lookups_without_further_page_loads() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap().join("pages.bin");

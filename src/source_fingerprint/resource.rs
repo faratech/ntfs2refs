@@ -1222,7 +1222,7 @@ impl PagedSourceFingerprint {
     }
     pub fn hash(&self, source: &mut n2r_win32::GeneralFrozenPartition) -> Result<String> {
         let _timed = n2r_win32::perf::scope(n2r_win32::perf::Point::SourceFingerprint);
-        use crate::parallel_digest::{Chunk, MAX_CHUNK_BYTES, digest_frozen_chunks};
+        use crate::parallel_digest::{Chunk, FrozenLanes, MAX_CHUNK_BYTES};
         ensure!(
             source.byte_len() == self.pins.partition_bytes,
             "fingerprint source length differs"
@@ -1283,11 +1283,17 @@ impl PagedSourceFingerprint {
         let mut frames = Vec::new();
         frames.try_reserve_exact(batch)?;
         let mut digest = n2r_win32::sha256_native::Sha256::new()?;
+        // The lanes are opened once for the whole fingerprint, as many as
+        // the deeper of the two depths needs, and each reader keeps its span
+        // buffer from one batch to the next: a batch opened (and held to the
+        // frozen state) a lane of its own for each read it kept outstanding.
+        // Both are paid for above, as they were for each batch.
+        let mut lanes = FrozenLanes::open(source, depth.max(small_depth).saturating_sub(1))?;
         let mut flush = |pieces: &mut Vec<Chunk>, frames: &mut Vec<Option<Range>>| -> Result<()> {
             let digests = if crate::parallel_digest::small_reads(pieces) {
-                crate::parallel_digest::digest_frozen_chunks_at_depth(source, pieces, small_depth)?
+                lanes.digest(source, pieces, small_depth)?
             } else {
-                digest_frozen_chunks(source, pieces)?
+                lanes.digest(source, pieces, depth)?
             };
             ensure!(
                 digests.len() == frames.len(),

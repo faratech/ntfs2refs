@@ -180,7 +180,7 @@ fn case_collision(parent: u64, first: &[u16], second: &[u16]) -> anyhow::Error {
     )))
 }
 
-fn compare(a: &[u16], b: &[u16], upcase: &[u16]) -> Ordering {
+pub(crate) fn compare(a: &[u16], b: &[u16], upcase: &[u16]) -> Ordering {
     a.iter()
         .map(|c| upcase[usize::from(*c)])
         .cmp(b.iter().map(|c| upcase[usize::from(*c)]))

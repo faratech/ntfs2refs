@@ -2,6 +2,41 @@
 //!
 //! The experimental ReFS writer is deliberately unavailable until native-driver
 //! validation establishes a complete format profile and commit protocol.
+// What the converter prints clears a progress bar first and lets it be drawn
+// again after (`n2r_win32::console`); without a bar it prints as std does.
+// Defined before the modules, so that theirs are these.
+macro_rules! println {
+    () => {
+        n2r_win32::console::around(false, || ::std::println!())
+    };
+    ($($arg:tt)*) => {{
+        // Formatted first: the arguments may use `?`.
+        let text = ::std::format!($($arg)*);
+        n2r_win32::console::around(false, || ::std::println!("{text}"))
+    }};
+}
+macro_rules! eprintln {
+    () => {
+        n2r_win32::console::around(false, || ::std::eprintln!())
+    };
+    ($($arg:tt)*) => {{
+        // Formatted first: the arguments may use `?`.
+        let text = ::std::format!($($arg)*);
+        n2r_win32::console::around(false, || ::std::eprintln!("{text}"))
+    }};
+}
+// A prompt: the bar stays off until the next whole line.
+macro_rules! print {
+    () => {
+        n2r_win32::console::around(true, || ::std::print!())
+    };
+    ($($arg:tt)*) => {{
+        // Formatted first: the arguments may use `?`.
+        let text = ::std::format!($($arg)*);
+        n2r_win32::console::around(true, || ::std::print!("{text}"))
+    }};
+}
+
 #[cfg(windows)]
 pub(crate) mod artifact_arena;
 pub mod block_io;
@@ -12,11 +47,13 @@ pub mod capability_evidence;
 #[cfg(windows)]
 pub(crate) mod compact_recovery_bundle;
 pub(crate) mod confirmation;
+pub mod defender_exclusion;
 pub mod disclaimer;
 pub mod drive_cli;
 pub(crate) mod drive_plain_prefreeze;
 pub(crate) mod drive_recovery;
 pub(crate) mod execution_mode;
+pub(crate) mod explain;
 #[cfg(windows)]
 pub(crate) mod general_composite_target;
 #[cfg(windows)]
@@ -39,6 +76,8 @@ pub mod lab_native;
 #[cfg(windows)]
 pub(crate) mod lab_native_reconstruct;
 pub mod lab_reconstruct;
+#[doc(hidden)]
+pub mod manifest_files;
 pub mod ntfs_admission;
 pub mod ntfs_allocation;
 pub mod ntfs_attestation;

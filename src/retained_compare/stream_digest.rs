@@ -128,6 +128,18 @@ impl StreamDigest {
         }
         Ok(())
     }
+    /// [`Self::update`] with bytes the caller shares: a worker hashes them
+    /// where they lie, after everything added before; the others hash them
+    /// here.
+    pub(crate) fn update_shared(
+        &mut self,
+        bytes: n2r_win32::bulk_digest::SharedBytes,
+    ) -> Result<()> {
+        match self {
+            Self::Worker(hash) => hash.update_shared(bytes),
+            other => other.update(bytes.as_slice()),
+        }
+    }
     pub(crate) fn finish(self) -> Result<[u8; 32]> {
         match self {
             Self::Rust(hash) => Ok(hash.finalize().into()),

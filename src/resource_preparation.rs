@@ -291,6 +291,9 @@ pub(crate) struct PreShadow<'a> {
     pub projection_wire_bytes: u64,
 }
 pub(crate) trait PreparationObserver {
+    fn capped_arena_ram(&self) -> Option<u64> {
+        None
+    }
     /// Cleanup policy only. Actual unchanged-source or ABT proofs must still
     /// be issued by the live owning context; this flag grants no device access.
     fn restore_source_on_pre_ap_failure(&self) -> bool {
@@ -607,7 +610,15 @@ where
         );
         saved.arena.clone()
     } else {
-        ArtifactArena::new(output, request.resources, &excluded)?
+        ArtifactArena::new_with_reserve(
+            output,
+            request.resources,
+            &excluded,
+            request.minimum_free_bytes,
+            observer.capped_arena_ram().map(|limit| {
+                limit.saturating_sub(original_resources.ram_bytes - request.resources.ram_bytes)
+            }),
+        )?
     };
     if request.pair.source.layout_profile
         == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
@@ -664,11 +675,14 @@ where
     )?;
     {
         let pin = early_guard.pin();
-        println!(
-            "Preparation recovery: {}\nPreparation SHA-256: {}",
-            pin.path.display(),
-            pin.sha256
-        );
+        // The way back below names both; the two on their own only explain.
+        if crate::explain::on() {
+            println!(
+                "Preparation recovery: {}\nPreparation SHA-256: {}",
+                pin.path.display(),
+                pin.sha256
+            );
+        }
         // From here until "To recover:" is printed nothing is written to
         // the volume, but it is held offline and read-only. A run that is
         // cut off in between leaves it so; this is the way back, and the
@@ -1068,6 +1082,23 @@ where
             &placement_directory.join("evidence"),
             placement_scratch,
         )?;
+        // The constructor's placeholders that have no room open keep their
+        // records in a working file of the capture group. The tree gives it
+        // back, emptied and checked, when metadata completion clears its
+        // placeholders, before the group is sealed below; the file's lease
+        // is kept with the group's other files until then and after.
+        let placeholder_directory = output.join("placeholders");
+        std::fs::create_dir(&placeholder_directory)?;
+        let placeholder_records =
+            crate::general_composite_target::paged_memory::SpilledFiles::default();
+        let constructor_memory = Arc::new(
+            crate::general_composite_target::paged_memory::ArenaReportStorage::new(
+                ArenaReportMemory(arena.clone()),
+                capture_group.clone(),
+                &placeholder_directory,
+                Arc::clone(&placeholder_records),
+            ),
+        );
 
         let completed_payloads = effective_resume
             .as_ref()
@@ -1096,7 +1127,7 @@ where
                         &request.pair,
                         native_profile,
                     )?;
-                let memory = Arc::new(ArenaReportMemory(arena.clone()));
+                let memory = constructor_memory.clone();
                 use n2r_win32::shadow_native::private_tree::recovery::metadata_transition::{
                     self, PayloadsShape,
                 };
@@ -1257,7 +1288,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                         saved.prior_spend,
                         saved.placement_limits,
                         saved.shadow_origin.clone(),
@@ -1268,7 +1299,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                         saved.prior_spend,
                         saved.placement_limits,
                         saved.shadow_origin.clone(),
@@ -1279,7 +1310,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                         saved.prior_spend,
                         saved.placement_limits,
                         saved.shadow_origin.clone(),
@@ -1345,7 +1376,7 @@ where
                         enrollment,
                         &inputs,
                         native_profile,
-                        Arc::new(ArenaReportMemory(arena.clone())),
+                        constructor_memory.clone(),
                     )?
                 };
                 ensure!(
@@ -1617,14 +1648,20 @@ where
                             bytes, target, expected, routes,
                         )?.with_closing_bytes(closing);
                         let mut guard = |p: CaptureProgress| -> Result<()> {
-                            let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
-                            let required = p.required_available_bytes()?;
-                            ensure!(
-                                space.available_bytes_to_caller >= required,
-                                "capture does not have its remaining journal and reserve capacity: {journal_root} has {} bytes free, the capture needs {required} (of which {} kept free); free space there or use a larger working volume",
-                                space.available_bytes_to_caller,
-                                p.minimum_free_bytes
+                            // The journal this capture will need, and the
+                            // literal bytes it has already written, become
+                            // part of every later free-space check of the
+                            // run's ledger, so that the two never count
+                            // the same free space twice.
+                            arena.note_capture_demand(
+                                p.projected_journal_bytes
+                                    .saturating_add(arena.allocation_slack_bytes()),
+                                p.literal_backing_bytes,
                             );
+                            let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
+                            // A shortage the run's own files explain is not waited for.
+                            p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())
+                                .map_err(|error| arena.reclassify_shortfall(error))?;
                             capture_progress.report(n2r_win32::progress::Update::new(
                                 n2r_win32::progress::Phase::TargetCapture,
                                 n2r_win32::progress::Unit::Bytes,p.literal_backing_bytes,None,
@@ -1677,6 +1714,10 @@ where
         )?;
         events.checkpoint()?;
         events.phase("native-journal-create");
+        // The capture and journal layout index now have closed owners. Journal
+        // preparation reads them and writes only its separately paid file.
+        // Release the unused capture quota before reserving that journal.
+        let _capture_seal = capture_group.seal()?;
         let mut creation = {
             let (source, _) = context.source_and_inspection()?;
             BoundNativeCreationJournal::create_new(
@@ -1704,10 +1745,6 @@ where
             &mut events,
         )?;
         events.checkpoint()?;
-        // No capture producer remains after native preparation. Seal its actual
-        // closed files before reserving the separate map group, so unused promised
-        // capture capacity is not mistaken for a second simultaneous allocation.
-        let _capture_seal = capture_group.seal()?;
         // Observational post-alpha accounting at the existing closed-capture /
         // prepared-journal boundary. No payload read, new authority or quota.
         let literal = proof.captured().literal().pin();
@@ -1720,6 +1757,7 @@ where
             "kind":"pre-ap-resource-accounting-v1","phase":"native-journal-prepared-before-publication",
             "admitted_resource_ram_bytes":request.resources.ram_bytes,
             "capture_literal_file_bytes":literal.snapshot.file_bytes,
+            "capture_literal_memory_prefix_bytes":proof.captured().literal().memory_prefix_bytes(),
             "capture_literal_recorded_allocation_bytes":literal.snapshot.allocation_bytes,
             "capture_literal_allocation_basis":"closed held capture pin; not a peak measurement",
             "capture_index_wire_bytes":index.bytes,
@@ -1753,6 +1791,10 @@ where
             "metadata_queries_only":true,"peak_or_physical_usage_measured":false,
             "AP_or_source_write_authority_granted":false
         });
+        accounting["capture_literal_memory_segment_bytes"] =
+            proof.captured().literal().memory_segment_bytes().into();
+        accounting["capture_literal_disk_logical_bytes"] =
+            serde_json::json!(proof.captured().literal().logical_disk_bytes());
         accounting["capture_index_allocation_observation_error"] =
             serde_json::json!(index_allocation.as_ref().err().map(ToString::to_string));
         accounting["capture_index_allocation_basis"] =
@@ -1760,10 +1802,7 @@ where
         events.observer.note(&accounting)?;
         events.phase("recovery-map-publication");
         let map_group = if prepared.recovery_maps_required(&expected)? {
-            Some(arena.reserve_group(
-                ArtifactGroup::Map,
-                admission.map_page_budget()?.max_file_bytes,
-            )?)
+            Some(arena.reserve_group(ArtifactGroup::Map, 0)?)
         } else {
             None
         };

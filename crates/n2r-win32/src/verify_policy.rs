@@ -20,6 +20,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 static ONCE: AtomicBool = AtomicBool::new(false);
 static GATE: AtomicU64 = AtomicU64::new(0);
 static NEXT_GATE: AtomicU64 = AtomicU64::new(1);
+// How many phases and steps of the run have begun (`perf::phase`,
+// `perf::step`), for checks repeated once per step.
+static STEP: AtomicU64 = AtomicU64::new(0);
+
+/// A phase or a step of the run began. Called where the run's timing
+/// starts one (through `stack_sampler::note_phase` and `note_step`).
+pub fn step_began() {
+    STEP.fetch_add(1, SeqCst);
+}
 
 /// Selects the "once, at the gate" behaviour for the rest of the process.
 pub fn check_once() {
@@ -42,6 +51,15 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 /// - Windows reading the contents of a plain stream and the raw reading of
 ///   it (Windows' map of the stream is still held to the raw run list, and
 ///   Windows still confirms that its valid data runs to its end);
+/// - the mode of a source object's handle and its identity before and after
+///   its extended attributes are listed: the handle was opened by the
+///   observation without FILE_FLAG_OVERLAPPED on the frozen source, and a
+///   handle names one object while it is open (its reparse point is read
+///   the same way);
+/// - the identity and size of a source stream whose contents are not read
+///   (proved by its extents, or plain), asked again of its handles after
+///   its mapping or its valid-data region was: nothing but those queries
+///   lies between the two;
 /// - the shadow's payloads and metadata (its short-name links' among them)
 ///   read back before the capture and again by the walk of the frozen
 ///   shadow, and its directories listed again after their metadata is
@@ -74,6 +92,21 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 ///   the plan's and receipt's digests are the same;
 /// - a captured prefix of a stream revalidated immediately on the same
 ///   handle;
+/// - the identities of a shadow file's handle and of its read-only
+///   duplicate, and the duplicate's metadata, read around DuplicateHandle
+///   and compared again by the supply's mapping: a duplicate is the same
+///   file object, on a volume this process alone holds;
+/// - the ancestors of each object a walk of a frozen or converted volume
+///   opens, resolved again for every object: the object is opened by its
+///   last component relative to its parent directory, which the thread
+///   holds open (`shadow_native::relative_open`), and the walk opens and
+///   observes that parent as an object of its own; only where
+///   `N2R_RELATIVE_OPENS=1` asks for it, since it measured slower;
+/// - the complete mapping of a shadow file whose prefix a batch proves
+///   ready, captured once for the comparison with its placed pieces and
+///   again for the proof on a duplicate of the same handle: the first
+///   capture is the proof's, and the proof's snapshot does not ask for the
+///   two security views that only a thorough run compares;
 /// - a hard link on a fresh shadow looked up before and after the link call:
 ///   the call refuses a name that exists, the file's complete link count and
 ///   identity are checked once its names are made, and the listings are
@@ -185,7 +218,15 @@ static REPEAT_ONCE_AS_VERIFIED: AtomicBool = AtomicBool::new(false);
 ///   conversion under [`verify_once`]. It still holds the volume to its
 ///   extent, to its write protection and to an unchanged device state
 ///   around it, and a second observation with the same ledger probes
-///   again.
+///   again; the parents of the links are taken from the walk of the
+///   converted volume, as a conversion takes them;
+/// - the second observation, by the walk of a volume held read-only, of an
+///   object's metadata, of each of its hard links and of each stream whose
+///   known content is hashed, through the same handle with nothing but
+///   queries or the read between them; and an object's, link's or stream's
+///   type asked for by itself as it is opened, where the snapshot taken
+///   just after reads the same attributes, as a conversion does under
+///   [`verify_once`].
 ///
 /// The recovery of a run published with `--verify thorough` never selects
 /// this and keeps every such pass. A `--recover` process never selects
@@ -266,10 +307,10 @@ pub fn may_reuse_frozen_reads() -> bool {
 /// that costs dozens of device calls. Under [`check_once`] it is repeated at
 /// most once per interval, not several times for every file.
 #[derive(Debug, Default)]
-pub struct Paced(AtomicU64);
+pub struct Paced(AtomicU64, AtomicU64);
 impl Paced {
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self(AtomicU64::new(0), AtomicU64::new(0))
     }
     fn now() -> u64 {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -305,9 +346,49 @@ impl Paced {
             last => Self::now().saturating_sub(last) >= interval_ms,
         }
     }
-    /// Records that the check just passed.
+    /// Whether the check should be made now, for a check of state that is
+    /// frozen while the run holds it: once in each phase or step of the run
+    /// ([`step_began`]) and, as [`Self::due_once_per_gate`], once inside
+    /// each open [`Gate`]. Only where each thing is verified once
+    /// ([`verifies_once`], `--verify fast`): otherwise it is
+    /// [`Self::due_once_per_gate`] with `interval_ms`, as before.
+    pub fn due_once_per_step(&self, interval_ms: u64, last_full: &LastFull) -> bool {
+        if !VERIFY_ONCE.load(SeqCst) {
+            return self.due_once_per_gate(interval_ms, last_full);
+        }
+        if !ONCE.load(SeqCst) {
+            return true;
+        }
+        if GATE.load(SeqCst) != 0 {
+            return decide(true, GATE.load(SeqCst), last_full);
+        }
+        self.passed_in_step() != STEP.load(SeqCst) + 1
+    }
+    /// As [`Self::due`], once in each phase or step of the run in place of
+    /// once per `interval_ms`, where each thing is verified once
+    /// ([`verifies_once`]); on every call inside a [`Gate`] and without
+    /// [`check_once`]. Otherwise it is [`Self::due`], as before.
+    pub fn due_each_step(&self, interval_ms: u64) -> bool {
+        if !VERIFY_ONCE.load(SeqCst) {
+            return self.due(interval_ms);
+        }
+        if !ONCE.load(SeqCst) || GATE.load(SeqCst) != 0 {
+            return true;
+        }
+        self.passed_in_step() != STEP.load(SeqCst) + 1
+    }
+    /// The step the check last passed in, plus one; 0 for none.
+    fn passed_in_step(&self) -> u64 {
+        self.1.load(SeqCst)
+    }
+    /// Records that the check just passed. Its step is recorded only once
+    /// each thing is verified once: a check made before the run chose that
+    /// (on the disk while it was still online) stands for nothing later.
     pub fn passed(&self) {
         self.0.store(Self::now(), SeqCst);
+        if VERIFY_ONCE.load(SeqCst) {
+            self.1.store(STEP.load(SeqCst) + 1, SeqCst);
+        }
     }
 }
 

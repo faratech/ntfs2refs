@@ -420,6 +420,18 @@ impl PagedCandidateChunk<'_> {
         self.chunk.bytes()
     }
 }
+impl PagedCandidateChunk<'static> {
+    /// The buffer of a chunk composed by
+    /// [`PagedSourceBackedCandidateWithScope::read_capture_chunk_shared`],
+    /// for a worker that compares it. The chunk is its first bytes.
+    pub(crate) fn shared(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.chunk.shared()
+    }
+    /// That buffer back, once the worker has let it go.
+    pub(crate) fn into_buffer(self) -> Option<Vec<u8>> {
+        self.chunk.into_buffer()
+    }
+}
 
 pub type PagedSourceBackedCandidate<'source, 'observation> =
     PagedSourceBackedCandidateWithScope<'source, 'observation, 'source>;
@@ -778,6 +790,51 @@ impl<'source, 'observation, 'scope>
         direct: bool,
         original: Option<&[u8]>,
     ) -> Result<PagedCandidateChunk<'buffer>> {
+        let (spans, ram) = self.compose_capture_chunk(offset, output, direct, original)?;
+        Ok(PagedCandidateChunk {
+            chunk: CandidateChunk::from_actual_reads(output, spans),
+            original_owner: self.bytes.original_owner_id(),
+            physical_offset: offset,
+            _ram: ram,
+        })
+    }
+
+    /// [`Self::read_capture_chunk_reusing_original`] into the first `count`
+    /// bytes of `buffer`, which the chunk then owns and may share with a
+    /// worker that compares it: the same reads, in the same order, of the
+    /// same bytes. A buffer shorter than `count` is grown to a whole chunk.
+    pub(crate) fn read_capture_chunk_shared(
+        &mut self,
+        offset: u64,
+        mut buffer: Vec<u8>,
+        count: usize,
+        direct: bool,
+        original: Option<&[u8]>,
+    ) -> Result<PagedCandidateChunk<'static>> {
+        ensure!(
+            count <= CHUNK,
+            "candidate chunk exceeds bounded actual read window"
+        );
+        if buffer.len() < count {
+            buffer.resize(CHUNK, 0);
+        }
+        let (spans, ram) =
+            self.compose_capture_chunk(offset, &mut buffer[..count], direct, original)?;
+        Ok(PagedCandidateChunk {
+            chunk: CandidateChunk::from_shared_reads(std::sync::Arc::new(buffer), count, spans),
+            original_owner: self.bytes.original_owner_id(),
+            physical_offset: offset,
+            _ram: ram,
+        })
+    }
+
+    fn compose_capture_chunk(
+        &mut self,
+        offset: u64,
+        output: &mut [u8],
+        direct: bool,
+        original: Option<&[u8]>,
+    ) -> Result<(CandidateReadSpans, SourceRamLease)> {
         ensure!(
             !self.poisoned && output.len() <= CHUNK,
             "candidate chunk exceeds bounded actual read window"
@@ -820,13 +877,7 @@ impl<'source, 'observation, 'scope>
         if result.is_err() {
             self.poisoned = true;
         }
-        let spans = result?;
-        Ok(PagedCandidateChunk {
-            chunk: CandidateChunk::from_actual_reads(output, spans),
-            original_owner: self.bytes.original_owner_id(),
-            physical_offset: offset,
-            _ram: ram,
-        })
+        Ok((result?, ram))
     }
     /// Reuse only this candidate's original owner's actual direct-read spans.
     /// A false answer requires the ordinary raw equality fallback by capture.

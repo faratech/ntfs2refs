@@ -103,9 +103,15 @@ impl ReopenedVerificationMetadata {
         let maps = match recovery.map_artifact() {
             Some(artifact) => {
                 let budget = admission.map_page_budget()?;
+                // What comparing through the map holds: the reader's pages
+                // and, one chunk at a time, a record and its decoded bytes
+                // (`comparator::compare_records`); the native row it is held
+                // to is serialized into a digest, never into memory. (The
+                // largest row the budget admits was reserved here as well:
+                // 341 MiB of the recovery of two million files, held while
+                // the converted volume was observed.)
                 let bytes = u64::from(budget.max_page_bytes)
                     .checked_mul(8)
-                    .and_then(|n| n.checked_add(admission.budget.max_row_bytes))
                     .and_then(|n| n.checked_add(1024 * 1024))
                     .context("recovered map working memory overflow")?;
                 let ram = arena.reserve_ram(bytes)?;
@@ -246,9 +252,15 @@ impl ReopenedVerificationMetadata {
         let maps = match recovery.map_artifact() {
             Some(artifact) => {
                 let budget = admission.map_page_budget()?;
+                // What comparing through the map holds: the reader's pages
+                // and, one chunk at a time, a record and its decoded bytes
+                // (`comparator::compare_records`); the native row it is held
+                // to is serialized into a digest, never into memory. (The
+                // largest row the budget admits was reserved here as well:
+                // 341 MiB of the recovery of two million files, held while
+                // the converted volume was observed.)
                 let bytes = u64::from(budget.max_page_bytes)
                     .checked_mul(8)
-                    .and_then(|n| n.checked_add(admission.budget.max_row_bytes))
                     .and_then(|n| n.checked_add(1024 * 1024))
                     .context("recovered map working memory overflow")?;
                 let ram = arena.reserve_ram(bytes)?;

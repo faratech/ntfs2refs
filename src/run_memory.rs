@@ -1,10 +1,8 @@
 //! The memory a run needs for a volume.
 //!
-//! Asked in two places, which must agree: by the check of a data volume
-//! while it is online, and of the frozen source of a Windows volume, which
-//! has no such check before it. A volume the machine cannot convert is
-//! refused there, with the figure, before anything is built; it was found
-//! out minutes or half an hour in, at whichever reservation came short.
+//! Used to size an adaptive conversion and report likely memory pressure.
+//! The online data-volume check tests the actual source resource admission.
+//! The offline Windows route still has its separate early estimate gate.
 use crate::{
     ntfs_admission,
     ntfs_inspect::{PagedInspection, RootFileDomain},
@@ -19,9 +17,16 @@ pub(crate) fn free_memory_for(ram: u64) -> u64 {
 
 /// The memory a run needs for a volume of this many objects.
 ///
-/// Two things decide it. What a run is admitted with: its indexes, which
-/// are held in memory, may take a quarter of the run's memory, and its
-/// handles a 1024th (`SourceResourceAdmission::validate`). And what its
+/// Two things decide it. What a run is admitted with (schema 3 of
+/// `SourceResourceAdmission`): the per-object indexes it leases (the native
+/// observation's row directories, 48 bytes a raw identity, and the expected
+/// tree's object directory, 24 bytes an object) may take a quarter of the
+/// run's memory, and the handles it holds at once (every directory and
+/// named-stream carrier, a window of a quarter of the slots for the data
+/// streams, and eight) a 1024th; and the expected tree's validation, whose
+/// identity and path indexes are still held in memory and are held to the
+/// same quarter (`preflight_resource_indexes`, at least 512 bytes an
+/// object; its paths and links add to that beyond what counts tell). And what its
 /// ledger of reservations then holds while it builds the new volume, which
 /// is the larger for every volume the lab has run. What is held for every
 /// file and directory was read from each step of runs of 100,000 and
@@ -73,13 +78,21 @@ pub(crate) fn ledger_needed(
     streams: u64,
 ) -> u64 {
     let objects = files.saturating_add(directories);
+    // Leased per object (`SourceResourceAdmission::leased_index_bytes`),
+    // and the expected tree's validation indexes, each within a quarter.
     let indexes = raw_identities
-        .saturating_mul(256)
-        .saturating_add(objects.saturating_add(streams).saturating_mul(64));
-    let handles = streams
-        .saturating_mul(2)
-        .saturating_add(objects)
+        .saturating_mul(48)
+        .saturating_add(objects.saturating_mul(24))
+        .saturating_add(4096);
+    // Held at once (`SourceResourceAdmission::held_handles`): those that
+    // stay open, and a window of a quarter of the slots, or a handle a file
+    // where there are fewer files than that.
+    let open = directories
+        .saturating_add(streams.saturating_sub(files))
         .saturating_add(8);
+    let handles = open
+        .saturating_add(files)
+        .min(open.saturating_mul(4).div_ceil(3));
     let admitted = indexes.saturating_mul(4).max(handles.saturating_mul(1024));
     let ledger = streams
         .saturating_mul(LEDGER_BYTES_A_STREAM)
@@ -88,11 +101,20 @@ pub(crate) fn ledger_needed(
         * 100;
     admitted.max(ledger).saturating_add(LEDGER_FIXED_BYTES)
 }
-/// What the ledger holds for a stream beside its file: the placement
-/// indexes and the coordinates kept from them.
-const LEDGER_BYTES_A_STREAM: u64 = 1024;
-/// What the ledger holds for a file or directory, at the most.
-const LEDGER_BYTES_AN_OBJECT: u64 = 8192;
+/// What the ledger holds for a stream beside its file: the constructor's
+/// index of its placeholder (16 bytes), its retained source coordinates
+/// and tail in their compact indexes, and its share of placement's
+/// per-round indexes.
+const LEDGER_BYTES_A_STREAM: u64 = 64;
+/// What the ledger holds for a file or directory once per-object state is
+/// in working storage behind a window: the observation's and the expected
+/// tree's row directories (48 and 24 bytes), the walks' per-block
+/// bookkeeping, and the metadata stage's batch of handles, with room to
+/// spare. (It was 8 KiB while the constructor held a record and a handle
+/// for every object, 3.4 KiB measured; that state is now windowed, and
+/// what is beyond the window is in working storage.) Not yet measured
+/// on the windowed build.
+const LEDGER_BYTES_AN_OBJECT: u64 = 192;
 /// The share of the ledger that reservations sized by the ledger take.
 const LEDGER_FIXED_PERCENT: u64 = 10;
 /// What a run holds whatever the volume holds.
@@ -128,6 +150,19 @@ pub(crate) enum Short {
     Refused(String),
 }
 
+pub(crate) fn memory_estimate_note(needed: u64, free: u64, fits_machine: bool) -> String {
+    let behavior = if fits_machine {
+        "Windows may use the page file, which can slow conversion."
+    } else {
+        "The conversion stays within its memory budget. It may run slower or stop if a required reservation cannot fit."
+    };
+    format!(
+        "This volume is estimated to need {} MiB of free memory, and {} MiB are free. {behavior}",
+        needed.div_ceil(1 << 20),
+        free >> 20
+    )
+}
+
 /// A volume needs `needed` bytes of free memory and `free` are free.
 ///
 /// A run whose user set a limit is held to it and refused. A run without
@@ -136,16 +171,15 @@ pub(crate) enum Short {
 /// and is told that it will be slower. It stops for memory only where
 /// Windows has none left to commit, which the ledger finds out when it
 /// asks, not this estimate beforehand.
-pub(crate) fn short_of_memory(needed: u64, free: u64) -> Short {
-    let limit = n2r_win32::resource_native::memory_limit();
+fn short_of_memory(needed: u64, free: u64) -> Short {
     if n2r_win32::resource_native::memory_fits_the_machine() {
-        Short::GoesOn(format!(
-            "this volume wants about {} MiB of free memory, and {} MiB are free. The conversion goes ahead and takes the rest from the page file, which makes it slower; closing other programs first makes it faster.",
-            needed >> 20,
-            free >> 20
-        ))
+        Short::GoesOn(memory_estimate_note(needed, free, true))
     } else {
-        Short::Refused(memory_refusal(needed, free, limit))
+        Short::Refused(memory_refusal(
+            needed,
+            free,
+            n2r_win32::resource_native::memory_limit(),
+        ))
     }
 }
 
@@ -190,10 +224,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_estimate_describes_fixed_and_adaptive_budgets() {
+        let needed = 718 << 20;
+        let free = 601 << 20;
+        let capped = memory_estimate_note(needed, free, false);
+        assert!(capped.contains("718 MiB of free memory, and 601 MiB are free"));
+        assert!(capped.contains("stays within its memory budget"));
+        assert!(!capped.contains("page file"));
+        assert!(memory_estimate_note(needed, free, true).contains("may use the page file"));
+    }
+
+    #[test]
     fn the_lab_windows_volume_fits_a_machine_with_four_gigabytes() {
-        // Its run there was given 1,725 MiB and could not do without 1,195.
+        // With per-object state windowed, the estimate is the fixed part
+        // and a few hundred bytes an object.
         let needed = ledger_needed(191_101, 107_000, 36_552, 107_606) >> 20;
-        assert!((1_300..1_700).contains(&needed), "{needed}");
+        assert!((280..400).contains(&needed), "{needed}");
+        // Two million files fit a machine with 2 GiB: the ledger asks
+        // under 1 GiB of free memory's two thirds.
+        let two_million = ledger_needed(2_000_030, 2_000_000, 100_000, 2_000_000) >> 20;
+        assert!((600..1_000).contains(&two_million), "{two_million}");
         // The check of a data volume asks the free memory that leaves a
         // run as much: half as much again.
         assert_eq!(

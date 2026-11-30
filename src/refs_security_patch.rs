@@ -21,7 +21,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
+    mem::size_of,
 };
 
 const CLUSTER: usize = 4096;
@@ -29,6 +30,69 @@ const PAGE: usize = 4 * CLUSTER;
 const SECURITY_OID: u64 = 0x530;
 const MAX_DEPTH: u8 = 8;
 const MAX_REPLACEMENTS: usize = 16_384;
+// The compact bootstrap report can retain hex bytes, row digests and
+// container entries. Account for that expansion before consuming its input.
+const BOOTSTRAP_BYTES_PER_INPUT_BYTE: u64 = 64;
+// Both old and new versions of four changed clusters, plus the owner,
+// patch and traversal indexes derived from this page.
+const GRAPH_BYTES_PER_PAGE: u64 = 64 * 1024;
+
+struct AccountedBootstrap<'a, R> {
+    reader: &'a mut R,
+    charge: &'a mut dyn FnMut(u64) -> Result<()>,
+}
+
+impl<R: Read> Read for AccountedBootstrap<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = (buffer.len() as u64)
+            .checked_mul(BOOTSTRAP_BYTES_PER_INPUT_BYTE)
+            .ok_or_else(|| io::Error::other("trust-label bootstrap workspace overflow"))?;
+        (self.charge)(bytes).map_err(io::Error::other)?;
+        self.reader.read(buffer)
+    }
+}
+
+impl<R: Seek> Seek for AccountedBootstrap<'_, R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.reader.seek(position)
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn a_bootstrap_read_waits_for_its_workspace_reservation() {
+        let mut input = Cursor::new([1u8, 2, 3, 4]);
+        let mut offered = 0;
+        let mut refuse = |bytes| {
+            offered = bytes;
+            anyhow::bail!("test memory limit reached")
+        };
+        let mut reader = AccountedBootstrap {
+            reader: &mut input,
+            charge: &mut refuse,
+        };
+        assert!(reader.read(&mut [0; 4]).is_err());
+        assert_eq!(input.position(), 0);
+        assert_eq!(offered, 4 * BOOTSTRAP_BYTES_PER_INPUT_BYTE);
+    }
+}
+
+fn planning_workspace(replacements: usize) -> Result<u64> {
+    // The object-table walk can call a security-table walk at its last
+    // level. Cover both live page/row stacks and their temporary parse data.
+    let active_pages = 2 * (u64::from(MAX_DEPTH) + 1) + 1;
+    let frame_bytes =
+        2 * PAGE as u64 + (PAGE as u64 / 4) * (2 * size_of::<NodeRow<'static>>() as u64 + 32);
+    active_pages
+        .checked_mul(frame_bytes)
+        .and_then(|n| n.checked_add(2 << 20))
+        .and_then(|n| n.checked_add((replacements as u64).checked_mul(2048)?))
+        .context("trust-label planner workspace overflow")
+}
 
 #[derive(Debug, Serialize)]
 pub struct SecurityClusterPatch {
@@ -110,6 +174,7 @@ struct Walker<'a, R> {
     descriptor_mode: DescriptorMode,
     max_pages: u32,
     max_changed_clusters: u32,
+    charge: Option<&'a mut dyn FnMut(u64) -> Result<()>>,
     pages: u32,
     // Repeated visits from duplicate trees/checkpoints are allowed only for
     // exactly the same physical page order and table identity.
@@ -346,6 +411,9 @@ impl<R: Read + Seek> Walker<'_, R> {
             self.pages < self.max_pages,
             "trust-label graph page budget exhausted"
         );
+        if let Some(charge) = self.charge.as_mut() {
+            charge(GRAPH_BYTES_PER_PAGE).context("reserving trust-label graph workspace")?;
+        }
         self.pages += 1;
         let mut bytes = vec![0; PAGE];
         for lcn in physical {
@@ -742,6 +810,7 @@ pub fn plan_native_trust_label_restoration<R: Read + Seek>(
         max_page_reads,
         max_changed_clusters,
         DescriptorMode::ExactBytes,
+        None,
     )
 }
 
@@ -770,11 +839,12 @@ pub fn plan_native_canonical_trust_label_restoration<R: Read + Seek>(
         max_page_reads,
         max_changed_clusters,
         DescriptorMode::NativeCanonical,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_profile<R: Read + Seek>(
+pub(crate) fn plan_native_canonical_trust_label_restoration_accounted<R: Read + Seek>(
     reader: &mut R,
     image_bytes: u64,
     expected_vbr_sha256: &str,
@@ -782,7 +852,32 @@ fn plan_profile<R: Read + Seek>(
     replacements: &[TrustLabelPlaceholder],
     max_page_reads: u32,
     max_changed_clusters: u32,
+    charge: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<SecurityPatchPlan> {
+    plan_profile(
+        reader,
+        image_bytes,
+        expected_vbr_sha256,
+        expected_volume_serial,
+        replacements,
+        max_page_reads,
+        max_changed_clusters,
+        DescriptorMode::NativeCanonical,
+        Some(charge),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_profile<'a, R: Read + Seek>(
+    reader: &'a mut R,
+    image_bytes: u64,
+    expected_vbr_sha256: &str,
+    expected_volume_serial: u64,
+    replacements: &'a [TrustLabelPlaceholder],
+    max_page_reads: u32,
+    max_changed_clusters: u32,
     descriptor_mode: DescriptorMode,
+    mut charge: Option<&'a mut dyn FnMut(u64) -> Result<()>>,
 ) -> Result<SecurityPatchPlan> {
     ensure!(
         !replacements.is_empty()
@@ -791,6 +886,10 @@ fn plan_profile<R: Read + Seek>(
             && (1..=16_384).contains(&max_changed_clusters),
         "trust-label replacement or resource bounds unsupported"
     );
+    if let Some(account) = charge.as_mut() {
+        account(planning_workspace(replacements.len())?)
+            .context("reserving trust-label planner workspace")?;
+    }
     let mut replacement_keys = BTreeSet::new();
     let mut replacement_by_hash: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut replacement_by_semantics: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
@@ -844,11 +943,19 @@ fn plan_profile<R: Read + Seek>(
         vbr_sha256 == expected_vbr_sha256,
         "native target VBR identity differs"
     );
-    let inspected = crate::refs_inspect::inspect_with_resource_profile(
-        reader,
-        image_bytes,
-        crate::ntfs_admission::ResourceProfile::ExperimentalStreamingTreeV2,
-    )?;
+    let profile = crate::ntfs_admission::ResourceProfile::ExperimentalStreamingTreeV2;
+    let inspected = if let Some(account) = charge.as_deref_mut() {
+        crate::refs_inspect::inspect_with_resource_profile(
+            &mut AccountedBootstrap {
+                reader,
+                charge: account,
+            },
+            image_bytes,
+            profile,
+        )?
+    } else {
+        crate::refs_inspect::inspect_with_resource_profile(reader, image_bytes, profile)?
+    };
     let geometry = &inspected.geometry;
     ensure!(
         geometry.major_version == 3
@@ -941,6 +1048,7 @@ fn plan_profile<R: Read + Seek>(
         descriptor_mode,
         max_pages: max_page_reads,
         max_changed_clusters,
+        charge,
         pages: 0,
         owners: BTreeMap::new(),
         patches: BTreeMap::new(),

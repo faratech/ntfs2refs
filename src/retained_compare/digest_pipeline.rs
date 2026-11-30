@@ -10,13 +10,26 @@
 //! volume was a third of the time the journal took to write.
 use super::stream_digest::{Backend, StreamDigest};
 use anyhow::{Context, Result, anyhow};
+use n2r_win32::bulk_digest::SharedBytes;
 use std::{
     sync::mpsc::{Receiver, SyncSender, sync_channel},
     thread::{self, JoinHandle},
 };
 
+/// What a digest worker is handed: bytes gathered into a buffer of its own,
+/// or bytes the caller shares, hashed where they lie.
+enum Job {
+    Owned(Vec<u8>),
+    Shared(SharedBytes),
+}
+
+/// How many shared ranges may wait for a worker beside its own buffers. A
+/// shared range costs the worker a reference, not a buffer: the caller hands
+/// it over and reads on instead of waiting for each.
+pub(crate) const SHARED_QUEUE: usize = 64;
+
 pub(crate) struct Pipeline {
-    input: Option<SyncSender<Vec<u8>>>,
+    input: Option<SyncSender<Job>>,
     recycled: Option<Receiver<Vec<u8>>>,
     // Bytes accepted and not yet handed to the worker.
     filling: Option<Vec<u8>>,
@@ -74,7 +87,7 @@ impl Pipeline {
         let spare = buffers - 1;
         // One chunk is with the worker and the others can queue behind it;
         // every chunk can be on its way back at once.
-        let (input, chunks) = sync_channel::<Vec<u8>>(buffers - 1);
+        let (input, chunks) = sync_channel::<Job>(buffers - 1 + SHARED_QUEUE);
         let (buffers, recycled) = sync_channel(buffers);
         let worker = thread::Builder::new()
             .name("n2r-shadow-digest".into())
@@ -88,9 +101,15 @@ impl Pipeline {
                 // Every chunk handed over is hashed, also after the caller
                 // has stopped taking buffers back: chunks can still be queued
                 // here when the caller finishes.
-                while let Ok(buffer) = chunks.recv() {
-                    hash.update(&buffer)?;
-                    let _ = buffers.send(buffer);
+                while let Ok(job) = chunks.recv() {
+                    match job {
+                        Job::Owned(buffer) => {
+                            hash.update(&buffer)?;
+                            let _ = buffers.send(buffer);
+                        }
+                        // Let go of at once: its owner may wait for it.
+                        Job::Shared(bytes) => hash.update(bytes.as_slice())?,
+                    }
                 }
                 hash.finish()
             })
@@ -136,6 +155,25 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Adds `bytes`, which the caller shares, after everything added so far,
+    /// without copying them: what was gathered goes first. Bytes shorter
+    /// than a hand-over are gathered like any others: handing each row over
+    /// by itself is what gathering saves.
+    pub(crate) fn update_shared(&mut self, bytes: SharedBytes) -> Result<()> {
+        if bytes.len() < HAND_OVER_BYTES.min(self.chunk_bytes) {
+            return self.update(bytes.as_slice());
+        }
+        self.hand_over()?;
+        let input = self.input.as_ref().context("closed digest input channel")?;
+        let sent = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            input.send(Job::Shared(bytes))
+        });
+        if sent.is_err() {
+            return Err(self.worker_stopped("digest worker stopped before accepting input"));
+        }
+        Ok(())
+    }
+
     /// A buffer to fill: one the worker has returned, else a new one while
     /// there are buffers still to be made, else the next the worker returns.
     fn empty_buffer(&mut self) -> Result<Vec<u8>> {
@@ -150,12 +188,16 @@ impl Pipeline {
                 self.spare -= 1;
                 Vec::with_capacity(self.chunk_bytes)
             }
-            Err(TryRecvError::Empty) => match recycled.recv() {
-                Ok(buffer) => buffer,
-                Err(_) => {
-                    return Err(self.worker_stopped("digest worker stopped before recycling"));
+            Err(TryRecvError::Empty) => {
+                match n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+                    recycled.recv()
+                }) {
+                    Ok(buffer) => buffer,
+                    Err(_) => {
+                        return Err(self.worker_stopped("digest worker stopped before recycling"));
+                    }
                 }
-            },
+            }
             Err(TryRecvError::Disconnected) => {
                 return Err(self.worker_stopped("digest worker stopped before recycling"));
             }
@@ -173,13 +215,11 @@ impl Pipeline {
             self.filling = Some(filling);
             return Ok(());
         }
-        if self
-            .input
-            .as_ref()
-            .context("closed digest input channel")?
-            .send(filling)
-            .is_err()
-        {
+        let input = self.input.as_ref().context("closed digest input channel")?;
+        let sent = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            input.send(Job::Owned(filling))
+        });
+        if sent.is_err() {
             return Err(self.worker_stopped("digest worker stopped before accepting input"));
         }
         Ok(())
@@ -275,19 +315,27 @@ impl Drop for Pipeline {
 /// that are owed wait in a queue of thirty-two bytes each: the caller takes
 /// them before it ends many more records.
 pub(crate) struct RecordDigests {
-    input: Option<SyncSender<RecordChunk>>,
+    input: Option<SyncSender<RecordJob>>,
     recycled: Option<Receiver<RecordChunk>>,
     digests: Option<Receiver<[u8; 32]>>,
     // Bytes and ends accepted and not yet handed to the worker.
     filling: Option<RecordChunk>,
-    // Whether the second of the two chunks exists yet.
-    second: bool,
+    // How many more chunks may be made: all but the first exist only once
+    // the worker has fallen that far behind.
+    spare: usize,
     worker: Option<JoinHandle<Result<()>>>,
     chunk_bytes: usize,
     // Records ended whose digest has not been taken.
     owed: u64,
     // Whether bytes of a record that has not ended were accepted.
     open: bool,
+}
+
+/// What a record digest worker is handed: gathered bytes and the places
+/// where records end, or bytes of the open record that the caller shares.
+enum RecordJob {
+    Chunk(RecordChunk),
+    Shared(SharedBytes),
 }
 
 struct RecordChunk {
@@ -310,17 +358,32 @@ impl RecordChunk {
 }
 
 impl RecordDigests {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_native_backend(
         chunk_bytes: usize,
         native: impl Into<Backend>,
+    ) -> Result<Self> {
+        Self::with_buffers(chunk_bytes, native, 2)
+    }
+
+    /// A worker that lets its caller get `buffers` chunks ahead of it before
+    /// the caller has to wait, besides the shared ranges it may queue.
+    pub(crate) fn with_buffers(
+        chunk_bytes: usize,
+        native: impl Into<Backend>,
+        buffers: usize,
     ) -> Result<Self> {
         let backend = native.into();
         anyhow::ensure!(
             (1..=4 * 1024 * 1024).contains(&chunk_bytes),
             "record digest buffer must be between one byte and 4MiB"
         );
-        let (input, chunks) = sync_channel::<RecordChunk>(1);
-        let (buffers, recycled) = sync_channel(1);
+        anyhow::ensure!(
+            (2..=64).contains(&buffers),
+            "a record digest worker has between two and sixty-four buffers"
+        );
+        let (input, chunks) = sync_channel::<RecordJob>(buffers - 1 + SHARED_QUEUE);
+        let (recycle, recycled) = sync_channel(buffers);
         let (results, digests) = std::sync::mpsc::channel();
         let worker = thread::Builder::new()
             .name("n2r-record-digest".into())
@@ -328,7 +391,14 @@ impl RecordDigests {
                 let _sampled = n2r_win32::stack_sampler::helper();
                 // Construct CNG handles on this worker; none crosses threads.
                 let mut hash = StreamDigest::new(backend)?;
-                while let Ok(chunk) = chunks.recv() {
+                while let Ok(job) = chunks.recv() {
+                    let chunk = match job {
+                        RecordJob::Chunk(chunk) => chunk,
+                        RecordJob::Shared(bytes) => {
+                            hash.update(bytes.as_slice())?;
+                            continue;
+                        }
+                    };
                     let mut from = 0;
                     for &end in &chunk.ends {
                         if end > from {
@@ -344,7 +414,7 @@ impl RecordDigests {
                     if chunk.bytes.len() > from {
                         hash.update(&chunk.bytes[from..])?;
                     }
-                    let _ = buffers.send(chunk);
+                    let _ = recycle.send(chunk);
                 }
                 Ok(())
             })
@@ -354,7 +424,7 @@ impl RecordDigests {
             recycled: Some(recycled),
             digests: Some(digests),
             filling: Some(RecordChunk::new(chunk_bytes)),
-            second: false,
+            spare: buffers - 1,
             worker: Some(worker),
             chunk_bytes,
             owed: 0,
@@ -386,6 +456,28 @@ impl RecordDigests {
         if full {
             self.hand_over()?;
         }
+        Ok(())
+    }
+
+    /// More bytes of the record that has not ended, which the caller shares:
+    /// handed to the worker as they are, after what was gathered before.
+    /// Bytes shorter than a hand-over are gathered like any others.
+    pub(crate) fn update_shared(&mut self, bytes: SharedBytes) -> Result<()> {
+        if bytes.len() < HAND_OVER_BYTES.min(self.chunk_bytes) {
+            return self.update(bytes.as_slice());
+        }
+        self.hand_over()?;
+        let input = self
+            .input
+            .as_ref()
+            .context("closed record digest input channel")?;
+        let sent = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            input.send(RecordJob::Shared(bytes))
+        });
+        if sent.is_err() {
+            return Err(self.worker_stopped("record digest worker stopped before accepting input"));
+        }
+        self.open = true;
         Ok(())
     }
 
@@ -422,11 +514,14 @@ impl RecordDigests {
             Err(TryRecvError::Empty) => {
                 // The record's end may still be gathered here.
                 self.hand_over()?;
-                let received = self
+                let digests = self
                     .digests
                     .as_ref()
-                    .context("closed record digest channel")?
-                    .recv();
+                    .context("closed record digest channel")?;
+                let received =
+                    n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+                        digests.recv()
+                    });
                 match received {
                     Ok(digest) => digest,
                     Err(_) => {
@@ -454,18 +549,22 @@ impl RecordDigests {
             .context("closed record digest buffer channel")?;
         let mut chunk = match recycled.try_recv() {
             Ok(chunk) => chunk,
-            Err(TryRecvError::Empty) if !self.second => {
-                self.second = true;
+            Err(TryRecvError::Empty) if self.spare > 0 => {
+                self.spare -= 1;
                 RecordChunk::new(self.chunk_bytes)
             }
-            Err(TryRecvError::Empty) => match recycled.recv() {
-                Ok(chunk) => chunk,
-                Err(_) => {
-                    return Err(
-                        self.worker_stopped("record digest worker stopped before recycling")
-                    );
+            Err(TryRecvError::Empty) => {
+                match n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+                    recycled.recv()
+                }) {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        return Err(
+                            self.worker_stopped("record digest worker stopped before recycling")
+                        );
+                    }
                 }
-            },
+            }
             Err(TryRecvError::Disconnected) => {
                 return Err(self.worker_stopped("record digest worker stopped before recycling"));
             }
@@ -484,13 +583,14 @@ impl RecordDigests {
             self.filling = Some(filling);
             return Ok(());
         }
-        if self
+        let input = self
             .input
             .as_ref()
-            .context("closed record digest input channel")?
-            .send(filling)
-            .is_err()
-        {
+            .context("closed record digest input channel")?;
+        let sent = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            input.send(RecordJob::Chunk(filling))
+        });
+        if sent.is_err() {
             return Err(self.worker_stopped("record digest worker stopped before accepting input"));
         }
         Ok(())

@@ -213,10 +213,7 @@ impl PartitionPreparedResources {
                 }
                 let map_required = prepared.recovery_maps_required(expected)?;
                 let maps = if map_required {
-                    Some(arena.reserve_group(
-                        ArtifactGroup::Map,
-                        admission.map_page_budget()?.max_file_bytes,
-                    )?)
+                    Some(arena.reserve_group(ArtifactGroup::Map, 0)?)
                 } else {
                     None
                 };
@@ -555,10 +552,7 @@ impl PartitionPreparedResources {
                 checkpoint("windows-offline-prepare-native-journal-closed", events)?;
                 let required = prepared.recovery_maps_required(expected)?;
                 let maps = if required {
-                    Some(arena.reserve_group(
-                        ArtifactGroup::Map,
-                        admission.map_page_budget()?.max_file_bytes,
-                    )?)
+                    Some(arena.reserve_group(ArtifactGroup::Map, 0)?)
                 } else {
                     None
                 };

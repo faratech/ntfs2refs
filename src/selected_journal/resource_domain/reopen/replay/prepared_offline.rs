@@ -19,7 +19,7 @@ pub(crate) struct PreparedOfflineRun {
     pub(crate) selected: SelectedResult,
     pub(crate) qualification: OfflinePreparedJournalQualification,
     pub(crate) boot: RecoveryBootGuard,
-    pub(crate) closed: OfflineClosedJournalObservation,
+    pub(crate) closed: Option<OfflineClosedJournalObservation>,
     pub(crate) policy: n2r_win32::HeldPagedWritePolicy,
     pub(crate) index_owner: ArtifactLease,
     pub(crate) readiness: PreparedReadinessCertificate,
@@ -224,14 +224,19 @@ impl BoundJournalObservation<'_> {
             self.observation.lifecycle()? == SelectedLifecycle::ApplyIntent,
             "actual prepared AP changed before HND"
         );
-        sj::write_lifecycle_marker(self.observation.journal, ticket, MarkerKind::Handoff)?;
-        self.observation
-            .journal
-            .require_native_mount_barriers(ticket)?;
-        let closed = self
-            .observation
-            .journal
-            .close_offline_prepared_handoff(source, &policy, &pins, events)?;
+        let closed = if bundle.core().verify_before_handoff() {
+            None
+        } else {
+            sj::write_lifecycle_marker(self.observation.journal, ticket, MarkerKind::Handoff)?;
+            self.observation
+                .journal
+                .require_native_mount_barriers(ticket)?;
+            Some(
+                self.observation
+                    .journal
+                    .close_offline_prepared_handoff(source, &policy, &pins, events)?,
+            )
+        };
         boot.require_current_boot(&source.owner_token(), events)?;
         bundle.revalidate()?;
         checkpoint(events, &mut drain)?;
@@ -239,7 +244,7 @@ impl BoundJournalObservation<'_> {
             selected_sha256: digest,
             selected_bytes: ticket.selected_bytes,
             range_count: ticket.range_count,
-            replay_closed: true,
+            replay_closed: closed.is_some(),
             whole_image_verified: false,
             conversion_qualified: false,
             old_restoration_bytes: None,

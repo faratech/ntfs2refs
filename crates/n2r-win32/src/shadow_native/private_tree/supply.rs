@@ -68,10 +68,18 @@ pub struct StreamSupplySummary {
 
 /// No native query, path construction, owned key, or map clone precedes this
 /// estimate. A caller can therefore pay before the first summary observation.
+///
+/// The mapping term follows the file's own length, as for a batch: a file
+/// has no more extents than clusters. Sized by the longest mapping any file
+/// may have, a stream of 312 bytes taken by itself asked for 72 MB and a
+/// 2 GiB machine was refused for it (minq-50k-8g-s10).
 pub(super) fn workspace_bytes(tree: &PrivateTree, index: usize, name: &[u16]) -> io::Result<u64> {
-    workspace_bytes_with(tree, index, name, |_| {
-        crate::retrieval_paging::max_returned_bytes()
-    })
+    workspace_bytes_with(
+        tree,
+        index,
+        name,
+        crate::retrieval_paging::returned_bytes_for_stream,
+    )
 }
 /// [`workspace_bytes`] for a stream that a batch pays for before a helper
 /// thread observes it. A batch holds one of these for every stream it
@@ -95,6 +103,69 @@ pub(super) fn batch_workspace_bytes(
         crate::retrieval_paging::returned_bytes_for_stream,
     )
 }
+/// At least the largest [`workspace_bytes`] of any stream of the tree:
+/// what a supply pass that takes its streams in batches declares it may
+/// need for one stream by itself (`begin_batching_pass`). It is made of
+/// the largest figures of every term rather than of every stream's own,
+/// which would open every closed placeholder again.
+pub(super) fn largest_workspace_bytes(tree: &PrivateTree) -> io::Result<u64> {
+    let overflow = || invalid("stream supply working RAM overflow");
+    let largest = tree.files.largest();
+    let path = tree
+        .sparse_targets
+        .values()
+        .map(|target| target.path.len())
+        .max()
+        .unwrap_or(0)
+        .max(largest.path);
+    let name = tree
+        .sparse_targets
+        .keys()
+        .map(|key| key.name_utf16.len())
+        .max()
+        .unwrap_or(0)
+        .max(largest.name);
+    let references = tree
+        .original_coordinates
+        .iter()
+        .map(|(_, pieces)| pieces.len())
+        .max()
+        .unwrap_or(0);
+    let mut bytes = (crate::retrieval_paging::returned_bytes_for_stream(largest.length) as u64)
+        .checked_mul(32)
+        .and_then(|n| n.checked_add(4 * 1024 * 1024))
+        .and_then(|n| n.checked_add((path as u64 + 4096).checked_mul(16)?))
+        .and_then(|n| n.checked_add((name as u64).checked_mul(32)?))
+        .and_then(|n| {
+            n.checked_add(
+                (references as u64)
+                    .checked_mul(2 * std::mem::size_of::<(u64, u64, u64)>() as u64)?,
+            )
+        })
+        .ok_or_else(overflow)?;
+    if let Some(islands) = tree
+        .sparse_targets
+        .values()
+        .map(|target| target.islands.len())
+        .max()
+    {
+        let row = tree
+            .metadata_resource_admission
+            .ok_or_else(|| invalid("resource supply working admission absent"))?
+            .budget
+            .max_row_bytes;
+        bytes = bytes
+            .max(row.checked_mul(8).ok_or_else(overflow)?)
+            .checked_add(
+                (islands as u64)
+                    .max(4)
+                    .checked_mul(2 * std::mem::size_of::<sparse_stream::Island>() as u64)
+                    .ok_or_else(overflow)?,
+            )
+            .ok_or_else(overflow)?;
+    }
+    Ok(bytes)
+}
 fn workspace_bytes_with(
     tree: &PrivateTree,
     index: usize,
@@ -115,30 +186,36 @@ fn workspace_bytes_with(
         object_index: index,
         name_utf16: Vec::new(),
     };
-    let file = tree
+    // The stream's placeholder, opened only where its path is asked for.
+    let file_key = tree
         .files
-        .range(lower()..)
-        .take_while(|(key, _)| key.object_index == index)
-        .find(|(key, _)| key.name_utf16.as_slice() == name);
+        .object_keys(index)
+        .into_iter()
+        .find(|key| key.name_utf16.as_slice() == name);
     let sparse = tree
         .sparse_targets
         .range(lower()..)
         .take_while(|(key, _)| key.object_index == index)
         .find(|(key, _)| key.name_utf16.as_slice() == name);
-    let key = file
-        .map(|(key, _)| key)
+    let key = file_key
+        .as_ref()
         .or_else(|| sparse.map(|(key, _)| key))
         .ok_or_else(|| invalid("private supply stream absent"))?;
-    let references = tree.original_coordinates.get(key).map_or(0, Vec::len);
+    let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
+    let file = match &file_key {
+        Some(key) => tree.files.get(key)?,
+        None => None,
+    };
     let path = file
-        .map(|(_, file)| file.path.len())
+        .as_ref()
+        .map(|file| file.path.len())
         .or_else(|| sparse.map(|(_, target)| target.path.len()))
         .unwrap_or(0);
     // check_placements uses the existing intrinsic retrieval capture and a
     // second parsed PreparedMapping. This is the same conservative query
     // multiplier used by the native constructor, independent of source row
     // size. Coordinate cloning and stable-sort scratch can coexist with it.
-    let mapped = file.map_or(0, |(_, file)| file.logical_length());
+    let mapped = file.as_ref().map_or(0, |file| file.logical_length());
     let mut bytes = mul(mapping_bytes(mapped) as u64, 32)?;
     bytes = add(bytes, 4 * 1024 * 1024)?;
     bytes = add(bytes, mul(path as u64 + 4096, 16)?)?;
@@ -198,7 +275,7 @@ fn visit_data_inner(
     mapping: MappingCheck,
     mut visit: impl FnMut(SupplyRange) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let Some(file) = tree.files.get(key) else {
+    let Some(file) = tree.files.get(key)? else {
         if let Some(target) = tree.sparse_targets.get(key) {
             if target.dense_length == 0 {
                 return Ok(target.logical_length);
@@ -216,7 +293,7 @@ fn visit_data_inner(
     let mut reference = tree
         .original_coordinates
         .get(key)
-        .cloned()
+        .map(<[_]>::to_vec)
         .unwrap_or_default();
     reference.sort_by_key(|r| r.0);
     for (logical, physical, bytes) in reference {
@@ -344,7 +421,7 @@ fn stream_inner(
         ));
     }
     if let Some(admission) = tree.metadata_resource_admission {
-        let references = tree.original_coordinates.get(key).map_or(0, Vec::len);
+        let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
         let bytes = (references as u64)
             .checked_mul(std::mem::size_of::<(u64, u64, u64)>() as u64)
             .ok_or_else(|| invalid("stream reference working RAM overflow"))?;
@@ -356,7 +433,14 @@ fn stream_inner(
         .sparse_targets
         .get(key)
         .map(|t| t.logical_length)
-        .or_else(|| tree.files.get(key).map(|f| f.logical_length()))
+        .map_or_else(
+            || {
+                tree.files
+                    .get(key)
+                    .map(|file| file.map(|f| f.logical_length()))
+            },
+            |length| Ok(Some(length)),
+        )?
         .ok_or_else(|| invalid("private supply stream absent"))?;
     let holes = tree
         .sparse_targets
@@ -484,6 +568,7 @@ pub(super) fn plan(tree: &PrivateTree) -> io::Result<SupplyPlan> {
         conversion_qualified: false,
     };
     for key in tree.files.keys() {
+        let key = &key;
         let logical = visit_data(tree, key, |range| {
             if range.source_physical_offset.is_some() {
                 result.source_reference_bytes += range.length;

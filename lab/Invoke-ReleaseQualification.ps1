@@ -59,6 +59,7 @@ function Add-Case([string]$Name, [string]$Route, [string]$Expected, $Verdict, [b
         '^standard ReFS' { 'standard' }
     }
     $restartProfile = if ($Route -eq 'restart') { $Verdict.after.target_profile }
+    $runningProfile = if ($Route -eq 'running') { $Verdict.after.target_profile }
     $row = [ordered]@{
         case_id = $Name; route = $Route; expected = $Expected; outcome = $Verdict.outcome; passed = ($Passed -and $binaryMatch -and $Verdict.cleanup_ok -ne $false)
         converter_sha256 = $Verdict.converter_sha256
@@ -66,21 +67,52 @@ function Add-Case([string]$Name, [string]$Route, [string]$Expected, $Verdict, [b
         interruption = $interruption.kind; simulated_torn_marker = [bool]$Verdict.torn_marker
         torn_marker_settled = $Verdict.torn_marker.settled_by_recovery; recovery = $interruption.recovery
         postflush = $Verdict.interrupt.postflush
+        restart_power_cut = if ($Route -eq 'restart' -and $Verdict.interrupt.cut_utc) {
+            @{ cut_utc = $Verdict.interrupt.cut_utc; observed_vm_off = $Verdict.interrupt.observed_vm_off
+                previous_boot_utc = $Verdict.made.control_boot_utc }
+        }
+        verified_handoff = $Verdict.interrupt.verified_handoff
+        torn_handoff_settlement = $Verdict.interrupt.torn_handoff_settlement
+        durable_rollback_probe_exit = $Verdict.interrupt.rollback_probe_exit
+        durable_rollback_refusals = if ($Verdict.interrupt.rollback_probe_exit) { @($Verdict.after.durable_handoff_rollback_refusals) }
+        verified_terminal_results = if ($Verdict.interrupt.verified_handoff) { @($Verdict.after.terminal_results) }
+        verified_source = if ($Verdict.interrupt.verified_handoff) { $Verdict.made.source }
+        verified_returned_source = if ($Verdict.interrupt.verified_handoff) { $Verdict.after.source }
         prompt_wait_seconds = $Verdict.interrupt.prompt_wait_seconds
+        plain_report_fault = if ($Verdict.plain_report_fault) {
+            $Verdict.plain_report_fault | Select-Object original_sha256, damaged_sha256, worker_sha256
+        }
+        transformation_facts_fault = $Verdict.transformation_facts_fault
+        protected_plain_scratch = if ($Verdict.protected_plain_scratch) {
+            $Verdict.protected_plain_scratch | Select-Object protected, permissive_parent_verified, copies, copy_bytes, copy_directory_checked, shadow_checked
+        }
+        scratch_dacl_restored = $Verdict.scratch_dacl_restored
+        preflight_working_directories_left = $Verdict.check.working_directories_left
+        recovery_omissions = if ($Verdict.plain) { @($Verdict.plain.ledger_rows | Where-Object { $_ -cmatch '^(cloud|projfs)_left_out\t' }) }
+        dedup_content = $Verdict.dedup_content
+        wof_content = $Verdict.wof_content
         manifest = $Verdict.manifest.result; exact_manifest = $Verdict.manifest.exact; cleanup_ok = $Verdict.cleanup_ok
+        manifest_baseline = $Verdict.manifest.baseline
         cleanup_outcome = $Verdict.cleanup_outcome
         working_filesystem = $Verdict.made.working_filesystem
         scratch_refusal = $Verdict.scratch_refusal
-        windows = @($Verdict.integrity.windows, $Verdict.boot.observed.build, $Verdict.windows_build, $restartProfile.windows_build, $Verdict.made.windows_build, $Verdict.control.windows_build) | Where-Object { $_ } | Select-Object -First 1
-        windows_edition = $Verdict.boot.observed.windows_edition ?? $Verdict.windows_edition ?? $restartProfile.windows_edition
-        windows_revision = $Verdict.windows_revision
-        refs = @($Verdict.integrity.refs, $Verdict.volume_after.refs_version, $Verdict.boot.observed.refs_version, $restartProfile.refs_version) | Where-Object { $_ } | Select-Object -First 1
-        observed_target_format = $targetFormat ?? $restartProfile.target_format
-        observed_target_clusters = $Verdict.boot.observed.cluster_bytes ?? $Verdict.volume_after.refs_bytes_per_cluster ?? $restartProfile.cluster_bytes
+        windows = @($Verdict.integrity.windows, $Verdict.boot.observed.build, $Verdict.windows_build, $restartProfile.windows_build, $Verdict.after.windows_build, $Verdict.made.windows_build, $Verdict.control.windows_build) | Where-Object { $_ } | Select-Object -First 1
+        windows_edition = $Verdict.boot.observed.windows_edition ?? $Verdict.windows_edition ?? $restartProfile.windows_edition ?? $Verdict.after.windows_edition
+        windows_revision = $Verdict.boot.observed.windows_revision ?? $restartProfile.windows_revision ?? $Verdict.windows_revision ?? $Verdict.after.windows_revision
+        refs = @($Verdict.integrity.refs, $Verdict.volume_after.refs_version, $Verdict.boot.observed.refs_version, $restartProfile.refs_version, $runningProfile.refs_version) | Where-Object { $_ } | Select-Object -First 1
+        observed_target_format = $targetFormat ?? $restartProfile.target_format ?? $runningProfile.target_format
+        observed_target_clusters = $Verdict.boot.observed.cluster_bytes ?? $Verdict.volume_after.refs_bytes_per_cluster ?? $restartProfile.cluster_bytes ?? $(if ($runningProfile) { $Verdict.after.cluster_bytes })
+        observed_target_sectors = $Verdict.boot.observed.sector_bytes ?? $Verdict.volume_after.refs_bytes_per_sector ?? $restartProfile.sector_bytes ?? $runningProfile.sector_bytes
+        source_fixture_geometry = if ($Route -eq 'data') { $Verdict.source.observed }
         source_clusters = $Verdict.source.cluster_bytes; target_clusters = $Verdict.target.cluster_bytes_requested; sector_bytes = $Verdict.source.sector_bytes
-        boot = if ($Verdict.boot) { $Verdict.boot.observed | Select-Object -Property filesystem, cluster_bytes, disk, disks, partition, secure_boot, signatures, build, windows_edition, refs_version }
-            elseif ($Route -eq 'running' -and $Verdict.after.boot_utc) { @{ filesystem = $Verdict.after.filesystem; cluster_bytes = $Verdict.after.cluster_bytes; boot_utc = $Verdict.after.boot_utc } }
+        boot = if ($Verdict.boot) { $Verdict.boot.observed | Select-Object -Property filesystem, cluster_bytes, sector_bytes, disk, disks, partition, secure_boot, signatures, build, windows_edition, windows_revision, refs_version }
+            elseif ($Route -eq 'running' -and $Verdict.after.boot_utc) { @{ filesystem = $Verdict.after.filesystem; health = $Verdict.after.health; cluster_bytes = $Verdict.after.cluster_bytes; boot_utc = $Verdict.after.boot_utc } }
             elseif ($Route -eq 'restart') { $Verdict.after.control_boot }
+        running_use = if ($Route -eq 'running' -and $Verdict.acceptance) {
+            @{ passed = $Verdict.acceptance.passed; restarts = @($Verdict.acceptance.restarts)
+                steps = @($Verdict.acceptance.steps | ForEach-Object { @{ step = $_.step; ok = $_.ok } }) }
+        }
+        restart_fixture = $Verdict.restart_fixture
         integrity_events = $Verdict.integrity.events; reboot_use = $Verdict.reboot_use; host_load = $Verdict.host_load
         guest_bugchecks = $Verdict.guest_bugchecks; integrity_event_scope = $Verdict.integrity.event_scope
         integrity_fixture = if ($Route -eq 'integrity') {
@@ -159,19 +191,36 @@ try {
     $windows11 = Get-VM -Name ntfs2refs-reference-c
     $windows11Media = @(Get-VMDvdDrive -VMName ntfs2refs-reference-b | Where-Object { $_.Path -and (Test-Path -LiteralPath $_.Path) })
     if ($windows11Media.Count -ne 1) { throw 'Expected one accessible Windows 11 installation medium on reference-b' }
-    foreach ($mode in 'resume', 'rollback') {
-        $case = "restart-w11-postflush-$mode"
+    $windowsRestartCases = @(foreach ($mode in 'resume', 'rollback') {
+        @{ case_id = "restart-w11-postflush-$mode"; verify = 'fast'; recovery = $mode; hold = 'winpe-postflush-before-discovery' }
+    }) + @(Get-VerifiedRestartCases)
+    foreach ($restartCase in $windowsRestartCases) {
+        $case = $restartCase.case_id
+        $mode = $restartCase.recovery
         $name = "$prefix-$case"
-        & $restartWindows11 @binaryArgs -Name $name -VmId $windows11.Id -InstallationMedia $windows11Media[0].Path -PostFlushRecovery $mode
+        $restartOptions = if ($restartCase.hold -eq 'winpe-before-verified-handoff') {
+            @{ VerifiedRecovery = $mode; Verify = $restartCase.verify }
+        } elseif ($restartCase.hold -eq 'winpe-after-verified-handoff') {
+            @{ VerifiedRecovery = 'resume-after-handoff'; Verify = $restartCase.verify }
+        } elseif ($restartCase.hold -eq 'winpe-torn-verified-handoff') {
+            @{ VerifiedRecovery = 'resume-torn-handoff'; Verify = $restartCase.verify }
+        } elseif ($restartCase.hold -eq 'winpe-fail-final-verification') {
+            @{ VerifiedRecovery = 'rollback-on-verification-error'; Verify = $restartCase.verify }
+        } else {
+            @{ PostFlushRecovery = $mode }
+        }
+        & $restartWindows11 @binaryArgs @restartOptions -Name $name -VmId $windows11.Id -InstallationMedia $windows11Media[0].Path
         $v = Read-Verdict $name
         $control = Get-Content -LiteralPath (Join-Path $attempts "$name/control-profile.json") -Raw | ConvertFrom-Json -AsHashtable
-        if ($v.outcome -eq 'resumed' -and ($v.after.target_profile.windows_build -ne $control.windows_build -or
-            $v.after.target_profile.windows_edition -ne $control.windows_edition)) {
-            throw "$case returned to a different Windows profile"
+        $booted = $v.after.control_boot
+        if ($v.outcome -in 'resumed', 'rolled-back' -and ($booted.windows_build -ne $control.windows_build -or
+            $booted.windows_edition -ne $control.windows_edition -or $booted.windows_revision -ne $control.windows_revision)) {
+            throw "$case returned to a different Windows profile (before: $($control.windows_build).$($control.windows_revision) SKU $($control.windows_edition), after: $($booted.windows_build).$($booted.windows_revision) SKU $($booted.windows_edition))"
         }
         $v.windows_build = $control.windows_build
         $v.windows_edition = $control.windows_edition
         $v.windows_revision = $control.windows_revision
+        $v.restart_fixture = @{ windows_build = $control.windows_build; windows_edition = $control.windows_edition; windows_revision = $control.windows_revision }
         $want = if ($mode -eq 'resume') { 'resumed' } else { 'rolled-back' }
         Add-Case $case 'restart' $want $v ($v.outcome -ceq $want)
         if ($v.outcome -cne $want) { throw "$case ended $($v.outcome)" }
@@ -225,7 +274,8 @@ try {
                 disk_write_bytes_per_second_peak = ($measurements | Measure-Object disk_write_bytes_per_second -Maximum).Maximum
                 disk_queue_peak = ($measurements | Measure-Object disk_queue -Maximum).Maximum }
             $ok = $v.outcome -eq $want -and $v.reboot_use -and $v.cleanup_ok -and $v.integrity.volume.AllocationUnitSize -eq 4096 -and
-                $v.integrity.serious_count -eq 0 -and $measurements.Count -gt 0 -and ($native -or $v.manifest.result -eq 'identical')
+                $v.integrity.serious_count -eq 0 -and @(Get-IntegrityDetachFailures $v.integrity.event_scope $v.integrity.events).Count -eq 0 -and
+                $measurements.Count -gt 0 -and ($native -or $v.manifest.result -eq 'identical')
             if ($heartbeat -and (Test-Path -LiteralPath $heartbeat)) {
                 $batches = @(Get-Content -LiteralPath $heartbeat | ConvertFrom-Json -AsHashtable)
                 $v.integrity_windows = @(Get-Integrity131Windows $v.acceptance $batches $v.integrity_clock)

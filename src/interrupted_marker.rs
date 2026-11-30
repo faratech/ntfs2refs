@@ -39,6 +39,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 pub(crate) const GRANULE: usize = 4096;
 /// The smallest unit a disk replaces as a whole.
+#[cfg(test)]
 const SECTOR: usize = 512;
 pub(crate) type Granule = [u8; GRANULE];
 
@@ -46,12 +47,7 @@ pub(crate) type Granule = [u8; GRANULE];
 /// leaves: every sector is one or the other, and the granule as a whole is
 /// neither.
 pub(crate) fn is_interrupted_write(observed: &Granule, before: &Granule, after: &Granule) -> bool {
-    observed != before
-        && observed != after
-        && (0..GRANULE).step_by(SECTOR).all(|at| {
-            let sector = &observed[at..at + SECTOR];
-            sector == &before[at..at + SECTOR] || sector == &after[at..at + SECTOR]
-        })
+    n2r_win32::journal_file::marker_write_interrupted(observed, before, after)
 }
 
 /// Whether a granule could be a partly written marker at all: it is not

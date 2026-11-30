@@ -1,12 +1,12 @@
 //! Prepaid compact namespace/identity/source-placement indexes. These bounds
 //! describe the pinned Rust BTree representation and actual input bytes, never
 //! an object-count fixture or permission to omit validation.
+use super::expected_namespace::NamespaceCapacity;
 use super::*;
 
 pub(super) struct InputPlan {
     pub source_ranges: usize,
     pub preflight_bytes: u64,
-    pub validation_bytes: u64,
 }
 fn add(a: u64, b: u64) -> io::Result<u64> {
     a.checked_add(b)
@@ -65,20 +65,7 @@ fn path_heap(path: &[String]) -> io::Result<u64> {
 pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
     let mut source_ranges = 0usize;
     let mut preflight = add(4096, TREES_IN_FLIGHT)?;
-    let mut validation = add(
-        add(4096, TREES_IN_FLIGHT)?,
-        mul(
-            input.len() as u64,
-            2 * (mem::size_of::<(usize, Vec<String>, bool)>() as u64),
-        )?,
-    )?;
     let folded_node = node(mem::size_of::<String>(), 0)?;
-    let parent_node = node(
-        mem::size_of::<Vec<String>>(),
-        mem::size_of::<std::collections::BTreeMap<Vec<u16>, (usize, u32)>>(),
-    )?;
-    let child_node = node(mem::size_of::<Vec<u16>>(), mem::size_of::<(usize, u32)>())?;
-    let id_node = node(mem::size_of::<Vec<u8>>(), 0)?;
     for index in 0..input.len() {
         let owner = input.object(index)?;
         let item = owner.input();
@@ -87,30 +74,11 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
             .and_then(|n| n.checked_add(item.source_runs.len()))
             .ok_or_else(|| invalid("source range index count overflow"))?;
         for path in hard_links::paths(&item) {
-            let heap = path_heap(path)?;
             // The path's key and its entry, twice: a directory's key is
             // kept in the set of names and in the set of directories.
             let folded = folded_key(joined(path))?;
             preflight = add(preflight, mul(add(folded, folded_node)?, 2)?)?;
-            // Under its parent's expected children: its name in UTF-16
-            // (two bytes a unit, a unit for a byte of UTF-8 at most, in a
-            // Vec that was collected) and its node.
-            let name = path.last().map_or(0, |name| name.len() as u64);
-            validation = add(validation, add(mul(name, 4)?, add(child_node, 32)?)?)?;
-            // A directory's path is held twice: in the list of directories
-            // and as the key of its children. Each in a Vec of Strings made
-            // by `to_vec`, with what the allocator rounds them up by.
-            if item.directory {
-                validation = add(
-                    validation,
-                    add(
-                        mul(add(heap, mul(path.len() as u64 + 1, 32)?)?, 2)?,
-                        parent_node,
-                    )?,
-                )?;
-            }
         }
-        validation = add(validation, add(id_node, 128)?)?;
         // Named-stream validation retains only this bounded object's names.
         let mut names = 0u64;
         for named in &item.named_streams {
@@ -132,29 +100,36 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
     Ok(InputPlan {
         source_ranges,
         preflight_bytes: add(preflight, scalar)?,
-        validation_bytes: validation,
     })
 }
-pub(super) fn validation_bytes(report: &Report, input: &impl InputDomain) -> io::Result<u64> {
-    let mut bytes = input_plan(input)?.validation_bytes;
-    // Directory membership's seen-name set exists for one directory at a time.
-    let seen_node = node(mem::size_of::<Vec<u16>>(), 0)?;
-    let mut maximum = 0u64;
-    report.objects.for_each(|_, object| {
-        let mut seen = 0u64;
-        for entry in &object.namespace {
-            seen = add(
-                seen,
-                add(mul(entry.name_utf16.len() as u64, 4)?, seen_node)?,
+
+pub(super) fn validation_plan(input: &impl InputDomain) -> io::Result<(NamespaceCapacity, u64)> {
+    let mut capacity = NamespaceCapacity::default();
+    let mut bytes = add(4096, TREES_IN_FLIGHT)?;
+    let parent_node = node(mem::size_of::<Vec<String>>(), mem::size_of::<usize>())?;
+    for index in 0..input.len() {
+        let owner = input.object(index)?;
+        let item = owner.input();
+        if item.directory {
+            bytes = add(
+                bytes,
+                2 * mem::size_of::<(usize, Vec<String>, bool)>() as u64,
             )?;
         }
-        maximum = maximum.max(seen);
-        Ok(())
-    })?;
-    bytes = add(bytes, maximum)?;
-    Ok(bytes)
+        for path in hard_links::paths(&item) {
+            if let Some(name) = path.last() {
+                capacity.include(name)?;
+            }
+            // A directory path can survive twice, in the list of directories
+            // to check and as the key of its expected children.
+            if item.directory {
+                let copied_path = add(path_heap(path)?, mul(path.len() as u64 + 1, 32)?)?;
+                bytes = add(bytes, add(mul(copied_path, 2)?, parent_node)?)?;
+            }
+        }
+    }
+    Ok((capacity, add(bytes, capacity.allocation_bytes()?)?))
 }
-
 pub(super) fn expected_vector_bytes(
     objects: usize,
     pair: &GeneralSourceShadowBinding,

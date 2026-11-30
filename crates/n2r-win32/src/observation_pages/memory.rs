@@ -13,6 +13,7 @@ pub(crate) struct Memory {
     construction: bool,
     // The row the window was sized for; a longer one pays for the rest.
     window_row: u64,
+    header_workspace: u64,
 }
 
 /// The row the collection's window is sized for. A row is one object as
@@ -124,16 +125,17 @@ impl Memory {
         // before/after bitmap and header owners remain in this window, and
         // what they can hold follows the row limit: four rows, as the walks
         // reserve for their bitmap views.
+        let header_workspace = add(mul(budget.max_row_bytes, 4)?, 64 * 1024 * 1024)?;
         let working = add(
-            add(
-                add(mul(window_row, 32)?, mul(budget.max_row_bytes, 4)?)?,
-                mul(u64::from(budget.pages.max_page_bytes), 12)?,
-            )?,
-            64 * 1024 * 1024,
+            add(mul(window_row, 32)?, header_workspace)?,
+            mul(u64::from(budget.pages.max_page_bytes), 12)?,
         )?;
         let header = accountant.reserve(working)?;
+        // The file and namespace directories, `rows` entries each, reserved
+        // at their exact length (`open_accounted` makes them so); twice that
+        // was prepaid, 96 bytes an object, until `close` gave half back.
         let index_reserved = add(
-            mul(rows as u64, 4 * mem::size_of::<RowIndex>() as u64)?,
+            mul(rows as u64, 2 * mem::size_of::<RowIndex>() as u64)?,
             256,
         )?;
         let index = accountant.reserve(index_reserved)?;
@@ -155,6 +157,7 @@ impl Memory {
             index_reserved,
             construction: true,
             window_row,
+            header_workspace,
         })
     }
     /// The workspace of a row of `row_bytes` beyond what the window holds for
@@ -173,6 +176,21 @@ impl Memory {
     }
     pub(crate) fn window_row(&self) -> u64 {
         self.window_row
+    }
+    pub(super) fn reserve_extra_header(
+        &self,
+        header: &Report,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        require(
+            self.construction,
+            "native collection workspace has been released",
+        )?;
+        Self::beyond_window(
+            &*self.accountant,
+            self.header_workspace,
+            header_bytes(header)?,
+            1,
+        )
     }
     pub(super) fn close(
         &mut self,
@@ -199,13 +217,44 @@ impl Memory {
         self.construction = false;
         Ok(())
     }
-    /// The memory to decode an object's file row of `file_bytes` of JSON and
-    /// its directory row of `directory_bytes` (either may be absent, zero).
-    pub(super) fn decode(
+    #[cfg(test)]
+    fn decode(
         &self,
         budget: NativeObservationBudget,
         file_bytes: u64,
         directory_bytes: u64,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        self.decode_with_factors(
+            budget,
+            file_bytes,
+            directory_bytes,
+            16,
+            DIRECTORY_ROW_FACTOR,
+        )
+    }
+    pub(super) fn decode_rows(
+        &self,
+        budget: NativeObservationBudget,
+        file: Option<RowIndex>,
+        directory: Option<RowIndex>,
+    ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
+        // Each captured before value can be expanded at most once. Reserve
+        // for the expanded row before the reader materializes any clones.
+        self.decode_with_factors(
+            budget,
+            file.map_or(0, |row| row.bytes),
+            directory.map_or(0, |row| row.bytes),
+            16 * (1 + u64::from(file.is_some_and(RowIndex::repeats))),
+            DIRECTORY_ROW_FACTOR * (1 + u64::from(directory.is_some_and(RowIndex::repeats))),
+        )
+    }
+    fn decode_with_factors(
+        &self,
+        budget: NativeObservationBudget,
+        file_bytes: u64,
+        directory_bytes: u64,
+        file_factor: u64,
+        directory_factor: u64,
     ) -> io::Result<Option<Box<dyn ReportMemoryLease>>> {
         require(
             (file_bytes > 0 || directory_bytes > 0)
@@ -218,8 +267,8 @@ impl Memory {
         // at the conservative expansion factor, a directory's listing at
         // its own.
         let rows = add(
-            mul(file_bytes, 16)?,
-            mul(directory_bytes, super::DIRECTORY_ROW_FACTOR)?,
+            mul(file_bytes, file_factor)?,
+            mul(directory_bytes, directory_factor)?,
         )?;
         if self.construction {
             // The window holds the rows it was made for while they are read
@@ -366,6 +415,30 @@ mod window_tests {
         let long = memory.decode(budget, 5 * MIB, 0).unwrap().unwrap();
         assert_eq!(payer.held(), window + 16 * 4 * MIB);
         drop(long);
+        let directory = RowIndex {
+            first: 0,
+            records: 2,
+            bytes: 5 * MIB,
+        };
+        assert!(
+            memory
+                .decode_rows(budget, None, Some(directory))
+                .unwrap()
+                .is_none()
+        );
+        let long = memory
+            .decode_rows(
+                budget,
+                None,
+                Some(RowIndex {
+                    records: directory.records | RowIndex::REPEATED,
+                    ..directory
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(payer.held(), window + 4 * MIB);
+        drop(long);
         // More than two of the largest row is not a row of this collection.
         assert!(memory.decode(budget, 16 * MIB + 1, 0).is_err());
     }
@@ -385,7 +458,8 @@ mod window_tests {
                 ordinal,
                 chunk: 0,
                 bytes: 0,
-                buffer: Vec::new(),
+                buffer: vec![RAW_CHUNK_TAG],
+                repeated: false,
                 payer: Some(payer),
                 paid: 1024,
                 beyond: Vec::new(),
@@ -416,7 +490,7 @@ mod window_tests {
         assert_eq!(refused.kind(), io::ErrorKind::OutOfMemory);
         let text = refused.to_string();
         assert!(
-            text.contains("row 3 of the observation of the source through Windows"),
+            text.contains("row 3 of phase 0 in the observation of the source through Windows"),
             "{text}"
         );
         assert_eq!(none.held(), 0);

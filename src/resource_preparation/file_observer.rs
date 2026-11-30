@@ -464,6 +464,10 @@ impl FilePreparationObserver {
     }
 }
 impl PreparationObserver for FilePreparationObserver {
+    fn capped_arena_ram(&self) -> Option<u64> {
+        n2r_win32::resource_native::memory_limit()
+            .map(|limit| limit.saturating_sub(self.ram_bytes()))
+    }
     fn parent_public_resources(&self) -> Option<&resume_origin::ParentPublicResources> {
         self.parent_public_resources.as_ref()
     }
@@ -576,6 +580,25 @@ impl PreparationObserver for FilePreparationObserver {
             text(value["capture_index_physical_allocation_bytes"].as_u64()),
             text(value["capture_source_logical_bytes"].as_u64())
         );
+        let bytes = value["capture_literal_memory_prefix_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            + value["capture_literal_memory_segment_bytes"]
+                .as_u64()
+                .unwrap_or(0);
+        if bytes != 0 {
+            let _ = writeln!(out, "Temporary capture payload kept in RAM: {bytes} bytes.");
+        }
+        if let (Some(logical), Some(stored)) = (
+            value["capture_literal_disk_logical_bytes"].as_u64(),
+            value["capture_literal_file_bytes"].as_u64(),
+        ) && stored < logical
+        {
+            let _ = writeln!(
+                out,
+                "Temporary capture packed on disk: {logical} logical bytes in {stored} stored bytes."
+            );
+        }
         let _ = out.flush();
         Ok(())
     }

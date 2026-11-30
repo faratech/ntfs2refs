@@ -516,9 +516,14 @@ impl VerifiedWindowsAliases {
         // follows, which holds each link's name in it to the link's identity
         // and attributes. Each link's parent is then taken as the walk found
         // it and not opened and examined again here, on this thread, one
-        // after another (`probe_alias_walked`). A recovery, which never
-        // verifies once, examines each parent as before.
-        let walked = known_canonicals.filter(|_| crate::verify_policy::verifies_once());
+        // after another (`probe_alias_walked`). The recovery of a run made
+        // with `--verify fast` walks the converted volume as the run does and
+        // takes each parent from that walk too; a thorough run and its
+        // recovery examine each parent as before.
+        let walked = known_canonicals.filter(|_| {
+            crate::verify_policy::verifies_once()
+                || crate::verify_policy::repeats_once_as_verified()
+        });
         let mut next = 0;
         while next < count {
             let end = (next + ALIAS_BATCH).min(count);
@@ -913,11 +918,11 @@ impl VerifiedWindowsAliases {
         Ok(())
     }
     /// What the validation of the shadow holds for these links beside the
-    /// links themselves: for each its identity in the set of identities
-    /// (16 bytes in a Vec), its name in UTF-16 with a pair of numbers under
+    /// links themselves: for each its name in UTF-16 with a pair of numbers under
     /// its parent's expected children, and that parent's path as a key
     /// where the parent had no other child. Twice its path covers the name
-    /// and the key; 512 bytes the two map nodes and the identity.
+    /// and the key; 512 bytes cover the two map nodes. The identity pass
+    /// reserves its own memory before the namespace maps are built.
     ///
     /// It was sixteen times the path and 8 KiB a link: 1.5 GiB for the
     /// 96,000 of the full Windows volume.
@@ -1096,8 +1101,12 @@ pub(super) fn validate_row(
 /// Names the alias a per-alias pass failed on.
 /// The handle held for the object an alias points at, or for the directory
 /// it lives in. A missing one is reported by role and index, not by a panic.
-fn held<'a>(handles: &'a BTreeMap<usize, File>, index: usize, role: &str) -> io::Result<&'a File> {
-    handles.get(&index).ok_or_else(|| {
+fn held<'a>(
+    handles: &'a dyn super::private_tree::object_handles::HandleSource,
+    index: usize,
+    role: &str,
+) -> io::Result<super::private_tree::object_handles::HandleRef<'a>> {
+    handles.held(index)?.ok_or_else(|| {
         io::Error::other(format!(
             "no handle is held for the alias's {role}, object {index}"
         ))
@@ -1191,7 +1200,7 @@ impl StagedWindowsAliases {
         input: &impl InputDomain,
         aliases: &impl WindowsAliasInputDomain,
         pair: &GeneralSourceShadowBinding,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         admission: SourceResourceAdmission,
         payer: &Arc<dyn report_memory::ReportMemoryAccountant>,
     ) -> io::Result<Self> {
@@ -1203,7 +1212,7 @@ impl StagedWindowsAliases {
         input: &impl InputDomain,
         aliases: &impl WindowsAliasInputDomain,
         pair: &GeneralSourceShadowBinding,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         admission: SourceResourceAdmission,
         payer: &Arc<dyn report_memory::ReportMemoryAccountant>,
         existing: BTreeMap<Vec<String>, File>,
@@ -1222,7 +1231,7 @@ impl StagedWindowsAliases {
         input: &impl InputDomain,
         aliases: &impl WindowsAliasInputDomain,
         pair: &GeneralSourceShadowBinding,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         admission: SourceResourceAdmission,
         payer: &Arc<dyn report_memory::ReportMemoryAccountant>,
         mut existing: Option<BTreeMap<Vec<String>, File>>,
@@ -1342,7 +1351,7 @@ impl StagedWindowsAliases {
                 .try_into()
                 .map_err(|_| invalid("alias native ID width differs"))?;
             let canonical: [u8; 24] = super::info(
-                held(handles, entry.canonical_object_index, "canonical object")?,
+                &*held(handles, entry.canonical_object_index, "canonical object")?,
                 18,
                 24,
             )?
@@ -1460,9 +1469,10 @@ impl StagedWindowsAliases {
                     Some(&cached) => cached,
                     None => {
                         let parent_id: [u8; 24] = super::info(
-                            held(handles, entry.parent_object_index, "parent directory").map_err(
-                                |error| at_alias("alias creation", &entry.components, error),
-                            )?,
+                            &*held(handles, entry.parent_object_index, "parent directory")
+                                .map_err(|error| {
+                                    at_alias("alias creation", &entry.components, error)
+                                })?,
                             18,
                             24,
                         )
@@ -1550,7 +1560,7 @@ impl StagedWindowsAliases {
     pub(super) fn restore_metadata(
         &mut self,
         input: &impl InputDomain,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         same: &impl Fn(&[u8], &[u8]) -> io::Result<bool>,
     ) -> io::Result<()> {
         self.restore_metadata_inner(input, handles, same, false)
@@ -1559,7 +1569,7 @@ impl StagedWindowsAliases {
     pub(super) fn restore_metadata_with_security_placeholders(
         &mut self,
         input: &impl InputDomain,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         same: &impl Fn(&[u8], &[u8]) -> io::Result<bool>,
     ) -> io::Result<usize> {
         input.require_mutation_binding(&self.pair.shadow)?;
@@ -1575,7 +1585,7 @@ impl StagedWindowsAliases {
     fn restore_metadata_inner(
         &mut self,
         input: &impl InputDomain,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         same: &impl Fn(&[u8], &[u8]) -> io::Result<bool>,
         security_placeholders: bool,
     ) -> io::Result<usize> {
@@ -1607,18 +1617,18 @@ impl StagedWindowsAliases {
             super::suppress_access(&target)?;
             super::validate_bound_type(&target, &canonical)?;
             if super::info(&target, 18, 24)?
-                != super::info(held(handles, entry.canonical_object_index, "canonical object")?, 18, 24)?
+                != super::info(&*held(handles, entry.canonical_object_index, "canonical object")?, 18, 24)?
             {
                 return Err(invalid("derived alias canonical link identity changed"));
             }
             let relative:Vec<u16>=entry.canonical_components.last().unwrap().encode_utf16().collect();
             if recovering&&crate::reparse_native::capture(&staged.file)?.is_some(){
-                crate::windows_alias_native::verify_owned(held(handles, entry.parent_object_index, "parent directory")?,&target,
+                crate::windows_alias_native::verify_owned(&*held(handles, entry.parent_object_index, "parent directory")?,&target,
                     &staged.file,entry.directory,&relative)?;
             }else{
                 input.before_mutation(0)?;
                 crate::windows_alias_native::install_fresh_owned(
-                held(handles, entry.parent_object_index, "parent directory")?,
+                &*held(handles, entry.parent_object_index, "parent directory")?,
                 &target,
                 &staged.file,
                 entry.directory,
@@ -1730,7 +1740,7 @@ impl StagedWindowsAliases {
     fn restore_fresh(
         &mut self,
         input: &impl InputDomain,
-        handles: &BTreeMap<usize, File>,
+        handles: &dyn super::private_tree::object_handles::HandleSource,
         same: &impl Fn(&[u8], &[u8]) -> io::Result<bool>,
         security_placeholders: bool,
         root: &str,
@@ -1775,7 +1785,7 @@ impl StagedWindowsAliases {
                 crate::windows_alias_native::install_fresh_owned_fast(file, &relative)?;
             } else {
                 let canonical_held =
-                    held(handles, entry.canonical_object_index, "canonical object")?;
+                    &*held(handles, entry.canonical_object_index, "canonical object")?;
                 let reopened_target = if crate::verify_policy::verifies_once()
                     && entry.canonical_components.as_slice() == link.canonical.components
                 {
@@ -1795,7 +1805,8 @@ impl StagedWindowsAliases {
                     Some(target)
                 };
                 let target = reopened_target.as_ref().unwrap_or(canonical_held);
-                let parent = held(handles, entry.parent_object_index, "parent directory")?;
+                let parent_held = held(handles, entry.parent_object_index, "parent directory")?;
+                let parent: &File = &parent_held;
                 match link.parent {
                     Some(once) => {
                         let examined = once

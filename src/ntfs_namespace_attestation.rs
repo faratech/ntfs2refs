@@ -100,18 +100,19 @@ pub fn check_projected_directory(
     check_directory_view(raw, f, n, &optional)
 }
 
-/// The same native membership check using the held paged I30 domain. Only one
-/// directory's names are retained, charged before insertion against its
-/// admitted row budget. Complete raw MFT/I30 reconciliation precedes this call.
+/// Native membership against the held paged I30 domain. Complete raw MFT/I30
+/// reconciliation precedes this call and establishes the index's name order.
 #[cfg(windows)]
 pub fn check_projected_directory_domain(
-    files: &impl crate::ntfs_inspect::RootFileDomain,
-    directories: &impl crate::ntfs_inspect::RootDirectoryDomain,
+    files: &crate::ntfs_inspect::PagedInspection,
     file: &FileInventory,
-    native: &NamespaceFile,
+    native_row: &n2r_win32::attestation::NativeObservationRow<'_>,
     admission: n2r_win32::tree_resources::SourceResourceAdmission,
 ) -> Result<ProjectedDirectory> {
+    use crate::ntfs_inspect::{RootDirectoryDomain, RootFileDomain};
     admission.validate()?;
+    let native = native_row.namespace()?;
+    let directories = files.directories();
     // The directory is found by its key, without decoding a directory header
     // at each step of the search (a paged domain searches its keys alone).
     // Where it is not there, the search by headers says which way it is not,
@@ -143,6 +144,36 @@ pub fn check_projected_directory_domain(
         "raw directory index identity differs"
     );
     let owner = reference(file);
+    let mut optional = BTreeMap::new();
+    if file.record_number == 5 {
+        for number in (0..=4).chain(6..=11) {
+            let child = files
+                .find_record(number, None)?
+                .context("reserved root identity is absent")?;
+            let role = crate::ntfs_admission::paged::internal_role(files, &child)?
+                .context("reserved root object lacks exact internal identity")?;
+            ensure!(
+                child.names.len() == 1
+                    && child.names[0].parent_record_number == file.record_number
+                    && child.names[0].parent_sequence_number == file.sequence_number
+                    && optional.insert(reference(&child), role).is_none(),
+                "reserved root object name, ancestry or identity differs"
+            );
+        }
+        ensure!(
+            optional.len() == 11,
+            "reserved root object set is incomplete"
+        );
+    }
+    let serial = files.header().geometry.serial_number;
+    // The small path charges 256 bytes per map entry plus the decoded UTF-16
+    // name. An NTFS name has at most 255 units, rounded to 256 by the decoder.
+    const MAX_MEMBERSHIP_ENTRY_BYTES: u64 = 256 + 2 * 256;
+    if native_row.has_paged_directory()
+        || header.entries > admission.budget.max_row_bytes / MAX_MEMBERSHIP_ENTRY_BYTES
+    {
+        return check_wide_directory(files, low, &header, file, native_row, &optional, serial);
+    }
     let mut expected = BTreeMap::new();
     let mut index_bytes = 0u64;
     for ordinal in 0..header.entries {
@@ -178,35 +209,183 @@ pub fn check_projected_directory_domain(
             "duplicate raw directory name"
         );
     }
-    let mut optional = BTreeMap::new();
-    if file.record_number == 5 {
-        for number in (0..=4).chain(6..=11) {
-            let child = files
-                .find_record(number, None)?
-                .context("reserved root identity is absent")?;
-            let role = crate::ntfs_admission::paged::internal_role(files, &child)?
-                .context("reserved root object lacks exact internal identity")?;
-            ensure!(
-                child.names.len() == 1
-                    && child.names[0].parent_record_number == file.record_number
-                    && child.names[0].parent_sequence_number == file.sequence_number
-                    && optional.insert(reference(&child), role).is_none(),
-                "reserved root object name, ancestry or identity differs"
-            );
-        }
-        ensure!(
-            optional.len() == 11,
-            "reserved root object set is incomplete"
-        );
-    }
     check_directory_entries(
-        files.header().geometry.serial_number,
+        serial,
         file,
         native,
         &optional,
         &expected,
         Some(usize::try_from(admission.budget.max_row_bytes)?),
     )
+}
+
+#[cfg(windows)]
+fn check_wide_directory(
+    source: &crate::ntfs_inspect::PagedInspection,
+    directory_ordinal: u64,
+    header: &crate::ntfs_inspect::SourceDirectoryHeader,
+    file: &FileInventory,
+    native: &n2r_win32::attestation::NativeObservationRow<'_>,
+    optional: &BTreeMap<u64, String>,
+    serial: u64,
+) -> Result<ProjectedDirectory> {
+    use crate::ntfs_inspect::{
+        RootDirectoryDomain, RootFileDomain, record_store::SortedRecordStore,
+    };
+    use std::cmp::Ordering;
+
+    let parent = check_directory_binding(serial, file, native.namespace()?)?;
+    let owner = reference(file);
+    let directories = source.directories();
+    let scratch = source.metadata_scratch();
+    const UPCASE_BYTES: usize = 65536 * 2;
+    let _working = scratch.lease_ram((2 * UPCASE_BYTES + 4 * namespace_layout::CAPACITY) as u64)?;
+    let mut bytes = vec![0; UPCASE_BYTES];
+    let upcase_range = directories.upcase();
+    ensure!(
+        upcase_range.byte_len() == UPCASE_BYTES as u64,
+        "complete $UpCase required"
+    );
+    upcase_range.read_exact_at(0, &mut bytes)?;
+    let upcase: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    drop(bytes);
+
+    let raw_entry =
+        |ordinal| directories.entry_by_record(directory_ordinal, header.record_number, ordinal);
+    let key = |ordinal: u64, pass: u64| {
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&ordinal.to_be_bytes());
+        key[8..].copy_from_slice(&pass.to_be_bytes());
+        key
+    };
+    // A validated I30 ordinal is the rank of the full name in NTFS order.
+    // Require exact UTF-16 equality before using it; the folded search alone
+    // cannot establish membership. The sorter rejects duplicates across runs.
+    let mut sort = source.native_directory_sort(header)?;
+    for after in [false, true] {
+        let mut special = [false; 2];
+        let mut next_ordinal = 0;
+        native.visit_directory_pass(after, |entry| {
+            let result = (|| -> Result<()> {
+                ensure!(
+                    entry.file_id[8..].iter().all(|b| *b == 0),
+                    "non-NTFS directory identity"
+                );
+                let id = u64::from_le_bytes(entry.file_id[..8].try_into().unwrap());
+                if entry.name_utf16 == [46] || entry.name_utf16 == [46, 46] {
+                    let is_parent = entry.name_utf16.len() == 2;
+                    check_dot_entry(is_parent, id, entry.attributes, owner, parent)?;
+                    let seen = &mut special[usize::from(is_parent)];
+                    ensure!(!*seen, "Windows lists a dot entry twice");
+                    *seen = true;
+                    return Ok(());
+                }
+                // Windows normally lists the index in order. Still handle a
+                // different order, and DOS aliases skipped by Windows.
+                let next = (next_ordinal < header.entries)
+                    .then(|| raw_entry(next_ordinal))
+                    .transpose()?;
+                let (ordinal, raw) = if let Some(raw) = next.filter(|r| r.name == entry.name_utf16)
+                {
+                    (next_ordinal, raw)
+                } else {
+                    let mut lo = 0;
+                    let mut hi = header.entries;
+                    loop {
+                        ensure!(lo < hi, "native directory name is absent from I30");
+                        let mid = lo + (hi - lo) / 2;
+                        let raw = raw_entry(mid)?;
+                        match crate::ntfs_namespace::compare(&raw.name, &entry.name_utf16, &upcase)
+                        {
+                            Ordering::Less => lo = mid + 1,
+                            Ordering::Greater => hi = mid,
+                            Ordering::Equal => break (mid, raw),
+                        }
+                    }
+                };
+                ensure!(
+                    raw.name == entry.name_utf16
+                        && raw.parent == owner
+                        && raw.child == id
+                        && raw.namespace != 2,
+                    "native directory name or child identity differs from I30"
+                );
+                next_ordinal = ordinal + 1;
+                sort.push(
+                    key(ordinal, u64::from(after)),
+                    &(entry.attributes & 16 != 0),
+                )
+            })();
+            result.map_err(std::io::Error::other)
+        })?;
+    }
+    let pin = sort.finish()?;
+    let compared = (|| -> Result<ProjectedDirectory> {
+        let store = SortedRecordStore::open(&pin, &scratch)?;
+        let mut position = 0;
+        let mut report = ProjectedDirectory {
+            visible_names: 0,
+            internal_visibility: Vec::new(),
+        };
+        for ordinal in 0..header.entries {
+            let raw = raw_entry(ordinal)?;
+            ensure!(raw.parent == owner, "raw I30 parent differs");
+            if raw.namespace == 2 || (raw.child == owner && raw.name == [46]) {
+                continue;
+            }
+            let is_directory = source
+                .with_record(
+                    raw.child & 0x0000_ffff_ffff_ffff,
+                    Some((raw.child >> 48) as u16),
+                    |child| Ok(child.is_directory),
+                )?
+                .context("raw I30 child is absent or stale")?;
+            let internal_role = optional.get(&raw.child);
+            let visible = position < store.len() && store.key(position)? == key(ordinal, 0);
+            if visible {
+                ensure!(
+                    position + 1 < store.len() && store.key(position + 1)? == key(ordinal, 1),
+                    "native namespace changed between passes"
+                );
+                ensure!(
+                    store.get::<bool>(position)? == is_directory
+                        && store.get::<bool>(position + 1)? == is_directory,
+                    "native directory child type differs from MFT"
+                );
+                position += 2;
+                report.visible_names += 1;
+            } else {
+                ensure!(
+                    internal_role.is_some(),
+                    "native directory name is missing from I30 membership"
+                );
+            }
+            if let Some(role) = internal_role {
+                report.internal_visibility.push(InternalVisibility {
+                    record_number: raw.child & 0x0000_ffff_ffff_ffff,
+                    sequence_number: (raw.child >> 48) as u16,
+                    name_utf16: raw.name,
+                    role: role.clone(),
+                    visible,
+                });
+            }
+        }
+        ensure!(
+            position == store.len(),
+            "native namespace changed between passes or has unexpected entries"
+        );
+        store.revalidate()?;
+        Ok(report)
+    })();
+    scratch.retire_created(&pin.data)?;
+    scratch.retire_created(&pin.directory)?;
+    compared
 }
 
 fn check_directory_view(
@@ -273,14 +452,7 @@ fn check_dot_entry(
     Ok(())
 }
 
-fn check_directory_entries(
-    serial: u64,
-    f: &FileInventory,
-    n: &NamespaceFile,
-    optional: &BTreeMap<u64, String>,
-    expected: &BTreeMap<Vec<u16>, (u64, bool)>,
-    resource_row_bytes: Option<usize>,
-) -> Result<ProjectedDirectory> {
+fn check_directory_binding(serial: u64, f: &FileInventory, n: &NamespaceFile) -> Result<u64> {
     ensure!(
         f.is_directory && n.identity.reference() == reference(f),
         "directory route differs"
@@ -308,15 +480,29 @@ fn check_directory_entries(
             && standard.bytes[21] == 1,
         "native directory type/delete state differs"
     );
-    let owner = reference(f);
-    let parents: BTreeSet<_> = f
+    let mut parents = f
         .names
         .iter()
         .filter(|n| n.namespace != 2)
-        .map(|n| n.parent_record_number | (u64::from(n.parent_sequence_number) << 48))
-        .collect();
-    ensure!(parents.len() == 1, "directory parent is ambiguous");
-    let parent = *parents.first().unwrap();
+        .map(|n| n.parent_record_number | (u64::from(n.parent_sequence_number) << 48));
+    let parent = parents.next().context("directory parent is ambiguous")?;
+    ensure!(
+        parents.all(|id| id == parent),
+        "directory parent is ambiguous"
+    );
+    Ok(parent)
+}
+
+fn check_directory_entries(
+    serial: u64,
+    f: &FileInventory,
+    n: &NamespaceFile,
+    optional: &BTreeMap<u64, String>,
+    expected: &BTreeMap<Vec<u16>, (u64, bool)>,
+    resource_row_bytes: Option<usize>,
+) -> Result<ProjectedDirectory> {
+    let parent = check_directory_binding(serial, f, n)?;
+    let owner = reference(f);
     let mut snapshots = vec![];
     for pass in [&n.before, &n.after] {
         let pass = pass.as_ref().context("missing native directory pass")?;

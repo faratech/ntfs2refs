@@ -59,6 +59,8 @@ $dataCases = @(
     '512-to-64k|-ClusterBytes 512 -TargetClusterBytes 65536 -Check'
     '4kn-4k|-SectorBytes 4096 -Check'
     '4kn-64k-to-64k|-SectorBytes 4096 -ClusterBytes 65536 -TargetClusterBytes 65536 -Check'
+    'large-records-to-4k|-LargeRecords -PartitionMB 8192 -Check'
+    'large-records-to-64k|-LargeRecords -PartitionMB 8192 -TargetClusterBytes 65536 -Check'
     "lived-in-64k|$lived -TargetClusterBytes 65536 -Check -Acceptance"
     "lived-in-512|$lived -ClusterBytes 512 -Check"
     'odd-size|-PartitionMB 51237 -Check'
@@ -77,6 +79,12 @@ $dataCases = @(
     # every other case, because none has this much memory for its volume.
     # It takes about nine minutes.
     'files-100k-mid|-Content minimal -Features manyfiles -FileCount 100000 -ConverterArgs --memory-limit=1240 -TimeoutMinutes 14'
+    # Interrupted under a limit and recovered by a fresh process held to the
+    # same limit: finalization and recovery ledgers follow the limit too.
+    'files-20k-limit-resume|-Content minimal -Features manyfiles -FileCount 20000 -ConverterArgs --memory-limit=480 -InterruptAt apply-seal-recorded -RecoveryMemoryLimitMiB 480'
+    # An 8 GiB volume of 50,000 files, where placement scratch met ReFS's
+    # own metadata allocations (#345).
+    'files-50k-8g|-Content minimal -Features manyfiles -FileCount 50000 -PartitionMB 8192 -Check'
     '4k-admin|-RunAs administrator -Check'
     'shared|-Siblings -Check -Acceptance'
     "shared-lived-in|-Siblings $lived -Check"
@@ -185,11 +193,44 @@ $dataCases = @(
     "review-recorded-resume|$lived -Review -InterruptAt review-recorded"
     "review-recorded-rollback|$lived -Review -InterruptAt review-recorded -RecoverMode rollback"
 )
+
+# Each recovery worker reopens the journal with the optional human report
+# damaged, then the harness restores the report for the independent listing.
+$transformationRecoveryCases = [ordered]@{
+    'wof-report-resume' = '-Features wof -AcceptPlain -Unattended'
+    'wof-report-rollback' = '-Features wof -AcceptPlain -Unattended'
+    'efs-report-resume' = '-Features efs -AcceptPlain -Unattended -RunAs administrator -ExpectProtectedPlainScratch'
+    'efs-report-rollback' = '-Features efs -AcceptPlain -Unattended -RunAs administrator -ExpectProtectedPlainScratch'
+    'cloud-report-resume' = '-Features cloud -AcceptPlain -Unattended -RunAs administrator'
+    'cloud-report-rollback' = '-Features cloud -AcceptPlain -Unattended -RunAs administrator'
+    'cloud-omit-report-resume' = '-Features cloud-down -AcceptPlain -Unattended -LeaveOutCloud'
+    'cloud-omit-report-rollback' = '-Features cloud-down -AcceptPlain -Unattended -LeaveOutCloud'
+    'projfs-report-resume' = '-Features projfs -TargetFormat standard -AcceptPlain -Unattended -RunAs administrator'
+    'projfs-report-rollback' = '-Features projfs -TargetFormat standard -AcceptPlain -Unattended -RunAs administrator'
+    'projfs-omit-report-resume' = '-Features projfs-down -TargetFormat standard -AcceptPlain -Unattended -LeaveOutCloud'
+    'projfs-omit-report-rollback' = '-Features projfs-down -TargetFormat standard -AcceptPlain -Unattended -LeaveOutCloud'
+    'dedup-report-resume' = '-Features dedup -TargetFormat standard -AcceptPlain -Unattended'
+    'dedup-report-rollback' = '-Features dedup -TargetFormat standard -AcceptPlain -Unattended'
+    'svi-report-resume' = '-Features svi-deep -RejectDamagedRecoveryFacts'
+    'svi-report-rollback' = '-Features svi-deep'
+}
+# Independently check the omissions planted by the provider-down fixtures.
+$requiredRecoveryOmissions = @{
+    'cloud-omit-report-resume' = "cloud_left_out`t\feature-cloud-down\synced\absent.bin", "cloud_left_out`t\feature-cloud-down\synced\partial.bin"
+    'projfs-omit-report-resume' = ,"projfs_left_out`t\feature-projfs-down\projected\absent.bin"
+}
+$transformationRecoveryArguments = @(foreach ($case in $transformationRecoveryCases.Keys) {
+    $action = ($case -split '-')[-1]
+    "$case|-Content minimal -Check $($transformationRecoveryCases[$case]) -InterruptAt apply-mid-ranges -RecoverMode $action -CorruptPlainReportOnRecovery"
+})
+$dataCases += @($transformationRecoveryArguments | Where-Object { $_ -cnotmatch '^(projfs|dedup)-' })
+
 $serverCases = @(
     # These ProjFS cases were qualified on the Server control OS with standard ReFS.
     'projfs-plain|-Content minimal -Features projfs -TargetFormat standard -Check -AcceptPlain -Unattended -RunAs administrator'
     'projfs-down|-Content minimal -Features projfs-down -TargetFormat standard -Check -AcceptPlain -Unattended -ExpectRefusal leave-out-cloud'
     'projfs-down-leave-out|-Content minimal -Features projfs-down -TargetFormat standard -Check -AcceptPlain -Unattended -LeaveOutCloud'
+    'dedup|-Content minimal -Features dedup -TargetFormat standard -Check -AcceptPlain -Unattended'
     'std-4k|-TargetFormat standard -Check'
     'std-64k|-TargetFormat standard -TargetClusterBytes 65536 -Check'
     'std-512-to-4k|-ClusterBytes 512 -TargetFormat standard -Check'
@@ -213,7 +254,7 @@ $serverCases = @(
     'std-apply-mid-rollback|-TargetFormat standard -InterruptAt apply-mid-ranges -RecoverMode rollback -Check'
     'std-handoff-resume|-TargetFormat standard -InterruptAt handoff-sealed -Check'
     'server-files-20k|-Content minimal -Features manyfiles -FileCount 20000 -TargetFormat default -Check'
-)
+) + @($transformationRecoveryArguments | Where-Object { $_ -cmatch '^(projfs|dedup)-' })
 # The Windows a VM runs from (Invoke-RunningWindowsAttempt.ps1). Each case
 # says what it has to end as: a run that was cut and recovered ends as what
 # its recovery left, and one whose cut fell elsewhere than asked is no pass.
@@ -257,4 +298,23 @@ function Get-GateRoundCaseRoute([string]$Name) {
     if ($Name -in @($fixtureRuns.Name) + @($fullRun.Name)) { return 'boot' }
     if ($Name -in $runningCases.Name) { return 'running' }
     return 'data'
+}
+
+function Get-LargePayloadCases {
+    param(
+        [Parameter(Mandatory)][ValidateSet('standard', 'dev-drive')][string]$TargetFormat,
+        [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$TimeoutMinutes
+    )
+    foreach ($volumeGiB in 100, 500) {
+        $partitionMiB = $volumeGiB * 1024
+        $payloadGiB = $volumeGiB * 3 / 5
+        $common = "-Content mixed -PartitionMB $partitionMiB -BigFileGB $payloadGiB -TargetFormat $TargetFormat -TimeoutMinutes $TimeoutMinutes -Check"
+        $aligned = "$common -Features bigfile,large-sparse -ClusterBytes 4096 -TargetClusterBytes 4096 -ExpectMajorityPayload in-place"
+
+        "payload-${volumeGiB}g-convert|$aligned -Acceptance"
+        "payload-${volumeGiB}g-resume|$aligned -InterruptAt apply-mid-ranges -RecoverMode resume -Acceptance"
+        "payload-${volumeGiB}g-rollback|$aligned -InterruptAt apply-mid-ranges -RecoverMode rollback"
+        "payload-${volumeGiB}g-copy|$common -Features bigfile,large-sparse -BigFileCompressed -ClusterBytes 512 -TargetClusterBytes 65536 -ExpectMajorityPayload shadow-copy -Acceptance"
+        "payload-${volumeGiB}g-near-full|$common -Features bigfile,large-sparse,full -ExpectFragmentedNearFull -ClusterBytes 4096 -TargetClusterBytes 4096 -Acceptance"
+    }
 }

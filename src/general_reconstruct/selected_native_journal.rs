@@ -879,7 +879,7 @@ impl BoundNativeCreationJournal {
         let quota_bytes = expected_journal_length
             .checked_add(arena.allocation_slack_bytes())
             .ok_or_else(|| anyhow::anyhow!("native journal quota overflow"))?;
-        let journal_quota = arena.reserve_group(
+        let journal_quota = arena.reserve_required_group(
             crate::artifact_arena::ArtifactGroup::NativeJournal,
             quota_bytes,
         )?;
@@ -957,11 +957,19 @@ impl BoundNativeCreationJournal {
             Storage::Buffered(file) => {
                 let observed =
                     observe_general_journal_file_with_profile(file, &self.binding, self.profile)?;
+                let quota = self.journal_quota.maximum_bytes()?;
                 ensure!(
                     self.marker_profile.is_none()
                         && observed.identity == self.identity
-                        && observed.file_bytes == 0,
-                    "fresh buffered native journal identity changed"
+                        && observed.file_bytes == 0
+                        && observed.number_of_links == 1
+                        && Path::new(&observed.final_path) == self.path.as_path()
+                        && (self.expected_journal_length..=quota)
+                            .contains(&observed.allocation_bytes),
+                    "fresh buffered native journal identity or preallocation changed at {}: {} allocated bytes, {} required, {quota} reserved",
+                    self.path.display(),
+                    observed.allocation_bytes,
+                    self.expected_journal_length
                 );
             }
             Storage::Constructing(file) => {
@@ -1208,6 +1216,31 @@ impl DurableIo for NativeSelectedJournal {
 }
 
 impl NativeSelectedJournal {
+    /// Reads exactly `bytes.len()` bytes at `offset`: one positional read a
+    /// time through a plain handle, where a seek and a read were two calls;
+    /// otherwise a seek and a read. Either way the journal is left after
+    /// them.
+    pub(crate) fn read_exact_at(&mut self, offset: u64, mut bytes: &mut [u8]) -> io::Result<()> {
+        if let Storage::Buffered(file) = &mut self.storage {
+            use std::os::windows::fs::FileExt;
+            let mut at = offset;
+            while !bytes.is_empty() {
+                let count = file.seek_read(bytes, at)?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "journal ended before the bytes asked for",
+                    ));
+                }
+                bytes = &mut bytes[count..];
+                at += count as u64;
+            }
+            return Ok(());
+        }
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(bytes)
+    }
+
     /// Actual sealed-body bridge only; the RW File is never returned to Root.
     pub(crate) fn qualify_sealed_partition_apply(
         &mut self,
@@ -1470,7 +1503,7 @@ impl NativeSelectedJournal {
     pub(crate) fn into_offline_prepared_terminal(
         &mut self,
         source: n2r_win32::offline_environment::OfflinePreparedSource,
-        closed: n2r_win32::offline_environment::OfflineClosedJournalObservation,
+        closed: Option<n2r_win32::offline_environment::OfflineClosedJournalObservation>,
         policy: &n2r_win32::HeldPagedWritePolicy,
         pins: &n2r_win32::PagedRecoveryPins<'_>,
         boot: &mut n2r_win32::recovery_boot::RecoveryBootGuard,
@@ -1479,8 +1512,17 @@ impl NativeSelectedJournal {
         events: &mut Vec<n2r_win32::NativeEvent>,
     ) -> Result<n2r_win32::offline_environment::OfflinePreparedTerminalSource> {
         self.require_prepared_body_seal()?;
-        match &mut self.storage {
-            Storage::Buffered(file) => Ok(source.into_terminal_metadata(
+        match (&mut self.storage, closed) {
+            (Storage::Buffered(file), None) => Ok(source.into_applied_terminal_metadata(
+                policy,
+                file,
+                pins,
+                boot,
+                outer,
+                qualification,
+                events,
+            )?),
+            (Storage::Buffered(file), Some(closed)) => Ok(source.into_terminal_metadata(
                 closed,
                 policy,
                 file,
@@ -1503,6 +1545,9 @@ impl NativeSelectedJournal {
     ) -> Result<n2r_win32::offline_environment::OfflinePreparedAvailableSource> {
         self.require_prepared_body_seal()?;
         match &mut self.storage {
+            Storage::Buffered(file) if source.verification_pending() => {
+                Ok(source.make_available_for_verification(policy, file, pins, boot, events)?)
+            }
             Storage::Buffered(file) => {
                 Ok(source.make_available_for_boot_restoration(policy, file, pins, boot, events)?)
             }
@@ -1687,7 +1732,7 @@ impl NativeSelectedJournal {
     pub(crate) fn into_offline_prepared_replay_terminal(
         &mut self,
         source: n2r_win32::offline_environment::OfflinePreparedSource,
-        closed: n2r_win32::offline_environment::OfflineClosedJournalObservation,
+        closed: Option<n2r_win32::offline_environment::OfflineClosedJournalObservation>,
         policy: &n2r_win32::HeldPagedWritePolicy,
         pins: &n2r_win32::PagedRecoveryPins<'_>,
         boot: &mut n2r_win32::recovery_boot::RecoveryBootGuard,
@@ -1696,17 +1741,28 @@ impl NativeSelectedJournal {
         events: &mut Vec<n2r_win32::NativeEvent>,
     ) -> Result<n2r_win32::offline_environment::OfflinePreparedTerminalSource> {
         self.require_prepared_body_seal()?;
-        match &mut self.storage {
-            Storage::Buffered(file) => Ok(source.into_terminal_metadata_after_replay(
-                closed,
-                policy,
-                file,
-                pins,
-                boot,
-                outer,
-                qualification,
-                events,
-            )?),
+        match (&mut self.storage, closed) {
+            (Storage::Buffered(file), None) => Ok(source
+                .into_applied_terminal_metadata_after_replay(
+                    policy,
+                    file,
+                    pins,
+                    boot,
+                    outer,
+                    qualification,
+                    events,
+                )?),
+            (Storage::Buffered(file), Some(closed)) => Ok(source
+                .into_terminal_metadata_after_replay(
+                    closed,
+                    policy,
+                    file,
+                    pins,
+                    boot,
+                    outer,
+                    qualification,
+                    events,
+                )?),
             _ => anyhow::bail!("same sealed prepared replay J absent"),
         }
     }

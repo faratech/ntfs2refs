@@ -513,7 +513,16 @@ fn prepare_and_arm_admitted(
         // Present only when the hidden laboratory switch armed the point of
         // the recovery environment.
         lab_fail_at: n2r_win32::lab_fail::armed()
-            .filter(|point| *point == n2r_win32::lab_fail::WINPE_BEFORE_APPLY)
+            .filter(|point| {
+                matches!(
+                    *point,
+                    n2r_win32::lab_fail::WINPE_BEFORE_APPLY
+                        | n2r_win32::lab_fail::WINPE_BEFORE_VERIFIED_HANDOFF
+                        | n2r_win32::lab_fail::WINPE_AFTER_VERIFIED_HANDOFF
+                        | n2r_win32::lab_fail::WINPE_TORN_VERIFIED_HANDOFF
+                        | n2r_win32::lab_fail::WINPE_FAIL_FINAL_VERIFICATION
+                )
+            })
             .map(str::to_owned),
     };
     save(&bootstrap, &offline_request, evidence)?;

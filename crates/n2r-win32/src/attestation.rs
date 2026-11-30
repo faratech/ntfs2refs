@@ -1,5 +1,5 @@
 //! Read-only native file-handle observations. These do not authorize conversion.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use std::{borrow::Cow, collections::BTreeSet, io};
 
 pub const MAX_FILES: usize = 256;
@@ -649,12 +649,26 @@ mod request_tests {
         assert!(request.validate().is_err());
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Query {
     pub class: i32,
     #[serde(with = "byte_text")]
     pub bytes: Vec<u8>,
     pub native_error: Option<i32>,
+}
+
+impl Serialize for Query {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = byte_text::WireBytes(&self.bytes);
+        if byte_text::writing_compact_file_row() {
+            return (self.class, bytes, self.native_error).serialize(serializer);
+        }
+        let mut query = serializer.serialize_struct("Query", 3)?;
+        query.serialize_field("class", &self.class)?;
+        query.serialize_field("bytes", &bytes)?;
+        query.serialize_field("native_error", &self.native_error)?;
+        query.end()
+    }
 }
 
 /// How the byte fields of an observation (`Query::bytes`,
@@ -671,26 +685,43 @@ pub struct Query {
 /// earlier build (a run it left interrupted, which a recovery reopens) reads
 /// as it did.
 pub(crate) mod byte_text {
-    use serde::{Deserializer, Serializer, de};
+    use serde::{Deserializer, Serialize, Serializer, de};
     use std::cell::Cell;
 
+    #[derive(Clone, Copy)]
+    enum Wire {
+        Ordinary,
+        Hex,
+        CompactFile,
+    }
+
     thread_local! {
-        static HEX: Cell<bool> = const { Cell::new(false) };
+        static WIRE: Cell<Wire> = const { Cell::new(Wire::Ordinary) };
     }
 
     /// While held, this thread writes byte fields as hex strings.
-    pub(crate) struct HexRows(bool);
-    pub(crate) fn hex_rows() -> HexRows {
-        HexRows(HEX.with(|hex| hex.replace(true)))
+    pub(crate) struct RowEncoding(Wire);
+    pub(crate) fn hex_rows() -> RowEncoding {
+        RowEncoding(WIRE.with(|wire| wire.replace(Wire::Hex)))
     }
-    impl Drop for HexRows {
+    /// Private file rows also omit names of the fixed fields in each query.
+    pub(crate) fn compact_file_rows() -> RowEncoding {
+        RowEncoding(WIRE.with(|wire| wire.replace(Wire::CompactFile)))
+    }
+    pub(super) fn writing_compact_file_row() -> bool {
+        WIRE.with(|wire| matches!(wire.get(), Wire::CompactFile))
+    }
+    impl Drop for RowEncoding {
         fn drop(&mut self) {
-            HEX.with(|hex| hex.set(self.0));
+            WIRE.with(|wire| wire.set(self.0));
         }
     }
 
+    #[derive(Serialize)]
+    pub(super) struct WireBytes<'a>(#[serde(serialize_with = "serialize")] pub &'a [u8]);
+
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        if HEX.with(Cell::get) {
+        if WIRE.with(|wire| !matches!(wire.get(), Wire::Ordinary)) {
             serializer.serialize_str(&hex::encode(bytes))
         } else {
             // What `Vec<u8>` writes by itself.
@@ -721,7 +752,7 @@ pub(crate) mod byte_text {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{Query, SecurityQuery};
+        use super::super::{IoctlQuery, Query, SecurityQuery};
 
         #[test]
         fn byte_fields_are_hex_only_inside_a_scope_and_read_in_either_form() {
@@ -770,6 +801,38 @@ pub(crate) mod byte_text {
                 serde_json::from_str::<Query>(r#"{"class":1,"bytes":[256],"native_error":null}"#)
                     .is_err()
             );
+        }
+
+        #[test]
+        fn only_file_rows_write_queries_as_positions() {
+            let query = Query {
+                class: 18,
+                bytes: vec![0, 0xff],
+                native_error: None,
+            };
+            let ioctl = IoctlQuery {
+                code: 1,
+                input: vec![7, 1],
+                bytes: vec![0, 0xff],
+                native_error: Some(5),
+            };
+            let named = serde_json::to_string(&ioctl).unwrap();
+            let _compact = super::compact_file_rows();
+            let query_row = serde_json::to_string(&query).unwrap();
+            let ioctl_row = serde_json::to_string(&ioctl).unwrap();
+            assert_eq!(query_row, r#"[18,"00ff",null]"#);
+            assert_eq!(ioctl_row, r#"[1,[7,1],"00ff",5]"#);
+            assert_eq!(serde_json::from_str::<Query>(&query_row).unwrap(), query);
+            assert_eq!(
+                serde_json::from_str::<IoctlQuery>(&ioctl_row).unwrap(),
+                ioctl
+            );
+            assert_eq!(serde_json::from_str::<IoctlQuery>(&named).unwrap(), ioctl);
+            {
+                let _named_hex = super::hex_rows();
+                assert_eq!(serde_json::to_string(&ioctl).unwrap(), named);
+            }
+            assert_eq!(serde_json::to_string(&ioctl).unwrap(), ioctl_row);
         }
     }
 }
@@ -1140,6 +1203,15 @@ pub trait NativeObservationDomain {
     fn check_deferred_row(&self, _index: usize, _row: &NativeObservationRow<'_>) -> io::Result<()> {
         Ok(())
     }
+    /// Whether every row this domain hands to the validation of its rows has
+    /// been held, before it is marked there, to the closure of its
+    /// identities over its request: its observation, logical and namespace
+    /// identities are its request's (`PagedNativeObservation`'s opening, or
+    /// [`Self::check_deferred_row`] where that was left to the
+    /// comparison). The default promises nothing.
+    fn closes_row_identities(&self) -> bool {
+        false
+    }
     /// Where the check of every row was left to the comparison
     /// ([`Self::validation_deferred`]), reserves now the working memory that
     /// check cannot do without, and holds it for it: called before the
@@ -1281,12 +1353,12 @@ pub struct NamespaceFile {
     pub before: Option<DirectoryCapture>,
     pub after: Option<DirectoryCapture>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectoryCapture {
     pub calls: Vec<Query>,
     pub refusal: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct IoctlQuery {
     pub code: u32,
     pub input: Vec<u8>,
@@ -1294,9 +1366,29 @@ pub struct IoctlQuery {
     pub bytes: Vec<u8>,
     pub native_error: Option<i32>,
 }
+
+impl Serialize for IoctlQuery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = ioctl_bytes::WireBytes(&self.bytes);
+        if byte_text::writing_compact_file_row() {
+            return (self.code, &self.input, bytes, self.native_error).serialize(serializer);
+        }
+        let mut query = serializer.serialize_struct("IoctlQuery", 4)?;
+        query.serialize_field("code", &self.code)?;
+        query.serialize_field("input", &self.input)?;
+        query.serialize_field("bytes", &bytes)?;
+        query.serialize_field("native_error", &self.native_error)?;
+        query.end()
+    }
+}
+
 mod ioctl_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     const MAX: usize = crate::bitmap_paging::PAGE_BYTES;
+
+    #[derive(Serialize)]
+    pub(super) struct WireBytes<'a>(#[serde(serialize_with = "serialize")] pub &'a [u8]);
+
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         if bytes.len() > MAX {
             return Err(serde::ser::Error::custom("native IOCTL blob exceeds bound"));
@@ -1562,6 +1654,7 @@ pub fn measured_domain_resources(
                 Some(owner.logical()?),
                 Some(owner.namespace()?),
             )?)?;
+            owner.add_paged_namespace_resources(&mut out)?;
         }
     } else {
         for index in 0..domain.len() {
@@ -1584,6 +1677,7 @@ pub fn measured_domain_resources(
             let owner = domain.row_view(index)?;
             let row = owner.namespace()?;
             out.merge(measured_row_resources(profile, None, None, Some(&row))?)?;
+            owner.add_paged_namespace_resources(&mut out)?;
         }
     }
     Ok(out)
@@ -1714,6 +1808,35 @@ fn validate_domain_resources_now(
         each_row(index, &row)?;
     }
     validate_domain_resources_irregular(domain)
+}
+
+/// Whether the validation of a regular paged `domain` needs no identity
+/// map: every row's four identities are its request's
+/// ([`NativeObservationDomain::closes_row_identities`]), and the request's
+/// record numbers strictly increase from row to row (paged selectors,
+/// checked on every row), each below 2^48 (`validate_request_row`), so no
+/// two rows share a reference. The map's three set equalities and its
+/// refusal of a repeated request then hold of every domain that passes
+/// those per-row checks, and it refuses no other: it was a map of every
+/// object of the volume, prepaid at 1.5 KiB each (3 GiB at two million
+/// files), for what each row's own checks already decide.
+fn identity_map_implied<D: NativeObservationDomain + ?Sized>(domain: &D) -> bool {
+    domain.closes_row_identities() && domain.header().request.has_paged_selectors()
+}
+
+/// The working memory the validation of the regular paged `domain` of
+/// `count` rows reserves for its identity map (`reserve_validation_working`):
+/// a page where the map is implied by each row's checks
+/// ([`identity_map_implied`]), else the map's bound.
+pub(crate) fn validation_identity_map_bytes<D: NativeObservationDomain + ?Sized>(
+    domain: &D,
+    count: usize,
+) -> io::Result<u64> {
+    if identity_map_implied(domain) {
+        Ok(4096)
+    } else {
+        validation_identity_bytes(count)
+    }
 }
 
 /// The working memory the validation of a regular paged domain of `count`
@@ -1848,7 +1971,11 @@ fn validate_regular_paged_resources(
                 )?,
             )?;
     }
-    let identity_bytes = validation_identity_bytes(count)?;
+    // Where each row's checks decide what the map would, no map is kept
+    // (`identity_map_implied`); each row's four identities are still held
+    // to its request's below.
+    let implied = identity_map_implied(domain);
+    let identity_bytes = validation_identity_map_bytes(domain, count)?;
     // Declared BEFORE the map so storage drops before its actual payment.
     let _identity_memory = domain.reserve_validation_working(identity_bytes)?;
     let mut identities = std::collections::BTreeMap::<u64, u8>::new();
@@ -1885,7 +2012,14 @@ fn validate_regular_paged_resources(
         }
         let row = owner.request();
         validate_request_row(&header.request, &row)?;
-        let flags = mark_native_identity(&mut identities, row.identity.reference(), 1, count)?;
+        // Implied: a reference repeated from an earlier row is a record
+        // number that does not increase, refused just below on this row,
+        // where the map refused it.
+        let flags = if implied {
+            0
+        } else {
+            mark_native_identity(&mut identities, row.identity.reference(), 1, count)?
+        };
         if flags & 1 != 0
             || (header.request.has_paged_selectors()
                 && previous.is_some_and(|n| n >= row.identity.record_number))
@@ -2093,6 +2227,7 @@ fn validate_regular_paged_resources(
             Some(owner.logical()?),
             Some(owner.namespace()?),
         )?)?;
+        owner.add_paged_namespace_resources(&mut actual)?;
         // Preserve the old THREE same_ids set checks, including valid
         // permutations, rather than adding a stronger per-row identity rule.
         // All four columns have count rows. A union of count unique requested
@@ -2103,7 +2238,15 @@ fn validate_regular_paged_resources(
             (owner.logical()?.identity.reference(), 4),
             (owner.namespace()?.identity.reference(), 8),
         ] {
-            mark_native_identity(&mut identities, identity, bit, count)?;
+            if implied {
+                // The domain's closure made each of them the request's
+                // before this row was marked; held to it here as well.
+                if identity != owner.request().identity.reference() {
+                    return Err(invalid());
+                }
+            } else {
+                mark_native_identity(&mut identities, identity, bit, count)?;
+            }
         }
         if deferred {
             // This row's own bounds, refused below for the domain, are
@@ -2140,8 +2283,8 @@ fn validate_regular_paged_resources(
                 a.native_semantic_byte_budget()
             })
         || a.namespace_evidence_bytes > limits.namespace_evidence_bytes as u64
-        || identities.len() != count
-        || identities.values().any(|flags| *flags != 15)
+        || (!implied
+            && (identities.len() != count || identities.values().any(|flags| *flags != 15)))
         || data.audit.limit_bytes != limits.logical_read_bytes
         || data.audit.reserved_bytes > limits.logical_read_bytes
         || data.audit.bytes_read > data.audit.reserved_bytes

@@ -48,6 +48,8 @@ pub mod record_store;
 mod security_input;
 pub mod source_domain;
 #[cfg(windows)]
+mod stream_evidence;
+#[cfg(windows)]
 pub use paged_files::PagedRawFiles;
 #[cfg(windows)]
 pub(crate) use paged_inspection::inspect_paged_with_layout_scope;
@@ -1956,6 +1958,18 @@ fn blocker(
     budget.push(&mut report.blockers, item, heap_bytes)
 }
 
+fn charge_attribute_heap(counter: &mut ReportBudget, attribute: &AttributeInventory) -> Result<()> {
+    counter.charge((attribute.name_utf16.capacity() * 2) as u64)?;
+    counter.charge((attribute.extents.capacity() * std::mem::size_of::<Extent>()) as u64)?;
+    if let Some(hash) = &attribute.resident_sha256 {
+        counter.charge(hash.capacity() as u64)?;
+    }
+    if let Some(data) = &attribute.resident_metadata_hex {
+        counter.charge(data.capacity() as u64)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn file_heap_bytes(file: &FileInventory) -> Result<u64> {
     let mut counter = ReportBudget {
         limit: u64::MAX,
@@ -1981,14 +1995,7 @@ pub(crate) fn file_heap_bytes(file: &FileInventory) -> Result<u64> {
         }
     }
     for attribute in &file.attributes {
-        counter.charge((attribute.name_utf16.capacity() * 2) as u64)?;
-        counter.charge((attribute.extents.capacity() * std::mem::size_of::<Extent>()) as u64)?;
-        if let Some(hash) = &attribute.resident_sha256 {
-            counter.charge(hash.capacity() as u64)?;
-        }
-        if let Some(data) = &attribute.resident_metadata_hex {
-            counter.charge(data.capacity() as u64)?;
-        }
+        charge_attribute_heap(&mut counter, attribute)?;
     }
     if let Some(attributes) = &file.extended_attributes {
         counter.charge(attributes.heap_bytes()?)?;

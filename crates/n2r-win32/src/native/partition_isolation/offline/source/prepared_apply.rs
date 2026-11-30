@@ -1,8 +1,8 @@
 //! Cold Windows-prepared AP activation. Actual opaque boot/J/source owners,
 //! no PE-fresh NTFS witness, JSON certificate, GPT repin or replay shortcut.
 use super::paged::{
-    self, OfflineClosedJournalObservation, OfflinePagedWriter, OfflineSourceApplyGate,
-    OfflineTerminalKind,
+    self, OfflineAppliedJournalObservation, OfflineClosedJournalObservation, OfflinePagedWriter,
+    OfflineSourceApplyGate, OfflineTerminalKind,
 };
 use super::prepared::{OfflinePreparedJournalQualification, OfflinePreparedSource};
 use super::*;
@@ -86,6 +86,37 @@ impl PreparedPublicationPin {
             "prepared same-held outer content changed",
         )
     }
+
+    fn require_verify_before_handoff(
+        &self,
+        outer: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        maximum: u64,
+    ) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct CoreVersion {
+            schema_version: u32,
+            kind: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct BundleVersion {
+            schema_version: u32,
+            kind: String,
+            core: CoreVersion,
+        }
+        self.revalidate(outer, pins, maximum)?;
+        outer.seek(SeekFrom::Start(0))?;
+        let bundle: BundleVersion =
+            serde_json::from_reader(std::io::Read::by_ref(outer).take(self.snapshot.file_bytes))
+                .map_err(io::Error::other)?;
+        require(
+            bundle.schema_version == 2
+                && bundle.kind == crate::journal_file::PREPARED_VERIFY_FIRST_BUNDLE_KIND
+                && bundle.core.schema_version == 2
+                && bundle.core.kind == crate::journal_file::PREPARED_VERIFY_FIRST_CORE_KIND,
+            "pending offline verification requires the authenticated v2 bundle protocol",
+        )
+    }
 }
 pub(super) struct PreparedWriteProtection<'a> {
     boot: &'a mut RecoveryBootGuard,
@@ -111,6 +142,24 @@ impl<'a> PreparedWriteProtection<'a> {
     }
 }
 impl OfflinePreparedSource {
+    pub fn verify_interrupted_handoff(
+        &mut self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<()> {
+        paged::authenticate(
+            &mut self.core,
+            policy,
+            journal,
+            pins,
+            crate::native::paged_recovery::PartitionJournalPhase::InterruptedHandoff,
+            events,
+        )
+        .map(|_| ())
+    }
+
     /// Root must first authenticate the held Windows READY bundle semantics and
     /// current metadata/extent fingerprint. SDK separately proves actual cold
     /// exclusion, same J/index/all-OLD and actual persistent recovery boot.
@@ -252,11 +301,114 @@ impl OfflinePreparedSource {
             events,
         )
     }
+
+    pub fn into_applied_terminal_metadata(
+        self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        boot: &mut RecoveryBootGuard,
+        outer: &mut File,
+        qualification: &OfflinePreparedJournalQualification,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflinePreparedTerminalSource> {
+        qualification.require_terminal_binding(&self, pins)?;
+        let publication = PreparedPublicationPin::from_actual(qualification, outer);
+        self.into_applied_terminal_with_publication(
+            policy,
+            journal,
+            pins,
+            boot,
+            outer,
+            publication,
+            events,
+        )
+    }
+
+    pub fn into_applied_terminal_metadata_after_replay(
+        self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        boot: &mut RecoveryBootGuard,
+        outer: &mut File,
+        qualification: &super::prepared_replay::OfflinePreparedReplayQualification,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflinePreparedTerminalSource> {
+        qualification.require_terminal_binding(&self, pins)?;
+        let publication = PreparedPublicationPin::from_replay(qualification, outer);
+        self.into_applied_terminal_with_publication(
+            policy,
+            journal,
+            pins,
+            boot,
+            outer,
+            publication,
+            events,
+        )
+    }
+
+    fn into_applied_terminal_with_publication(
+        mut self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        boot: &mut RecoveryBootGuard,
+        outer: &mut File,
+        publication: PreparedPublicationPin,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflinePreparedTerminalSource> {
+        publication.require_verify_before_handoff(
+            outer,
+            pins,
+            self.core.env.budget.ram_bytes / 8,
+        )?;
+        let applied = OfflineAppliedJournalObservation::authenticate(
+            &mut self.core,
+            policy,
+            journal,
+            pins,
+            events,
+        )?;
+        self.into_terminal_with_publication(
+            OfflinePreparedTerminalJournal::Applied(applied),
+            policy,
+            journal,
+            pins,
+            boot,
+            outer,
+            publication,
+            events,
+        )
+    }
     // Shared ONLY by the actual fresh/replay qualification wrappers. This
     // consumes source write entrypoints after current closed-J authentication.
     pub(super) fn into_closed_terminal_with_publication(
-        mut self,
+        self,
         closed: OfflineClosedJournalObservation,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        boot: &mut RecoveryBootGuard,
+        outer: &mut File,
+        publication: PreparedPublicationPin,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflinePreparedTerminalSource> {
+        self.into_terminal_with_publication(
+            OfflinePreparedTerminalJournal::Closed(closed),
+            policy,
+            journal,
+            pins,
+            boot,
+            outer,
+            publication,
+            events,
+        )
+    }
+
+    fn into_terminal_with_publication(
+        mut self,
+        terminal_journal: OfflinePreparedTerminalJournal,
         policy: &HeldPagedWritePolicy,
         journal: &mut File,
         pins: &PagedRecoveryPins<'_>,
@@ -272,7 +424,14 @@ impl OfflinePreparedSource {
         )?;
         boot.require_current_boot(&self.owner_token(), events)?;
         publication.revalidate(outer, pins, self.core.env.budget.ram_bytes / 8)?;
-        closed.revalidate_prepared(&mut self, policy, journal, pins, events)?;
+        match &terminal_journal {
+            OfflinePreparedTerminalJournal::Closed(closed) => {
+                closed.revalidate_prepared(&mut self, policy, journal, pins, events)?
+            }
+            OfflinePreparedTerminalJournal::Applied(applied) => {
+                applied.revalidate(&mut self.core, policy, journal, pins, events)?
+            }
+        }
         self.state(events)?;
         let file = OpenOptions::new()
             .read(true)
@@ -299,7 +458,7 @@ impl OfflinePreparedSource {
         )?;
         Ok(OfflinePreparedTerminalSource {
             source: self,
-            closed,
+            terminal_journal,
         })
     }
 }
@@ -315,11 +474,43 @@ impl OfflineClosedJournalObservation {
         self.revalidate(&mut source.core, policy, journal, pins, events)
     }
 }
-/// Actual closed-J source owner for the metadata/availability restoration
-/// protocol. Never Deserialize, Write, a raw File, AP, replay or live NTFS proof.
+enum OfflinePreparedTerminalJournal {
+    Closed(OfflineClosedJournalObservation),
+    Applied(OfflineAppliedJournalObservation),
+}
+
+impl OfflinePreparedTerminalJournal {
+    fn kind(&self) -> OfflineTerminalKind {
+        match self {
+            Self::Closed(closed) => closed.kind(),
+            Self::Applied(_) => OfflineTerminalKind::Handoff,
+        }
+    }
+
+    fn revalidate(
+        &self,
+        source: &mut OfflinePreparedSource,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Closed(closed) => {
+                closed.revalidate_prepared(source, policy, journal, pins, events)
+            }
+            Self::Applied(applied) => {
+                applied.revalidate(&mut source.core, policy, journal, pins, events)
+            }
+        }
+    }
+}
+
+/// Actual journal and source proof for the metadata/availability restoration
+/// protocol. Exposes no writer, replay, raw file, or live NTFS proof.
 pub struct OfflinePreparedTerminalSource {
     source: OfflinePreparedSource,
-    closed: OfflineClosedJournalObservation,
+    terminal_journal: OfflinePreparedTerminalJournal,
 }
 impl OfflinePreparedTerminalSource {
     pub fn binding(&self) -> &PartitionSourceBinding {
@@ -332,7 +523,13 @@ impl OfflinePreparedTerminalSource {
         self.source.owner_token()
     }
     pub fn terminal_kind(&self) -> OfflineTerminalKind {
-        self.closed.kind()
+        self.terminal_journal.kind()
+    }
+    pub fn verification_pending(&self) -> bool {
+        matches!(
+            self.terminal_journal,
+            OfflinePreparedTerminalJournal::Applied(_)
+        )
     }
     pub fn offline_environment_facts(&self) -> &OfflineOwningFacts {
         self.source.offline_environment_facts()
@@ -348,6 +545,36 @@ impl OfflinePreparedTerminalSource {
     /// not selected-source writable restoration, replay or boot selection.
     #[allow(clippy::too_many_arguments)]
     pub fn make_available_for_boot_restoration(
+        self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        boot: &mut RecoveryBootGuard,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflinePreparedAvailableSource> {
+        require(
+            !self.verification_pending(),
+            "boot restoration requires actual HND or ABT",
+        )?;
+        self.make_available(policy, journal, pins, boot, events)
+    }
+
+    pub fn make_available_for_verification(
+        self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        boot: &mut RecoveryBootGuard,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<OfflinePreparedAvailableSource> {
+        require(
+            self.verification_pending(),
+            "pending verification requires actual AP and all NEW data",
+        )?;
+        self.make_available(policy, journal, pins, boot, events)
+    }
+
+    fn make_available(
         mut self,
         policy: &HeldPagedWritePolicy,
         journal: &mut File,
@@ -355,7 +582,14 @@ impl OfflinePreparedTerminalSource {
         boot: &mut RecoveryBootGuard,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<OfflinePreparedAvailableSource> {
-        self.revalidate_closed(policy, journal, pins, boot, events)?;
+        boot.require_current_boot(&self.owner_token(), events)?;
+        self.terminal_journal
+            .revalidate(&mut self.source, policy, journal, pins, events)?;
+        let pending = self.verification_pending();
+        // WinRE can clear the disk read-only bit as it comes online. The
+        // authenticated BASICRO GPT entry protects the selected partition,
+        // and the terminal guard checks that its mounted volume enforces it.
+        let destination = 0;
         let before = self.source.core.state(events)?;
         require(
             matches!(before.actual.disk_attributes, 1 | 3)
@@ -364,7 +598,11 @@ impl OfflinePreparedTerminalSource {
         )?;
         checkpoint(
             &self.source.core.sink,
-            "offline-PREPARED-closed-before-availability-SET0",
+            if pending {
+                "offline-prepared-before-readonly-verification"
+            } else {
+                "offline-PREPARED-closed-before-availability-SET0"
+            },
             events,
         )?;
         let retained = self
@@ -389,9 +627,9 @@ impl OfflinePreparedTerminalSource {
         )?;
         // No raw data method is exposed or invoked on this management handle.
         // Failure does not run a restore/setter fallback.
-        set_attributes(&management, 0, events)?;
-        paged::gate_file_state(&management, &self.source.core, 0, events)?;
-        self.source.core.expected_attributes = 0;
+        set_attributes(&management, destination, events)?;
+        paged::gate_file_state(&management, &self.source.core, destination, events)?;
+        self.source.core.expected_attributes = destination;
         if let Some(lease) = self.source.core.prepared_exclusion.take() {
             require(
                 lease.management.is_none(),
@@ -412,19 +650,33 @@ impl OfflinePreparedTerminalSource {
         )?;
         let after = self.source.core.state(events)?;
         require(
-            after.actual.disk_attributes == 0 && after.actual.gpt == before.actual.gpt,
+            after.actual.disk_attributes == destination && after.actual.gpt == before.actual.gpt,
             "terminal availability changed source/sibling GPT or protection unexpectedly",
         )?;
-        self.closed
-            .revalidate_prepared(&mut self.source, policy, journal, pins, events)?;
+        self.terminal_journal
+            .revalidate(&mut self.source, policy, journal, pins, events)?;
         let mut available = OfflinePreparedAvailableSource {
             source: self.source,
-            closed: self.closed,
+            terminal_journal: self.terminal_journal,
         };
-        boot.accept_closed_available_source(&mut available, policy, journal, pins, events)?;
+        if pending {
+            boot.accept_readonly_verification_source(
+                &mut available,
+                policy,
+                journal,
+                pins,
+                events,
+            )?;
+        } else {
+            boot.accept_closed_available_source(&mut available, policy, journal, pins, events)?;
+        }
         checkpoint(
             &available.source.core.sink,
-            "offline-PREPARED-closed-availability-SET0-complete",
+            if pending {
+                "offline-prepared-readonly-verification-available"
+            } else {
+                "offline-PREPARED-closed-availability-SET0-complete"
+            },
             events,
         )?;
         Ok(available)
@@ -438,8 +690,12 @@ impl OfflinePreparedTerminalSource {
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<()> {
         boot.require_current_boot(&self.source.owner_token(), events)?;
-        self.closed
-            .revalidate_prepared(&mut self.source, policy, journal, pins, events)?;
+        let OfflinePreparedTerminalJournal::Closed(closed) = &self.terminal_journal else {
+            return Err(invalid(
+                "closed-journal restoration requires actual HND or ABT",
+            ));
+        };
+        closed.revalidate_prepared(&mut self.source, policy, journal, pins, events)?;
         boot.require_current_boot(&self.source.owner_token(), events)
     }
 }
@@ -459,7 +715,7 @@ impl Seek for OfflinePreparedTerminalSource {
 /// Boot restoration must accept this opaque owner, never its serialized facts.
 pub struct OfflinePreparedAvailableSource {
     source: OfflinePreparedSource,
-    closed: OfflineClosedJournalObservation,
+    terminal_journal: OfflinePreparedTerminalJournal,
 }
 impl OfflinePreparedAvailableSource {
     pub fn binding(&self) -> &PartitionSourceBinding {
@@ -469,7 +725,14 @@ impl OfflinePreparedAvailableSource {
         self.source.owner_token()
     }
     pub fn terminal_kind(&self) -> OfflineTerminalKind {
-        self.closed.kind()
+        self.terminal_journal.kind()
+    }
+
+    pub fn verification_pending(&self) -> bool {
+        matches!(
+            self.terminal_journal,
+            OfflinePreparedTerminalJournal::Applied(_)
+        )
     }
     pub fn offline_environment_facts(&self) -> &OfflineOwningFacts {
         self.source.offline_environment_facts()
@@ -490,9 +753,58 @@ impl OfflinePreparedAvailableSource {
         pins: &PagedRecoveryPins<'_>,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<()> {
+        require(
+            !self.verification_pending(),
+            "boot restoration requires actual closed HND/ABT",
+        )?;
+        self.revalidate_for_verification(policy, journal, pins, events)
+    }
+
+    pub(crate) fn revalidate_for_verification(
+        &mut self,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<()> {
         self.state(events)?;
-        self.closed
-            .revalidate_prepared(&mut self.source, policy, journal, pins, events)?;
+        self.terminal_journal
+            .revalidate(&mut self.source, policy, journal, pins, events)?;
         self.state(events).map(|_| ())
+    }
+
+    pub(super) fn close_verified_handoff(
+        mut self,
+        boot: &mut RecoveryBootGuard,
+        policy: &HeldPagedWritePolicy,
+        journal: &mut File,
+        pins: &PagedRecoveryPins<'_>,
+        torn_receipt: Option<&Path>,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<Self> {
+        let before = self.state(events)?;
+        boot.require_current_boot(&self.owner_token(), events)?;
+        let OfflinePreparedTerminalJournal::Applied(applied) = self.terminal_journal else {
+            return Err(invalid("offline HND requires an applied journal"));
+        };
+        let closed = applied.close_verified_handoff(
+            &mut self.source.core,
+            policy,
+            journal,
+            pins,
+            torn_receipt,
+            events,
+        )?;
+        self.terminal_journal = OfflinePreparedTerminalJournal::Closed(closed);
+        // The selected partition remains BasicRO across the handoff. The
+        // closed journal proof can now authorize its normal restoration.
+        let after = self.state(events)?;
+        require(
+            after.actual.gpt == before.actual.gpt,
+            "verified handoff availability changed the source or sibling GPT",
+        )?;
+        self.revalidate_closed(policy, journal, pins, events)?;
+        boot.accept_closed_available_source(&mut self, policy, journal, pins, events)?;
+        Ok(self)
     }
 }

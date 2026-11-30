@@ -35,11 +35,13 @@ struct PendingSpan {
     lane: usize,
 }
 
+/// A span a lane read, shared with the digests that hash its bytes where
+/// they lie (`ReadSeek::shared_next`): its buffer goes back to its lane
+/// when the last of them lets go.
 struct ActiveSpan {
     start: u64,
     length: usize,
-    lane: usize,
-    buffer: Vec<u8>,
+    buffer: n2r_win32::bulk_digest::SharedBytes,
 }
 
 struct PrefetchedSource<'a, R: ReadSeek> {
@@ -163,10 +165,9 @@ impl<'a, R: ReadSeek> PrefetchedSource<'a, R> {
         true
     }
 
+    /// The span goes; its buffer returns to its lane once nothing shares it.
     fn recycle_current(&mut self) {
-        if let Some(active) = self.current.take() {
-            let _ = self.lanes[active.lane].free.send(active.buffer);
-        }
+        self.current.take();
     }
 
     fn advance_to(&mut self, offset: u64) -> io::Result<bool> {
@@ -185,15 +186,22 @@ impl<'a, R: ReadSeek> PrefetchedSource<'a, R> {
             }
             let span = self.pending.pop_front().unwrap();
             self.recycle_current();
-            let buffer = self.lanes[span.lane]
-                .results
-                .recv()
-                .map_err(|_| io::Error::other("journal source prefetch lane stopped"))??;
+            let buffer = n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceWait, || {
+                self.lanes[span.lane].results.recv()
+            })
+            .map_err(|_| io::Error::other("journal source prefetch lane stopped"))??;
+            // Its lane has room for each of its buffers: this never waits.
+            let home = self.lanes[span.lane].free.clone();
             self.current = Some(ActiveSpan {
                 start: span.start,
                 length: span.length,
-                lane: span.lane,
-                buffer,
+                buffer: n2r_win32::bulk_digest::SharedBytes::pooled(
+                    buffer,
+                    span.length,
+                    move |buffer| {
+                        let _ = home.try_send(buffer);
+                    },
+                ),
             });
             self.pump();
             if offset < span.start + span.length as u64 {
@@ -221,7 +229,7 @@ impl<R: ReadSeek> Read for PrefetchedSource<'_, R> {
             let from = (self.position - active.start) as usize;
             let available = active.length - from;
             let count = out.len().min(available);
-            out[..count].copy_from_slice(&active.buffer[from..from + count]);
+            out[..count].copy_from_slice(&active.buffer.as_slice()[from..from + count]);
             self.position += count as u64;
             return Ok(count);
         }
@@ -229,6 +237,26 @@ impl<R: ReadSeek> Read for PrefetchedSource<'_, R> {
         let n = self.fallback.read(out)?;
         self.position += n as u64;
         Ok(n)
+    }
+}
+
+impl<R: ReadSeek> PrefetchedSource<'_, R> {
+    /// The next bytes from the span a lane read, shared rather than copied.
+    fn shared_next(
+        &mut self,
+        most: usize,
+    ) -> io::Result<Option<n2r_win32::bulk_digest::SharedBytes>> {
+        if most == 0 || self.position >= self.image_length || !self.advance_to(self.position)? {
+            return Ok(None);
+        }
+        let Some(active) = self.current.as_ref() else {
+            return Ok(None);
+        };
+        let from = (self.position - active.start) as usize;
+        let count = most.min(active.length - from);
+        let shared = active.buffer.slice(from..from + count);
+        self.position += count as u64;
+        Ok(Some(shared))
     }
 }
 
@@ -253,6 +281,13 @@ impl<R: ReadSeek> Seek for PrefetchedSource<'_, R> {
 impl<R: ReadSeek> ReadSeek for PrefetchedSource<'_, R> {
     fn byte_len(&mut self) -> io::Result<u64> {
         Ok(self.image_length)
+    }
+
+    fn shared_next(
+        &mut self,
+        most: usize,
+    ) -> io::Result<Option<n2r_win32::bulk_digest::SharedBytes>> {
+        PrefetchedSource::shared_next(self, most)
     }
 }
 
@@ -279,7 +314,11 @@ fn lane_loop<L: Read + Seek>(
 ) {
     let _sampled = n2r_win32::stack_sampler::helper();
     while let Ok((offset, length)) = jobs.recv() {
-        let Ok(mut buffer) = free.recv() else {
+        let Ok(mut buffer) =
+            n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceLaneWait, || {
+                free.recv()
+            })
+        else {
             return;
         };
         let res = reader
@@ -287,7 +326,12 @@ fn lane_loop<L: Read + Seek>(
             .and_then(|_| reader.read_exact(&mut buffer[..length]))
             .map(|()| buffer);
         let failed = res.is_err();
-        if results.send(res).is_err() || failed {
+        if n2r_win32::perf::waited(n2r_win32::perf::Point::JournalSourceLaneWait, || {
+            results.send(res)
+        })
+        .is_err()
+            || failed
+        {
             return;
         }
     }
@@ -336,6 +380,16 @@ impl ReadSeek for SourceReader<'_> {
         match self {
             Self::Prefetched(source) => source.byte_len(),
             Self::Direct(source) => source.byte_len(),
+        }
+    }
+
+    fn shared_next(
+        &mut self,
+        most: usize,
+    ) -> io::Result<Option<n2r_win32::bulk_digest::SharedBytes>> {
+        match self {
+            Self::Prefetched(source) => PrefetchedSource::shared_next(source, most),
+            Self::Direct(_) => Ok(None),
         }
     }
 }

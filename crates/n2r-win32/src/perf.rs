@@ -8,6 +8,15 @@
 //! their times overlap and do not sum to the phase time.
 //!
 //! The table only observes. It never changes what the converter does.
+/// A line of the run's timing on stderr, unless a progress bar holds the
+/// console ([`crate::console::prints_timing`]).
+macro_rules! timing_line {
+    ($($arg:tt)*) => {
+        if crate::console::prints_timing() {
+            eprintln!($($arg)*);
+        }
+    };
+}
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -45,6 +54,12 @@ points! {
     SourceObject => "source object observation",
     SourceNamespace => "source namespace observation",
     ShadowObject => "shadow object observation",
+    NativeReportSpill => "native report spill",
+    ReportBlockToScratch => "native report blocks moved from RAM to scratch",
+    ReportBlockInRam => "native report blocks kept in RAM after spilling",
+    MetadataBorrowed => "metadata growth using released scratch",
+    SortToRam => "temporary merge data reclaimed on disk after transfer to RAM",
+    OwnedDirectoryStream => "streamed shadow constructor directory",
     JournalScan => "journal scan",
     TargetCheck => "changed-range check",
     ContentRead => "file content read",
@@ -57,6 +72,11 @@ points! {
     // up, not wall clock.
     AtOnce => "objects at once (thread time)",
     InTurn => "objects in turn",
+    SpareBudgetRefusal => "spare reservations refused by the RAM budget",
+    SpareHeadroomRefusal => "spare reservations refused to retain mandatory headroom",
+    // Of those refused by the RAM budget, the ones that would have fitted
+    // had the caches the ledger held been given up: counted only.
+    SpareCacheCoveredRefusal => "spare refusals caches would have covered",
     // Calls only: one row of a sorted record store decoded from its text.
     // The rows of every store pass there, down to a few dozen bytes each,
     // and reading the clock at both ends of each would weigh on those: the
@@ -66,8 +86,83 @@ points! {
     // the owner's own "device read". Lanes read on their own threads: the
     // time is theirs added up, not wall clock.
     LaneRead => "lane read",
+    // Wall time a required writer waited for working storage to come back.
+    ScratchWait => "wait for working storage",
+    // Rows of a walk written to working storage, and read back from it.
+    RowsSpillWrite => "walk rows written to scratch",
+    RowsSpillRead => "walk rows read back from scratch",
+    // A chunk of a store decoded because the store was not held in memory.
+    StoreChunkDecode => "store chunk decode",
+    // Temporary RAM asked for instead of working storage, and refused.
+    TemporaryRefusal => "temporary RAM refused",
+    // A batch that ended before its size because its next object could not
+    // be paid for: one call per batch cut short.
+    BatchCut => "batches cut short for memory",
+    // Windows' own counts for this process, written as running totals just
+    // before every snapshot taken at a phase or step boundary (`sample_os`),
+    // so that a phase's line prints what the phase added. Operations are
+    // calls and transfers bytes; "other" is every call that is neither a
+    // read nor a write (opens, queries, controls).
+    PageFaults => "page faults",
+    ProcessReads => "process reads",
+    ProcessWrites => "process writes",
+    ProcessOtherIo => "process other I/O",
+    // Calls only, counted in the helpers that make them and not at each
+    // call site: files and directories opened or created, information
+    // queried of a handle (GetFileInformationByHandleEx, security reads),
+    // information set on a handle, device and file-system controls
+    // (DeviceIoControl), the file pointer moved before a read, and helper
+    // threads started. What a pass asks of Windows, against what it does.
+    Opens => "opens",
+    Queries => "queries",
+    Sets => "sets",
+    Controls => "controls",
+    Seeks => "seeks",
+    ThreadStarts => "thread starts",
+    // Time a thread of a byte mover was blocked on one side of its bounded
+    // channel ([`wait`]): the threads' time added up, not wall clock. A side
+    // that waits a long time is the faster one; the other sets the pace.
+    // The capture's read lanes waiting for a free buffer or for room for
+    // what they read, and the comparison waiting for a lane's next chunk.
+    CaptureLaneSendWait => "capture lane send wait",
+    CaptureTakeWait => "capture take wait",
+    // The capture waiting for a comparison worker's answer for the next
+    // chunk, and for room to hand a worker the next one.
+    CaptureCompareWait => "capture compare wait",
+    CaptureCompareSendWait => "capture compare send wait",
+    // The journal's source reads: its lanes waiting for room, and the
+    // journal waiting for the source bytes of its next rows.
+    JournalSourceLaneWait => "journal source lane send wait",
+    JournalSourceWait => "journal source wait",
+    // A reader waiting for a digest worker to take its bytes or to give a
+    // buffer back.
+    JournalDigestWait => "journal digest wait",
+    // The apply's writer waiting for the next staged write, and its reader
+    // waiting for the writer to take one or to give a buffer back.
+    ApplyWriterWait => "apply writer wait",
+    ApplyReaderWait => "apply reader wait",
+    // The process's processor time, as Windows counts it, written as running
+    // totals at the same boundaries as the counts above: the time is all
+    // threads' added up, and the calls are the times it was read.
+    UserCpu => "user CPU",
+    KernelCpu => "kernel CPU",
 }
 const COUNT: usize = LABELS.len();
+
+/// The points of the `threads:` line, in its order.
+const THREAD_POINTS: [Point; 11] = [
+    Point::CaptureLaneSendWait,
+    Point::CaptureTakeWait,
+    Point::CaptureCompareWait,
+    Point::CaptureCompareSendWait,
+    Point::JournalSourceLaneWait,
+    Point::JournalSourceWait,
+    Point::JournalDigestWait,
+    Point::ApplyWriterWait,
+    Point::ApplyReaderWait,
+    Point::UserCpu,
+    Point::KernelCpu,
+];
 
 static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static NANOS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
@@ -102,6 +197,19 @@ pub fn scope(point: Point) -> Scope {
     }
 }
 
+/// Time a thread is blocked on a channel, under one of the wait points:
+/// one call, and the time until the returned scope is dropped.
+pub fn wait(point: Point) -> Scope {
+    scope(point)
+}
+
+/// `blocking()` timed under the wait point `point`: for a receive or a send
+/// that is an expression of its own (`let Ok(x) = waited(..) else {..}`).
+pub fn waited<T>(point: Point, blocking: impl FnOnce() -> T) -> T {
+    let _waiting = wait(point);
+    blocking()
+}
+
 pub fn add_bytes(point: Point, bytes: u64) {
     BYTES[point as usize].fetch_add(bytes, Relaxed);
 }
@@ -126,6 +234,84 @@ pub fn flush(point: Point, file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// What a 32-bit counter that may have wrapped added since `last`.
+fn wrapped_delta(last: u32, now: u32) -> u64 {
+    u64::from(now.wrapping_sub(last))
+}
+
+/// The page fault count last read from Windows: a 32-bit count that wraps,
+/// so its running total is kept here as the sum of what each reading added.
+/// The lock also makes the readings and the totals move together, so that a
+/// total never goes down between two snapshots.
+static OS_LAST_FAULTS: Mutex<u32> = Mutex::new(0);
+
+/// The process's page faults, from Windows.
+fn page_fault_count() -> Option<u32> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process and an initialized structure
+    // whose size is given in `cb`.
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.PageFaultCount)
+}
+
+/// Writes Windows' counts for this process into their points, as running
+/// totals, and returns the totals of reads, writes, other operations and
+/// page faults. Two system calls: for phase and step boundaries only. A
+/// count Windows does not give is left where it was.
+fn sample_os() -> [u64; 4] {
+    let mut last_faults = OS_LAST_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(faults) = page_fault_count() {
+        CALLS[Point::PageFaults as usize].fetch_add(wrapped_delta(*last_faults, faults), Relaxed);
+        *last_faults = faults;
+    }
+    if let Ok(process) = crate::process_io::snapshot() {
+        for (point, calls, bytes) in [
+            (
+                Point::ProcessReads,
+                process.read_operation_count,
+                process.read_transfer_bytes,
+            ),
+            (
+                Point::ProcessWrites,
+                process.write_operation_count,
+                process.write_transfer_bytes,
+            ),
+            (
+                Point::ProcessOtherIo,
+                process.other_operation_count,
+                process.other_transfer_bytes,
+            ),
+        ] {
+            CALLS[point as usize].fetch_max(calls, Relaxed);
+            BYTES[point as usize].fetch_max(bytes, Relaxed);
+        }
+        // Windows counts processor time in units of 100 ns.
+        for (point, units) in [
+            (Point::UserCpu, process.user_time_100ns),
+            (Point::KernelCpu, process.kernel_time_100ns),
+        ] {
+            CALLS[point as usize].fetch_add(1, Relaxed);
+            NANOS[point as usize].fetch_max(units.saturating_mul(100), Relaxed);
+        }
+    }
+    [
+        Point::ProcessReads,
+        Point::ProcessWrites,
+        Point::ProcessOtherIo,
+        Point::PageFaults,
+    ]
+    .map(|point| CALLS[point as usize].load(Relaxed))
+}
+
 fn snapshot() -> [Row; COUNT] {
     std::array::from_fn(|index| {
         (
@@ -142,9 +328,9 @@ fn line(name: &str, seconds: f64, from: &[Row; COUNT], to: &[Row; COUNT]) -> Str
             (
                 index,
                 (
-                    to[index].0 - from[index].0,
-                    to[index].1 - from[index].1,
-                    to[index].2 - from[index].2,
+                    to[index].0.saturating_sub(from[index].0),
+                    to[index].1.saturating_sub(from[index].1),
+                    to[index].2.saturating_sub(from[index].2),
                 ),
             )
         })
@@ -165,9 +351,165 @@ fn line(name: &str, seconds: f64, from: &[Row; COUNT], to: &[Row; COUNT]) -> Str
     text
 }
 
+/// Reads, writes, other operations and page faults: what `sample_os` gives.
+type Ops = [u64; 4];
+
+fn ops_between(from: Ops, to: Ops) -> Ops {
+    std::array::from_fn(|index| to[index].saturating_sub(from[index]))
+}
+
+fn ops_add(total: Ops, more: Ops) -> Ops {
+    std::array::from_fn(|index| total[index].saturating_add(more[index]))
+}
+
+/// The `threads:` line of a phase: how long the byte movers' threads were
+/// blocked on each side of their channels, and the processor time the
+/// process used. Nothing when none of it moved.
+fn threads_line(name: &str, from: &[Row; COUNT], to: &[Row; COUNT]) -> Option<String> {
+    let mut text = format!("threads: {name}");
+    let mut any = false;
+    for point in THREAD_POINTS {
+        let index = point as usize;
+        let calls = to[index].0.saturating_sub(from[index].0);
+        let nanos = to[index].1.saturating_sub(from[index].1);
+        if calls == 0 && nanos == 0 {
+            continue;
+        }
+        any = true;
+        text.push_str(&format!(
+            " | {} {:.1}s x{calls}",
+            LABELS[index],
+            nanos as f64 / 1e9
+        ));
+    }
+    any.then_some(text)
+}
+
+/// The stores whose pages are read: one entry for each 8-byte purpose tag a
+/// metadata page file carries, the last for every purpose beyond the others.
+const PURPOSE_SLOTS: usize = 32;
+const OTHER_PURPOSES: [u8; 8] = *b"(others)";
+struct PageLoads {
+    entries: [([u8; 8], u64, u64); PURPOSE_SLOTS],
+    used: usize,
+}
+static PAGE_LOADS: Mutex<PageLoads> = Mutex::new(PageLoads {
+    entries: [([0; 8], 0, 0); PURPOSE_SLOTS],
+    used: 0,
+});
+
+/// A page of `bytes` was loaded from a metadata page file of `purpose`.
+/// Takes a lock: for a page load, which costs a read and a check of the
+/// page, not for anything done per record.
+pub fn add_page_load(purpose: [u8; 8], bytes: u64) {
+    let mut loads = PAGE_LOADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    add_to_page_loads(&mut loads, purpose, bytes);
+}
+
+fn add_to_page_loads(loads: &mut PageLoads, purpose: [u8; 8], bytes: u64) {
+    let used = loads.used;
+    let slot = match loads.entries[..used]
+        .iter()
+        .position(|(known, _, _)| *known == purpose)
+    {
+        Some(slot) => slot,
+        None if used < PURPOSE_SLOTS - 1 => {
+            loads.entries[used] = (purpose, 0, 0);
+            loads.used += 1;
+            used
+        }
+        None => {
+            if used < PURPOSE_SLOTS {
+                loads.entries[used] = (OTHER_PURPOSES, 0, 0);
+                loads.used += 1;
+            }
+            PURPOSE_SLOTS - 1
+        }
+    };
+    let (_, calls, total) = &mut loads.entries[slot];
+    *calls = calls.saturating_add(1);
+    *total = total.saturating_add(bytes);
+}
+
+/// A purpose tag as text for a line: printable ASCII, with what is not (and
+/// the separator of the line's items) shown as a dot, and the padding off.
+fn purpose_text(purpose: &[u8; 8]) -> String {
+    let end = purpose
+        .iter()
+        .rposition(|byte| *byte != 0 && *byte != b' ')
+        .map_or(0, |last| last + 1);
+    purpose[..end]
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii_graphic() && byte != b'|' {
+                byte as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// Forgets the page loads counted so far.
+fn clear_page_loads() {
+    PAGE_LOADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .used = 0;
+}
+
+/// The `page-loads:` line of a phase, from the loads since the last one,
+/// which it clears: the stores read the most bytes of first.
+fn page_loads_line(name: &str) -> Option<String> {
+    let mut loads = PAGE_LOADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let used = loads.used;
+    let mut entries = loads.entries[..used].to_vec();
+    loads.used = 0;
+    drop(loads);
+    entries.retain(|(_, calls, _)| *calls > 0);
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+    let mut text = format!("page-loads: {name}");
+    for (purpose, calls, bytes) in entries {
+        text.push_str(&format!(
+            " | {} x{calls} {:.2} GB",
+            purpose_text(&purpose),
+            bytes as f64 / (1u64 << 30) as f64
+        ));
+    }
+    Some(text)
+}
+
+/// Prints the lines of a phase that ended with the counters at `now`.
+fn print_phase(previous: &Current, now: &[Row; COUNT]) {
+    timing_line!(
+        "{}",
+        line(
+            &previous.name,
+            previous.started.elapsed().as_secs_f64(),
+            &previous.at_start,
+            now
+        )
+    );
+    if let Some(threads) = threads_line(&previous.name, &previous.at_start, now) {
+        timing_line!("{threads}");
+    }
+    if let Some(loads) = page_loads_line(&previous.name) {
+        timing_line!("{loads}");
+    }
+}
+
 struct Steps {
-    current: Option<(&'static str, Instant)>,
-    done: Vec<(&'static str, f64)>,
+    // The running step, when it started and the process's operation counts
+    // then.
+    current: Option<(&'static str, Instant, Ops)>,
+    done: Vec<(&'static str, f64, Ops)>,
     // What each step of the phase could not do without at its highest, and
     // what held it then.
     memory: Vec<(&'static str, u64, String)>,
@@ -217,47 +559,79 @@ fn file_step_memory(
 /// For the handful of large steps of a phase, not for anything per object.
 pub fn step(name: &'static str) {
     crate::stack_sampler::note_step(name);
+    let ops = sample_os();
     let mut steps = STEPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((previous, started)) = steps.current.take() {
+    end_step(&mut steps, ops);
+    steps.current = Some((name, Instant::now(), ops));
+}
+
+/// Ends the running step, if there is one, and adds its time and operations
+/// to those of earlier runs of a step of that name.
+fn end_step(steps: &mut Steps, ops: Ops) {
+    if let Some((previous, started, ops_at_start)) = steps.current.take() {
         let seconds = started.elapsed().as_secs_f64();
-        match steps.done.iter_mut().find(|(done, _)| *done == previous) {
-            Some((_, total)) => *total += seconds,
-            None => steps.done.push((previous, seconds)),
+        let added = ops_between(ops_at_start, ops);
+        match steps.done.iter_mut().find(|(done, _, _)| *done == previous) {
+            Some((_, total, total_ops)) => {
+                *total += seconds;
+                *total_ops = ops_add(*total_ops, added);
+            }
+            None => steps.done.push((previous, seconds, added)),
         }
-        end_step_memory(&mut steps, previous);
+        end_step_memory(steps, previous);
     }
-    steps.current = Some((name, Instant::now()));
+}
+
+/// The `ops-steps:` line: what each step had Windows do, read off the
+/// process's own counts at the step boundaries.
+fn ops_steps_line(phase: &str, done: &[(&'static str, f64, Ops)]) -> String {
+    let mut text = format!("ops-steps: {phase}");
+    for (name, _, [reads, writes, other, faults]) in done {
+        text.push_str(&format!(" | {name} r{reads} w{writes} o{other} pf{faults}"));
+    }
+    text
 }
 
 /// Ends the current step and prints every step of the phase that just ended.
-fn finish_steps(phase: &str) {
+/// `ops` are the process's operation counts at the phase's end.
+fn finish_steps(phase: &str, ops: Ops) {
     let mut steps = STEPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((previous, started)) = steps.current.take() {
-        let seconds = started.elapsed().as_secs_f64();
-        match steps.done.iter_mut().find(|(done, _)| *done == previous) {
-            Some((_, total)) => *total += seconds,
-            None => steps.done.push((previous, seconds)),
-        }
-        end_step_memory(&mut steps, previous);
-    }
+    end_step(&mut steps, ops);
     if steps.done.is_empty() {
         return;
     }
+    let done = std::mem::take(&mut steps.done);
     let mut text = format!("timing-steps: {phase}");
-    for (name, seconds) in steps.done.drain(..) {
+    for (name, seconds, _) in &done {
         text.push_str(&format!(" | {name} {seconds:.1}s"));
     }
-    eprintln!("{text}");
+    timing_line!("{text}");
+    timing_line!("{}", ops_steps_line(phase, &done));
     // What the steps could not do without, for those that held a sixteenth
     // of the ledger or more, each with its three largest reservations:
     // where a volume's memory goes, step by step, and not only at the one
     // moment the whole run peaked.
     let floor = LEDGER_LIMIT.load(Relaxed) / 16;
     let mut text = String::new();
+    // The live ceiling the machine allowed at its lowest and highest in the
+    // phase, and the largest single request the run could not do without.
+    let low = CEILING_LOW.swap(u64::MAX, Relaxed);
+    let high = CEILING_HIGH.swap(0, Relaxed);
+    let largest = LARGEST_NEEDED.swap(0, Relaxed);
+    if high != 0 {
+        text.push_str(&format!(
+            " | live ceiling {}..{} MiB",
+            low.min(high) >> 20,
+            high >> 20
+        ));
+    }
+    if largest != 0 {
+        text.push_str(&format!(" | largest single request {} MiB", largest >> 20));
+    }
     for (name, peak, holders) in steps.memory.drain(..) {
         if peak >= floor.max(1) {
             let largest: Vec<&str> = holders.split(", ").take(3).collect();
@@ -269,13 +643,68 @@ fn finish_steps(phase: &str) {
         }
     }
     if !text.is_empty() {
-        eprintln!("memory-steps: {phase}{text}");
+        timing_line!("memory-steps: {phase}{text}");
+    }
+}
+
+/// Work done before the first phase, which is not part of the conversion's
+/// total: the inspection of a data volume before it is converted.
+static PREPHASE: Mutex<Option<Current>> = Mutex::new(None);
+
+/// Ends the pre-phase it was returned for when dropped ([`end_prephase`]).
+#[must_use = "the pre-phase ends when this is dropped"]
+pub struct Prephase(());
+impl Drop for Prephase {
+    fn drop(&mut self) {
+        end_prephase();
+    }
+}
+
+/// Starts a named pre-phase: work before the conversion's first [`phase`],
+/// printed under its own `timing:` line (and `threads:`, `timing-steps:`
+/// lines as a phase's) when it ends, but not counted in the run's TOTAL,
+/// whose clock starts with the first phase. Nothing while a phase or
+/// another pre-phase runs.
+pub fn prephase(name: &str) -> Prephase {
+    let running = CURRENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some();
+    let mut prephase = PREPHASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !running && prephase.is_none() {
+        crate::stack_sampler::note_phase(name);
+        sample_os();
+        clear_page_loads();
+        *prephase = Some(Current {
+            name: name.to_owned(),
+            started: Instant::now(),
+            at_start: snapshot(),
+        });
+    }
+    Prephase(())
+}
+
+/// Ends the running pre-phase, if there is one, and prints what it cost.
+pub fn end_prephase() {
+    let previous = PREPHASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(previous) = previous {
+        let ops = sample_os();
+        print_phase(&previous, &snapshot());
+        finish_steps(&previous.name, ops);
     }
 }
 
 /// Starts a named phase and prints what the previous one cost.
 pub fn phase(name: &str) {
+    crate::console::phase(name);
+    end_prephase();
     crate::stack_sampler::note_phase(name);
+    let ops = sample_os();
     let now = snapshot();
     PROCESS_START
         .lock()
@@ -285,16 +714,12 @@ pub fn phase(name: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(previous) = current.take() {
-        eprintln!(
-            "{}",
-            line(
-                &previous.name,
-                previous.started.elapsed().as_secs_f64(),
-                &previous.at_start,
-                &now
-            )
-        );
-        finish_steps(&previous.name);
+        print_phase(&previous, &now);
+        finish_steps(&previous.name, ops);
+    } else {
+        // Page loads count from the start of the first phase, as the other
+        // points do from its snapshot.
+        clear_page_loads();
     }
     *current = Some(Current {
         name: name.to_owned(),
@@ -351,6 +776,23 @@ fn holders_due(needed: u64, described: u64, limit: u64) -> bool {
         .is_some_and(|due| needed >= due)
 }
 
+static CEILING_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
+static CEILING_HIGH: AtomicU64 = AtomicU64::new(0);
+static LARGEST_NEEDED: AtomicU64 = AtomicU64::new(0);
+
+/// The ceiling a sample of the machine allowed the ledger (what it holds and
+/// what Windows has available beyond what is kept free). At most a few times
+/// a second.
+pub fn note_ceiling(bytes: u64) {
+    CEILING_LOW.fetch_min(bytes, Relaxed);
+    CEILING_HIGH.fetch_max(bytes, Relaxed);
+}
+
+/// A single reservation the run could not do without was asked for.
+pub fn note_needed_request(bytes: u64) {
+    LARGEST_NEEDED.fetch_max(bytes, Relaxed);
+}
+
 /// How far a run that fits itself to the machine went beyond the memory it
 /// set aside when it started, at the most.
 static BEYOND_BUDGET: AtomicU64 = AtomicU64::new(0);
@@ -394,7 +836,7 @@ pub fn interim_memory() {
         .lock()
         .map(|holders| format!("{} MiB: {}", holders.0 >> 20, holders.1))
         .unwrap_or_default();
-    eprintln!(
+    timing_line!(
         "memory-so-far: reservations peaked at {} MiB with {} MiB set aside at the start; needed at most {} MiB; in this step {}; {} caches given up",
         peak >> 20,
         LEDGER_LIMIT.load(Relaxed) >> 20,
@@ -402,7 +844,7 @@ pub fn interim_memory() {
         step,
         crate::evict::times_given_up()
     );
-    eprintln!(
+    timing_line!(
         "memory-now: reservations hold {} MiB, of which {} MiB are needed",
         LEDGER_NOW.0.load(Relaxed) >> 20,
         LEDGER_NOW.1.load(Relaxed) >> 20
@@ -465,29 +907,23 @@ fn memory_line(
 /// Prints the last phase and the totals. Safe to call more than once.
 pub fn finish() {
     crate::stack_sampler::finish();
+    end_prephase();
+    let ops = sample_os();
     let now = snapshot();
     let previous = CURRENT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     if let Some(previous) = previous {
-        eprintln!(
-            "{}",
-            line(
-                &previous.name,
-                previous.started.elapsed().as_secs_f64(),
-                &previous.at_start,
-                &now
-            )
-        );
-        finish_steps(&previous.name);
+        print_phase(&previous, &now);
+        finish_steps(&previous.name, ops);
     }
     let started = PROCESS_START
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     if let Some(started) = started {
-        eprintln!(
+        timing_line!(
             "{}",
             line(
                 "TOTAL",
@@ -498,7 +934,7 @@ pub fn finish() {
         );
         let peak = LEDGER_PEAK.load(Relaxed);
         if peak != 0 {
-            eprintln!(
+            timing_line!(
                 "{}",
                 memory_line(
                     LEDGER_LIMIT.load(Relaxed),
@@ -510,7 +946,7 @@ pub fn finish() {
             );
             let beyond = BEYOND_BUDGET.load(Relaxed);
             if beyond != 0 {
-                eprintln!(
+                timing_line!(
                     "memory-beyond: the run went on with {} MiB beyond what it set aside, which Windows could still give from the page file",
                     beyond >> 20
                 );
@@ -518,7 +954,7 @@ pub fn finish() {
             if let Ok(holders) = LEDGER_HOLDERS.lock()
                 && !holders.1.is_empty()
             {
-                eprintln!(
+                timing_line!(
                     "memory-held: with {} MiB needed, the largest reservations were {}",
                     holders.0 >> 20,
                     holders.1
@@ -526,8 +962,14 @@ pub fn finish() {
             }
             let given_up = crate::evict::times_given_up();
             if given_up != 0 {
-                eprintln!(
+                timing_line!(
                     "memory-caches: memory was short, and the run gave up {given_up} of the caches it holds only to go faster, those used longest ago first"
+                );
+            }
+            let last_resort = crate::evict::times_last_resort();
+            if last_resort != 0 {
+                timing_line!(
+                    "memory-last-resort: {last_resort} times a reservation the run needed found no room until rows it held went to working storage"
                 );
             }
         }
@@ -620,6 +1062,147 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("freeze check"), "{text}");
+    }
+
+    /// Windows' page fault count is 32 bits and wraps; what each reading
+    /// added is still right across the wrap.
+    #[test]
+    fn a_wrapped_page_fault_count_still_adds_what_it_counted() {
+        assert_eq!(wrapped_delta(0, 5), 5);
+        assert_eq!(wrapped_delta(100, 100), 0);
+        assert_eq!(wrapped_delta(u32::MAX - 1, 3), 5);
+        assert_eq!(wrapped_delta(0, u32::MAX), u64::from(u32::MAX));
+    }
+
+    /// The process's own counts are running totals that never go down, so
+    /// that the line of a phase prints what it added.
+    #[test]
+    fn the_process_counts_are_running_totals() {
+        let first = sample_os();
+        // A page fault and a read of this process's own: touch fresh memory
+        // and read a file.
+        let fresh = vec![1u8; 1 << 22];
+        assert!(fresh.iter().all(|byte| *byte == 1));
+        let _ = std::fs::read(std::env::current_exe().unwrap());
+        let second = sample_os();
+        for index in 0..4 {
+            assert!(second[index] >= first[index], "{first:?} {second:?}");
+        }
+        assert!(second[0] > 0 && second[3] > 0, "{second:?}");
+        let text = line("example", 1.0, &[(0, 0, 0); COUNT], &snapshot());
+        assert!(
+            text.contains(" | page faults ") && text.contains(" | process reads "),
+            "{text}"
+        );
+    }
+
+    /// A step that runs twice in a phase is one entry, with the time and the
+    /// operations of both runs.
+    #[test]
+    fn a_step_that_runs_again_adds_its_operations() {
+        let mut steps = Steps {
+            current: None,
+            done: Vec::new(),
+            memory: Vec::new(),
+        };
+        let at = Instant::now();
+        steps.current = Some(("walk", at, [1, 2, 3, 4]));
+        end_step(&mut steps, [11, 12, 13, 14]);
+        steps.current = Some(("place", at, [11, 12, 13, 14]));
+        end_step(&mut steps, [12, 12, 13, 20]);
+        steps.current = Some(("walk", at, [12, 12, 13, 20]));
+        end_step(&mut steps, [17, 13, 13, 20]);
+        let ops: Vec<_> = steps
+            .done
+            .iter()
+            .map(|(name, _, ops)| (*name, *ops))
+            .collect();
+        assert_eq!(ops, [("walk", [15, 11, 10, 10]), ("place", [1, 0, 0, 6])]);
+        assert_eq!(
+            ops_steps_line("apply", &steps.done),
+            "ops-steps: apply | walk r15 w11 o10 pf10 | place r1 w0 o0 pf6"
+        );
+    }
+
+    /// The `threads:` line has the wait points and the processor time that
+    /// moved in the phase, in a fixed order, and nothing else.
+    #[test]
+    fn the_threads_line_has_the_waits_and_the_processor_time() {
+        let from = [(0, 0, 0); COUNT];
+        let mut to = [(0, 0, 0); COUNT];
+        assert_eq!(threads_line("apply", &from, &to), None);
+        to[Point::KernelCpu as usize] = (2, 1_500_000_000, 0);
+        to[Point::ApplyWriterWait as usize] = (7, 2_000_000_000, 0);
+        to[Point::Opens as usize] = (9, 0, 0);
+        assert_eq!(
+            threads_line("apply", &from, &to).as_deref(),
+            Some("threads: apply | apply writer wait 2.0s x7 | kernel CPU 1.5s x2")
+        );
+    }
+
+    /// A pre-phase is printed when it ends and does not start the clock of
+    /// the run's total, which the first phase starts.
+    #[test]
+    fn a_prephase_does_not_start_the_total_clock() {
+        {
+            let _prephase = prephase("check-inspection");
+            assert!(PREPHASE.lock().unwrap().is_some());
+        }
+        assert!(PREPHASE.lock().unwrap().is_none());
+        assert!(PROCESS_START.lock().unwrap().is_none());
+    }
+
+    /// Page loads are told apart by their store's purpose, up to a fixed
+    /// number of stores; the rest share one entry.
+    #[test]
+    fn page_loads_are_counted_by_store() {
+        let mut loads = PageLoads {
+            entries: [([0; 8], 0, 0); PURPOSE_SLOTS],
+            used: 0,
+        };
+        add_to_page_loads(&mut loads, *b"walkrows", 100);
+        add_to_page_loads(&mut loads, *b"names\0\0\0", 10);
+        add_to_page_loads(&mut loads, *b"walkrows", 50);
+        assert_eq!(loads.used, 2);
+        assert_eq!(loads.entries[0], (*b"walkrows", 2, 150));
+        for tag in 0..40u8 {
+            add_to_page_loads(&mut loads, [b'p', tag, 0, 0, 0, 0, 0, 0], 1);
+        }
+        assert_eq!(loads.used, PURPOSE_SLOTS);
+        let (others, calls, bytes) = loads.entries[PURPOSE_SLOTS - 1];
+        // Two stores and 29 of the forty have entries of their own.
+        assert_eq!((others, calls, bytes), (OTHER_PURPOSES, 11, 11));
+        assert_eq!(purpose_text(b"names\0\0\0"), "names");
+        assert_eq!(purpose_text(b"a|b\x01 c  "), "a.b..c");
+    }
+
+    #[test]
+    fn a_wait_is_one_call_with_its_time() {
+        let before = snapshot();
+        let answer = waited(Point::CaptureTakeWait, || 42);
+        assert_eq!(answer, 42);
+        let after = snapshot();
+        let index = Point::CaptureTakeWait as usize;
+        assert!(after[index].0 > before[index].0);
+    }
+
+    /// The process's processor time is read with its other counts, in
+    /// nanoseconds.
+    #[test]
+    fn the_processor_time_is_read_as_a_running_total() {
+        let before = snapshot();
+        let spin = Instant::now();
+        let mut sum = 0u64;
+        while spin.elapsed().as_millis() < 50 {
+            sum = sum.wrapping_add(std::hint::black_box(1));
+        }
+        assert!(sum > 0);
+        sample_os();
+        let after = snapshot();
+        let user = Point::UserCpu as usize;
+        assert!(after[user].0 > before[user].0);
+        assert!(after[user].1 >= before[user].1);
+        assert!(after[user].1 > 0, "{:?}", after[user]);
     }
 
     #[test]

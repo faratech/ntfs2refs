@@ -14,6 +14,8 @@ use n2r_win32::{
 use serde::Serialize;
 use std::{borrow::Cow, io};
 
+mod comparison_rows;
+
 pub struct PagedObservationRequest<'a> {
     source: &'a PagedInspection,
     request: Request,
@@ -28,8 +30,16 @@ impl<'a> PagedObservationRequest<'a> {
         binding: &GeneralDiskBinding,
         budget: ResourceBudget,
         policy: VerificationPolicy,
+        cached_native_admission: Option<SourceResourceAdmission>,
     ) -> Result<Self> {
-        Self::new_with_known(source, binding, budget, policy, None)
+        Self::new_with_known(
+            source,
+            binding,
+            budget,
+            policy,
+            None,
+            cached_native_admission,
+        )
     }
     /// As [`new`](Self::new), for a caller that holds the admission an
     /// earlier selector of this process counted for the same source.
@@ -43,12 +53,13 @@ impl<'a> PagedObservationRequest<'a> {
     /// of them now: the source's pin, its record and row counts, the budget
     /// and the namespace policy. Anything else, and every other process
     /// (`--recheck-everything`, inside the gate), counts again.
-    pub(crate) fn new_with_known(
+    fn new_with_known(
         source: &'a PagedInspection,
         binding: &GeneralDiskBinding,
         budget: ResourceBudget,
         policy: VerificationPolicy,
         known: Option<SourceResourceAdmission>,
+        observed: Option<SourceResourceAdmission>,
     ) -> Result<Self> {
         binding.validate()?;
         budget.validate()?;
@@ -80,10 +91,31 @@ impl<'a> PagedObservationRequest<'a> {
         let pin_bytes: [u8; 32] = hex::decode(&pin)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("paged source pin length differs"))?;
-        let admit = if windows_paths {
-            SourceResourceAdmission::new_windows
-        } else {
-            SourceResourceAdmission::new
+        // A new run is admitted on what it holds (schema 3); the Windows
+        // native allocation is pinned by its pages, as schema 2 pinned it.
+        let new_admission = |sha, mft, raw, files, directories, streams, budget| {
+            SourceResourceAdmission::new_held(
+                sha,
+                mft,
+                raw,
+                files,
+                directories,
+                streams,
+                budget,
+                windows_paths,
+            )
+        };
+        let admit = |files, directories, streams| -> io::Result<_> {
+            let fresh = new_admission(
+                pin_bytes,
+                header.mft_record_count,
+                source.file_count(),
+                files,
+                directories,
+                streams,
+                budget,
+            )?;
+            Ok(observed.map_or(fresh, |saved| fresh.with_artifact_formats_of(saved)))
         };
         // The known counts stand only where this constructor makes the very
         // same admission of them; a refusal here is no refusal of the run,
@@ -91,17 +123,9 @@ impl<'a> PagedObservationRequest<'a> {
         let recounted = known
             .filter(|_| !n2r_win32::verify_policy::full_unremembered())
             .and_then(|known| {
-                admit(
-                    pin_bytes,
-                    header.mft_record_count,
-                    source.file_count(),
-                    known.files,
-                    known.directories,
-                    known.data_streams,
-                    budget,
-                )
-                .ok()
-                .filter(|admission| *admission == known)
+                admit(known.files, known.directories, known.data_streams)
+                    .ok()
+                    .filter(|admission| *admission == known)
             });
         let admission = if let Some(admission) = recounted {
             admission
@@ -122,15 +146,7 @@ impl<'a> PagedObservationRequest<'a> {
                 }
                 counts.add(&file)?;
             }
-            admit(
-                pin_bytes,
-                header.mft_record_count,
-                source.file_count(),
-                counts.files,
-                counts.directories,
-                counts.streams,
-                budget,
-            )?
+            admit(counts.files, counts.directories, counts.streams)?
         };
         source.require_paged_source(admission.source_pages, admission.semantic_byte_budget())?;
         let value = Self {
@@ -441,16 +457,36 @@ impl NativeRequestDomain for PagedObservationRequest<'_> {
 pub struct PagedFileComparison {
     pub record_number: u64,
     pub sequence_number: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub internal_replacement_role: Option<String>,
+    #[serde(serialize_with = "comparison_rows::check")]
     pub metadata: crate::ntfs_stream_attestation::Check,
+    #[serde(serialize_with = "comparison_rows::check")]
     pub streams: crate::ntfs_stream_attestation::Check,
+    #[serde(serialize_with = "comparison_rows::check")]
     pub logical_data: crate::ntfs_stream_attestation::Check,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::optional_check"
+    )]
     pub namespace: Option<crate::ntfs_stream_attestation::Check>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::optional_check"
+    )]
     pub directory_case: Option<crate::ntfs_stream_attestation::Check>,
     /// The directory is marked case-sensitive. The mark is not set on the
     /// target; the directory is recorded.
     pub case_sensitive_mark: bool,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::timestamps"
+    )]
     pub timestamps: Option<crate::ntfs_source_view::TimestampView>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "comparison_rows::security"
+    )]
     pub security: Option<crate::ntfs_source_view::SecurityView>,
     pub complete_logical_bytes: u64,
     pub extent_identity_streams: u64,
@@ -608,10 +644,17 @@ fn compare_domain_with_header(
     // The selector is built again, for the request's header and every row
     // of it that the native rows are held to below; only the count of what
     // it selects is not made a second time where the caller holds it.
-    let expected =
-        PagedObservationRequest::new_with_known(source, binding, budget, policy, selected)?;
-    let admission = expected.admission();
     let header = native.header();
+    let observed = header
+        .request
+        .resource_profile
+        .map(ResourceProfile::resource_admission)
+        .transpose()?
+        .flatten();
+    let expected = PagedObservationRequest::new_with_known(
+        source, binding, budget, policy, selected, observed,
+    )?;
+    let admission = expected.admission();
     ensure!(
         native.is_paged()
             && matches!(
@@ -707,14 +750,20 @@ fn compare_domain_with_header(
     // memory it cannot do without is reserved before the spare memory of the
     // batches (and held for the check below).
     native.reserve_deferred_validation()?;
-    let _batch_spare = source
-        .metadata_scratch()
-        .lease_spare_ram(COMPARE_BATCH_SPARE_BYTES)
-        .ok();
-    let batch_limit = if _batch_spare.is_some() {
-        COMPARE_BATCH
-    } else {
-        1
+    // A batching pass of the source's comparison, open to its end: it
+    // declares the floor, and what it needs raises the figure at once;
+    // what earlier phases needed does not narrow its batches.
+    let _pass = source.metadata_scratch().begin_batching_pass(0);
+    // The largest batch the ledger grants, down to sixteen rows (the least
+    // the helpers take a batch for); below that, one row at a time.
+    let (_batch_spare, batch_limit) = match source.metadata_scratch().lease_spare_units(
+        0,
+        COMPARE_BATCH_SPARE_BYTES / COMPARE_BATCH as u64,
+        COMPARE_BATCH,
+        16,
+    ) {
+        Some((lease, units)) => (Some(lease), units),
+        None => (None, 1),
     };
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
@@ -884,6 +933,7 @@ fn compare_domain_with_header(
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|chunk| {
+                        n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
                         scope.spawn(|| chunk.into_iter().map(&evaluate_one).collect::<Vec<_>>())
                     })
                     .collect();
@@ -1066,9 +1116,8 @@ fn compare_domain_with_header(
                     Some(Check::from(
                         crate::ntfs_namespace_attestation::check_projected_directory_domain(
                             source,
-                            source.directories(),
                             &file,
-                            &directory,
+                            &native_row,
                             admission,
                         )
                         .map(|_| ()),

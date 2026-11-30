@@ -1,5 +1,6 @@
 //! Fresh conversion evidence and separately authenticated, read-only recovery
 //! map facts. Deserializing facts never recreates source or write admission.
+mod sorted_maps;
 pub(crate) mod v4_maps;
 use super::*;
 use crate::{
@@ -9,6 +10,7 @@ use crate::{
 use anyhow::{Context, ensure};
 use n2r_win32::{attestation::Snapshot, metadata_pages, shadow_native::Report};
 use serde_json::Value;
+pub(crate) use sorted_maps::MapSorting;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -939,8 +941,14 @@ enum RecoveryMaps {
     Legacy(StreamMaps),
     Paged {
         reader: RefCell<metadata_pages::Reader>,
+        // Empty where the rows were checked through sorted stores
+        // (`sorted`): the file is then read again in its own order.
         index: Vec<(Vec<u8>, MapRowLocation)>,
         resource_admission: Option<n2r_win32::tree_resources::SourceResourceAdmission>,
+        // The rows' count, where they are not indexed in memory.
+        sorted: Option<u64>,
+        // What the index in memory holds, leased from the recovery's ledger.
+        _index_ram: Option<crate::ntfs_inspect::paged_storage::SourceRamLease>,
     },
 }
 #[derive(Clone, Copy)]
@@ -954,7 +962,7 @@ impl RecoveryMaps {
     fn len(&self) -> usize {
         match self {
             Self::Legacy(maps) => maps.len(),
-            Self::Paged { index, .. } => index.len(),
+            Self::Paged { index, sorted, .. } => sorted.map_or(index.len(), |rows| rows as usize),
         }
     }
 }
@@ -962,6 +970,10 @@ impl RecoveryMaps {
 pub(crate) struct RecoveryPayloadProof {
     facts: RecoveryPayloadHeader,
     maps: RecoveryMaps,
+    // The recovery's working storage and ledger, where it has one: the
+    // resource-bounded indexes are leased from it, or checked through
+    // sorted stores in it when the ledger has no room for them.
+    sorting: Option<MapSorting>,
 }
 
 fn query(snapshot: &Snapshot, class: i32) -> Result<&[u8]> {
@@ -1054,7 +1066,7 @@ impl StreamLocation {
                 } else {
                     (
                         &[] as &[u16],
-                        &object.before,
+                        object.before.as_ref(),
                         object.retrieval.as_slice(),
                         object.retrieval_page_proof.is_some(),
                         object.resident_data,
@@ -1329,6 +1341,34 @@ fn expected_binding_count(expected: &impl shadow_tree::ExpectedObjectDomain) -> 
     }
     Ok(count)
 }
+/// What `resource_expected_keys` and the index of `from_pinned_pages`
+/// hold: the slots and locations of every binding, every key at twice its
+/// length (what a vector that grew by pushes may hold), and the objects'
+/// share.
+fn resource_index_bytes(expected: &impl shadow_tree::ExpectedObjectDomain) -> Result<u64> {
+    let mut bytes = 0u64;
+    let slot =
+        (std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<(Vec<u8>, MapRowLocation)>()) as u64;
+    for index in 0..expected.object_count() {
+        let object = expected.object(index)?;
+        let path = object
+            .path
+            .iter()
+            .map(|component| component.len() as u64 + 1)
+            .sum::<u64>()
+            + 4;
+        for name in
+            std::iter::once(0).chain(object.named_streams.iter().map(|s| s.name_utf16.len()))
+        {
+            bytes = bytes
+                .checked_add(slot)
+                .and_then(|n| n.checked_add(2 * (path + 2 * name as u64)))
+                .context("map index memory overflow")?;
+        }
+        bytes = bytes.checked_add(24).context("map index memory overflow")?;
+    }
+    Ok(bytes)
+}
 fn resource_expected_keys(
     expected: &impl shadow_tree::ExpectedObjectDomain,
     admission: n2r_win32::tree_resources::SourceResourceAdmission,
@@ -1436,7 +1476,8 @@ fn validate_map_header(
         "recovery map facts require the pinned streaming resource profile"
     );
     expected.revalidate_domain()?;
-    shadow_tree::validate_expected_domain(expected, resources)?;
+    let storage = expected.validation_storage()?;
+    shadow_tree::validate_expected_domain_with_storage(expected, resources, storage.as_ref())?;
     let (selected_bytes, journal_bytes) = plan.validate_marker_profile(ticket.marker_profile)?;
     ensure!(
         expected.has_extent_only_streams()?
@@ -1541,6 +1582,7 @@ impl RecoveryPayloadProof {
         Ok(Self {
             facts: proof_header(header),
             maps: RecoveryMaps::Legacy(maps),
+            sorting: None,
         })
     }
 
@@ -1555,6 +1597,7 @@ impl RecoveryPayloadProof {
         plan: &selected_journal::SelectedPlan,
         ticket: &selected_journal::SelectedTicket,
         resources: crate::ntfs_admission::ResourceProfile,
+        sorting: Option<MapSorting>,
     ) -> Result<Self> {
         let resource_admission = resources.resource_admission()?;
         let budget = map_page_budget(resources)?;
@@ -1581,7 +1624,32 @@ impl RecoveryPayloadProof {
             resources,
         )?;
         let mut index = Vec::new();
-        if let Some(admission) = resource_admission {
+        let mut sorted = None;
+        let mut index_ram = None;
+        // Where the recovery has a ledger, the index is held in memory only
+        // where it fits beside what the recovery holds now and within the
+        // retained-index budget; otherwise the rows are checked through
+        // sorted stores (`sorted_maps`).
+        if let (Some(admission), Some(sorting)) = (resource_admission, &sorting) {
+            let bytes = resource_index_bytes(expected)?;
+            match (bytes <= admission.budget.retained_index_bytes)
+                .then(|| sorting.scratch.lease_ram_if_room(bytes).ok())
+                .flatten()
+            {
+                Some(lease) => index_ram = Some(lease),
+                None => {
+                    sorted = Some(sorted_maps::verify_pinned_rows(
+                        &mut reader,
+                        expected,
+                        admission,
+                        budget,
+                        header.bindings_count,
+                        sorting,
+                    )?);
+                }
+            }
+        }
+        if let Some(admission) = resource_admission.filter(|_| sorted.is_none()) {
             let keys = resource_expected_keys(expected, admission)?;
             ensure!(
                 header.bindings_count == keys.len() as u64,
@@ -1661,7 +1729,7 @@ impl RecoveryPayloadProof {
                 ordinal == reader.len(),
                 "resource map has extra rows/chunks"
             );
-        } else {
+        } else if resource_admission.is_none() {
             ensure!(
                 header.bindings_count.checked_add(1) == Some(reader.len()),
                 "paged recovery map record count differs"
@@ -1700,7 +1768,10 @@ impl RecoveryPayloadProof {
                 reader: RefCell::new(reader),
                 index,
                 resource_admission,
+                sorted,
+                _index_ram: index_ram,
             },
+            sorting,
         })
     }
 
@@ -1739,7 +1810,31 @@ impl RecoveryPayloadProof {
                 reader,
                 index,
                 resource_admission,
+                sorted,
+                ..
             } => {
+                // Without the index in memory, or without room for the
+                // mounted bindings' index beside it, the bindings are
+                // compared through sorted stores.
+                let mut _actual_ram = None;
+                if let (Some(admission), Some(sorting)) = (resource_admission, &self.sorting) {
+                    let bytes = (index.len().max(sorted.unwrap_or(0) as usize) as u64)
+                        .checked_mul(std::mem::size_of::<StreamLocation>() as u64)
+                        .context("mounted map lookup accounting overflow")?;
+                    _actual_ram = if sorted.is_some() {
+                        None
+                    } else {
+                        sorting.scratch.lease_ram_if_room(bytes).ok()
+                    };
+                    if _actual_ram.is_none() {
+                        return sorted_maps::maps_match_sorted(
+                            report,
+                            &mut reader.borrow_mut(),
+                            *admission,
+                            sorting,
+                        );
+                    }
+                }
                 let actual = if let Some(admission) = resource_admission {
                     let held = (index.capacity() as u64)
                         .checked_mul(std::mem::size_of::<(Vec<u8>, MapRowLocation)>() as u64)
@@ -1815,19 +1910,20 @@ pub(crate) fn inspect_pinned_recovery_pages(
 ) -> Result<Value> {
     expected.revalidate_domain()?;
     let proof = RecoveryPayloadProof::from_pinned_pages(
-        path, sha256, source, expected, plan, ticket, resources,
+        path, sha256, source, expected, plan, ticket, resources, None,
     )?;
     proof.revalidate_paged_manifest()?;
     expected.revalidate_domain()?;
-    let RecoveryMaps::Paged { reader, index, .. } = &proof.maps else {
+    let RecoveryMaps::Paged { reader, .. } = &proof.maps else {
         anyhow::bail!("paged metadata inspection requires a page owner");
     };
+    let bindings = proof.maps.len();
     let reader = reader.borrow();
     Ok(serde_json::json!({
         "schema_version":1,"kind":"read-only-pinned-recovery-map-pages-inspection",
         "file_sha256":sha256,"actual_final_path":reader.final_path(),
         "bytes":reader.byte_len(),"pages":reader.page_count(),"records":reader.len(),
-        "bindings":index.len(),"complete_paged_and_expected_map_set_validated":true,
+        "bindings":bindings,"complete_paged_and_expected_map_set_validated":true,
         "manifest_schema_version":proof.facts.schema_version,
         "resource_admission":proof.facts.resource_admission,
         "source":proof.facts.source,

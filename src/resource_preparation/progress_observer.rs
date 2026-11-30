@@ -101,6 +101,13 @@ impl ConsoleProgress {
             estimate_basis: "same-phase-pass-observed-throughput",
             grants_recovery_or_write_authority: false,
         };
+        // A bar (or nothing) in place of the rows: the console module draws
+        // the bar from the run's phases.
+        if n2r_win32::console::mode() != n2r_win32::console::Mode::Json {
+            state.last_emitted = now;
+            state.last_emitted_update = Some(update);
+            return;
+        }
         let mut out = io::stdout().lock();
         // No explicit flush/sync or evidence-ledger append per progress row.
         if serde_json::to_writer(&mut out, &display)

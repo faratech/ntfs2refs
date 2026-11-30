@@ -28,7 +28,236 @@ pub enum ArtifactGroup {
     Capture,
     NativeJournal,
 }
+
+#[derive(Debug)]
+struct ArtifactScratchLimit {
+    group: ArtifactGroup,
+    path: PathBuf,
+    held: u64,
+    requested: u64,
+    limit: u64,
+}
+
+impl std::fmt::Display for ArtifactScratchLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} metadata at {} needs {} more scratch bytes with {} already held and a limit of {} bytes",
+            self.group,
+            self.path.display(),
+            self.requested,
+            self.held,
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for ArtifactScratchLimit {}
+
+#[derive(Debug)]
+pub(crate) struct LiveScratchShortfall {
+    pub(crate) root: PathBuf,
+    pub(crate) available: u64,
+    pub(crate) required: u64,
+}
+impl std::fmt::Display for LiveScratchShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "actual scratch free space cannot cover live reservations: {} has {} bytes available and {} are required",
+            self.root.display(),
+            self.available,
+            self.required
+        )
+    }
+}
+impl std::error::Error for LiveScratchShortfall {}
+
+/// The working volume is short of what this run itself needs: more than any
+/// other program has taken from it since the run began, so no wait can
+/// bring it back. Not a [`LiveScratchShortfall`], which is waited for.
+#[derive(Debug)]
+pub(crate) struct OwnScratchShortfall {
+    root: PathBuf,
+    available: u64,
+    required: u64,
+    taken_by_others: u64,
+    run_growth: u64,
+}
+impl std::fmt::Display for OwnScratchShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the working volume is too small for this run: {} has {} bytes available and {} are required, {} short; since the run began its own files grew by {} bytes and other programs took {}, so waiting cannot free enough. Use a working volume with at least {} more bytes free",
+            self.root.display(),
+            self.available,
+            self.required,
+            self.required.saturating_sub(self.available),
+            self.run_growth,
+            self.taken_by_others,
+            self.required.saturating_sub(self.available)
+        )
+    }
+}
+impl std::error::Error for OwnScratchShortfall {}
+
+/// The bytes of every file under `folder`, at any depth: what a run folder
+/// holds, its shadow disk among them. Errors count as nothing; only asked
+/// when a reservation is already short.
+fn folder_bytes(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folder_bytes(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |data| data.len()),
+            _ => 0,
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+pub(crate) fn retry_capacity<T>(
+    phase: impl std::fmt::Display,
+    transient: impl Fn(&anyhow::Error) -> bool,
+    mut attempt: impl FnMut() -> Result<T>,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+) -> Result<T> {
+    let mut deadline = None;
+    // Timed only once a wait begins: the call that finds room at once costs
+    // nothing here.
+    let mut _waited = None;
+    loop {
+        let error = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if transient(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let end = *deadline.get_or_insert_with(|| {
+            eprintln!("Waiting for working storage before accepting {phase}: {error:#}");
+            _waited = Some(n2r_win32::perf::scope(n2r_win32::perf::Point::ScratchWait));
+            std::time::Instant::now() + timeout
+        });
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(error.context(format!(
+                "timed out after {} s waiting for working storage for {phase}",
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(left.min(interval));
+    }
+}
+/// The longest one wait for working storage lasts.
+const WAIT_EACH: std::time::Duration = std::time::Duration::from_secs(300);
+/// What one ledger's required writers may wait in all.
+const WAIT_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Whether `error` is a shortage of actual free space on the working
+/// volume: what another program can give back. A share or a quota of the
+/// run's own cannot clear while the writer waits, and is not waited for.
+pub(crate) fn is_live_scratch_shortfall(error: &anyhow::Error) -> bool {
+    fn contains(error: &(dyn std::error::Error + 'static)) -> bool {
+        if error.is::<LiveScratchShortfall>() {
+            return true;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            // `io::Error::source` skips the immediate payload of `Other`.
+            if io.get_ref().is_some_and(|inner| contains(inner)) {
+                return true;
+            }
+        }
+        error.source().is_some_and(contains)
+    }
+    error.chain().any(contains)
+}
+
+/// `attempt`, again once a second while it finds too little free space on
+/// the working volume, for at most what is left of `arena`'s allowance.
+fn wait_for_metadata_space<T>(
+    arena: &ArtifactArena,
+    phase: impl std::fmt::Display,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let left = std::time::Duration::from_millis(arena.0.wait_left_ms.load(Relaxed));
+    let started = std::time::Instant::now();
+    let result = retry_capacity(
+        phase,
+        is_live_scratch_shortfall,
+        &mut attempt,
+        left.min(WAIT_EACH),
+        std::time::Duration::from_secs(1),
+    );
+    let waited = started.elapsed().as_millis() as u64;
+    if waited >= 1000 {
+        let _ = arena
+            .0
+            .wait_left_ms
+            .fetch_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(waited)));
+    }
+    result
+}
+
+fn require_group_room(
+    group: ArtifactGroup,
+    path: &Path,
+    held: u64,
+    requested: u64,
+    limit: u64,
+) -> Result<()> {
+    if add(held, requested)? > limit {
+        return Err(ArtifactScratchLimit {
+            group,
+            path: path.to_path_buf(),
+            held,
+            requested,
+            limit,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn is_scratch_capacity_error(error: &anyhow::Error) -> bool {
+    fn contains(error: &(dyn std::error::Error + 'static)) -> bool {
+        if error.is::<ArtifactScratchLimit>() {
+            return true;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            // `io::Error::source` skips the immediate payload of `Other`.
+            return io.kind() == std::io::ErrorKind::StorageFull
+                || io.get_ref().is_some_and(|inner| contains(inner));
+        }
+        if error
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(|json| json.io_error_kind() == Some(std::io::ErrorKind::StorageFull))
+        {
+            return true;
+        }
+        error.source().is_some_and(contains)
+    }
+    contains(error.as_ref())
+}
+
+/// Keep the capacity class through `Write` and serde's I/O error boundary.
+pub(crate) fn scratch_write_error(error: anyhow::Error) -> std::io::Error {
+    if is_scratch_capacity_error(&error) {
+        std::io::Error::new(std::io::ErrorKind::StorageFull, error)
+    } else {
+        std::io::Error::other(error)
+    }
+}
+
 impl ArtifactGroup {
+    fn elastic(self) -> bool {
+        matches!(
+            self,
+            Self::Source | Self::Native | Self::Expected | Self::Map | Self::Auxiliary
+        )
+    }
     fn limit(self, budget: ResourceBudget, windows_native: bool) -> u64 {
         match self {
             Self::Native if windows_native => budget.scratch_bytes / 16 * 3,
@@ -45,6 +274,8 @@ impl ArtifactGroup {
     }
 }
 struct Group {
+    elastic: bool,
+    initial_maximum: u64,
     maximum: u64,
     held: u64,
     files: u64,
@@ -52,6 +283,17 @@ struct Group {
     poisoned: bool,
     native_journal:
         Option<crate::general_reconstruct::selected_native_journal::NativeJournalAllocationOwner>,
+}
+impl Group {
+    fn grow(&mut self, bytes: u64) {
+        let before = self.maximum.saturating_sub(self.initial_maximum);
+        self.maximum += bytes;
+        let borrowed = self.maximum.saturating_sub(self.initial_maximum) - before;
+        if borrowed > 0 {
+            n2r_win32::perf::add_call(n2r_win32::perf::Point::MetadataBorrowed);
+            n2r_win32::perf::add_bytes(n2r_win32::perf::Point::MetadataBorrowed, borrowed);
+        }
+    }
 }
 struct Entry {
     group: ArtifactGroup,
@@ -107,8 +349,19 @@ struct State {
     spare: SpareMemory,
     ram_poisoned: bool,
     prepared_closed: bool,
+    // While a capture runs: the journal it will need (with allocation
+    // slack), and the literal bytes it has written so far, which already
+    // took free space while their file is open and unverified.
+    capture_journal_demand: u64,
+    capture_written: u64,
 }
 struct Inner {
+    capped_ram: u64,
+    commit_ceiling: std::sync::atomic::AtomicU64,
+    backing_ceiling: std::sync::atomic::AtomicU64,
+    // Only fresh conversions lend unused metadata reservations. Reopened
+    // publications keep their recorded allocation protocol.
+    borrowing_reserve: Option<u64>,
     // Two thirds of the memory that was free when the ledger was made.
     cache_basis_bytes: u64,
     // For a run that fits itself to the machine: what the ledger may hold
@@ -118,6 +371,16 @@ struct Inner {
     made: std::time::Instant,
     fitted_ceiling: std::sync::atomic::AtomicU64,
     fitted_at_ms: std::sync::atomic::AtomicU64,
+    // What is left of the time this ledger's required writers may wait, in
+    // all, for working storage another program took: one allowance for the
+    // ledger, not five minutes for every write.
+    wait_left_ms: std::sync::atomic::AtomicU64,
+    // The working volume's free space when the ledger was made, and what
+    // the run folder (the ledger root's parent: working files and the
+    // shadow disk) then held: how much of a later drop in free space other
+    // programs took, which is what a wait can hope to get back.
+    free_at_start: u64,
+    run_bytes_at_start: u64,
     root: PathBuf,
     root_guid: String,
     allocation_slack: u64,
@@ -171,7 +434,7 @@ impl n2r_win32::evict::CachePayer for ArenaCachePayer {
 }
 /// A live share of the arena's aggregate working-memory budget.
 pub struct ArenaRamLease {
-    arena: ArtifactArena,
+    arena: LeaseArena,
     bytes: u64,
     // Taken by `reserve_optional_ram` or `reserve_cache_ram`: counted in the
     // optional total as well.
@@ -185,11 +448,79 @@ pub struct ArenaRamLease {
     site: RamSite,
 }
 
-/// The place in the code a reservation was made at: file and line.
-type RamSite = (&'static str, u32);
+/// The ledger a lease is counted in, held weakly. A lease can be kept
+/// anywhere: a thread's pool of idle buffers, or a store held to the end of
+/// the run (the plain copies of decrypted EFS files are, in a process-wide
+/// static, until they are deleted after finalization). Holding the ledger
+/// would keep it alive, and the working files its state holds open with it:
+/// the journal among them, which the finalizer reopens exclusively (os error
+/// 32 on every EFS conversion, and on the fixtures once idle buffers were
+/// pooled). A lease only returns what it holds to its ledger; where the
+/// ledger is gone, there is nothing to return it to.
+struct LeaseArena(std::sync::Weak<Inner>);
+impl LeaseArena {
+    fn of(arena: &ArtifactArena) -> Self {
+        Self(Arc::downgrade(&arena.0))
+    }
+    fn inner(&self) -> Option<Arc<Inner>> {
+        self.0.upgrade()
+    }
+}
+
+/// The place in the code a reservation was made at. It is keyed by the
+/// address of the caller's `Location`, which the compiler emits once per
+/// call site, so that a reservation compares one word rather than a path
+/// and a line; what the ledger prints still names the file and line. Should
+/// one call site be emitted twice (inlined into two units), the printing
+/// adds the two up again.
+#[derive(Clone, Copy, Debug)]
+struct RamSite(&'static std::panic::Location<'static>);
+
+impl RamSite {
+    /// The site of the caller of the function that calls this.
+    #[track_caller]
+    fn here() -> Self {
+        Self(std::panic::Location::caller())
+    }
+    fn address(self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+}
+
+impl PartialEq for RamSite {
+    fn eq(&self, other: &Self) -> bool {
+        self.address() == other.address()
+    }
+}
+impl Eq for RamSite {}
+impl PartialOrd for RamSite {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RamSite {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.address().cmp(&other.address())
+    }
+}
+
+/// The file and line a site names, as the ledger prints it.
+trait SiteName: Ord {
+    fn file_line(&self) -> (&'static str, u32);
+}
+impl SiteName for RamSite {
+    fn file_line(&self) -> (&'static str, u32) {
+        (self.0.file(), self.0.line())
+    }
+}
+impl SiteName for (&'static str, u32) {
+    fn file_line(&self) -> (&'static str, u32) {
+        *self
+    }
+}
 
 /// What `site` holds less `bytes` (a lease returned, or shrunk).
-fn release_site(held: &mut BTreeMap<RamSite, u64>, site: RamSite, bytes: u64) {
+fn release_site<S: Ord>(held: &mut BTreeMap<S, u64>, site: S, bytes: u64) {
     if let Some(total) = held.get_mut(&site) {
         *total = total.saturating_sub(bytes);
         if *total == 0 {
@@ -217,23 +548,25 @@ fn note_ledger(state: &State, limit: u64) {
 /// without them it says how much is held and not by what. A cache is
 /// marked as one: where the ledger ran out beside one, it was in use at
 /// that moment or another thread's.
-fn largest_sites(held: &BTreeMap<RamSite, u64>, caches: &BTreeSet<RamSite>) -> String {
-    let mut sites: Vec<(&RamSite, &u64)> = held.iter().collect();
-    sites.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+fn largest_sites<S: SiteName>(held: &BTreeMap<S, u64>, caches: &BTreeSet<S>) -> String {
+    // By file and line: one call site may be two keys (see `RamSite`).
+    let mut named: BTreeMap<(&'static str, u32), (u64, bool)> = BTreeMap::new();
+    for (site, bytes) in held {
+        let entry = named.entry(site.file_line()).or_default();
+        entry.0 += *bytes;
+        entry.1 |= caches.contains(site);
+    }
+    let mut sites: Vec<_> = named.iter().collect();
+    sites.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
     sites
         .iter()
         .take(6)
-        .map(|(site, bytes)| {
-            let (file, line) = site;
+        .map(|((file, line), (bytes, cache))| {
             format!(
                 "{} MiB at {}:{line}{}",
-                **bytes / (1024 * 1024),
+                *bytes / (1024 * 1024),
                 file.rsplit(['/', '\\']).next().unwrap_or(file),
-                if caches.contains(site) {
-                    " (a cache)"
-                } else {
-                    ""
-                }
+                if *cache { " (a cache)" } else { "" }
             )
         })
         .collect::<Vec<_>>()
@@ -250,9 +583,12 @@ impl ArenaRamLease {
             bytes <= self.bytes,
             "arena RAM lease cannot grow by shrinking"
         );
-        let mut state = self
-            .arena
-            .0
+        let Some(inner) = self.arena.inner() else {
+            // The ledger is gone: there is nothing left to return to it.
+            self.bytes = bytes;
+            return Ok(());
+        };
+        let mut state = inner
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
@@ -1082,12 +1418,44 @@ impl ArtifactArena {
             _ram: collection_ram,
         })
     }
+    /// A ledger for a phase that runs on its own (finalization, recovery,
+    /// review, prealignment, a partition's recovery). Under `--memory-limit`
+    /// what the phase cannot do without may grow to the limit once optional
+    /// work is given up, as in preparation; the phase was otherwise held to
+    /// the share of free memory it sampled, below the limit the user set.
     pub fn new(
         root: &Path,
         budget: ResourceBudget,
         excluded: &[GeneralDiskBinding],
     ) -> Result<Self> {
-        Self::new_inner(root, budget, excluded, false)
+        let capped =
+            n2r_win32::resource_native::memory_limit().filter(|limit| *limit > budget.ram_bytes);
+        Self::new_inner(root, budget, excluded, false, None, capped)
+    }
+    /// A ledger held to its own budget: one that runs beside another ledger
+    /// whose cap already leaves its share out (trust repair).
+    pub fn new_fixed(
+        root: &Path,
+        budget: ResourceBudget,
+        excluded: &[GeneralDiskBinding],
+    ) -> Result<Self> {
+        Self::new_inner(root, budget, excluded, false, None, None)
+    }
+    pub(crate) fn new_with_reserve(
+        root: &Path,
+        budget: ResourceBudget,
+        excluded: &[GeneralDiskBinding],
+        minimum_free_bytes: u64,
+        capped_ram: Option<u64>,
+    ) -> Result<Self> {
+        Self::new_inner(
+            root,
+            budget,
+            excluded,
+            false,
+            Some(minimum_free_bytes),
+            capped_ram,
+        )
     }
     /// Reusing already allocated artifacts is not an allocation of their
     /// bytes again. This constructor admits RAM and a total-volume ceiling;
@@ -1099,15 +1467,22 @@ impl ArtifactArena {
         budget: ResourceBudget,
         excluded: &[GeneralDiskBinding],
     ) -> Result<Self> {
-        Self::new_inner(root, budget, excluded, true)
+        Self::new_inner(root, budget, excluded, true, None, None)
     }
     fn new_inner(
         root: &Path,
         budget: ResourceBudget,
         excluded: &[GeneralDiskBinding],
         resuming: bool,
+        borrowing_reserve: Option<u64>,
+        capped_ram: Option<u64>,
     ) -> Result<Self> {
         budget.validate()?;
+        let capped_ram = capped_ram.unwrap_or(budget.ram_bytes);
+        ensure!(
+            capped_ram >= budget.ram_bytes,
+            "initial arena RAM exceeds the configured ceiling"
+        );
         ensure!(
             root.is_absolute()
                 && !root
@@ -1164,12 +1539,19 @@ impl ArtifactArena {
             "arena retained configuration exceeds RAM budget"
         );
         let arena = Self(Arc::new(Inner {
+            capped_ram,
+            commit_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
+            backing_ceiling: std::sync::atomic::AtomicU64::new(0),
+            borrowing_reserve,
             cache_basis_bytes: (available.available_physical_bytes
                 - available.available_physical_bytes / 3)
                 .max(budget.ram_bytes.min(64 << 20)),
             made: std::time::Instant::now(),
             fitted_ceiling: std::sync::atomic::AtomicU64::new(0),
             fitted_at_ms: std::sync::atomic::AtomicU64::new(0),
+            wait_left_ms: std::sync::atomic::AtomicU64::new(WAIT_ALLOWANCE.as_millis() as u64),
+            free_at_start: available.scratch_available_bytes,
+            run_bytes_at_start: root.parent().map_or(0, folder_bytes),
             root: fs::canonicalize(root)?,
             root_guid,
             allocation_slack,
@@ -1195,6 +1577,8 @@ impl ArtifactArena {
                 spare: SpareMemory::default(),
                 ram_poisoned: false,
                 prepared_closed: false,
+                capture_journal_demand: 0,
+                capture_written: 0,
             }),
             excluded,
             config_registry_bytes,
@@ -1477,12 +1861,10 @@ impl ArtifactArena {
         ensure!(
             admission.budget == self.0.budget
                 && admission.native_pages == expected
-                && admission.schema_version
-                    == (if state.windows_native_allocation {
-                        2
-                    } else {
-                        1
-                    })
+                // Schema 2 pins the Windows allocation and 1 the other;
+                // schema 3 pins either by its pages.
+                && matches!(admission.schema_version, 1..=3)
+                && admission.windows_native_allocation() == state.windows_native_allocation
                 && (!state.windows_native_allocation
                     || !state.groups.contains_key(&ArtifactGroup::LegacyExpectation)),
             "native observation admission differs from its actual arena allocation"
@@ -1622,8 +2004,7 @@ impl ArtifactArena {
     /// budget, beside them.)
     #[track_caller]
     pub fn reserve_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
         self.follow_the_machine();
         let mut refused = match self.reserve_ram_at(bytes, site, true) {
             Ok(granted) => return Ok(granted),
@@ -1647,7 +2028,9 @@ impl ArtifactArena {
         // Before spilling into the page file, give up any remaining caches on
         // this thread even if dropping them alone could not cover `bytes`: a
         // cache held in the page file makes nothing faster.
-        if n2r_win32::resource_native::memory_fits_the_machine() {
+        let fit_machine = n2r_win32::resource_native::memory_fits_the_machine();
+        let explicit_limit = n2r_win32::resource_native::memory_limit().is_some();
+        if fit_machine || explicit_limit {
             while n2r_win32::evict::evict_oldest() {
                 match self.reserve_ram_at(bytes, site, true) {
                     Ok(granted) => return Ok(granted),
@@ -1657,10 +2040,50 @@ impl ArtifactArena {
         }
         // Nothing is left to give up. A run that fits itself to the machine
         // goes on beyond its budget where Windows still has the memory.
-        if self.go_beyond_budget(bytes) {
+        if fit_machine || explicit_limit {
+            self.0
+                .fitted_at_ms
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.sample_machine(false);
+            match self.reserve_ram_at(bytes, site, true) {
+                Ok(granted) => return Ok(granted),
+                Err(error) => refused = error,
+            }
+        }
+        if (explicit_limit && self.grow_required_within_cap(bytes)) || self.go_beyond_budget(bytes)
+        {
             return self.reserve_ram_at(bytes, site, true);
         }
         Err(refused)
+    }
+    /// After reclaiming optional work, let a required request use the rest
+    /// of the explicit limit when Windows can still back the allocation.
+    /// Only this request earns additional allowance. Cache and batch sizes
+    /// continue to follow physical memory pressure.
+    fn grow_required_within_cap(&self, bytes: u64) -> bool {
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
+        let Some(wanted) = state
+            .leased_ram_bytes
+            .checked_add(state.index_bytes)
+            .and_then(|held| held.checked_add(bytes))
+        else {
+            return false;
+        };
+        let hard = self.0.capped_ram.min(
+            self.0
+                .commit_ceiling
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if state.ram_poisoned || wanted > hard {
+            return false;
+        }
+        state.beyond_budget_bytes = state
+            .beyond_budget_bytes
+            .max(wanted.saturating_sub(self.0.budget.ram_bytes));
+        n2r_win32::perf::note_beyond_budget(state.beyond_budget_bytes);
+        true
     }
     /// Let what the run cannot do without go `bytes` further than the
     /// ledger has room for, if this run fits itself to the machine and
@@ -1767,14 +2190,20 @@ impl ArtifactArena {
             .ram_bytes
             .saturating_add(state.beyond_budget_bytes)
             .max(self.speed_budget())
+            .min(
+                self.0
+                    .commit_ceiling
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
     }
     /// As [`Self::reserve_ram`], for memory the caller does without when
     /// there is no room (a row kept for the next lookup, a small table held
     /// instead of a working file): no cache is given up for it.
     #[track_caller]
     pub fn reserve_ram_if_room(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        self.reserve_ram_at(bytes, (caller.file(), caller.line()), false)
+        let site = RamSite::here();
+        self.sample_machine(false);
+        self.reserve_ram_at(bytes, site, false)
     }
     fn reserve_ram_at(
         &self,
@@ -1800,14 +2229,36 @@ impl ArtifactArena {
         // Windows volume, round rc1.)
         ensure!(
             !state.ram_poisoned && add(leased, state.index_bytes)? <= self.needed_ceiling(&state),
-            "aggregate artifact arena RAM exhausted or poisoned: leased={} (of which optional caches {}), registry={}, requested={} at {}:{}, limit={}, poisoned={}; the largest reservations: {}",
+            "aggregate artifact arena RAM exhausted or poisoned: leased={} (of which optional caches {}), registry={}, requested={} at {}:{}, limit={}{}, poisoned={}; the largest reservations: {}",
             state.leased_ram_bytes,
             state.optional_ram_bytes,
             state.index_bytes,
             bytes,
-            site.0.rsplit(['/', '\\']).next().unwrap_or(site.0),
-            site.1,
-            self.0.budget.ram_bytes,
+            site.0
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(site.0.file()),
+            site.0.line(),
+            self.needed_ceiling(&state),
+            {
+                let commit = self
+                    .0
+                    .commit_ceiling
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if commit
+                    <= self
+                        .0
+                        .budget
+                        .ram_bytes
+                        .saturating_add(state.beyond_budget_bytes)
+                        .max(self.speed_budget())
+                {
+                    " (set by what Windows can still commit)"
+                } else {
+                    ""
+                }
+            },
             state.ram_poisoned,
             largest_sites(&state.ram_by_site, &state.cache_sites)
         );
@@ -1815,12 +2266,105 @@ impl ArtifactArena {
         *state.ram_by_site.entry(site).or_default() += bytes;
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::of(self),
             bytes,
             optional: false,
             cache: false,
             spare: false,
             site,
+        })
+    }
+    /// Spare memory for a batch of up to `ideal` units of `unit` bytes each
+    /// beside `fixed` bytes, granted as the largest batch, halving from
+    /// `ideal` down to `floor`, that the ledger grants. `None` where not
+    /// even `floor` units are granted: the caller works one at a time.
+    ///
+    /// A batch was either its full size or one object: under a memory limit
+    /// a pass that could have run sixty-four at a time ran one at a time
+    /// (the closing walk of 100,000 files took 341 s instead of 164).
+    #[track_caller]
+    pub fn reserve_spare_units(
+        &self,
+        fixed: u64,
+        unit: u64,
+        ideal: usize,
+        floor: usize,
+    ) -> Option<(ArenaRamLease, usize)> {
+        let floor = floor.max(1);
+        let mut units = ideal.max(floor);
+        loop {
+            let bytes = (units as u64).checked_mul(unit)?.checked_add(fixed)?;
+            // Inside a batching pass, caches the pass has not used are
+            // given up for the larger batch before a smaller one is tried.
+            if !self.would_grant_spare(bytes) {
+                self.give_up_stale_caches_for_spare(bytes);
+            }
+            if self.would_grant_spare(bytes) {
+                if let Ok(lease) = self.reserve_spare_ram(bytes) {
+                    return Some((lease, units));
+                }
+            }
+            if units <= floor {
+                // Asked once, counted once, as before.
+                return self
+                    .reserve_spare_ram((floor as u64).checked_mul(unit)?.checked_add(fixed)?)
+                    .ok()
+                    .map(|lease| (lease, floor));
+            }
+            units = (units / 2).max(floor);
+        }
+    }
+    /// Opens a batching pass: a pass that works through its objects in
+    /// batches paid for with spare memory, and that cannot do without at
+    /// most `largest_required` bytes in one reservation (what it takes
+    /// for an object by itself). While the guard lives, a spare request
+    /// leaves room for twice the larger of that and the largest
+    /// reservation needed while the pass is open, never less than a
+    /// sixteenth of the budget ([`spare_fits`]); nothing of it is forgotten
+    /// between the pass's batches. What is needed inside the pass does not
+    /// count against later passes' batches, and what earlier passes needed
+    /// does not count against this one's. Outside every pass the rule is
+    /// the run-wide one. A declaration that falls short is raised at once
+    /// by the first larger reservation the pass needs.
+    ///
+    /// A run under a memory limit made 410,670 one-at-a-time passes because
+    /// one phase's large request bound every later batch.
+    pub fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        let began = n2r_win32::evict::now();
+        let id = self.0.state.lock().ok().map(|mut state| {
+            let id = state.spare.next_pass;
+            state.spare.next_pass += 1;
+            state.spare.passes.push(OpenPass {
+                id,
+                largest: largest_required,
+                thread: std::thread::current().id(),
+                began,
+            });
+            id
+        });
+        BatchingPass {
+            arena: self.clone(),
+            id,
+        }
+    }
+    /// Whether a spare request of `bytes` would be granted now, with nothing
+    /// reserved or counted.
+    fn would_grant_spare(&self, bytes: u64) -> bool {
+        self.sample_machine(false);
+        self.0.state.lock().is_ok_and(|state| {
+            let Ok(held) = add(state.leased_ram_bytes, state.index_bytes) else {
+                return false;
+            };
+            let budget = self.speed_budget();
+            let beside = state.spare.beside();
+            !state.ram_poisoned
+                && held.checked_add(bytes).is_some_and(|total| total <= budget)
+                && spare_fits(
+                    budget,
+                    held.saturating_sub(state.optional_ram_bytes),
+                    bytes,
+                    beside,
+                )
         })
     }
     /// Memory for doing more at once: the workspace of one more object of a
@@ -1834,8 +2378,22 @@ impl ArtifactArena {
     /// that, it is ordinary leased memory.
     #[track_caller]
     pub fn reserve_spare_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        self.reserve_spare_for(bytes, false)
+    }
+    /// A temporary segment whose disk allocation was refused may use
+    /// currently committable physical RAM while leaving a third of the
+    /// sampled free memory and the normal mandatory-work headroom.
+    #[track_caller]
+    pub(crate) fn reserve_temporary_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
+        self.reserve_spare_for(bytes, true)
+    }
+    #[track_caller]
+    fn reserve_spare_for(&self, bytes: u64, temporary: bool) -> Result<ArenaRamLease> {
+        let site = RamSite::here();
+        self.sample_machine(false);
+        if !temporary {
+            self.give_up_stale_caches_for_spare(bytes);
+        }
         let mut state = self
             .0
             .state
@@ -1843,22 +2401,84 @@ impl ArtifactArena {
             .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
         let held = add(state.leased_ram_bytes, state.index_bytes)?;
         let caches = state.optional_ram_bytes;
-        let granted = state
-            .spare
-            .asked_with_caches(self.speed_budget(), held, caches, bytes);
-        ensure!(!state.ram_poisoned && granted, "spare memory refused");
+        let backing = self
+            .0
+            .backing_ceiling
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ceiling = if temporary && backing > 0 {
+            backing.min(self.needed_ceiling(&state))
+        } else {
+            self.speed_budget()
+        };
+        ensure!(!state.ram_poisoned, "RAM ledger poisoned");
+        if !state.spare.asked_with_caches(ceiling, held, caches, bytes) {
+            if temporary {
+                n2r_win32::perf::add_call(n2r_win32::perf::Point::TemporaryRefusal);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "spare memory refused",
+            )
+            .into());
+        }
         let leased = add(state.leased_ram_bytes, bytes)?;
         state.leased_ram_bytes = leased;
         *state.ram_by_site.entry(site).or_default() += bytes;
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::of(self),
             bytes,
             optional: false,
             cache: false,
             spare: true,
             site,
         })
+    }
+    /// Inside a batching pass the calling thread opened, gives up that
+    /// thread's caches not used since the pass began, the one used longest
+    /// ago first and one at a time, while a spare request of `bytes` would
+    /// be refused with them and granted without them (owner, 2026-11-29).
+    /// That is only a request beyond the budget: headroom is already
+    /// measured beside what is not a cache. A cache used since the pass
+    /// began is the pass's own and stays; outside a pass nothing is given
+    /// up for spare memory. Nothing is counted: the request that follows
+    /// is asked, and counted, once.
+    fn give_up_stale_caches_for_spare(&self, bytes: u64) {
+        loop {
+            let began = {
+                let Ok(state) = self.0.state.lock() else {
+                    return;
+                };
+                let Some(began) = state.spare.began_on_this_thread() else {
+                    return;
+                };
+                let Ok(held) = add(state.leased_ram_bytes, state.index_bytes) else {
+                    return;
+                };
+                let caches = state.optional_ram_bytes;
+                let budget = self.speed_budget();
+                let non_cache = held.saturating_sub(caches);
+                let fits_beside_rest = spare_fits(budget, non_cache, bytes, state.spare.beside());
+                let within_budget = held.checked_add(bytes).is_some_and(|total| total <= budget);
+                let within_without_caches = non_cache
+                    .checked_add(bytes)
+                    .is_some_and(|total| total <= budget);
+                if state.ram_poisoned
+                    || caches == 0
+                    || within_budget
+                    || !fits_beside_rest
+                    || !within_without_caches
+                {
+                    return;
+                }
+                began
+            };
+            // The lock is not held while a cache goes: it returns its own
+            // reservation to this ledger.
+            if !n2r_win32::evict::evict_oldest_unused_since(began) {
+                return;
+            }
+        }
     }
     /// Memory for a cache that is held whenever the ledger has room: a
     /// store the run looks things up in, the expected tree's pages, the
@@ -1877,8 +2497,7 @@ impl ArtifactArena {
     /// given up for it, one at a time.
     #[track_caller]
     pub fn reserve_cache_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
         self.follow_the_machine();
         let mut refused = match self.reserve_cache_ram_at(bytes, site) {
             Ok(granted) => return Ok(granted),
@@ -1895,19 +2514,33 @@ impl ArtifactArena {
         }
         Err(refused)
     }
+    /// What the run may hold of what it cannot do without at this moment:
+    /// the budget, what was granted beyond it, or what the machine has now
+    /// where that is more, never above the cap. Takes only the ledger's lock.
+    pub fn required_ceiling(&self) -> u64 {
+        self.0
+            .state
+            .lock()
+            .map_or(self.0.budget.ram_bytes, |state| {
+                self.needed_ceiling(&state)
+                    .max(self.0.budget.ram_bytes)
+                    .max(self.0.capped_ram)
+            })
+    }
     /// Whether what the run cannot do without (not its caches, not what a
     /// batch holds from spare memory at the moment) is under half the
     /// ledger. The rows of a walk stay in memory while it is; beyond it
     /// they go to working storage, so that the stores the next steps look
     /// things up in keep room.
     pub fn needs_under_half(&self) -> bool {
+        self.sample_machine(false);
         self.0.state.lock().is_ok_and(|state| {
             state
                 .leased_ram_bytes
                 .saturating_sub(state.optional_ram_bytes)
                 .saturating_sub(state.spare.held)
                 .saturating_add(state.index_bytes)
-                <= self.0.budget.ram_bytes / 2
+                <= self.speed_budget() / 2
         })
     }
     /// Whether `bytes` more would fit the budget beside everything the
@@ -1920,21 +2553,18 @@ impl ArtifactArena {
                     .leased_ram_bytes
                     .checked_add(state.index_bytes)
                     .and_then(|held| held.checked_add(bytes))
-                    .is_some_and(|wanted| wanted <= self.0.budget.ram_bytes)
+                    .is_some_and(|wanted| wanted <= self.needed_ceiling(&state))
         })
     }
     /// Whether, once `needed` more is reserved beside everything held now
     /// (caches included), none of it a single reservation larger than
     /// `largest`, a spare reservation of `spare` would still be granted
-    /// ([`spare_fits`], which no cache is given up for). Nothing is
-    /// reserved and nothing counted.
+    /// ([`spare_fits`]; no cache is given up for it here, and outside a
+    /// batching pass none is for spare memory at all). Nothing is reserved
+    /// and nothing counted.
     pub fn spare_would_fit_beside(&self, needed: u64, largest: u64, spare: u64) -> bool {
         self.0.state.lock().is_ok_and(|state| {
-            let beside = state
-                .spare
-                .largest_beside
-                .max(state.spare.largest_since)
-                .max(largest);
+            let beside = state.spare.beside().max(largest);
             !state.ram_poisoned
                 && state
                     .leased_ram_bytes
@@ -1962,6 +2592,14 @@ impl ArtifactArena {
             0 => {
                 let basis = self.0.budget.ram_bytes.min(self.0.cache_basis_bytes);
                 basis - basis / 8
+            }
+            // Under an explicit limit the machine's sample can allow the
+            // whole cap: caches then filled it and every batch's spare
+            // request was refused. An eighth stays free of caches, as it
+            // does before the first sample.
+            fitted if n2r_win32::resource_native::memory_limit().is_some() => {
+                let cap = self.0.capped_ram;
+                fitted.min(cap - cap / 8)
             }
             fitted => fitted,
         }
@@ -1991,10 +2629,16 @@ impl ArtifactArena {
     /// Windows has to page for them. What the run cannot do without is not
     /// touched by either.
     fn follow_the_machine(&self) {
+        self.sample_machine(true);
+    }
+    // Optional callers may hold the source cache ledger. Updating the
+    // allowance there must never call back into the cache that owns it.
+    fn sample_machine(&self, reclaim: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         /// How often the machine is looked at.
         const EVERY_MS: u64 = 250;
-        if !n2r_win32::resource_native::memory_fits_the_machine() {
+        let adaptive = n2r_win32::resource_native::memory_fits_the_machine();
+        if !adaptive && n2r_win32::resource_native::memory_limit().is_none() {
             return;
         }
         let now = self.0.made.elapsed().as_millis() as u64;
@@ -2008,23 +2652,42 @@ impl ArtifactArena {
         {
             return;
         }
-        let Ok((available, total)) = n2r_win32::resource_native::physical_memory_now() else {
+        // A failed query keeps the ceilings of the last good sample: zeros
+        // would close every ceiling at what is already held.
+        let Ok((available, total, commit)) = n2r_win32::resource_native::memory_snapshot() else {
             return;
         };
-        let kept_free = kept_free(total);
-        let (held, optional) = match self.0.state.lock() {
-            Ok(state) => (
-                state.leased_ram_bytes.saturating_add(state.index_bytes),
-                state.optional_ram_bytes,
-            ),
-            Err(_) => return,
+        let Ok(state) = self.0.state.lock() else {
+            return;
         };
-        self.0
-            .fitted_ceiling
-            .store(fitted_ceiling(held, available, kept_free).max(1), Relaxed);
+        let held = state.leased_ram_bytes.saturating_add(state.index_bytes);
+        let optional = state.optional_ram_bytes;
+        n2r_win32::perf::note_ceiling(fitted_ceiling(held, available, kept_free(total)));
+        let kept_free = kept_free(total);
+        let hard = if adaptive {
+            u64::MAX
+        } else {
+            self.0.capped_ram
+        };
+        let commit_limit = held
+            .saturating_add(commit.saturating_sub(512 << 20))
+            .min(hard);
+        self.0.commit_ceiling.store(commit_limit, Relaxed);
+        self.0.backing_ceiling.store(
+            held.saturating_add(available - available / 3)
+                .min(commit_limit)
+                .max(1),
+            Relaxed,
+        );
+        let ceiling = fitted_ceiling(held, available, kept_free).min(commit_limit);
+        self.0.fitted_ceiling.store(ceiling.max(1), Relaxed);
+        drop(state);
         // Too little is free: give back, the cache used longest ago first.
         // The lock is not held while one goes; it returns its own
         // reservation to this ledger.
+        if !reclaim {
+            return;
+        }
         let mut owed = kept_free.saturating_sub(available).min(optional);
         while owed != 0 {
             let before = self.optional_bytes();
@@ -2051,9 +2714,10 @@ impl ArtifactArena {
         let ceiling = self.cache_ceiling();
         ensure!(
             !state.ram_poisoned && add(leased, state.index_bytes)? <= ceiling,
-            "cache memory refused: leased={}, requested={}, limit={}",
+            "cache memory refused: leased={}, requested={}, cache ceiling={} (budget {})",
             state.leased_ram_bytes,
             bytes,
+            ceiling,
             self.0.budget.ram_bytes
         );
         state.leased_ram_bytes = leased;
@@ -2063,7 +2727,7 @@ impl ArtifactArena {
         state.cache_sites.insert(site);
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::of(self),
             bytes,
             optional: true,
             cache: true,
@@ -2080,8 +2744,8 @@ impl ArtifactArena {
     /// (What [`Self::reserve_cache_ram`] granted counts for neither.)
     #[track_caller]
     pub fn reserve_optional_ram(&self, bytes: u64) -> Result<ArenaRamLease> {
-        let caller = std::panic::Location::caller();
-        let site = (caller.file(), caller.line());
+        let site = RamSite::here();
+        self.sample_machine(false);
         let mut state = self
             .0
             .state
@@ -2091,14 +2755,15 @@ impl ArtifactArena {
         let optional = add(state.optional_ram_bytes, bytes)?;
         ensure!(
             !state.ram_poisoned
-                && optional - state.cache_ram_bytes <= self.0.budget.ram_bytes / 3
-                && add(leased, state.index_bytes)? <= self.0.budget.ram_bytes
+                && optional - state.cache_ram_bytes <= self.speed_budget() / 3
+                && add(leased, state.index_bytes)? <= self.speed_budget()
                 && add(leased, state.index_bytes)? - state.cache_ram_bytes
-                    <= self.0.budget.ram_bytes / 2,
-            "optional cache memory refused: leased={}, optional={}, requested={}, limit={}",
+                    <= self.speed_budget() / 2,
+            "optional cache memory refused: leased={}, optional={}, requested={}, live ceiling={} (budget {})",
             state.leased_ram_bytes,
             state.optional_ram_bytes,
             bytes,
+            self.speed_budget(),
             self.0.budget.ram_bytes
         );
         state.leased_ram_bytes = leased;
@@ -2107,12 +2772,57 @@ impl ArtifactArena {
         state.cache_sites.insert(site);
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: self.clone(),
+            arena: LeaseArena::of(self),
             bytes,
             optional: true,
             cache: false,
             spare: false,
             site,
+        })
+    }
+    fn metadata_room(&self, state: &State, target: ArtifactGroup) -> Result<u64> {
+        let shares = ORDINARY_GROUPS
+            .iter()
+            .filter(|tag| tag.elastic())
+            .try_fold(0, |sum, tag| {
+                add(
+                    sum,
+                    tag.limit(self.0.budget, state.windows_native_allocation),
+                )
+            })?;
+        // A pooled capture brings its declared share into the pool.
+        let pool = state
+            .groups
+            .iter()
+            .filter(|(tag, group)| group.elastic && !tag.elastic())
+            .try_fold(shares, |sum, (_, group)| add(sum, group.initial_maximum))?;
+        let other = state
+            .groups
+            .iter()
+            .filter(|(tag, group)| group.elastic && **tag != target)
+            .try_fold(0, |sum, (_, group)| add(sum, group.maximum))?;
+        Ok(pool.saturating_sub(other))
+    }
+    /// What the running capture will need for its journal and has written
+    /// of its literal so far (`CaptureProgress`), for the free-space check
+    /// of every reservation until the journal's own quota is reserved.
+    pub(crate) fn note_capture_demand(&self, journal_bytes: u64, written: u64) {
+        if let Ok(mut state) = self.0.state.lock()
+            && !state.groups.contains_key(&ArtifactGroup::NativeJournal)
+        {
+            state.capture_journal_demand = journal_bytes;
+            state.capture_written = written;
+        }
+    }
+    /// [`Self::reserve_group`] for a group a phase cannot do without: waits
+    /// while another program holds the working volume's free space.
+    pub(crate) fn reserve_required_group(
+        &self,
+        group: ArtifactGroup,
+        maximum: u64,
+    ) -> Result<ArtifactGroupPermit> {
+        wait_for_metadata_space(self, format_args!("{group:?} working files"), || {
+            self.reserve_group(group, maximum)
         })
     }
     pub fn reserve_group(&self, group: ArtifactGroup, maximum: u64) -> Result<ArtifactGroupPermit> {
@@ -2133,18 +2843,54 @@ impl ArtifactArena {
             !state.prepared_closed && !state.groups.contains_key(&group),
             "artifact group already reserved; clone its real permit"
         );
+        // On a fresh route the capture's working files also draw from the
+        // pool as they are written: its declared share stays its ceiling
+        // and is checked to be free now, but is not held unspent from the
+        // journal and the metadata that need the room meanwhile.
+        let pooled_capture =
+            self.0.borrowing_reserve.is_some() && group == ArtifactGroup::Capture && maximum != 0;
+        let elastic = pooled_capture
+            || (self.0.borrowing_reserve.is_some()
+                && group.elastic()
+                && maximum == group.limit(self.0.budget, state.windows_native_allocation));
+        let initial_maximum = maximum;
+        if group == ArtifactGroup::NativeJournal {
+            // The journal's own quota replaces the capture's projection of it.
+            state.capture_journal_demand = 0;
+            state.capture_written = 0;
+        }
+        if pooled_capture {
+            // Fail fast where the declared share is not free at all; nothing
+            // is promised by this check.
+            self.check_free(&state, maximum, false)?;
+        }
+        // Hard quotas are paid at declaration. Metadata groups on a fresh
+        // route pay for individual file claims as they arrive instead.
+        let maximum = if elastic { 0 } else { maximum };
+        if self.0.borrowing_reserve.is_some() && group.elastic() && maximum != 0 {
+            require_group_room(
+                group,
+                &self.0.root,
+                0,
+                maximum,
+                self.metadata_room(&state, group)?,
+            )?;
+        }
         let held = state
             .groups
             .values()
             .try_fold(state.overhead, |n, g| add(n, g.maximum))?;
         ensure!(
             add(held, maximum)? <= self.0.budget.scratch_bytes,
-            "aggregate artifact reservation exhausted"
+            "artifact group {group:?} needs {maximum} scratch bytes with {held} already reserved and {} admitted in total",
+            self.0.budget.scratch_bytes
         );
-        self.check_free(&state, maximum)?;
+        self.check_free(&state, maximum, false)?;
         state.groups.insert(
             group,
             Group {
+                elastic,
+                initial_maximum,
                 maximum,
                 held: 0,
                 files: 0,
@@ -2181,7 +2927,11 @@ impl ArtifactArena {
                 && !state.ram_poisoned
                 && !actual.poisoned
                 && !actual.sealed
-                && actual.maximum == maximum,
+                && (if actual.elastic {
+                    actual.initial_maximum
+                } else {
+                    actual.maximum
+                }) == maximum,
             "actual retained group is closed, poisoned or has a different quota"
         );
         Ok(ArtifactGroupPermit {
@@ -2255,7 +3005,7 @@ impl ArtifactArena {
         Ok(())
     }
 
-    fn check_free(&self, state: &State, additional: u64) -> Result<()> {
+    fn check_free(&self, state: &State, additional: u64, borrowing: bool) -> Result<()> {
         ensure!(
             !state.allocation_poisoned,
             "artifact allocation ledger is poisoned"
@@ -2273,10 +3023,33 @@ impl ArtifactArena {
             .values()
             .filter_map(|g| g.native_journal.as_ref())
             .try_fold(0u64, |n, owner| add(n, owner.observe()?.1))?;
+        // A pooled capture's written literal bytes are in its claims and have
+        // already left the free space: count them once.
+        let capture_written = state
+            .groups
+            .get(&ArtifactGroup::Capture)
+            .filter(|group| group.elastic)
+            .map_or(0, |group| state.capture_written.min(group.held));
         let actual = add(actual_files, native_credit)?;
         let pending = add(held, additional)?
             .checked_sub(actual)
             .context("artifact physical accounting underflow")?;
+        let pending = add(
+            pending.saturating_sub(capture_written),
+            state.capture_journal_demand,
+        )?;
+        let outstanding = borrowing
+            || state.capture_journal_demand != 0
+            || state
+                .groups
+                .iter()
+                .any(|(_, group)| group.elastic && group.maximum > group.initial_maximum);
+        // The reserve is kept free once, whoever borrows.
+        let pending = if outstanding {
+            add(pending, self.0.borrowing_reserve.unwrap_or(0))?
+        } else {
+            pending
+        };
         // Only the working volume's free space is asked for, and for the
         // root as this ledger resolved it when it was made. That resolved
         // path is what every call was given to resolve again before it
@@ -2284,11 +3057,76 @@ impl ArtifactArena {
         // a root that is no longer there is now refused by that question
         // itself. The sample of the machine's memory that came with the
         // complete observation was never part of this decision.
-        ensure!(
-            n2r_win32::resource_native::scratch_free_bytes(&self.0.root)? >= pending,
-            "actual scratch free space cannot cover live reservations"
-        );
+        let free = n2r_win32::resource_native::scratch_free_bytes(&self.0.root)?;
+        if free < pending {
+            return Err(self.shortfall(free, pending).into());
+        }
         Ok(())
+    }
+    /// The error for a working volume with `available` bytes free where
+    /// `required` are needed: one that is waited for where other programs
+    /// took at least the difference since the run began, and one that ends
+    /// the run at once where the run's own growth explains it.
+    pub(crate) fn shortfall(&self, available: u64, required: u64) -> std::io::Error {
+        let short = required.saturating_sub(available);
+        let run_now = self.0.root.parent().map_or(0, folder_bytes);
+        let run_growth = run_now.saturating_sub(self.0.run_bytes_at_start);
+        let taken_by_others = self
+            .0
+            .free_at_start
+            .saturating_sub(available)
+            .saturating_sub(run_growth);
+        if short > taken_by_others {
+            return std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                OwnScratchShortfall {
+                    root: self.0.root.clone(),
+                    available,
+                    required,
+                    taken_by_others,
+                    run_growth,
+                },
+            );
+        }
+        std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            LiveScratchShortfall {
+                root: self.0.root.clone(),
+                available,
+                required,
+            },
+        )
+    }
+    /// [`Self::shortfall`] for an error some other check made of a
+    /// [`LiveScratchShortfall`] on this ledger's volume (the capture's own
+    /// free-space check): kept as it is where other programs can explain the
+    /// shortage, and turned into an [`OwnScratchShortfall`] where they cannot.
+    pub(crate) fn reclassify_shortfall(&self, error: anyhow::Error) -> anyhow::Error {
+        let found = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<LiveScratchShortfall>()
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::get_ref)
+                        .and_then(|inner| inner.downcast_ref::<LiveScratchShortfall>())
+                })
+                .map(|shortfall| (shortfall.available, shortfall.required))
+        });
+        match found {
+            Some((available, required)) => {
+                let classified = self.shortfall(available, required);
+                if classified
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<OwnScratchShortfall>())
+                {
+                    anyhow::Error::from(classified).context(format!("{error:#}"))
+                } else {
+                    error
+                }
+            }
+            None => error,
+        }
     }
     pub fn usage(&self) -> Result<ArenaUsage> {
         let mut state = self
@@ -2346,6 +3184,107 @@ impl ArtifactArena {
     }
 }
 impl ArtifactGroupPermit {
+    /// Advisory probe for choosing the backing of a temporary merge input.
+    /// A subsequent allocation always reserves its own bytes under the lock.
+    pub(crate) fn can_fund_growth(&self, bytes: u64) -> Result<bool> {
+        let state = self
+            .arena
+            .0
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
+        let group = state
+            .groups
+            .get(&self.group)
+            .context("artifact group missing")?;
+        ensure!(
+            !state.prepared_closed
+                && !state.allocation_poisoned
+                && !group.sealed
+                && !group.poisoned,
+            "merge probe needs a live metadata group"
+        );
+        let result = self
+            .metadata_growth(&state, bytes, &self.arena.0.root)
+            .and_then(|growth| self.arena.check_free(&state, growth, growth != 0));
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if is_scratch_capacity_error(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Fund metadata file growth from the unclaimed part of its pool.
+    /// Neither recovery nor journal promises
+    /// participate. Called under the same lock that grants the file bytes.
+    fn metadata_growth(&self, state: &State, requested: u64, path: &Path) -> Result<u64> {
+        let group = state
+            .groups
+            .get(&self.group)
+            .context("artifact group missing")?;
+        let needed = add(group.held, requested)?;
+        let growth = needed.saturating_sub(group.maximum);
+        if growth == 0 {
+            return Ok(0);
+        }
+        let limit = if group.elastic {
+            // The metadata pool is the sum of the original five metadata
+            // shares. Recovery, legacy expectations and journal promises
+            // cannot be borrowed. All simultaneous file owners count.
+            self.arena.metadata_room(state, self.group)?
+        } else {
+            group.maximum
+        };
+        require_group_room(self.group, path, group.held, requested, limit)?;
+        let promised = state
+            .groups
+            .values()
+            .try_fold(state.overhead, |sum, item| add(sum, item.maximum))?;
+        require_group_room(
+            self.group,
+            path,
+            promised,
+            growth,
+            self.arena.0.budget.scratch_bytes,
+        )?;
+        Ok(growth)
+    }
+    pub(crate) fn source_wire_limit(&self, original: u64) -> Result<u64> {
+        if !self.group.elastic() || self.arena.0.borrowing_reserve.is_none() {
+            return Ok(original);
+        }
+        let state = self
+            .arena
+            .0
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
+        let group = state
+            .groups
+            .get(&self.group)
+            .context("source group missing")?;
+        Ok(if original == group.initial_maximum {
+            group.maximum
+        } else {
+            original
+        })
+    }
+    pub(crate) fn declared_bytes(&self) -> Result<u64> {
+        let state = self
+            .arena
+            .0
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
+        let group = state
+            .groups
+            .get(&self.group)
+            .context("artifact group missing")?;
+        Ok(if group.elastic {
+            group.initial_maximum
+        } else {
+            group.maximum
+        })
+    }
     pub fn group(&self) -> ArtifactGroup {
         self.group
     }
@@ -2365,7 +3304,8 @@ impl ArtifactGroupPermit {
             .maximum)
     }
     /// Change a live phase promise without discarding any actual file owner.
-    /// Growth still pays the same aggregate and current physical-space gates.
+    /// Map output can be sized after projection, before opening its file.
+    /// Growth still pays the aggregate and current physical-space gates.
     pub(crate) fn resize_reservation(&self, maximum: u64) -> Result<()> {
         let mut state = self
             .arena
@@ -2381,7 +3321,8 @@ impl ArtifactGroupPermit {
                 && !group.sealed
                 && !group.poisoned
                 && group.native_journal.is_none()
-                && self.group == ArtifactGroup::RecoveryCopy
+                && (self.group == ArtifactGroup::RecoveryCopy
+                    || (self.group == ArtifactGroup::Map && group.files == 0 && group.held == 0))
                 && maximum >= group.held
                 && maximum
                     <= self
@@ -2390,6 +3331,15 @@ impl ArtifactGroupPermit {
             "phase reservation cannot resize below held files or outside its share"
         );
         let prior = group.maximum;
+        if self.arena.0.borrowing_reserve.is_some() && self.group.elastic() {
+            require_group_room(
+                self.group,
+                &self.arena.0.root,
+                0,
+                maximum,
+                self.arena.metadata_room(&state, self.group)?,
+            )?;
+        }
         let promised = state
             .groups
             .values()
@@ -2404,9 +3354,11 @@ impl ArtifactGroupPermit {
             "resized phase exceeds aggregate budget"
         );
         if maximum > prior {
-            self.arena.check_free(&state, maximum - prior)?;
+            self.arena.check_free(&state, maximum - prior, false)?;
         }
-        state.groups.get_mut(&self.group).unwrap().maximum = maximum;
+        let group = state.groups.get_mut(&self.group).unwrap();
+        group.maximum = maximum;
+        group.initial_maximum = maximum;
         Ok(())
     }
     pub(crate) fn held_bytes(&self) -> Result<u64> {
@@ -2420,6 +3372,27 @@ impl ArtifactGroupPermit {
     }
     pub fn reserve_file(&self, path: &Path, maximum: u64) -> Result<ArtifactPathPermit> {
         self.reserve_path(path, maximum, false)
+    }
+    /// For a required file, before its first write: waits while another
+    /// program holds the working volume's free space. Optional spill
+    /// writers use reserve_file directly so they can switch to RAM.
+    pub(crate) fn reserve_preparation_metadata(
+        &self,
+        path: &Path,
+        bytes: u64,
+    ) -> Result<ArtifactPathPermit> {
+        wait_for_metadata_space(&self.arena, path.display(), || {
+            self.reserve_file(path, bytes)
+        })
+    }
+    /// [`Self::reserve_preparation_metadata`] under its usual name for a
+    /// required working file of any phase.
+    pub(crate) fn reserve_required_file(
+        &self,
+        path: &Path,
+        bytes: u64,
+    ) -> Result<ArtifactPathPermit> {
+        self.reserve_preparation_metadata(path, bytes)
     }
     /// Reopen and account an existing ordinary immutable artifact in place.
     /// The resulting lease owns a freshly hashed, deny-writer handle. It is
@@ -2537,15 +3510,16 @@ impl ArtifactGroupPermit {
             .get(&self.group)
             .context("artifact group missing")?;
         ensure!(
-            !group.sealed && !group.poisoned && add(group.held, maximum)? <= group.maximum,
-            "artifact group sealed/poisoned/exhausted"
+            !group.sealed && !group.poisoned,
+            "artifact group is sealed or poisoned"
         );
+        let growth = self.metadata_growth(&state, maximum, &path)?;
         let all = state
             .groups
             .values()
             .try_fold(state.overhead, |n, g| add(n, g.maximum))?;
         ensure!(
-            add(all, allocation_slack)? <= self.arena.0.budget.scratch_bytes,
+            add(add(all, growth)?, allocation_slack)? <= self.arena.0.budget.scratch_bytes,
             "artifact allocation slack exceeds aggregate budget"
         );
         ensure!(
@@ -2557,12 +3531,14 @@ impl ArtifactGroupPermit {
         );
         // Adoption allocates no disk bytes. Its actual allocation is credited
         // only after verify_file has hashed and pinned this exact file object.
-        if !existing {
-            self.arena.check_free(&state, allocation_slack)?;
+        if !existing || growth != 0 {
+            self.arena
+                .check_free(&state, add(allocation_slack, growth)?, growth != 0)?;
         }
         state.overhead = add(state.overhead, allocation_slack)?;
         state.index_bytes = add(state.index_bytes, memory)?;
         let group = state.groups.get_mut(&self.group).unwrap();
+        group.grow(growth);
         group.held = add(group.held, maximum)?;
         state.entries.insert(
             path.clone(),
@@ -2691,7 +3667,10 @@ impl ArtifactGroupPermit {
 }
 impl Drop for ArenaRamLease {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.arena.0.state.lock() {
+        let Some(inner) = self.arena.inner() else {
+            return;
+        };
+        if let Ok(mut state) = inner.state.lock() {
             if let Some(remaining) = state.leased_ram_bytes.checked_sub(self.bytes) {
                 state.leased_ram_bytes = remaining;
             } else {
@@ -2710,7 +3689,56 @@ impl Drop for ArenaRamLease {
         }
     }
 }
+
+/// A batching pass of the ledger ([`ArtifactArena::begin_batching_pass`]),
+/// open until this is dropped.
+#[must_use = "the pass ends when its guard is dropped"]
+pub struct BatchingPass {
+    arena: ArtifactArena,
+    // None where the ledger's lock was poisoned: no pass was opened.
+    id: Option<u64>,
+}
+impl BatchingPass {
+    /// The pass will need up to `bytes` in one reservation: as a
+    /// reservation of that much would, it raises the pass's figure. For a
+    /// workspace the pass pays as spare memory and also, for the first
+    /// object of a batch, as memory it cannot do without.
+    pub fn raise(&self, bytes: u64) {
+        let Some(id) = self.id else {
+            return;
+        };
+        if let Ok(mut state) = self.arena.0.state.lock()
+            && let Some(pass) = state.spare.passes.iter_mut().find(|pass| pass.id == id)
+        {
+            pass.largest = pass.largest.max(bytes);
+        }
+    }
+}
+impl Drop for BatchingPass {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        if let Ok(mut state) = self.arena.0.state.lock() {
+            state.spare.passes.retain(|pass| pass.id != id);
+        }
+    }
+}
+
 impl ArtifactPathPermit {
+    pub(crate) fn extend_preparation_metadata(&mut self, bytes: u64) -> Result<()> {
+        // The fast path borrows the owned path without cloning it. Retry only
+        // after a fresh sample refused the reservation before the file write.
+        match self.extend(bytes) {
+            Ok(()) => Ok(()),
+            Err(error) if is_live_scratch_shortfall(&error) => {
+                let path = self.path.clone();
+                let arena = self.group.arena.clone();
+                wait_for_metadata_space(&arena, path.display(), || self.extend(bytes))
+            }
+            Err(error) => Err(error),
+        }
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -2761,13 +3789,11 @@ impl ArtifactPathPermit {
             .get(&self.group.group)
             .context("artifact group missing")?;
         ensure!(
-            !state.prepared_closed
-                && !group.sealed
-                && !group.poisoned
-                && add(group.held, bytes)? <= group.maximum,
-            "artifact group cannot extend reservation"
+            !state.prepared_closed && !group.sealed && !group.poisoned,
+            "artifact reservation cannot grow after its group or preparation is closed or poisoned"
         );
-        self.group.arena.check_free(&state, 0)?;
+        let growth = self.group.metadata_growth(&state, bytes, &self.path)?;
+        self.group.arena.check_free(&state, growth, growth != 0)?;
         let entry = state
             .entries
             .get_mut(&self.path)
@@ -2776,6 +3802,7 @@ impl ArtifactPathPermit {
         entry.reserved = add(entry.reserved, bytes)?;
         entry.maximum = entry.reserved;
         let group = state.groups.get_mut(&self.group.group).unwrap();
+        group.grow(growth);
         group.held = add(group.held, bytes)?;
         Ok(())
     }
@@ -2953,6 +3980,9 @@ impl ArtifactPathPermit {
         state.overhead = next_overhead;
         let group = state.groups.get_mut(&self.group.group).unwrap();
         group.held = next_held;
+        if group.elastic {
+            group.maximum = next_held;
+        }
         group.files = next_files;
         let entry = state.entries.get_mut(&self.path).unwrap();
         entry.reserved = verified.snapshot.file_bytes;
@@ -2961,6 +3991,16 @@ impl ArtifactPathPermit {
         state.verified_allocated_bytes = next_allocated;
         state.verified_local_allocated_bytes = next_local_allocated;
         state.verified_identities.insert(identity);
+        // The capture's literal is now counted by its verified allocation:
+        // its written bytes are no longer credited apart.
+        if self.group.group == ArtifactGroup::Capture
+            && self
+                .path
+                .file_name()
+                .is_some_and(|name| name == "literal.bin")
+        {
+            state.capture_written = 0;
+        }
         self.complete = true;
         Ok(ArtifactLease {
             group: self.group.clone(),
@@ -3260,7 +4300,7 @@ impl ArtifactLease {
             .remove(&(pin.snapshot.volume_serial_number, pin.snapshot.file_id_128));
         let current_group = state.groups.get_mut(&group.group).unwrap();
         current_group.held = held;
-        if current_group.sealed {
+        if current_group.sealed || current_group.elastic {
             current_group.maximum = held;
         }
         current_group.files = files;
@@ -3300,14 +4340,58 @@ struct SpareMemory {
     largest_beside: u64,
     // The largest since spare memory was last asked for.
     largest_since: u64,
+    // The batching passes open now ([`ArtifactArena::begin_batching_pass`]).
+    passes: Vec<OpenPass>,
+    next_pass: u64,
+}
+/// A batching pass that is open: what it declared it cannot do without at
+/// most, raised by every larger reservation it needs while it is open, and
+/// the thread that began it with that thread's cache clock at the time.
+struct OpenPass {
+    id: u64,
+    largest: u64,
+    thread: std::thread::ThreadId,
+    began: u64,
 }
 impl SpareMemory {
     /// The ledger was asked for `bytes` the conversion cannot do without.
+    ///
+    /// Inside a batching pass it raises the pass's figure, and only that:
+    /// what one pass needs stops binding the batches of every later pass
+    /// (251,704 of 288,082 headroom refusals of a run were in one phase).
     fn needed(&mut self, bytes: u64) {
+        n2r_win32::perf::note_needed_request(bytes);
+        if !self.passes.is_empty() {
+            for pass in &mut self.passes {
+                pass.largest = pass.largest.max(bytes);
+            }
+            return;
+        }
         self.largest_since = self.largest_since.max(bytes);
         if self.held != 0 {
             self.largest_beside = self.largest_beside.max(bytes);
         }
+    }
+    /// The largest single reservation a spare request has to leave room
+    /// for twice ([`spare_fits`]): inside a batching pass, the largest any
+    /// open pass declared or needed; outside, what was needed beside spare
+    /// memory, at any time or since spare memory was last asked for.
+    fn beside(&self) -> u64 {
+        match self.passes.iter().map(|pass| pass.largest).max() {
+            Some(largest) => largest,
+            None => self.largest_beside.max(self.largest_since),
+        }
+    }
+    /// The cache clock at which the earliest pass the calling thread opened
+    /// began, if it opened one. Clocks are the thread's own: a pass another
+    /// thread opened says nothing of this thread's caches.
+    fn began_on_this_thread(&self) -> Option<u64> {
+        let thread = std::thread::current().id();
+        self.passes
+            .iter()
+            .filter(|pass| pass.thread == thread)
+            .map(|pass| pass.began)
+            .min()
     }
     /// The ledger, of `budget` bytes and holding `held`, was asked for
     /// `bytes` of spare memory: whether it grants them, counted if it does.
@@ -3321,20 +4405,43 @@ impl SpareMemory {
     /// headroom for needed reservations is measured against `held - caches`
     /// because `reserve_ram` evicts caches before failing.
     fn asked_with_caches(&mut self, budget: u64, held: u64, caches: u64, bytes: u64) -> bool {
-        let beside = self.largest_beside.max(self.largest_since);
+        let beside = self.beside();
         self.largest_since = 0;
         let non_cache = held.saturating_sub(caches);
-        let granted = held.checked_add(bytes).is_some_and(|total| total <= budget)
-            && spare_fits(budget, non_cache, bytes, beside);
+        let within_budget = held.checked_add(bytes).is_some_and(|total| total <= budget);
+        let granted = within_budget && spare_fits(budget, non_cache, bytes, beside);
         if granted {
             self.held = self.held.saturating_add(bytes);
+        } else {
+            use n2r_win32::perf::{Point, add_call};
+            add_call(if within_budget {
+                Point::SpareHeadroomRefusal
+            } else {
+                Point::SpareBudgetRefusal
+            });
+            if !within_budget && caches_would_cover(budget, held, caches, bytes) {
+                add_call(Point::SpareCacheCoveredRefusal);
+            }
         }
         granted
     }
     /// Spare memory was returned, or kept and is spare no longer.
     fn returned(&mut self, bytes: u64) {
         self.held = self.held.saturating_sub(bytes);
+        // What was reserved beside batches is not forgotten when spare memory
+        // returns to nothing: that happens between every two batches of a
+        // pass, and forgetting it there let the next batch take the room a
+        // stream taken by itself then needed (minq-50k-8g-s10, supply).
     }
+}
+
+/// Whether a request of `bytes` that a ledger of `budget` bytes holding
+/// `held` refused would have fitted had the `caches` among `held` been
+/// given up. For the run's counters only: it decides nothing.
+fn caches_would_cover(budget: u64, held: u64, caches: u64, bytes: u64) -> bool {
+    held.saturating_sub(caches)
+        .checked_add(bytes)
+        .is_some_and(|total| total <= budget)
 }
 
 /// Whether a spare reservation of `bytes` may be granted by a ledger of
@@ -3358,10 +4465,10 @@ impl SpareMemory {
 /// every reservation of the run left the batches of a machine with 24 GB
 /// nothing: a decoding there reserves 1.8 GB, an earlier step far more.)
 /// What a run that fits itself to the machine leaves free for Windows and
-/// every other program: a tenth of the machine's memory, and no less than
-/// 1 GiB.
+/// every other program. Small guests reserve an eighth; the 1 GiB
+/// baseline applies at 8 GiB, and large hosts keep a tenth.
 fn kept_free(total_physical: u64) -> u64 {
-    (total_physical / 10).max(1 << 30)
+    (total_physical / 10).max((total_physical / 8).min(1 << 30))
 }
 
 /// What the ledger may hold with things held only to go faster, when it
@@ -3500,9 +4607,23 @@ mod ram_site_tests {
         );
     }
 
+    /// A spare request refused by the budget is counted as one the caches
+    /// would have covered only when giving them all up would have made room.
+    #[test]
+    fn a_budget_refusal_is_told_whether_caches_would_have_covered_it() {
+        const BUDGET: u64 = 1000;
+        assert!(caches_would_cover(BUDGET, 990, 100, 20));
+        assert!(caches_would_cover(BUDGET, 990, 10, 20));
+        assert!(!caches_would_cover(BUDGET, 990, 9, 20));
+        assert!(!caches_would_cover(BUDGET, 990, 0, 20));
+        // More caches than held, and a request at the limit of a u64.
+        assert!(caches_would_cover(BUDGET, 5, 10, BUDGET));
+        assert!(!caches_would_cover(BUDGET, 990, 100, u64::MAX));
+    }
+
     #[test]
     fn a_ledger_that_runs_out_names_what_holds_the_most() {
-        let mut held: BTreeMap<RamSite, u64> = BTreeMap::new();
+        let mut held: BTreeMap<(&'static str, u32), u64> = BTreeMap::new();
         held.insert(("src/first.rs", 10), 3 << 30);
         held.insert(("src/second.rs", 20), 5 << 30);
         held.insert(("src/third.rs", 30), 1 << 20);
@@ -3535,6 +4656,35 @@ mod ram_site_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn source_quota_exhaustion_survives_the_page_serialization_errors() {
+    struct ShortScratch;
+    impl std::io::Write for ShortScratch {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            let error = require_group_room(
+                ArtifactGroup::Source,
+                Path::new("classified-files.data"),
+                980,
+                30,
+                1000,
+            )
+            .unwrap_err();
+            Err(scratch_write_error(error))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let serialize = serde_json::to_writer(ShortScratch, &[3, 5]).unwrap_err();
+    let error = anyhow::Error::new(std::io::Error::other(serialize)).context("writing source rows");
+    assert!(is_scratch_capacity_error(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("with 980 already held and a limit of 1000"));
+    assert!(!is_scratch_capacity_error(&anyhow::anyhow!(
+        "the source allocation bitmap did not agree"
+    )));
+}
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -3564,6 +4714,133 @@ mod cache_tests {
     fn held(arena: &ArtifactArena) -> (u64, u64) {
         let state = arena.0.state.lock().unwrap();
         (state.leased_ram_bytes, state.optional_ram_bytes)
+    }
+
+    #[test]
+    fn simultaneous_metadata_growth_spends_the_pool_once() {
+        let (directory, original) = ledger();
+        let budget = original.budget();
+        drop(original);
+        let arena =
+            ArtifactArena::new_with_reserve(directory.path(), budget, &[], 0, None).unwrap();
+        let share = budget.scratch_bytes / 8;
+        let source = arena.reserve_group(ArtifactGroup::Source, share).unwrap();
+        let aux = arena
+            .reserve_group(ArtifactGroup::Auxiliary, share)
+            .unwrap();
+        let a = source
+            .reserve_file(&directory.path().join("source"), 1)
+            .unwrap();
+        let b = aux
+            .reserve_file(&directory.path().join("auxiliary.pages"), 1)
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let compete = |mut file: ArtifactPathPermit| {
+            barrier.wait();
+            let won = file.extend(3 * share).is_ok();
+            (file, won)
+        };
+        let ((a, won_a), (b, won_b)) = std::thread::scope(|threads| {
+            let first = threads.spawn(|| compete(a));
+            let second = compete(b);
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(won_a, won_b);
+        for file in [a, b] {
+            fs::write(file.path(), b"x").unwrap();
+            file.verify_closed_current().unwrap();
+        }
+        assert_eq!(source.maximum_bytes().unwrap(), 1);
+        assert_eq!(aux.maximum_bytes().unwrap(), 1);
+    }
+
+    #[test]
+    fn source_growth_requires_returned_native_credit_and_preserves_other_promises() {
+        let (directory, ordinary) = ledger();
+        let budget = ordinary.budget();
+        drop(ordinary);
+        let arena =
+            ArtifactArena::new_with_reserve(directory.path(), budget, &[], 4096, None).unwrap();
+        let original = budget.scratch_bytes / 8;
+        let source = arena
+            .reserve_group(ArtifactGroup::Source, original)
+            .unwrap();
+        let native = arena
+            .reserve_group(ArtifactGroup::Native, original)
+            .unwrap();
+        let recovery = arena
+            .reserve_group(ArtifactGroup::RecoveryCopy, 64 << 20)
+            .unwrap();
+        let native_file = native
+            .reserve_file(&directory.path().join("native.bin"), original)
+            .unwrap();
+        let mut file = source
+            .reserve_file(&directory.path().join("source.bin"), original * 4)
+            .unwrap();
+        assert!(file.extend(1).is_err());
+        fs::write(native_file.path(), b"native").unwrap();
+        let native_owner = native_file.verify_closed_current().unwrap();
+        let _seal = native.seal().unwrap();
+        file.extend(original - 6).unwrap();
+        assert_eq!(
+            source.source_wire_limit(original).unwrap(),
+            5 * original - 6
+        );
+        assert!(file.extend(1).is_err());
+        assert_eq!(recovery.maximum_bytes().unwrap(), 64 << 20);
+        fs::write(file.path(), b"verified source").unwrap();
+        let held = file.verify_closed_current().unwrap();
+        assert_eq!(source.seal().unwrap().wire_bytes(), 15);
+        held.revalidate().unwrap();
+        native_owner.revalidate().unwrap();
+    }
+
+    #[test]
+    fn closed_capture_releases_the_unused_quota_before_journal_reservation() {
+        let (directory, arena) = ledger();
+        let capture = arena
+            .reserve_group(ArtifactGroup::Capture, 200 << 20)
+            .unwrap();
+        let file = capture
+            .reserve_file(&directory.path().join("literal.bin"), 4096)
+            .unwrap();
+        fs::write(file.path(), b"retained").unwrap();
+        let artifact = file.verify_closed_current().unwrap();
+        assert!(
+            arena
+                .reserve_group(ArtifactGroup::NativeJournal, 80 << 20)
+                .is_err()
+        );
+        let seal = capture.seal().unwrap();
+        assert_eq!(seal.wire_bytes, 8);
+        assert_eq!(
+            arena
+                .reserve_group(ArtifactGroup::NativeJournal, 80 << 20)
+                .unwrap()
+                .maximum_bytes()
+                .unwrap(),
+            80 << 20
+        );
+        artifact.revalidate().unwrap();
+    }
+
+    #[test]
+    fn a_recovery_map_can_reserve_its_projected_size_in_the_remaining_space() {
+        let (directory, arena) = ledger();
+        let _capture = arena
+            .reserve_group(ArtifactGroup::Capture, 240 << 20)
+            .unwrap();
+        assert!(arena.reserve_group(ArtifactGroup::Map, 32 << 20).is_err());
+        let map = arena.reserve_group(ArtifactGroup::Map, 0).unwrap();
+        map.resize_reservation(8 << 20).unwrap();
+        let file = map
+            .reserve_file(&directory.path().join("map.bin"), 4096)
+            .unwrap();
+        fs::write(file.path(), b"map evidence").unwrap();
+        let artifact = file.verify_closed_current().unwrap();
+        assert!(map.resize_reservation(9 << 20).is_err());
+        assert_eq!(map.maximum_bytes().unwrap(), 8 << 20);
+        artifact.revalidate().unwrap();
     }
 
     #[test]
@@ -3601,10 +4878,38 @@ mod cache_tests {
     }
 
     #[test]
+    fn required_growth_obeys_both_commit_availability_and_the_explicit_cap() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: u64 = 1 << 20;
+        let (directory, original) = ledger();
+        let budget = original.budget();
+        drop(original);
+        let arena =
+            ArtifactArena::new_with_reserve(directory.path(), budget, &[], 0, Some(96 * MIB))
+                .unwrap();
+        let site = RamSite::here();
+        let registry = arena.0.state.lock().unwrap().index_bytes;
+        let initial = arena.reserve_ram_at(LIMIT - registry, site, true).unwrap();
+        arena.0.commit_ceiling.store(80 * MIB, Relaxed);
+        assert!(arena.reserve_ram_at(16 * MIB, site, true).is_err());
+        assert!(!arena.grow_required_within_cap(16 * MIB + 1));
+        assert!(arena.grow_required_within_cap(16 * MIB));
+        let additional = arena.reserve_ram_at(16 * MIB, site, true).unwrap();
+        arena.0.commit_ceiling.store(128 * MIB, Relaxed);
+        assert!(!arena.grow_required_within_cap(16 * MIB + 1));
+        assert!(arena.grow_required_within_cap(16 * MIB));
+        let last = arena.reserve_ram_at(16 * MIB, site, true).unwrap();
+        assert!(arena.reserve_ram_at(1, site, true).is_err());
+        drop((initial, additional, last));
+        arena.0.commit_ceiling.store(40 * MIB, Relaxed);
+        assert!(arena.reserve_ram_at(40 * MIB + 1, site, true).is_err());
+    }
+
+    #[test]
     fn a_run_that_fits_the_machine_goes_beyond_its_budget_while_windows_has_the_memory() {
         const MIB: u64 = 1024 * 1024;
         let (_directory, arena) = ledger();
-        let site = ("test", 1);
+        let site = RamSite::here();
         let held_already = arena.reserve_ram(LIMIT - MIB).unwrap();
         // The ledger is full: a process that keeps to its budget (this one
         // never asked to fit the machine) is refused, as ever.
@@ -3651,8 +4956,9 @@ mod cache_tests {
     #[test]
     fn what_is_held_to_go_faster_follows_what_the_machine_has() {
         const GIB: u64 = 1 << 30;
-        // A machine of 4 GiB keeps 1 GiB free, one of 64 GiB a tenth.
-        assert_eq!(kept_free(4 * GIB), GIB);
+        assert_eq!(kept_free(2 * GIB), GIB / 4);
+        assert_eq!(kept_free(4 * GIB), GIB / 2);
+        assert_eq!(kept_free(8 * GIB), GIB);
         assert_eq!(kept_free(64 * GIB), 64 * GIB / 10);
         // Holding 2 GiB with 10 GiB available on the large machine: caches
         // may grow until 6.4 GiB are left.

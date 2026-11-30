@@ -20,6 +20,15 @@ pub const RESTART_AFTER_ARM: &str = "restart-after-arm";
 pub const RESTART_SKIP_REBOOT: &str = "restart-skip-reboot";
 /// In the recovery environment, before the apply starts.
 pub const WINPE_BEFORE_APPLY: &str = "winpe-before-apply";
+/// In the recovery environment, after read-only native and map verification,
+/// while the exact journal still holds AP and rollback is available.
+pub const WINPE_BEFORE_VERIFIED_HANDOFF: &str = "winpe-before-verified-handoff";
+/// After HND was flushed and revalidated, while the target remains read-only.
+pub const WINPE_AFTER_VERIFIED_HANDOFF: &str = "winpe-after-verified-handoff";
+/// Simulate an interrupted HND write after read-only verification.
+pub const WINPE_TORN_VERIFIED_HANDOFF: &str = "winpe-torn-verified-handoff";
+/// Stop inside final verification after the read-only observation.
+pub const WINPE_FAIL_FINAL_VERIFICATION: &str = "winpe-fail-final-verification";
 
 /// Every point, in the order a run reaches them.
 pub const POINTS: &[&str] = &[
@@ -28,6 +37,10 @@ pub const POINTS: &[&str] = &[
     RESTART_AFTER_ARM,
     RESTART_SKIP_REBOOT,
     WINPE_BEFORE_APPLY,
+    WINPE_FAIL_FINAL_VERIFICATION,
+    WINPE_BEFORE_VERIFIED_HANDOFF,
+    WINPE_AFTER_VERIFIED_HANDOFF,
+    WINPE_TORN_VERIFIED_HANDOFF,
 ];
 
 static ARMED: OnceLock<&'static str> = OnceLock::new();

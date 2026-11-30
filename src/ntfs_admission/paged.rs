@@ -2,6 +2,7 @@
 //! observations only; no serialized result can grant a source certificate.
 use crate::ntfs_inspect::{FileInventory, RootFileDomain};
 use anyhow::{Context, Result, ensure};
+use n2r_win32::tree_resources::ResourceBudget;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 fn directory_path(files: &impl RootFileDomain, current: u64) -> Result<Vec<String>> {
@@ -709,7 +710,7 @@ pub(crate) fn ordinary_user_issues(
 ) -> Result<Vec<String>> {
     // A volume that shares its disk is not given what a dedicated one's
     // admission leaves out of System Volume Information.
-    ordinary_user_issues_scoped(source, file, resources, None, None, false, false)
+    ordinary_user_issues_scoped(source, file, resources, None, None, None, false)
 }
 
 /// The policy for a data volume whose object IDs have been matched and
@@ -720,7 +721,7 @@ pub(crate) fn ordinary_user_issues_data(
     resources: n2r_win32::tree_resources::SourceResourceAdmission,
     object_ids: Option<&crate::object_id_disposition::DataObjectIds>,
 ) -> Result<Vec<String>> {
-    ordinary_user_issues_scoped(source, file, resources, None, object_ids, false, true)
+    ordinary_user_issues_scoped(source, file, resources, None, object_ids, None, true)
 }
 
 /// The data-volume policy applied to the inspection of a volume that is
@@ -733,13 +734,22 @@ pub(crate) fn ordinary_user_issues_before_freeze(
     source: &crate::ntfs_inspect::PagedInspection,
     file: &FileInventory,
     resources: n2r_win32::tree_resources::SourceResourceAdmission,
+    inspection_resources: ResourceBudget,
     object_ids: Option<&crate::object_id_disposition::DataObjectIds>,
 ) -> Result<Vec<String>> {
     ensure!(
         source.is_preparation_only(),
         "the policy before the freeze applies to the inspection of a volume in use"
     );
-    ordinary_user_issues_scoped(source, file, resources, None, object_ids, true, true)
+    ordinary_user_issues_scoped(
+        source,
+        file,
+        resources,
+        None,
+        object_ids,
+        Some(inspection_resources),
+        true,
+    )
 }
 
 pub(crate) fn ordinary_user_issues_windows(
@@ -748,7 +758,25 @@ pub(crate) fn ordinary_user_issues_windows(
     resources: n2r_win32::tree_resources::SourceResourceAdmission,
     aliases: &crate::boot_alias::WindowsAliasDomain,
 ) -> Result<Vec<String>> {
-    ordinary_user_issues_scoped(source, file, resources, Some(aliases), None, false, false)
+    ordinary_user_issues_scoped(source, file, resources, Some(aliases), None, None, false)
+}
+
+fn require_inspection_budget(
+    actual: crate::ntfs_inspect::SourceMetadataBudget,
+    inspection: ResourceBudget,
+    conversion: ResourceBudget,
+) -> Result<()> {
+    let expected = crate::ntfs_inspect::SourceMetadataBudget::from_resource_budget(inspection)?;
+    ensure!(
+        inspection.scratch_bytes == conversion.scratch_bytes
+            && inspection.ram_bytes <= conversion.ram_bytes
+            && actual.ram_bytes == expected.ram_bytes
+            && actual.scratch_bytes == expected.scratch_bytes
+            && actual.record_bytes == expected.record_bytes
+            && actual.page_bytes == expected.page_bytes,
+        "ordinary policy source/resource identity differs"
+    );
+    Ok(())
 }
 
 fn ordinary_user_issues_scoped(
@@ -757,26 +785,26 @@ fn ordinary_user_issues_scoped(
     resources: n2r_win32::tree_resources::SourceResourceAdmission,
     aliases: Option<&crate::boot_alias::WindowsAliasDomain>,
     object_ids: Option<&crate::object_id_disposition::DataObjectIds>,
-    // The inspection was made before the freeze: no stream has been read yet.
-    before_freeze: bool,
+    // A read-only check can discover that a conversion needs a larger
+    // memory budget. Its existing observation stays bound to the budget
+    // that actually paid for its raw pages, and streams are still unread.
+    before_freeze: Option<ResourceBudget>,
     // A data volume's System Volume Information below its immediate folders
     // is not carried over (`system_volume_information_not_carried`).
     leaves_system_out: bool,
 ) -> Result<Vec<String>> {
     resources.validate()?;
-    let budget = source.budget();
-    let expected_budget =
-        crate::ntfs_inspect::SourceMetadataBudget::from_resource_budget(resources.budget)?;
+    require_inspection_budget(
+        source.budget(),
+        before_freeze.unwrap_or(resources.budget),
+        resources.budget,
+    )?;
     ensure!(
         source.header().inventory_complete
             && source.canonical_sha256()? == hex::encode(resources.source_inspection_sha256)
             && resources.mft_records == source.header().mft_record_count
             && resources.raw_identities == source.file_count()
-            && file.record_number < resources.mft_records
-            && budget.ram_bytes == resources.budget.ram_bytes
-            && budget.scratch_bytes == expected_budget.scratch_bytes
-            && budget.record_bytes == resources.budget.max_row_bytes
-            && budget.page_bytes == resources.budget.page_bytes,
+            && file.record_number < resources.mft_records,
         "ordinary policy source/resource identity differs"
     );
     let paths = if let Some(aliases) = aliases {
@@ -864,7 +892,9 @@ fn ordinary_user_issues_scoped(
             // Still to be read. (A stream the inspection could not read has
             // one of the other statuses, and stays refused.)
             crate::ntfs_inspect::LogicalHashStatus::NotComputed => {
-                before_freeze && source.is_preparation_only() && stream.logical_sha256.is_none()
+                before_freeze.is_some()
+                    && source.is_preparation_only()
+                    && stream.logical_sha256.is_none()
             }
             _ => false,
         };
@@ -963,6 +993,35 @@ fn deduplicated_files_remain(source: &crate::ntfs_inspect::PagedInspection) -> R
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_larger_conversion_budget_does_not_rebind_the_live_inspection() {
+        let small = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 1 << 30,
+            scratch_bytes: 8 << 30,
+            page_bytes: 2 << 20,
+            max_row_bytes: 16 << 20,
+            retained_index_bytes: 256 << 20,
+            handle_slots: 1 << 20,
+        };
+        let larger = ResourceBudget {
+            ram_bytes: 2 << 30,
+            page_bytes: 4 << 20,
+            max_row_bytes: 32 << 20,
+            retained_index_bytes: 512 << 20,
+            handle_slots: 2 << 20,
+            ..small
+        };
+        let raw = crate::ntfs_inspect::SourceMetadataBudget::from_resource_budget(small).unwrap();
+        require_inspection_budget(raw, small, larger).unwrap();
+        assert!(require_inspection_budget(raw, larger, larger).is_err());
+        let wrong_scratch = ResourceBudget {
+            scratch_bytes: 16 << 30,
+            ..larger
+        };
+        assert!(require_inspection_budget(raw, small, wrong_scratch).is_err());
+    }
 
     /// A ledger of this test's thread that pays for caches while it has room.
     struct Ledger {

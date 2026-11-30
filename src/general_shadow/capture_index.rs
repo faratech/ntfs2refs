@@ -465,7 +465,7 @@ impl OwnedCaptureIndex {
             "capture index arena association differs"
         );
         // Reserve the actual path before CreateNew, including its eventual footer.
-        let artifact = group.reserve_file(path, HEADER + FOOTER)?;
+        let artifact = group.reserve_required_file(path, HEADER + FOOTER)?;
         let path = artifact.path().to_path_buf();
         let path_bytes = path.as_os_str().as_encoded_bytes().len() as u64;
         let ram = scratch.lease_ram(

@@ -140,6 +140,10 @@ its process there, and running the recovery command it printed:
 .\lab\Invoke-BootConversionAttempt.ps1 -Name rollback-check -Fixture -FixtureCheckpoint N2R-Thinned-Fixture-40 -NoBoot -InterruptAt apply-mid-ranges -RecoverMode rollback
 ```
 
+Use `-RecoveryMemoryLimitMiB` to cap the separate worker in an interrupted
+boot fixture. The conversion's ceiling still comes from `-ConverterArgs`.
+The verdict records the recovery arguments and the actual reached hold.
+
 A resume ends `RESUMED-NOT-BOOTED` and is compared as a conversion is; a
 rollback ends `ROLLED-BACK-NOT-BOOTED` and is compared with the listing taken
 before in every field (`compare --exact`: nothing allowed).
@@ -444,9 +448,11 @@ Every attempt compares the partition's length before and after. A refused run
 that left it shorter is `refused-after-shrinking-the-partition`.
 
 `-Content many` replaces the mixed content with two files that are past numbers
-which used to be fixed: one with 200 named streams, and a sparse file with
+which used to be fixed: one with `-NamedStreams` streams (200 by default), and a sparse file with
 `-Islands` separately allocated islands (70,000 by default), whose mapping
-needs many file records.
+needs many file records. The verdict records the stream count measured by
+Windows, the requested and observed sparse range counts, the allocated and
+logical sizes, and the worker resource measurements.
 
 `-Features <name,...>` adds what a volume that has been in use has, made by
 `guest\Add-VolumeFeatures.ps1` after the content. These convert: `quota`
@@ -459,7 +465,9 @@ IDs, so that the volume's object-ID index outgrows its root), `security`
 entry), `ea` (extended attributes), `links` (junction and symbolic links),
 `longpath` (a path over 260 characters), `deep` (40 nested directories),
 `bigdir` (`-DirectoryEntries` entries in one directory), `bigfile` (a dense
-file of `-BigFileGB` GiB), `full` (a nearly full, fragmented volume), `copy`
+file of `-BigFileGB` GiB and a 1 MiB named stream, both filled with fresh
+bytes and checked for allocated length), `full` (a nearly full, fragmented
+volume), `copy`
 (a directory of the control OS, copied with its security), `usn` (a change
 journal), `casemark` (directories marked case-sensitive, none holding two
 names that differ only by case, and an ordinary directory inside a marked
@@ -471,6 +479,8 @@ with `fsutil`, the remedy the refusal gives). `-Content lived-in` is the mixed c
 `manyfiles` makes a volume for measuring how a run grows with the number of
 files: `-FileCount` of them (500,000 by default) in directories of 1,000, nine
 in ten small enough to live in their file record, the tenth of 4 to 36 KiB.
+`manyfiles-wide` puts the same generated files in a single directory so the
+test can measure one wide directory at the same object count.
 Every attempt records what its run took, sampled every two seconds: the
 converter's peak memory and the working storage at its largest (`resources`
 in the verdict).
@@ -478,13 +488,103 @@ The verdict also retains each worker's reported ledger peaks and
 `memory-steps:` lines when available. The conversion's ledger appears in
 `resources` and the recovery's in `recovery_resources`. `ledger_complete`
 is true when the worker printed its final memory summary.
-For `manyfiles`, `worker-resources.jsonl` also records each observed converter
+For `manyfiles`, the verdict reports the requested fixture file count and
+the independent source listing's observed object count, logical byte count,
+and unreadable object count. The listing also includes directories and volume
+metadata, so its object count can exceed the number of files requested.
+`bigfile` and `full` also record the independent listing counts and worker
+measurements. Their verdicts retain host free space and backing-file allocation
+before and after adding the requested features.
+When the converter records a verified routed payload plan, `payload_supply`
+reports which logical bytes stayed in place, were routed, were written into
+the shadow, or were holes. Those counts come from the conversion's own
+stage receipt. The preflight estimate remains a separate measurement.
+
+`Get-LargePayloadCases` in `lab/GateRoundCases.ps1` supplies the case list for
+the 100 GiB and 500 GiB disposable virtual volumes in issue #86. Pass the
+list to `Invoke-DataVolumeMatrix.ps1` with a prepared lab VM, the frozen
+executables, and a timeout appropriate to the measured throughput. The cases
+use 60 GiB and 300 GiB dense payloads before any near-full filler. They cover
+conversion, interrupted resume and rollback, 512-byte NTFS clusters
+to 64 KiB ReFS clusters, and near-full fragmented sources. The ordinary and
+resumed ReFS cases run the acceptance workload. Each refusal remains in its
+own verdict with the observed space and the listing comparison.
+They also create a sparse file of the same logical size, with two 1 MiB
+allocated islands. Windows' allocated-range report verifies the hole.
+The in-place and copied-payload cases require the verified supply receipt to
+show a majority of data bytes on the expected path. Holes are excluded from
+that comparison. The copied-payload case sets and verifies native NTFS
+compression on the large unnamed stream, which excludes it from in-place
+extent reuse even if Windows allocates it on a target cluster boundary.
+The near-full cases require a late file with noncontiguous clusters in
+the native extent map and at most 96 MiB free on the source.
+`worker-resources.jsonl` also records each observed converter
 process's handle count, working set, private bytes and cumulative process I/O,
-along with guest committed memory, the guest commit limit and working storage.
+along with guest committed memory, the guest commit limit, working-file
+lengths, and free space and capacity on the guest working volume.
+
+For a timed memory-pressure attempt, pass `-TakeMemoryMB`, `-TakeMemoryAt`
+and `-ReleaseTakenMemoryAfterSeconds` to `Invoke-DataVolumeAttempt.ps1`. The
+verdict includes the release time and guest memory sample. Use `-InterruptAt`
+and `-RecoveryMemoryLimitMiB` to check fresh-process recovery at the same cap.
+
+`Invoke-CapturePressureAttempt.ps1` exercises scratch pressure during capture
+on a prepared disposable guest. Supply its VM ID, credential path, frozen
+converter and listing binaries, a fresh case name and the host records directory.
+It verifies the scratch VHDX attachment, temporarily occupies space on it, and
+checks the worker's response, space reclaimed, exact listing and cleanup.
 The executable path, process ID and start time distinguish a conversion from
-its recovery. The I/O counters cover all transfers by that process.
+its recovery. `sampled_workers` gives each observed worker's own sampled peaks
+and whether the trace observed a separate recovery process. The I/O counters
+cover all transfers by that process.
+The scale report checks the process trace against the digest recorded with
+the worker summaries and requires handle, private-memory, and working-set
+peaks for each required worker.
+`host-storage.jsonl` records the host volumes' free bytes and both file
+length and filesystem-reported allocation for the VM's attached backing
+files before each guest poll. Parent chain files are outside that sample.
+Use free-space changes for total host consumption because ReFS can share
+blocks among files.
 An interrupted `manyfiles` attempt passes the conversion's explicit
 `--memory-limit` to recovery as well.
+Use `-RecoveryMemoryLimitMiB` on an interrupted data-volume attempt to
+measure a separate recovery ceiling, including when conversion used the
+default memory policy. The verdict records both argument lists.
+To run the matched 100,000, 500,000 and 2,000,000-file series on one prepared
+VM, use `Invoke-DataVolumeMatrix.ps1` with `-ScaleMemoryLimitMiB`,
+`-ScaleTimeoutMinutes` and `-ScaleTargetFormat`. The series runs ordinary
+conversion, limited conversion, and limited resume and rollback at each
+size. Its `<prefix>-scale.json` records case completion and whether observed
+workload sizes and platform fields matched across the series.
+To establish only the two-million-file default baseline, select
+`-ScaleFileCounts 2000000 -ScaleModes default,default-resume` with
+`-ScaleTimeoutMinutes` and `-ScaleTargetFormat`. The report records the
+selected cases' result in `requested_cases_complete`. The `complete`
+field requires the full planned series for the chosen layout. The
+runner checks each worker's identity and peaks against the raw trace.
+Use `-ScaleModes recovery-limited-resume,recovery-limited-rollback` with
+`-ScaleMemoryLimitMiB` to measure recovery at that ceiling after preparation
+and application under the default memory policy. The report checks the
+conversion and recovery arguments and records each requested ceiling.
+It shows whether verified process private-memory samples stayed within each
+ceiling separately from whether the reservation ledger respected it.
+When preparing the control OS, `Invoke-BootConversionAttempt.ps1`
+accepts `-ScratchHostDirectory` to create its scratch VHDX in an existing
+host directory. The VM baseline and attempt records keep their usual
+locations. Size the VHDX and its host backing volume from the measured
+source and working-storage requirements. The attempt records the alternate
+volume's free space and applies the existing host minimum there too.
+It validates host volume and backing-file readings during fixture creation,
+conversion, and recovery. The report includes each host volume's lowest
+observed free space and the initial and peak allocation of each backing
+file. Missing samples and failed queries are reported.
+Use `-ScaleLayout wide` with a new prefix for the same series in one directory.
+The report checks the observed directory layout before accepting the series.
+Use `-ScaleGuestRecordsOnScratch` to store the guest manifests and worker
+records on the scratch VHDX under `S:\datalab\records`. The same setting
+is `-GuestRecordsOnScratch` for a single data-volume attempt. Use
+`-RecordsDirectory` on either runner to keep the host verdicts and
+manifest copies under an existing directory on a different volume.
 When `-SampleStacks` is used on an interrupted run, the last profile written
 before the cut is collected as `interrupted-stacks.txt` when available.
 The recovery writes its own `stacks.txt`.
@@ -844,6 +944,12 @@ attempt requires at least 65 GiB free on the host; the fixture requires 40 GiB.
 The harness sizes memory from available host RAM and uses a dynamic scratch disk.
 These are laboratory requirements, not a universal product-space estimate.
 
+For the Windows 11 WinRE restart fixture, `Invoke-Windows11RestartAttempt.ps1`
+accepts `-WorkingDiskDirectory` on a separate host volume. It sizes the new
+working VHDX from that volume and records its path in the attempt verdict.
+The VM's Windows disk and the attempt records still need space on their host
+volumes.
+
 `-KeepScratch` retains the scratch disk for inspection and evidence recovery.
 Before any cleanup, preserve the verdict, progress, source and target listings,
 comparison report, binary hashes, recovery output and boot evidence with hashes.
@@ -871,6 +977,28 @@ The lab runs a frozen copy of a build, made before the commit exists.
 `-ComparedWith` names that copy: the release's executables have to equal it
 byte for byte apart from the stamps the linker puts into every link (its
 time, the checksum, the PDB's signature), and the notes then say so.
+
+## Build experiments
+
+These builds are for measuring a speed experiment against a release build of
+the same commit; nothing in CI or a release uses them.
+
+- `cargo build --locked --profile release-max --bin ntfs2refs` builds with one
+  code generation unit and fat LTO (`[profile.release-max]` in `Cargo.toml`),
+  otherwise as the release profile.
+- `lab\New-PgoBuild.ps1 -Stage instrument -Output <dir>` builds an
+  instrumented executable (`-Cprofile-generate`). Run a training conversion
+  with `<dir>\instrumented` (in a guest, set `LLVM_PROFILE_FILE` to a file
+  pattern there, such as `C:\n2r-profraw\ntfs2refs-%p-%m.profraw`) and copy
+  its `.profraw` files into `<dir>\profraw`; then
+  `-Stage optimize -Output <dir>` merges them with `llvm-profdata` from the
+  rustup component `llvm-tools` and builds `<dir>\optimized` with
+  `-Cprofile-use`. `-BuildProfile release-max` combines the two.
+- `cargo build --locked --release --features mimalloc --bin ntfs2refs` uses
+  mimalloc as the global allocator instead of the process heap. Run it under
+  `--memory-limit` as well: the ledger does not see what the allocator keeps.
+
+Adopt one only if `timing: TOTAL` moves by more than 2 % over three runs.
 
 ## The reference VM and the fixtures
 

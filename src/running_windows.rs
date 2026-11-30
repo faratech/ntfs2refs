@@ -31,6 +31,9 @@ pub struct Session {
     pub firmware_entry: String,
     /// Options handed on to the converter.
     pub converter_args: Vec<String>,
+    /// Older staged sessions retried recovery with automatic sizing.
+    #[serde(default)]
+    pub preserve_recovery_memory_limit: bool,
     /// The working disk and the Windows disk by their identity (a GPT disk
     /// GUID or an MBR signature, as `diskpart` prints it), and the working
     /// directory on its volume without the drive. The environment starts
@@ -421,6 +424,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             volume_serial: request.volume_serial.clone(),
             firmware_entry: firmware_entry.clone(),
             converter_args: converter_args(request),
+            preserve_recovery_memory_limit: true,
             scratch_disk_id: request.scratch_disk_id.clone(),
             windows_disk_id: request.windows_disk_id.clone(),
             scratch_relative: prefix(&relative),
@@ -750,6 +754,43 @@ fn memory_limit_in(converter_args: &[String]) -> Option<&str> {
         .filter(|value| value.parse::<u64>().is_ok())
 }
 
+fn try_recovery_limit<'a>(
+    limit: Option<&'a str>,
+    preserve: bool,
+    mut run: impl FnMut(Option<&'a str>) -> bool,
+    note: &mut dyn FnMut(String),
+) -> bool {
+    if run(limit) {
+        return true;
+    }
+    if let Some(mib) = limit
+        && !preserve
+    {
+        note(format!(
+            "The legacy recovery held to {mib} MiB did not finish. Retrying with the session's automatic budget."
+        ));
+        return run(None);
+    }
+    false
+}
+#[cfg(test)]
+#[test]
+fn new_sessions_keep_the_limit_across_recovery_failures() {
+    for (preserve, expected) in [(true, vec![Some("320")]), (false, vec![Some("320"), None])] {
+        let mut attempts = Vec::new();
+        assert!(!try_recovery_limit(
+            Some("320"),
+            preserve,
+            |limit| {
+                attempts.push(limit);
+                false
+            },
+            &mut |_| {}
+        ));
+        assert_eq!(attempts, expected);
+    }
+}
+
 /// Runs the recovery command the converter printed: forward where the command
 /// allows it, and back to NTFS where that fails.
 fn recover_from(
@@ -809,17 +850,13 @@ fn recover_from(
     // passed the limit on, and the same command a person would type. A
     // recovery can be run again in either direction: it starts from what
     // the run's records and the disk say.
-    let mut recover = |rollback: bool| -> bool {
-        if run(rollback, memory_limit) {
-            return true;
-        }
-        let Some(mib) = memory_limit else {
-            return false;
-        };
-        note(format!(
-            "The recovery held to the run's memory limit of {mib} MiB did not finish; it is made once more without the limit, fitted to this machine."
-        ));
-        run(rollback, None)
+    let mut recover = |rollback: bool| {
+        try_recovery_limit(
+            memory_limit,
+            session.preserve_recovery_memory_limit,
+            |limit| run(rollback, limit),
+            note,
+        )
     };
     // Back to NTFS only where the command allows nothing else (a run cut off
     // while it prepared). A forward recovery that fails leaves the volume as

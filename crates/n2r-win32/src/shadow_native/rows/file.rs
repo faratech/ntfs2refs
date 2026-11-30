@@ -8,10 +8,14 @@
 //! A block is the JSON array of its rows, cut into chunks that fit a page of
 //! [`crate::metadata_pages`]. Each chunk is one record, keyed by the block
 //! number and the chunk number (both big-endian, so the records of a block
-//! follow one another in the file), whose payload is the chunk in lowercase
-//! hexadecimal as a JSON string. The record after a block's last chunk is
-//! its end: the same block number with chunk number `u32::MAX`, and the
-//! counts of the block's chunks, bytes and rows.
+//! follow one another in the file), whose payload is a NUL tag followed by
+//! the original JSON bytes. After the chunks come the block's identities:
+//! every row's native file identity (a byte that says whether the row has
+//! one, and its 24 bytes), in records of the same form whose chunk numbers
+//! begin at [`IDENTITIES`], so that a row's identity is read back without
+//! the rows of its block. The record after them is the block's end: the
+//! same block number with chunk number `u32::MAX`, and the counts of the
+//! block's chunks, identity chunks, bytes and rows.
 use super::super::ObjectReport;
 use crate::metadata_pages::{PageBudget, Reader, Writer};
 use serde::{Deserialize, Serialize};
@@ -20,13 +24,17 @@ use std::{
     path::Path,
 };
 
-const PURPOSE: [u8; 8] = *b"N2RROW01";
+const PURPOSE: [u8; 8] = *b"N2RROW03";
 /// The chunk number of the record that ends a block.
 const END: u32 = u32::MAX;
+/// The chunk number of a block's first record of identities; the chunks of
+/// its rows are numbered below it.
+const IDENTITIES: u32 = 0x8000_0000;
+/// The bytes of one row's identity in its block's identity records.
+const IDENTITY_BYTES: usize = 25;
 const KEY_BYTES: usize = 12;
-/// What a chunk's record takes of its page besides the chunk in hexadecimal:
-/// the page's frame, the record's two lengths, its key and two quotes.
-const CHUNK_OVERHEAD: u32 = 64 + 8 + KEY_BYTES as u32 + 2;
+/// The frame, record lengths, key, and raw chunk tag in one page.
+const CHUNK_OVERHEAD: u32 = 64 + 8 + KEY_BYTES as u32 + 1;
 /// The smallest page that holds the longest end record and its key.
 const MIN_PAGE_BYTES: u32 = 256;
 
@@ -45,7 +53,7 @@ fn chunk_bytes(budget: PageBudget) -> io::Result<usize> {
             budget.max_page_bytes
         )
     })?;
-    Ok(((budget.max_page_bytes - CHUNK_OVERHEAD) / 2) as usize)
+    Ok((budget.max_page_bytes - CHUNK_OVERHEAD) as usize)
 }
 fn key(block: u64, chunk: u32) -> [u8; KEY_BYTES] {
     let mut key = [0; KEY_BYTES];
@@ -66,13 +74,15 @@ fn decode_key(key: &[u8]) -> Option<(u64, u32)> {
 #[serde(deny_unknown_fields)]
 struct BlockEnd {
     chunks: u32,
+    identity_chunks: u32,
     bytes: u64,
     rows: u64,
 }
 
-/// Where each block of a rows file begins: the ordinal of its first record,
-/// in ascending order of block number. Sixteen bytes a block, kept in memory
-/// by the owner of the file from its writer to its reader.
+/// Where each block of a rows file begins: the ordinal of its first record
+/// and of its first record of identities, in ascending order of block
+/// number. Twenty-four bytes a block, kept in memory by the owner of the
+/// file from its writer to its reader.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RowsFileIndex {
     blocks: Vec<BlockStart>,
@@ -81,14 +91,22 @@ pub(super) struct RowsFileIndex {
 struct BlockStart {
     block: u64,
     first_record: u64,
+    identity_record: u64,
 }
 impl RowsFileIndex {
-    fn first_record(&self, block: u64) -> Option<u64> {
+    fn start(&self, block: u64) -> Option<BlockStart> {
         self.blocks
             .binary_search_by_key(&block, |start| start.block)
             .ok()
-            .map(|at| self.blocks[at].first_record)
+            .map(|at| self.blocks[at])
     }
+    fn first_record(&self, block: u64) -> Option<u64> {
+        self.start(block).map(|start| start.first_record)
+    }
+}
+/// The identities one identity record holds, in a file of `chunk_bytes`.
+fn identities_per_chunk(chunk_bytes: usize) -> usize {
+    (chunk_bytes / IDENTITY_BYTES).max(1)
 }
 
 /// A finished rows file: what its reader is opened with.
@@ -109,11 +127,8 @@ pub(super) struct RowsFileSummary {
 pub(super) struct RowsFileWriter {
     writer: Writer,
     chunk_bytes: usize,
-    // One chunk of a block's JSON and its record's payload, made once and
-    // used for every chunk: writing a block allocates only what serde does
-    // for a row and, for every block, one entry of the index.
+    // One raw record buffer, reused across chunks and blocks.
     chunk: Vec<u8>,
-    payload: Vec<u8>,
     index: RowsFileIndex,
     rows: u64,
     row_bytes: u64,
@@ -128,23 +143,68 @@ impl RowsFileWriter {
         let chunk_bytes = chunk_bytes(budget)?;
         let mut chunk = Vec::new();
         chunk
-            .try_reserve_exact(chunk_bytes)
-            .map_err(io::Error::other)?;
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(2 * chunk_bytes + 2)
+            .try_reserve_exact(chunk_bytes + 1)
             .map_err(io::Error::other)?;
         Ok(Self {
             writer: Writer::new(path, PURPOSE, budget)?,
             chunk_bytes,
             chunk,
-            payload,
             index: RowsFileIndex::default(),
             rows: 0,
             row_bytes: 0,
             records: 0,
             poisoned: false,
         })
+    }
+
+    pub(super) fn projected_file_bytes(&self) -> io::Result<u64> {
+        self.writer.projected_file_bytes()
+    }
+
+    pub(super) fn set_file_limit(&mut self, bytes: u64) -> io::Result<()> {
+        self.writer.set_file_limit(bytes)
+    }
+
+    /// Measure the serialized rows without allocating their JSON. Charging
+    /// a separate page for each record covers any previous pending page.
+    pub(super) fn measured_block_bound(&self, rows: &[ObjectReport]) -> io::Result<u64> {
+        #[derive(Default)]
+        struct Length(u64);
+        impl Write for Length {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = add(self.0, bytes.len() as u64)?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut length = Length::default();
+        serde_json::to_writer(&mut length, rows).map_err(io::Error::other)?;
+        let chunks =
+            u32::try_from(length.0.div_ceil(self.chunk_bytes as u64)).map_err(io::Error::other)?;
+        let identity_chunks =
+            u32::try_from(rows.len().div_ceil(identities_per_chunk(self.chunk_bytes)))
+                .map_err(io::Error::other)?;
+        let end = BlockEnd {
+            chunks,
+            identity_chunks,
+            bytes: length.0,
+            rows: rows.len() as u64,
+        };
+        let end_bytes = serde_json::to_vec(&end).map_err(io::Error::other)?.len() as u64;
+        let overhead = Writer::record_overhead(KEY_BYTES as u64);
+        let identities = add(
+            (rows.len() * IDENTITY_BYTES) as u64,
+            u64::from(identity_chunks) * (overhead + 1),
+        )?;
+        add(
+            add(
+                add(length.0, u64::from(chunks) * (overhead + 1))?,
+                identities,
+            )?,
+            overhead + end_bytes,
+        )
     }
 
     /// Writes the rows of `block`, which may be none. A block number that is
@@ -169,12 +229,12 @@ impl RowsFileWriter {
             writer: &mut self.writer,
             chunk_bytes: self.chunk_bytes,
             chunk: &mut self.chunk,
-            payload: &mut self.payload,
             block,
             chunks: 0,
             bytes: 0,
         };
         sink.chunk.clear();
+        sink.chunk.push(0);
         serde_json::to_writer(&mut sink, rows).map_err(|error| {
             let error = io::Error::from(error);
             io::Error::new(
@@ -182,24 +242,52 @@ impl RowsFileWriter {
                 format!("block {block} of the rows file could not be written: {error}"),
             )
         })?;
-        if !sink.chunk.is_empty() {
+        if sink.chunk.len() > 1 {
             sink.emit()?;
         }
+        let (chunks, bytes) = (sink.chunks, sink.bytes);
+        // The identities, after the rows, in records of the same form.
+        let identity_record = add(first_record, u64::from(chunks))?;
+        let mut identity_chunks = 0u32;
+        for part in rows.chunks(identities_per_chunk(self.chunk_bytes)) {
+            require(identity_chunks < END - IDENTITIES, || {
+                format!("block {block} of the rows file has too many identity chunks")
+            })?;
+            self.chunk.clear();
+            self.chunk.push(0);
+            for row in part {
+                match super::identity_of(row) {
+                    Ok(identity) => {
+                        self.chunk.push(1);
+                        self.chunk.extend_from_slice(&identity);
+                    }
+                    Err(_) => self.chunk.extend_from_slice(&[0; IDENTITY_BYTES]),
+                }
+            }
+            self.writer
+                .push(&key(block, IDENTITIES + identity_chunks), &self.chunk)?;
+            identity_chunks += 1;
+        }
         let end = BlockEnd {
-            chunks: sink.chunks,
-            bytes: sink.bytes,
+            chunks,
+            identity_chunks,
+            bytes,
             rows: rows.len() as u64,
         };
         self.writer.push(
             &key(block, END),
             &serde_json::to_vec(&end).map_err(io::Error::other)?,
         )?;
-        self.records = add(self.records, u64::from(end.chunks) + 1)?;
+        self.records = add(
+            self.records,
+            u64::from(end.chunks) + u64::from(end.identity_chunks) + 1,
+        )?;
         self.rows = add(self.rows, end.rows)?;
         self.row_bytes = add(self.row_bytes, end.bytes)?;
         self.index.blocks.push(BlockStart {
             block,
             first_record,
+            identity_record,
         });
         self.poisoned = false;
         Ok(())
@@ -239,28 +327,23 @@ struct ChunkSink<'a> {
     writer: &'a mut Writer,
     chunk_bytes: usize,
     chunk: &'a mut Vec<u8>,
-    payload: &'a mut Vec<u8>,
     block: u64,
     chunks: u32,
     bytes: u64,
 }
 impl ChunkSink<'_> {
     fn emit(&mut self) -> io::Result<()> {
-        require(self.chunks < END, || {
+        require(self.chunks < IDENTITIES, || {
             format!(
-                "block {} of the rows file has more than {END} chunks",
+                "block {} of the rows file has more than {IDENTITIES} chunks",
                 self.block
             )
         })?;
-        self.payload.clear();
-        self.payload.resize(2 * self.chunk.len() + 2, b'"');
-        let hex_end = self.payload.len() - 1;
-        hex::encode_to_slice(&*self.chunk, &mut self.payload[1..hex_end])
-            .map_err(io::Error::other)?;
         self.writer
-            .push(&key(self.block, self.chunks), &self.payload[..])?;
+            .push(&key(self.block, self.chunks), self.chunk)?;
         self.chunks += 1;
         self.chunk.clear();
+        self.chunk.push(0);
         Ok(())
     }
 }
@@ -269,10 +352,10 @@ impl Write for ChunkSink<'_> {
         let length = bytes.len();
         self.bytes = add(self.bytes, length as u64)?;
         while !bytes.is_empty() {
-            let count = bytes.len().min(self.chunk_bytes - self.chunk.len());
+            let count = bytes.len().min(self.chunk_bytes + 1 - self.chunk.len());
             self.chunk.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
-            if self.chunk.len() == self.chunk_bytes {
+            if self.chunk.len() == self.chunk_bytes + 1 {
                 self.emit()?;
             }
         }
@@ -356,10 +439,86 @@ impl RowsFileReader {
         } = self;
         text.clear();
         let mut chunks = 0u32;
+        // The identity records passed by, which follow the rows' chunks.
+        let mut identity_chunks = 0u32;
         // Every chunk but the last is full.
         let mut last_full = true;
         let end = loop {
-            let ordinal = add(first, u64::from(chunks))?;
+            let ordinal = add(first, u64::from(chunks) + u64::from(identity_chunks))?;
+            let end = reader.with_record(ordinal, |key, payload| {
+                let (of_block, chunk) =
+                    decode_key(key).ok_or_else(|| differs("has a record without its key"))?;
+                if of_block != block {
+                    return Err(differs("is not where the index has it"));
+                }
+                if chunk == END {
+                    return serde_json::from_slice::<BlockEnd>(payload)
+                        .map(|end| Some(Some(end)))
+                        .map_err(|error| differs(&format!("has no readable end: {error}")));
+                }
+                if chunk >= IDENTITIES {
+                    // Read with `read_identities`; here only passed by.
+                    if chunk != IDENTITIES + identity_chunks || chunks == 0 {
+                        return Err(differs(&format!(
+                            "has an identity chunk {chunk} that was not written"
+                        )));
+                    }
+                    return Ok(Some(None));
+                }
+                if identity_chunks != 0 {
+                    return Err(differs(&format!(
+                        "has a chunk {chunk} after its identities"
+                    )));
+                }
+                let raw = payload
+                    .strip_prefix(&[0])
+                    .filter(|raw| {
+                        chunk == chunks && last_full && !raw.is_empty() && raw.len() <= *chunk_bytes
+                    })
+                    .ok_or_else(|| differs(&format!("has a chunk {chunk} that was not written")))?;
+                text.try_reserve(raw.len()).map_err(io::Error::other)?;
+                text.extend_from_slice(raw);
+                last_full = raw.len() == *chunk_bytes;
+                Ok(None)
+            })?;
+            match end {
+                Some(Some(end)) => break end,
+                Some(None) => identity_chunks += 1,
+                None => chunks += 1,
+            }
+        };
+        if end.chunks != chunks
+            || end.identity_chunks != identity_chunks
+            || chunks == 0
+            || end.bytes != text.len() as u64
+        {
+            return Err(differs("is not of the length its end records"));
+        }
+        let rows: Vec<ObjectReport> = serde_json::from_slice(text)
+            .map_err(|error| differs(&format!("cannot be read back as rows: {error}")))?;
+        if rows.len() as u64 != end.rows {
+            return Err(differs("has another number of rows than its end records"));
+        }
+        Ok(rows)
+    }
+
+    /// The identity of every row of `block`, in the order of its rows, or
+    /// none where a row has none to give: read from the block's identity
+    /// records alone, without its rows.
+    pub(super) fn read_identities(&mut self, block: u64) -> io::Result<Vec<Option<[u8; 24]>>> {
+        let start = self
+            .index
+            .start(block)
+            .ok_or_else(|| invalid(format!("block {block} was never written to the rows file")))?;
+        let differs = |what: &str| invalid(format!("block {block} of the rows file {what}"));
+        let per_chunk = identities_per_chunk(self.chunk_bytes);
+        let reader = &mut self.reader;
+        let mut identities: Vec<Option<[u8; 24]>> = Vec::new();
+        let mut identity_chunks = 0u32;
+        // Every identity record but the last is full.
+        let mut last_full = true;
+        let end = loop {
+            let ordinal = add(start.identity_record, u64::from(identity_chunks))?;
             let end = reader.with_record(ordinal, |key, payload| {
                 let (of_block, chunk) =
                     decode_key(key).ok_or_else(|| differs("has a record without its key"))?;
@@ -371,41 +530,44 @@ impl RowsFileReader {
                         .map(Some)
                         .map_err(|error| differs(&format!("has no readable end: {error}")));
                 }
-                let hex = payload
-                    .strip_prefix(b"\"")
-                    .and_then(|rest| rest.strip_suffix(b"\""))
-                    .filter(|hex| {
-                        chunk == chunks
+                let raw = payload
+                    .strip_prefix(&[0])
+                    .filter(|raw| {
+                        chunk == IDENTITIES + identity_chunks
                             && last_full
-                            && !hex.is_empty()
-                            && hex.len() % 2 == 0
-                            && hex.len() / 2 <= *chunk_bytes
-                            && hex
-                                .iter()
-                                .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+                            && !raw.is_empty()
+                            && raw.len() % IDENTITY_BYTES == 0
+                            && raw.len() / IDENTITY_BYTES <= per_chunk
                     })
-                    .ok_or_else(|| differs(&format!("has a chunk {chunk} that was not written")))?;
-                let at = text.len();
-                text.try_reserve(hex.len() / 2).map_err(io::Error::other)?;
-                text.resize(at + hex.len() / 2, 0);
-                hex::decode_to_slice(hex, &mut text[at..]).map_err(io::Error::other)?;
-                last_full = hex.len() / 2 == *chunk_bytes;
+                    .ok_or_else(|| {
+                        differs(&format!(
+                            "has an identity chunk {chunk} that was not written"
+                        ))
+                    })?;
+                identities
+                    .try_reserve(raw.len() / IDENTITY_BYTES)
+                    .map_err(io::Error::other)?;
+                for one in raw.chunks_exact(IDENTITY_BYTES) {
+                    identities.push(match one[0] {
+                        0 if one[1..] == [0; 24] => None,
+                        1 => Some(one[1..].try_into().expect("24 bytes")),
+                        _ => return Err(differs("has an identity that was not written")),
+                    });
+                }
+                last_full = raw.len() / IDENTITY_BYTES == per_chunk;
                 Ok(None)
             })?;
             match end {
                 Some(end) => break end,
-                None => chunks += 1,
+                None => identity_chunks += 1,
             }
         };
-        if end.chunks != chunks || chunks == 0 || end.bytes != text.len() as u64 {
-            return Err(differs("is not of the length its end records"));
+        if end.identity_chunks != identity_chunks || identities.len() as u64 != end.rows {
+            return Err(differs(
+                "has another number of identities than its end records",
+            ));
         }
-        let rows: Vec<ObjectReport> = serde_json::from_slice(text)
-            .map_err(|error| differs(&format!("cannot be read back as rows: {error}")))?;
-        if rows.len() as u64 != end.rows {
-            return Err(differs("has another number of rows than its end records"));
-        }
-        Ok(rows)
+        Ok(identities)
     }
 }
 
@@ -551,8 +713,8 @@ mod tests {
             additional_names: vec![],
             named_streams: vec![],
             sparse: None,
-            before: snapshot(seed, false),
-            after: snapshot(seed, false),
+            before: snapshot(seed, false).into(),
+            after: snapshot(seed, false).into(),
             logical_sha256: None,
             retrieval: blob(1),
             retrieval_page_proof: None,
@@ -563,6 +725,7 @@ mod tests {
             storage_validity_pages: None,
             integrity: blob(4),
             namespace: vec![],
+            namespace_span: None,
             source_candidate: None,
             streams: blob(5),
         }
@@ -623,8 +786,8 @@ mod tests {
                 },
             ],
             sparse: Some(sparse(seed.wrapping_add(1))),
-            before: snapshot(seed, true),
-            after: snapshot(seed, true),
+            before: snapshot(seed, true).into(),
+            after: snapshot(seed, true).into(),
             logical_sha256: Some("3".repeat(64)),
             retrieval_page_proof: Some(retrieval_proof(seed)),
             resident_data: true,
@@ -638,6 +801,7 @@ mod tests {
                 2,
                 vec![ioctl(seed, 16)],
             )),
+            namespace_span: None,
             namespace: vec![
                 namespace_layout::Entry {
                     file_id: [seed; 16],
@@ -650,7 +814,7 @@ mod tests {
                     attributes: 0x10,
                 },
             ],
-            source_candidate: Some(CandidateReport {
+            source_candidate: Some(Box::new(CandidateReport {
                 legacy: candidate(seed),
                 metadata_inclusive: candidate(seed.wrapping_add(1)),
                 legacy_page_proof: bitmap_proof(
@@ -661,7 +825,7 @@ mod tests {
                     seed,
                     crate::bitmap_paging::AssemblyProfile::OneTiB,
                 ),
-            }),
+            })),
             ..plain
         }
     }
@@ -719,6 +883,29 @@ mod tests {
     }
 
     #[test]
+    fn optional_candidate_memory_is_paid_where_the_evidence_exists() {
+        use super::super::super::report_memory::row_bytes;
+        use std::mem::size_of;
+
+        let mut report = full_row("candidate", 4, 32);
+        let with = row_bytes(&report).unwrap();
+        let candidate = report.source_candidate.take().unwrap();
+        let without = row_bytes(&report).unwrap();
+        assert!(with - without > size_of::<CandidateReport>() as u64);
+        assert_eq!(
+            size_of::<Option<Box<CandidateReport>>>(),
+            size_of::<usize>()
+        );
+        report.source_candidate = Some(candidate);
+        assert_eq!(row_bytes(&report).unwrap(), with);
+        println!(
+            "ROW-LAYOUT: {} bytes of row slots, {} bytes removed from each empty candidate slot",
+            size_of::<ObjectReport>(),
+            size_of::<Option<CandidateReport>>() - size_of::<Option<Box<CandidateReport>>>(),
+        );
+    }
+
+    #[test]
     fn a_row_with_a_constant_it_was_not_written_with_is_refused() {
         let json = serde_json::to_string(&full_row("a.txt", 7, 3)).unwrap();
         serde_json::from_str::<ObjectReport>(&json).unwrap();
@@ -752,7 +939,8 @@ mod tests {
         // The long row is many pages, so its block is many chunk records.
         let long = json(&blocks[2].1).len();
         assert!(long > 20 * BUDGET.max_page_bytes as usize);
-        assert!(summary.records > (long / (BUDGET.max_page_bytes as usize / 2)) as u64);
+        assert!(summary.records > (long / chunk_bytes(BUDGET).unwrap()) as u64);
+        assert!(summary.bytes < summary.row_bytes + summary.row_bytes / 10);
         println!(
             "ROW-SIZES: full row {} bytes of JSON, plain row {} bytes, row with five 20,000-byte fields {} bytes; file {} bytes for {} bytes of JSON",
             json(&[full_row("a.txt", 7, 3)]).len() - 2,

@@ -12,18 +12,26 @@ struct Metadata {
     security: Vec<u8>,
 }
 impl Metadata {
-    fn capture(file: &File) -> io::Result<Self> {
-        validate_open_type(file, false)?;
+    /// `identity`: the FILE_ID_INFO the caller has just read through `file`
+    /// with only queries since (the duplicate's own, read as it was made),
+    /// which is then not asked for again. The type is held to the basic
+    /// information read here, not asked for by itself first.
+    fn capture(file: &File, identity: Option<[u8; 24]>) -> io::Result<Self> {
+        let basic: [u8; 40] = info(file, 0, 40)?
+            .try_into()
+            .map_err(|_| invalid("supply basic size differs"))?;
+        validate_open_type_basic(&basic, false)?;
         let value = Self {
-            basic: info(file, 0, 40)?
-                .try_into()
-                .map_err(|_| invalid("supply basic size differs"))?,
+            basic,
             standard: info(file, 1, 24)?
                 .try_into()
                 .map_err(|_| invalid("supply standard size differs"))?,
-            identity: info(file, 18, 24)?
-                .try_into()
-                .map_err(|_| invalid("supply identity size differs"))?,
+            identity: match identity {
+                Some(identity) => identity,
+                None => info(file, 18, 24)?
+                    .try_into()
+                    .map_err(|_| invalid("supply identity size differs"))?,
+            },
             tag: info(file, 9, 8)?
                 .try_into()
                 .map_err(|_| invalid("supply tag size differs"))?,
@@ -40,6 +48,20 @@ impl Metadata {
         Ok(value)
     }
 }
+/// A read-only duplicate of the handle of a file of the shadow, which this
+/// process alone holds. In a run that verifies once it is made without the
+/// identity bracket around the duplication
+/// ([`crate::file_storage::duplicate_readonly_same_object`]): a duplicate is
+/// the same file object as its owner. A thorough run keeps the bracket.
+pub(super) fn readonly_duplicate(
+    file: &File,
+) -> io::Result<crate::file_storage::ReadonlyDuplicate> {
+    if crate::verify_policy::verifies_once() {
+        crate::file_storage::duplicate_readonly_same_object(file)
+    } else {
+        crate::file_storage::duplicate_readonly_observed(file)
+    }
+}
 struct NativeFile {
     file: File,
     metadata: Metadata,
@@ -53,14 +75,23 @@ impl NativeFile {
         placeholder: Option<&unwritten::PrivatePlaceholder>,
         prepaid: bool,
     ) -> io::Result<Self> {
-        let duplicate = crate::file_storage::duplicate_readonly(file)?;
+        // Where the duplicate's identity is read as it is made, and held
+        // there to its owner's, the snapshot takes it from there. Either way
+        // the duplicate is the owner's file object: the mapping's comparison
+        // of the two identities is not made again.
+        let crate::file_storage::ReadonlyDuplicate {
+            file: duplicate,
+            identity,
+        } = readonly_duplicate(file)?;
         crate::file_storage::require_readonly_access(&duplicate)?;
-        let metadata = Metadata::capture(&duplicate)?;
+        let metadata = Metadata::capture(&duplicate, identity)?;
         let mapping = placeholder
-            .map(|p| p.readonly_supply_mapping_fingerprint(&duplicate, prepaid))
+            .map(|p| p.readonly_supply_mapping_fingerprint(&duplicate, prepaid, true))
             .transpose()?
             .flatten();
-        if !crate::verify_policy::verifies_once() && Metadata::capture(&duplicate)? != metadata {
+        if !crate::verify_policy::verifies_once()
+            && Metadata::capture(&duplicate, None)? != metadata
+        {
             return Err(invalid(
                 "supply snapshot metadata changed during map capture",
             ));
@@ -76,12 +107,12 @@ impl NativeFile {
         placeholder: Option<&unwritten::PrivatePlaceholder>,
         prepaid: bool,
     ) -> io::Result<()> {
-        let before = Metadata::capture(&self.file)?;
+        let before = Metadata::capture(&self.file, None)?;
         let mapping = placeholder
-            .map(|p| p.readonly_supply_mapping_fingerprint(&self.file, prepaid))
+            .map(|p| p.readonly_supply_mapping_fingerprint(&self.file, prepaid, false))
             .transpose()?
             .flatten();
-        let after = Metadata::capture(&self.file)?;
+        let after = Metadata::capture(&self.file, None)?;
         if before != self.metadata || after != self.metadata || mapping != self.mapping {
             return Err(invalid(
                 "readonly supply snapshot metadata/security/complete map changed",
@@ -161,6 +192,9 @@ pub(super) struct PrepaidSnapshot {
 pub struct NativeReadOnlySupplyStreamSnapshot<'tree> {
     tree: &'tree PrivateTree,
     key: StreamKey,
+    // The stream's placeholder, held open while the snapshot exists: its
+    // duplicate below is of the same file object.
+    placeholder: Option<super::placeholders::Held>,
     primary: Option<NativeFile>,
     sparse: Option<NativeFile>,
     // The revalidation as a helper thread of a batch made it, which then
@@ -192,7 +226,7 @@ impl NativeReadOnlySupplyStreamSnapshot<'_> {
             return seen;
         }
         if let Some(file) = &self.primary {
-            file.revalidate(self.tree.files.get(&self.key), false)?;
+            file.revalidate(self.placeholder.as_deref(), false)?;
         }
         if let Some(file) = &self.sparse {
             file.revalidate(None, false)?;
@@ -203,8 +237,9 @@ impl NativeReadOnlySupplyStreamSnapshot<'_> {
 /// The handles this tree holds, with the eight its fences count for the
 /// volume, the privilege leases and temporary control opens, and the
 /// shadow's root where the tree holds it open (`PrivateTree::shadow_root`).
+/// Of the placeholders, those open now: the others hold no handle.
 fn owned_handles(tree: &PrivateTree) -> Option<u64> {
-    (tree.files.len() as u64)
+    (tree.files.open_handles() as u64)
         .checked_add(tree.sparse_targets.len() as u64)
         .and_then(|n| n.checked_add(tree.metadata_targets.len() as u64))
         .and_then(|n| n.checked_add(u64::from(tree.carrier_directory.is_some())))
@@ -235,7 +270,7 @@ pub(super) fn range_bound(
     maximum: u64,
 ) -> io::Result<(usize, u64)> {
     let sparse = tree.sparse_targets.get(key);
-    let references = tree.original_coordinates.get(key).map_or(0, Vec::len);
+    let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
     let maximum_ranges = references
         .checked_mul(2)
         .and_then(|n| n.checked_add(sparse.map_or(0, |t| t.islands.len())))
@@ -397,14 +432,14 @@ pub(super) fn with_snapshot<T>(
             None => payer.reserve(work)?,
         };
         let key = tree.validate_stream_shape_metadata(index, name, components, logical)?;
-        let primary = tree.files.get(&key);
+        let placeholder = tree.files.get(&key)?;
         let sparse = tree.sparse_targets.get(&key);
         let (maximum_ranges, range_memory) = range_bound(tree, &key, name, maximum)?;
         let range_lease = match prepaid_ranges {
             Some(lease) => lease,
             None => payer.reserve(range_memory)?,
         };
-        let extra = usize::from(primary.is_some()) + usize::from(sparse.is_some());
+        let extra = usize::from(placeholder.is_some()) + usize::from(sparse.is_some());
         let handles = owned_handles(tree)
             .and_then(|n| n.checked_add(extra as u64))
             .ok_or_else(|| invalid("supply snapshot handle count overflow"))?;
@@ -415,7 +450,8 @@ pub(super) fn with_snapshot<T>(
         }
         let (primary, sparse, seen_revalidation) = match seen {
             None => (
-                primary
+                placeholder
+                    .as_deref()
                     .map(|file| NativeFile::capture(file.metadata_handle(), Some(file), false))
                     .transpose()?,
                 sparse
@@ -431,6 +467,7 @@ pub(super) fn with_snapshot<T>(
         let mut snapshot = NativeReadOnlySupplyStreamSnapshot {
             tree,
             key,
+            placeholder,
             primary,
             sparse,
             seen_revalidation: std::cell::Cell::new(seen_revalidation),

@@ -327,6 +327,41 @@ The metadata sub-steps still trade time with one another from run to run.
 | The full Windows volume, converted and started from ReFS (`w39f`, `w39g`, `w39h-full-system`, VM with 24 GB, three clean runs of one build) | 525.4 s (8.76 min) | 440.2 s median (490.7, 437.5, 440.2 s; 7.34 min) | −85.2 s at the median, −34.7 s for the slowest run (`source-preparation` 79.7 → 52.9 s, `expected-preparation` 21.2 → 9.4 s, `shadow-placement` 141.6 → 121.0 s); `BOOTED-ON-REFS`, identical listing |
 | 1-in-10 Windows fixture (`w39b-fixture10`, VM with 12 GB) | 116.9 s | 138.4 s | identical listing; run beside the data-volume set on a 12 GB VM, not comparable |
 
+A tenth round (29 November 2026, the plan "fewer system calls, fewer page
+faults, less waiting") counted what the run asks of Windows before it changed
+anything (`perf.rs`: page faults and I/O per phase, `ops-steps:`, `threads:`,
+`page-loads:`), then took out repeated reads and calls: one call per
+positional read, kept metadata-page indexes, pooled read-lane buffers, checks
+made once in fast mode, capture comparison and journal hashing on workers,
+apply depth from measured throughput, parallel creation and placed-stream
+checks, and Windows' SHA-256 on the lab CPU. The baseline is the build just
+before (`8befffef`, the same counters); both builds were run three times on
+the full volume, alternated or back to back with nothing else on the host.
+
+| Measure, full Windows volume | Baseline (`speed-base-full-1..3`) | After (`speed-fin3-full-1..3`, `df9bcc46`) |
+|---|---|---|
+| `timing: TOTAL` | 452.7 s median (452.7, 432.7, 491.9) | 472.6 s median (569.9, 472.6, 459.4) |
+| queries | 11.09 M | 8.96 M |
+| read calls | 6.5 to 7.2 M | 5.4 to 6.0 M |
+| seeks | 185,000 | 0 |
+| page faults | 7.1 to 7.2 M | 6.8 to 6.9 M |
+| 50,057 files, 512 MiB, 2 GiB guest (`lim3-*-50k`, baseline first) | 174.9 s | 172.3 s |
+| 20,027 files, 512 MiB, 2 GiB guest (`lim2-*-20k`) | 46.8 s | 45.4 s |
+
+The calls fell; the time did not. Runs of one build spread by 60 s on the
+full volume and by 90 s on the 2 GiB guest (the same build took 208 s and
+175 s for the 50,057 files: a guest that had run three conversions without a
+restart left the ledger less memory), so no difference under about 30 s is
+a result, and none was found. Three changes were measured slower and undone
+or switched off: extent moves on several threads (placement 11 to 24 s
+slower; `N2R_PARALLEL_MOVES=1`), opens relative to the parent
+(`N2R_RELATIVE_OPENS=1`), and a descriptor-scan window sized from the mean
+row (each of five passes read the whole 5.3 GB journal; now only below
+4 KiB a row). The capture's comparing thread, which the read lanes wait on,
+works 28.8 s of its 47 s step, and none of what it does is worth more than
+6.3 s (1.4 % of the run): the plan's stop rule (the next item under 2 %) ends
+the round there.
+
 ## A partition on the Windows disk, through a restart
 
 A 6 GiB partition of 505 objects beside C: on Windows Server 2025, working
@@ -356,11 +391,42 @@ stack samples in that step were Windows file opens. This step accounted for
 177.4 s of the 225.7 s added by the limit. Protected volume observation took
 206.7 s of the recovery.
 
+The default closing walk observed 100,106 objects in 392 batches. The
+limited walk made 100,106 individual observations. Its source walk and
+final read-only verification still used helper threads. The retained trace
+shows where batching stopped. A repeat also needs to count whether spare
+reservations hit the total budget or the headroom kept for mandatory work.
+
+The later Windows 11 development run
+`constructor-stream-100000-1128-050838-fast` measured those refusal reasons
+with 100,000 files in one directory and the 1,240 MiB limit. Protected target
+capture recorded 1,080 refusals to retain mandatory headroom and zero
+total-budget refusals. That phase still reported 100,006 parallel object
+observations. Protected volume verification recorded 494 total-budget
+refusals and zero headroom refusals. These are phase totals from a different
+build and workload than the Server comparison above.
+
 The default run set aside 4,228 MiB at startup and its adaptive reservations
 peaked at 5,380 MiB. The limited conversion and recovery reserved at most
 1,234 and 1,165 MiB respectively. The recorder captures whole-process I/O and
 working-file lengths. The next size series will measure larger conversions
 and recoveries for [#111](https://github.com/faratech/ntfs2refs/issues/111).
+
+### Checking the displayed planning range
+
+Among 79 retained, uninterrupted data conversions with an observed
+preflight range, a matching independent listing and successful cleanup,
+25 finished within the printed range and 54 finished sooner. This set
+contains different builds and workloads. The 500,511-object Windows 11
+case `completion-scale-client-500k-042355` printed 26 to 52 minutes and
+finished in 1,809.6 seconds.
+
+The 100,106-object Server pair did not run preflight. Applying the current
+formula to its 236,418,908 logical bytes gives a displayed range of 6 to 11
+minutes. Its default and limited conversions took 769.1 and 994.8 seconds.
+The time estimate needs matched measurements across verification modes and
+memory limits before recalibration. The data harness records the displayed
+range alongside a completed conversion's duration under `time_estimate`.
 
 ## The cycle: checks and gates
 

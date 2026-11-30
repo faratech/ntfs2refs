@@ -518,8 +518,28 @@ pub(crate) struct OfflineBootMetadataWitness {
     boot: OfflineBootIdentity,
     budget: PartitionObservationBudget,
     basis: OfflineSourcePhysicalFacts,
+    online_partition_verification: bool,
 }
 impl OfflineBootMetadataWitness {
+    pub(crate) fn accept_online_partition_verification(
+        &mut self,
+        owner: &OfflineSourceOwnerToken,
+        actual: &OfflineSourcePhysicalFacts,
+    ) -> io::Result<()> {
+        require(
+            self.owner.same_owner(owner)
+                && boot_identity()? == self.boot
+                && actual.disk_attributes == 0
+                && actual.device == self.basis.device
+                && actual.length == self.basis.length
+                && actual.alignment == self.basis.alignment
+                && actual.gpt == self.basis.gpt,
+            "online partition verification differs from the protected boot metadata source",
+        )?;
+        self.online_partition_verification = true;
+        Ok(())
+    }
+
     pub(crate) fn verify_file(
         &self,
         file: &mut File,
@@ -532,14 +552,14 @@ impl OfflineBootMetadataWitness {
         )?;
         let before = attributes(file, events)?;
         require(
-            matches!(before, 1 | 3),
+            matches!(before, 1 | 3) || (self.online_partition_verification && before == 0),
             "boot metadata source is not actually excluded",
         )?;
         let actual = source_facts_with_native_witness(
             file,
             &self.source,
             self.budget,
-            Some(&self.basis.gpt.native_layout),
+            matches!(before, 1 | 3).then_some(self.basis.gpt.native_layout.as_slice()),
             events,
         )?;
         require(

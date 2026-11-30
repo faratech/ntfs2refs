@@ -34,17 +34,17 @@ pub(in crate::shadow_native) fn require_zero_storage_vdl(
 
 impl PrivatePlaceholder {
     pub(in crate::shadow_native) fn current_allocated_ranges(&self) -> io::Result<Vec<(u64, u64)>> {
-        if !self.recovered_origin {
+        if !self.state.recovered_origin {
             return Err(invalid("native recovered file owner required"));
         }
         let resource = self
             .resource
             .as_ref()
             .ok_or_else(|| invalid("recovered resource capture absent"))?;
-        let _memory = resource.tracking_workspace(self.bytes)?;
+        let _memory = resource.tracking_workspace(self.state.bytes)?;
         let identity = super::super::info(&self.file, 18, 24)?;
         let standard = super::super::info(&self.file, 1, 24)?;
-        if u64::from_le_bytes(standard[8..16].try_into().unwrap()) != self.bytes
+        if u64::from_le_bytes(standard[8..16].try_into().unwrap()) != self.state.bytes
             || u32::from_le_bytes(standard[16..20].try_into().unwrap()) != 1
             || standard[20] != 0
             || standard[21] != 0
@@ -61,11 +61,11 @@ impl PrivatePlaceholder {
         // allocations still require the complete native retrieval map.
         let allocation = u64::from_le_bytes(standard[..8].try_into().unwrap());
         let no_payload_allocation =
-            allocation == 0 || super::super::resident_allocation(self.bytes, allocation);
+            allocation == 0 || super::super::resident_allocation(self.state.bytes, allocation);
         let empty = no_payload_allocation
             && continuation.is_empty()
             && ((first.native_error == Some(38) && first.bytes.is_empty())
-                || (self.bytes == 0
+                || (self.state.bytes == 0
                     && first.native_error.is_none()
                     && first.bytes.len() == 16
                     && u32::from_le_bytes(first.bytes[..4].try_into().unwrap()) == 0));
@@ -82,7 +82,7 @@ impl PrivatePlaceholder {
             crate::retrieval_paging::Limits::for_resource_bytes(resource.retrieval_bytes)?,
         ).map_err(|error| io::Error::new(error.kind(), format!(
             "recovered allocation capture failed: path={:?}, logical_bytes={}, allocation_bytes={}, first_error={:?}, first_bytes={}, continuation_pages={}: {error}",
-            self.path, self.bytes,
+            self.state.path, self.state.bytes,
             u64::from_le_bytes(standard[..8].try_into().unwrap()),
             first.native_error, first.bytes.len(), continuation.len())))?;
         let mut out = Vec::new();
@@ -90,7 +90,7 @@ impl PrivatePlaceholder {
             if let Some(lcn) = run.lcn {
                 if lcn
                     .checked_add(run.clusters)
-                    .is_none_or(|n| n > self.partition / crate::target_cluster::bytes())
+                    .is_none_or(|n| n > self.state.partition / crate::target_cluster::bytes())
                 {
                     return Err(invalid("recovered full retrieval map escapes partition"));
                 }
@@ -174,10 +174,12 @@ impl PrivatePlaceholder {
         payloads_ready: bool,
     ) -> io::Result<Self> {
         let path = super::super::streams::path(root, components, name)?;
+        let access = 0xc1020000 | if retire { 0x10000 } else { 0 };
+        let flags = 0x80200080 | crate::shadow_native::BACKUP_INTENT;
         let file = File::options()
-            .access_mode(0xc1020000 | if retire { 0x10000 } else { 0 })
+            .access_mode(access)
             .share_mode(0)
-            .custom_flags(0x80200080 | crate::shadow_native::BACKUP_INTENT)
+            .custom_flags(flags)
             .open(&path)?;
         super::super::validate_open_type(&file, false)?;
         super::super::private_tree::recovery::require_private_security(&file, false)?;
@@ -292,8 +294,11 @@ impl PrivatePlaceholder {
             let lease = resource.reserve_placed(placed_map.len(), placed_map.capacity())?;
             resource.replace_placed_lease(lease);
         }
+        let identity: [u8; 24] = super::super::info(&file, 18, 24)?
+            .try_into()
+            .map_err(|_| invalid("recovered placeholder file identity has another length"))?;
         let retire_identity = if retire {
-            Some(super::super::info(&file, 18, 24)?)
+            Some(identity.to_vec())
         } else {
             None
         };
@@ -301,28 +306,33 @@ impl PrivatePlaceholder {
         // rather than restored historical flags or a reset old owner.
         let mut value = Self {
             file,
-            path,
-            bytes,
-            partition,
-            placed: placed_map,
-            valid_data_submitted: placed_ready && prefix > 0,
-            valid_prefix: if payloads_ready {
-                bytes
-            } else if placed_ready {
-                prefix
-            } else {
-                0
+            state: PlaceholderState {
+                path,
+                bytes,
+                partition,
+                placed: placed_map,
+                valid_data_submitted: placed_ready && prefix > 0,
+                valid_prefix: if payloads_ready {
+                    bytes
+                } else if placed_ready {
+                    prefix
+                } else {
+                    0
+                },
+                materialized_bytes: 0,
+                readback_bytes: 0,
+                verification_read_bytes: 0,
+                poisoned: false,
+                move_submissions: 0,
+                initial_mapping_tracked: placed_ready,
+                retrieval_extents,
+                retire_identity,
+                resource: placed_resource,
+                recovered_origin: true,
+                identity,
+                access,
+                flags,
             },
-            materialized_bytes: 0,
-            readback_bytes: 0,
-            verification_read_bytes: 0,
-            poisoned: false,
-            move_submissions: 0,
-            initial_mapping_tracked: placed_ready,
-            retrieval_extents,
-            retire_identity,
-            resource: placed_resource,
-            recovered_origin: true,
         };
         if placed_ready {
             return Ok(value);
@@ -339,12 +349,12 @@ impl PrivatePlaceholder {
         &self,
         prefix: u64,
     ) -> io::Result<bool> {
-        if !self.recovered_origin || !self.valid_data_submitted {
+        if !self.state.recovered_origin || !self.state.valid_data_submitted {
             return Ok(false);
         }
-        if self.poisoned
-            || self.valid_prefix < prefix
-            || self.valid_prefix > self.bytes
+        if self.state.poisoned
+            || self.state.valid_prefix < prefix
+            || self.state.valid_prefix > self.state.bytes
             || prefix == 0
         {
             return Err(invalid("recovered placed prefix state differs"));
@@ -353,7 +363,7 @@ impl PrivatePlaceholder {
             .resource
             .as_ref()
             .ok_or_else(|| invalid("placed prefix payer absent"))?;
-        let _work = resource.tracking_workspace(self.bytes)?;
+        let _work = resource.tracking_workspace(self.state.bytes)?;
         self.file.sync_all()?;
         super::super::initialized_regions::capture_initialized(
             &self.file,
@@ -369,12 +379,12 @@ impl PrivatePlaceholder {
     pub(in crate::shadow_native) fn recovered_holes_resource(
         &self,
     ) -> io::Result<ResourceTrackedHoles> {
-        if !self.recovered_origin
-            || !self.initial_mapping_tracked
-            || self.poisoned
-            || self.valid_prefix != 0
-            || self.valid_data_submitted
-            || self.move_submissions != 0
+        if !self.state.recovered_origin
+            || !self.state.initial_mapping_tracked
+            || self.state.poisoned
+            || self.state.valid_prefix != 0
+            || self.state.valid_data_submitted
+            || self.state.move_submissions != 0
         {
             return Err(invalid("fresh native recovered-map owner required"));
         }
@@ -385,11 +395,11 @@ impl PrivatePlaceholder {
         // There is no whole-cluster placement prefix for a tiny stream.
         // Its physical allocation was audited separately, and supply rewrites
         // the complete EOF; neither resident bytes nor a tail become retained.
-        if self.bytes < crate::target_cluster::bytes() {
+        if self.state.bytes < crate::target_cluster::bytes() {
             let identity = super::super::info(&self.file, 18, 24)?;
             let standard = super::super::info(&self.file, 1, 24)?;
-            if !self.placed.is_empty()
-                || u64::from_le_bytes(standard[8..16].try_into().unwrap()) != self.bytes
+            if !self.state.placed.is_empty()
+                || u64::from_le_bytes(standard[8..16].try_into().unwrap()) != self.state.bytes
                 || u32::from_le_bytes(standard[16..20].try_into().unwrap()) != 1
                 || standard[20] != 0
                 || standard[21] != 0
@@ -405,15 +415,15 @@ impl PrivatePlaceholder {
             }
             return resource.hold_holes(Vec::new());
         }
-        require_zero_storage_vdl(&self.file, self.bytes)?;
+        require_zero_storage_vdl(&self.file, self.state.bytes)?;
         self.verify_placements()?;
-        let _workspace = resource.tracking_workspace(self.bytes)?;
+        let _workspace = resource.tracking_workspace(self.state.bytes)?;
         // The old generic placement check proves all tracked pieces remain.
         // Cold adoption additionally proves there are NO newly allocated
         // pieces inside formerly observed holes before deriving that hole set.
         let capture = resource.capture(&self.file)?;
         let mut first_tracked = 0usize;
-        let prefix = self.bytes / crate::target_cluster::bytes();
+        let prefix = self.state.bytes / crate::target_cluster::bytes();
         for run in &capture.runs {
             let Some(lcn) = run.lcn else {
                 continue;
@@ -440,7 +450,7 @@ impl PrivatePlaceholder {
         }
         let mut holes = Vec::new();
         let mut cursor = 0u64;
-        for &(vcn, _, count) in &self.placed {
+        for &(vcn, _, count) in &self.state.placed {
             if vcn < cursor {
                 return Err(invalid("recovered logical ranges overlap"));
             }
@@ -453,13 +463,13 @@ impl PrivatePlaceholder {
                 .checked_add(u64::from(count))
                 .ok_or_else(|| invalid("recovered VCN overflow"))?;
         }
-        let end = self.bytes / crate::target_cluster::bytes();
+        let end = self.state.bytes / crate::target_cluster::bytes();
         while cursor < end {
             let count = (end - cursor).min(u64::from(u32::MAX)) as u32;
             holes.push((cursor, count));
             cursor += u64::from(count);
         }
-        if cursor != end || holes.len() + self.placed.len() > resource.max_tracked_slots {
+        if cursor != end || holes.len() + self.state.placed.len() > resource.max_tracked_slots {
             return Err(invalid("recovered holes exceed native map bound"));
         }
         resource.hold_holes(holes)

@@ -8,10 +8,16 @@ use std::{
     sync::Arc,
 };
 
+/// The lease small amounts that objects keep are taken from
+/// ([`Owner::retain`]).
+const POOL_BYTES: u64 = 1024 * 1024;
+
 pub(super) struct Owner {
     payer: Arc<dyn ReportMemoryAccountant>,
-    tails: RefCell<BTreeSet<StreamKey>>,
     guards: RefCell<Vec<Box<dyn ReportMemoryLease>>>,
+    // The lease what objects keep is taken from while it lasts, and what
+    // is left of it ([`Owner::retain`]).
+    pool: RefCell<Option<(Box<dyn ReportMemoryLease>, u64)>>,
     base: RefCell<Box<dyn ReportMemoryLease>>,
     base_bytes: Cell<u64>,
     _registry: Box<dyn ReportMemoryLease>,
@@ -85,7 +91,21 @@ fn state(scope: &source_scope::ConstructionSourceState) -> io::Result<u64> {
     let s = match scope {
         source_scope::ConstructionSourceState::Dedicated(state) => state,
         source_scope::ConstructionSourceState::Partition(state) => {
-            return Ok(state.retained_memory_ceiling_bytes);
+            // The native witness owns its separate ceiling reservation. This
+            // snapshot keeps only the binding, target row and digest strings.
+            let binding = &state.binding.storage;
+            return [
+                &binding.volume_guid,
+                &binding.identity.disk_guid,
+                &binding.identity.partition_guid,
+                &state.original_gpt_entries_sha256,
+                &state.native_metadata_file_sha256,
+                &state.preparation_intent_sha256,
+            ]
+            .into_iter()
+            .try_fold(vec_bytes(&state.native_partition_info)?, |bytes, value| {
+                add(bytes, value.capacity() as u64)
+            });
         }
     };
     let mut n = 0;
@@ -101,21 +121,22 @@ impl Owner {
         streams: usize,
         row_bytes: u64,
     ) -> io::Result<Self> {
+        // What an object keeps is taken from a pool ([`Self::retain`]), so
+        // the registry holds a lease for every pool and for every object
+        // that keeps more than a pool's sixteenth: it starts at a sixty-
+        // fourth of the objects and streams and grows, paid, as it fills.
+        // (It was a lease for every object and two for every stream, made
+        // and paid before the first: some 430 MB for two million files.)
         let count = objects
             .checked_add(
                 streams
                     .checked_mul(2)
                     .ok_or_else(|| invalid("private guard count overflow"))?,
             )
-            .and_then(|n| n.checked_add(16))
+            .map(|n| n / 64)
+            .and_then(|n| n.checked_add(64))
             .ok_or_else(|| invalid("private guard count overflow"))?;
-        let registry = add(
-            mul(
-                count as u64,
-                2 * mem::size_of::<Box<dyn ReportMemoryLease>>() as u64,
-            )?,
-            mul(add(count as u64, 2)?, payer.lease_heap_bytes())?,
-        )?;
+        let registry = Self::registry_bytes(&*payer, count)?;
         // (No slots for receipts: this owner's route counts them.)
         let _ = objects;
         let registry = payer.reserve(add(registry, 4096)?)?;
@@ -125,8 +146,8 @@ impl Owner {
         guards.try_reserve_exact(count).map_err(io::Error::other)?;
         Ok(Self {
             payer,
-            tails: RefCell::new(BTreeSet::new()),
             guards: RefCell::new(guards),
+            pool: RefCell::new(None),
             base: RefCell::new(base),
             base_bytes: Cell::new(base_bytes),
             _registry: registry,
@@ -181,11 +202,72 @@ impl Owner {
         }
         Ok(n)
     }
+    /// What a registry of `count` leases takes.
+    fn registry_bytes(payer: &dyn ReportMemoryAccountant, count: usize) -> io::Result<u64> {
+        add(
+            mul(
+                count as u64,
+                2 * mem::size_of::<Box<dyn ReportMemoryLease>>() as u64,
+            )?,
+            mul(add(count as u64, 2)?, payer.lease_heap_bytes())?,
+        )
+    }
+    /// Room in the registry for one more lease: where it is full, it is
+    /// doubled, and what that takes is reserved and kept in it.
+    fn registry_room(&self, guards: &mut Vec<Box<dyn ReportMemoryLease>>) -> io::Result<()> {
+        if guards.len() < guards.capacity() {
+            return Ok(());
+        }
+        let more = guards.capacity().max(64);
+        let lease = self
+            .payer
+            .reserve(Self::registry_bytes(&*self.payer, more)?)?;
+        guards.try_reserve_exact(more).map_err(io::Error::other)?;
+        guards.push(lease);
+        Ok(())
+    }
+    /// Keeps `bytes` of what was reserved as `guard` for as long as the
+    /// constructor lives.
+    ///
+    /// What one object keeps is a few hundred bytes now that a placeholder
+    /// closed keeps sixteen: each held a lease of its own, and the registry
+    /// a slot for it. A small amount is taken from a pool instead, a lease
+    /// of [`POOL_BYTES`] that the next object's workspace becomes where it
+    /// is that large (or that is reserved beside it), and the workspace is
+    /// given back. Nothing is kept that is not paid: a pool is reserved
+    /// before the object's workspace is returned.
     pub(super) fn retain(
         &self,
         mut guard: Box<dyn ReportMemoryLease>,
         bytes: u64,
     ) -> io::Result<()> {
+        if bytes <= POOL_BYTES / 16 {
+            let mut pool = self.pool.borrow_mut();
+            if let Some((_, free)) = pool.as_mut()
+                && *free >= bytes
+            {
+                *free -= bytes;
+                return Ok(());
+            }
+            let (fresh, workspace) = if guard.shrink_to(POOL_BYTES).is_ok() {
+                (Some(guard), None)
+            } else {
+                // Reserved while the workspace is still held.
+                (self.payer.reserve(POOL_BYTES).ok(), Some(guard))
+            };
+            if let Some(fresh) = fresh {
+                let mut guards = self.guards.borrow_mut();
+                self.registry_room(&mut guards)?;
+                if let Some((old, _)) = pool.replace((fresh, POOL_BYTES - bytes)) {
+                    guards.push(old);
+                }
+                drop(workspace);
+                return Ok(());
+            }
+            // No pool could be had: the object keeps a lease of its own,
+            // as below, from its workspace.
+            guard = workspace.ok_or_else(|| invalid("retained object workspace absent"))?;
+        }
         if guard.shrink_to(bytes).is_err() {
             // What the object keeps is more than its workspace was: the
             // workspace follows the object's streams, and what is kept is
@@ -193,9 +275,7 @@ impl Owner {
             guard = self.payer.reserve(bytes)?;
         }
         let mut guards = self.guards.borrow_mut();
-        if guards.len() == guards.capacity() {
-            return Err(invalid("private constructor guard registry exhausted"));
-        }
+        self.registry_room(&mut guards)?;
         guards.push(guard);
         Ok(())
     }
@@ -204,20 +284,10 @@ impl Owner {
         guard: &mut Option<Box<dyn ReportMemoryLease>>,
         bytes: u64,
     ) -> io::Result<()> {
-        let mut guards = self.guards.borrow_mut();
-        if guards.len() == guards.capacity() {
-            return Err(invalid("private constructor guard registry exhausted"));
-        }
         let held = guard
-            .as_mut()
+            .take()
             .ok_or_else(|| invalid("actual retained state guard absent"))?;
-        if held.shrink_to(bytes).is_err() {
-            // What is kept is measured, and is more than was reserved for
-            // it: a reservation of what it is takes the other's place.
-            *held = self.payer.reserve(bytes)?;
-        }
-        guards.push(guard.take().expect("validated actual retained state guard"));
-        Ok(())
+        self.retain(held, bytes)
     }
     fn static_bytes(
         pair: &GeneralSourceShadowBinding,
@@ -337,27 +407,11 @@ impl Owner {
             32 * 1024 * 1024,
         )?)
     }
-    pub(super) fn tail(&self, k: &StreamKey) -> io::Result<()> {
-        if self.tails.borrow().contains(k) {
-            return Ok(());
-        }
-        let bytes = add(
-            add(
-                node::<StreamKey, MaterializedTail>()?,
-                node::<StreamKey, ()>()?,
-            )?,
-            add(mul(key(k)?, 3)?, 256)?,
-        )?;
-        let guard = self.working(bytes)?;
-        self.retain(guard, bytes)?;
-        self.tails.borrow_mut().insert(k.clone());
-        Ok(())
-    }
 }
 pub(super) fn object_bytes(
     index: usize,
     objects: &Receipts,
-    files: &BTreeMap<StreamKey, unwritten::PrivatePlaceholder>,
+    files: &super::placeholders::Placeholders,
     targets: &BTreeMap<StreamKey, sparse_stream::Target>,
     metadata: &BTreeMap<usize, File>,
 ) -> io::Result<u64> {
@@ -375,15 +429,11 @@ pub(super) fn object_bytes(
             .checked_add(1)
             .ok_or_else(|| invalid("private object index overflow"))?,
     );
-    for (k, f) in files.range(start.clone()..end.clone()) {
-        n = add(
-            n,
-            add(
-                node::<StreamKey, unwritten::PrivatePlaceholder>()?,
-                add(key(k)?, f.retained_memory_bytes()?)?,
-            )?,
-        )?;
-    }
+    // What stays in memory for the object's placeholders whether they are
+    // open or not: their keys and the places of their records. What an
+    // open placeholder holds is its window's lease
+    // (`placeholders::Placeholders`).
+    n = add(n, files.object_bytes(index))?;
     for (k, t) in targets.range(start..end) {
         n = add(
             n,
@@ -397,8 +447,12 @@ pub(super) fn object_bytes(
 }
 
 pub(super) fn original_coordinates_bytes(tree: &PrivateTree) -> io::Result<u64> {
-    coordinate_map_bytes(&tree.original_coordinates)
+    tree.original_coordinates.retained_bytes()
 }
+// What a map of coordinates by stream would hold; the tree keeps them in
+// `placeholders::Coordinates`, and the reservation test still holds the
+// placement's to it, which is more.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn coordinate_map_bytes(
     coordinates: &BTreeMap<StreamKey, Vec<(u64, u64, u64)>>,
 ) -> io::Result<u64> {
@@ -562,7 +616,11 @@ mod charge_tests {
                 "source_metadata_restoration_pending": true, "payload_supply_pending": true
             })
         };
-        let (files, targets, metadata) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let (files, targets, metadata) = (
+            super::super::placeholders::Placeholders::new(None),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         let charge = |receipts: &Receipts| object_bytes(7, receipts, &files, &targets, &metadata);
         // The older routes keep the receipt and are charged for it: more
         // than a kilobyte for a small file.
@@ -754,15 +812,20 @@ mod workspace_tests {
         let payer = Arc::new(Counted::with_limit(u64::MAX));
         let owner = Owner::new(payer.clone(), 16, 16, MIB).unwrap();
         let before = payer.held();
-        // The usual case: what is kept is less than the workspace.
+        // The usual case: what is kept is less than the workspace, which
+        // becomes the pool small amounts are kept in.
         let workspace = owner.working(4 * MIB).unwrap();
         owner.retain(workspace, 6000).unwrap();
-        assert_eq!(payer.held(), before + 6000);
+        assert_eq!(payer.held(), before + POOL_BYTES);
+        // The next small amount is taken from it.
+        let workspace = owner.working(4 * MIB).unwrap();
+        owner.retain(workspace, 6000).unwrap();
+        assert_eq!(payer.held(), before + POOL_BYTES);
         // What is kept is measured; when it is more than the workspace was,
         // it is reserved as what it is and the workspace is returned.
         let workspace = owner.working(4096).unwrap();
         owner.retain(workspace, 3 * MIB).unwrap();
-        assert_eq!(payer.held(), before + 6000 + 3 * MIB);
+        assert_eq!(payer.held(), before + POOL_BYTES + 3 * MIB);
         // And with no room for it the object is refused.
         let tight = Arc::new(Counted::with_limit(u64::MAX));
         let owner = Owner::new(tight.clone(), 16, 16, MIB).unwrap();

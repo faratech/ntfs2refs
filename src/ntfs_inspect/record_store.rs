@@ -9,11 +9,14 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 const DIRECTORY_BYTES: u64 = 32;
+mod merge_memory;
+pub(crate) use merge_memory::MemoryRecords;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -266,8 +269,40 @@ pub struct SortedRecordStore {
     // A cache: given up, with its reservation, when the run's memory is
     // short.
     directory_cache: Option<n2r_win32::evict::Evictable<DirectoryCache>>,
+    // Every `SPARSE_STRIDE`th key, for a lookup without the directory in
+    // memory: also a cache.
+    sparse_keys: Option<n2r_win32::evict::Evictable<SparseKeys>>,
     pin: RecordStorePin,
     maximum_record_bytes: u64,
+}
+
+/// One key in this many is kept by [`SparseKeys`]: a directory block of
+/// 4 KiB between two of them.
+const SPARSE_STRIDE: u64 = 128;
+
+/// The key of every [`SPARSE_STRIDE`]th record, taken as the directory is
+/// walked when the store opens. Where the directory itself cannot be held
+/// in memory (or was given up), a lookup searches these and then reads one
+/// directory block, instead of reading a directory entry (a page of the
+/// directory's file) at every step of a binary search over all of it.
+struct SparseKeys {
+    keys: Vec<[u8; 16]>,
+    // Declared after the keys so the allocation is dropped before its credit.
+    _ram: SourceRamLease,
+}
+impl SparseKeys {
+    /// Room for the sparse keys of `records` records, where the ledger has
+    /// it for a cache; `None` otherwise (lookups then search the directory).
+    fn try_reserve(records: u64, scratch: &SourceScratch) -> Option<Self> {
+        let count = usize::try_from(records.div_ceil(SPARSE_STRIDE)).ok()?;
+        let charge = u64::try_from(count.checked_mul(16)?)
+            .ok()?
+            .checked_add(std::mem::size_of::<Self>() as u64)?;
+        let ram = scratch.lease_cache_ram(charge).ok()?;
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count).ok()?;
+        Some(Self { keys, _ram: ram })
+    }
 }
 
 struct DirectoryCache {
@@ -308,6 +343,24 @@ impl DirectoryCache {
 
 impl SortedRecordStore {
     pub fn open(pin: &RecordStorePin, scratch: &SourceScratch) -> Result<Self> {
+        Self::open_ranges(pin, scratch, None)
+    }
+
+    /// The recovery publication has already bound both exact held files.
+    /// Revalidate their stored contents in the current reader's memory budget.
+    pub(crate) fn open_recovery_held(
+        pin: &RecordStorePin,
+        scratch: &SourceScratch,
+        files: [File; 2],
+    ) -> Result<Self> {
+        Self::open_ranges(pin, scratch, Some(files))
+    }
+
+    fn open_ranges(
+        pin: &RecordStorePin,
+        scratch: &SourceScratch,
+        held: Option<[File; 2]>,
+    ) -> Result<Self> {
         ensure!(
             pin.schema_version == 1
                 && pin.data.purpose == pin.purpose
@@ -316,14 +369,26 @@ impl SortedRecordStore {
                 && pin.records.checked_mul(DIRECTORY_BYTES) == Some(pin.directory.logical_bytes),
             "invalid record store root/counts"
         );
-        let data = PagedMetadataRange::open(&pin.data, scratch)?;
-        let directory = PagedMetadataRange::open(&pin.directory, scratch)?;
+        let (data, directory) = match held {
+            Some([data, directory]) => (
+                PagedMetadataRange::open_recovery_held(&pin.data, scratch, data)?,
+                PagedMetadataRange::open_recovery_held(&pin.directory, scratch, directory)?,
+            ),
+            None => (
+                PagedMetadataRange::open(&pin.data, scratch)?,
+                PagedMetadataRange::open(&pin.directory, scratch)?,
+            ),
+        };
+        // The sparse keys first: a tiny cache, whose reservation should not
+        // be what gives up the directory's.
+        let mut sparse = SparseKeys::try_reserve(pin.records, scratch);
         let directory_cache =
             DirectoryCache::try_load(&directory, scratch)?.map(n2r_win32::evict::Evictable::new);
-        let store = Self {
+        let mut store = Self {
             data,
             directory,
             directory_cache,
+            sparse_keys: None,
             pin: pin.clone(),
             maximum_record_bytes: scratch.budget().record_bytes,
         };
@@ -334,6 +399,7 @@ impl SortedRecordStore {
             !(store.data.written_by_this_process() && store.directory.written_by_this_process());
         let mut offset = 0;
         let mut previous = None;
+        let mut largest = 0;
         for ordinal in 0..store.len() {
             let (key, start, length) = store.entry(ordinal)?;
             ensure!(
@@ -350,13 +416,23 @@ impl SortedRecordStore {
                 })?;
             }
             previous = Some(key);
+            if ordinal % SPARSE_STRIDE == 0
+                && let Some(sparse) = &mut sparse
+            {
+                sparse.keys.push(key);
+            }
             offset = start.checked_add(length).context("record range overflow")?;
+            largest = largest.max(length);
         }
+        store.sparse_keys = sparse.map(n2r_win32::evict::Evictable::new);
         ensure!(
             offset == store.data.byte_len(),
             "unindexed trailing metadata bytes"
         );
         store.revalidate()?;
+        // The complete directory was validated against the admitted ceiling
+        // above. The same held directory now supplies a tighter runtime bound.
+        store.maximum_record_bytes = largest;
         Ok(store)
     }
 
@@ -369,12 +445,13 @@ impl SortedRecordStore {
     pub fn pin(&self) -> &RecordStorePin {
         &self.pin
     }
-    fn entry(&self, ordinal: u64) -> Result<([u8; 16], u64, u64)> {
+    /// Record `ordinal`'s key and the range of its bytes in the data.
+    pub(crate) fn entry(&self, ordinal: u64) -> Result<([u8; 16], u64, u64)> {
         ensure!(
             ordinal < self.len(),
             "record ordinal outside complete domain"
         );
-        let mut bytes = [0u8; 32];
+        let mut bytes = [0u8; DIRECTORY_BYTES as usize];
         let at = ordinal
             .checked_mul(DIRECTORY_BYTES)
             .context("record index overflow")?;
@@ -393,6 +470,11 @@ impl SortedRecordStore {
         } else {
             self.directory.read_exact_at(at, &mut bytes)?;
         }
+        self.decode_entry(&bytes)
+    }
+    /// A directory entry's key and record range, held to the data's length
+    /// and the largest record.
+    fn decode_entry(&self, bytes: &[u8; DIRECTORY_BYTES as usize]) -> Result<([u8; 16], u64, u64)> {
         let key = bytes[..16].try_into()?;
         let offset = u64::from_le_bytes(bytes[16..24].try_into()?);
         let length = u64::from_le_bytes(bytes[24..].try_into()?);
@@ -411,6 +493,28 @@ impl SortedRecordStore {
     }
     pub fn record_bytes(&self, ordinal: u64) -> Result<u64> {
         Ok(self.entry(ordinal)?.2)
+    }
+    pub(crate) fn largest_record_bytes(&self) -> u64 {
+        self.maximum_record_bytes
+    }
+    /// The bytes of the record at `offset` and `length` (from
+    /// [`Self::entry`]) into `bytes`, which already has room for them: a
+    /// reader of every row reuses one buffer.
+    pub(crate) fn read_record_into(
+        &self,
+        offset: u64,
+        length: u64,
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
+        let size = usize::try_from(length)?;
+        ensure!(
+            size <= bytes.capacity(),
+            "record exceeds its reader's buffer"
+        );
+        bytes.clear();
+        bytes.resize(size, 0);
+        self.data.read_exact_at(offset, bytes)?;
+        Ok(())
     }
     pub fn get_json(&self, ordinal: u64) -> Result<Vec<u8>> {
         let (_, offset, length) = self.entry(ordinal)?;
@@ -438,6 +542,14 @@ impl SortedRecordStore {
         })
     }
     pub fn find_ordinal(&self, key: [u8; 16]) -> Result<Option<u64>> {
+        if !self
+            .directory_cache
+            .as_ref()
+            .is_some_and(n2r_win32::evict::Evictable::is_held)
+            && let Some(found) = self.find_ordinal_sparse(key)?
+        {
+            return Ok(found);
+        }
         let mut low = 0;
         let mut high = self.len();
         while low < high {
@@ -449,6 +561,43 @@ impl SortedRecordStore {
             }
         }
         Ok(None)
+    }
+    /// [`Self::find_ordinal`] through the sparse keys: the block of
+    /// [`SPARSE_STRIDE`] records the key would lie in, read with one request
+    /// and searched in memory, each entry looked at held to the same checks
+    /// as [`Self::entry`]. `None` where the sparse keys are not held.
+    fn find_ordinal_sparse(&self, key: [u8; 16]) -> Result<Option<Option<u64>>> {
+        let block = {
+            let Some(sparse) = self.sparse_keys.as_ref().and_then(|sparse| sparse.get()) else {
+                return Ok(None);
+            };
+            // The last block whose first key is not past the one asked for.
+            match sparse
+                .keys
+                .partition_point(|first| *first <= key)
+                .checked_sub(1)
+            {
+                None => return Ok(Some(None)),
+                Some(block) => block as u64,
+            }
+        };
+        let first = block * SPARSE_STRIDE;
+        let count = (self.len() - first).min(SPARSE_STRIDE);
+        let mut bytes = [0u8; (SPARSE_STRIDE * DIRECTORY_BYTES) as usize];
+        let bytes = &mut bytes[..(count * DIRECTORY_BYTES) as usize];
+        self.directory
+            .read_exact_at(first * DIRECTORY_BYTES, bytes)?;
+        let (entries, _) = bytes.as_chunks::<{ DIRECTORY_BYTES as usize }>();
+        let (mut low, mut high) = (0, entries.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.decode_entry(&entries[middle])?.0.cmp(&key) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Ok(Some(Some(first + middle as u64))),
+            }
+        }
+        Ok(Some(None))
     }
     pub fn find<T: DeserializeOwned>(&self, key: [u8; 16]) -> Result<Option<T>> {
         self.find_ordinal(key)?
@@ -470,5 +619,91 @@ impl SortedRecordStore {
     /// of text each, and an hour that did not end the step.
     pub(crate) fn clear_resident_cache(&mut self) {
         self.data.clear_resident_cache();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_inspect::SourceMetadataBudget;
+
+    #[test]
+    fn held_row_bound_is_the_largest_validated_encoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&directory.path().join("rows"), *b"ROWLIMIT", &scratch)
+                .unwrap();
+        let larger = "α\"\\".repeat(200);
+        writer.push([0; 16], &larger).unwrap();
+        writer.push([1; 16], &"end").unwrap();
+        let pin = writer.finish().unwrap();
+        let store = SortedRecordStore::open(&pin, &scratch).unwrap();
+        assert_eq!(
+            store.largest_record_bytes(),
+            serde_json::to_vec(&larger).unwrap().len() as u64
+        );
+        assert_eq!(store.get::<String>(0).unwrap(), larger);
+        assert_eq!(store.get::<String>(1).unwrap(), "end");
+    }
+
+    #[test]
+    fn held_recovery_pages_use_original_geometry_and_current_ram() {
+        let directory = tempfile::tempdir().unwrap();
+        let budget = SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 256 << 10,
+            record_bytes: 1 << 20,
+            merge_fan_in: 8,
+        };
+        let writing = SourceScratch::new(budget).unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&directory.path().join("rows"), *b"OLDRANGE", &writing)
+                .unwrap();
+        let row = "a".repeat(300 << 10);
+        writer.push([0; 16], &row).unwrap();
+        let pin = writer.finish().unwrap();
+        let hold = || {
+            [
+                File::open(&pin.data.path).unwrap(),
+                File::open(&pin.directory.path).unwrap(),
+            ]
+        };
+        let recovery_budget = SourceMetadataBudget {
+            page_bytes: 4096,
+            ..budget
+        };
+        let reading = SourceScratch::new(recovery_budget).unwrap();
+        let normal_error = SortedRecordStore::open(&pin, &reading).err().unwrap();
+        assert!(normal_error.to_string().contains("owner page cap"));
+
+        let store = SortedRecordStore::open_recovery_held(&pin, &reading, hold()).unwrap();
+        assert_eq!(store.get::<String>(0).unwrap(), row);
+        let mut reversed = hold();
+        reversed.swap(0, 1);
+        assert!(SortedRecordStore::open_recovery_held(&pin, &reading, reversed).is_err());
+
+        let tight = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 1 << 20,
+            record_bytes: 256 << 10,
+            ..recovery_budget
+        })
+        .unwrap();
+        let error = SortedRecordStore::open_recovery_held(&pin, &tight, hold())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("source metadata working RAM exhausted")
+        );
     }
 }

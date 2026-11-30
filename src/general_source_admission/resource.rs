@@ -117,6 +117,24 @@ struct ObjectRow {
     user_issues: Vec<String>,
     independent_internal_state_checks_passed: bool,
 }
+impl ObjectRow {
+    fn write_to(
+        &self,
+        writer: &mut SortedRecordWriter,
+        source: &PagedInspection,
+        file: &ntfs_inspect::FileInventory,
+    ) -> Result<()> {
+        writer.push(key(file.record_number), self).with_context(|| {
+            let path = ntfs_admission::paged::refused_object_path(source, file)
+                .map(|parts| format!("\\{}", parts.join("\\")))
+                .unwrap_or_else(|| "path unavailable".to_owned());
+            format!(
+                "writing source comparison for FILE {} (sequence {}) at {path}",
+                file.record_number, file.sequence_number
+            )
+        })
+    }
+}
 #[derive(Serialize)]
 pub struct ResourceSourceReport<'a> {
     pub kind: &'static str,
@@ -355,6 +373,29 @@ impl n2r_win32::shadow_native::report_memory::ReportMemoryAccountant for SourceN
         Ok(Box::new(SourceNativeMemoryLease(
             self.0.reserve_spare_ram(bytes).map_err(io::Error::other)?,
         )))
+    }
+    #[track_caller]
+    fn reserve_if_room(
+        &self,
+        bytes: u64,
+    ) -> io::Result<Box<dyn n2r_win32::shadow_native::report_memory::ReportMemoryLease>> {
+        Ok(Box::new(SourceNativeMemoryLease(
+            self.0
+                .reserve_ram_if_room(bytes)
+                .map_err(io::Error::other)?,
+        )))
+    }
+    /// The source walk declares the floor: a sixteenth of the budget is
+    /// kept free beside its batches until it needs more itself, which then
+    /// raises the pass's figure at once. What earlier phases needed does
+    /// not narrow its batches.
+    fn begin_batching_pass(
+        &self,
+        _largest_required: u64,
+    ) -> n2r_win32::shadow_native::report_memory::BatchingPass {
+        n2r_win32::shadow_native::report_memory::BatchingPass::new(Box::new(
+            crate::general_composite_target::paged_memory::ArenaPass(self.0.begin_batching_pass(0)),
+        ))
     }
     fn lease_heap_bytes(&self) -> u64 {
         std::mem::size_of::<SourceNativeMemoryLease>() as u64
@@ -1285,9 +1326,16 @@ impl ResourceSourceContext {
                     let run = crate::plain_consent::run_directory().context(
                         "files WOF keeps compressed are made plain only by a run that keeps a directory of its own",
                     )?;
-                    n2r_win32::plain_copy::arm(
+                    let copy_memory = groups.as_ref().map(|(arena, _, _)| {
+                        Arc::new(SourceNativeMemory(arena.clone()))
+                            as Arc<
+                                dyn n2r_win32::shadow_native::report_memory::ReportMemoryAccountant,
+                            >
+                    });
+                    n2r_win32::plain_copy::arm_with_memory(
                         &run.join(n2r_win32::plain_copy::DIRECTORY),
                         census.copies,
+                        copy_memory,
                     )?;
                 }
                 let ledger = n2r_win32::plain_ledger::PlainLedger {
@@ -1485,7 +1533,13 @@ impl ResourceSourceContext {
             )?;
             *phase = "source-observation-selectors";
             n2r_win32::perf::step("select objects and check target security");
-            let selectors = PagedObservationRequest::new(&raw, &binding, budget, policy)?;
+            let selectors = PagedObservationRequest::new(
+                &raw,
+                &binding,
+                budget,
+                policy,
+                cached_origin.map(|(origin, _)| origin.resource_admission),
+            )?;
             let admission = selectors.admission();
             if binding.layout_profile
                 == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
@@ -2034,15 +2088,12 @@ impl ResourceSourceContext {
                             }
                         }
                     }
-                    rows_writer.push(
-                        key(file.record_number),
-                        &ObjectRow {
-                            native: row,
-                            user_issues: issues,
-                            independent_internal_state_checks_passed: role.is_some()
-                                && internal_bound,
-                        },
-                    )?;
+                    ObjectRow {
+                        native: row,
+                        user_issues: issues,
+                        independent_internal_state_checks_passed: role.is_some() && internal_bound,
+                    }
+                    .write_to(&mut rows_writer, &raw, &file)?;
                     row_count = row_count
                         .checked_add(1)
                         .context("comparison row count overflow")?;
@@ -2727,6 +2778,7 @@ impl ResourceSourceContext {
             body,
             self.admission,
         )?;
+        let storage = self.cached_equality_storage(body)?;
         crate::shadow_tree::source_pages::SourceExpectedDomain::verify_cached_body(
             &self.raw,
             self.native.domain(),
@@ -2734,11 +2786,38 @@ impl ResourceSourceContext {
             aliases,
             body,
             &self.scratch,
+            storage
+                .as_ref()
+                .map(|(scratch, directory)| (scratch, directory.as_path())),
         )?;
         Ok(CachedExpectedRebind {
             facts,
             source_owner: self.source_owner_identity(),
         })
+    }
+    /// Working storage for the equality index of a cached expected body
+    /// that its memory lease does not hold: the cache's auxiliary group,
+    /// in a fresh directory beside the body.
+    fn cached_equality_storage(
+        &self,
+        body: &crate::shadow_tree::PagedExpectedTree,
+    ) -> Result<Option<(SourceScratch, PathBuf)>> {
+        let Some(group) = self.cached_auxiliary_group() else {
+            return Ok(None);
+        };
+        let body_path = PathBuf::from(body.final_path());
+        let parent = body_path
+            .parent()
+            .context("cached expected body has no parent directory")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let directory = parent.join(format!(
+            "cached-expected-equality-{}-{stamp}",
+            std::process::id()
+        ));
+        let scratch = SourceScratch::new_auxiliary_in_arena(self.scratch.budget(), group)?;
+        Ok(Some((scratch, directory)))
     }
     pub(crate) fn cached_auxiliary_group(&self) -> Option<ArtifactGroupPermit> {
         self._cache_artifacts
@@ -2764,6 +2843,7 @@ impl ResourceSourceContext {
             .windows_aliases
             .as_ref()
             .context("current Windows aliases absent")?;
+        let storage = self.cached_equality_storage(body)?;
         crate::shadow_tree::source_pages::SourceExpectedDomain::verify_cached_body(
             &self.raw,
             self.native.domain(),
@@ -2771,6 +2851,9 @@ impl ResourceSourceContext {
             aliases,
             body,
             &self.scratch,
+            storage
+                .as_ref()
+                .map(|(scratch, directory)| (scratch, directory.as_path())),
         )?;
         let mut hash = Sha256::new();
         hash.update(b"n2r-exact-current-source-and-current-projection-v1\0");
@@ -2936,7 +3019,7 @@ impl ResourceSourceContext {
     pub fn revalidate_evidence(&self) -> Result<()> {
         self.admission.validate()?;
         ensure!(
-            (self.admission.schema_version == 2) == self.raw.is_windows_conversion(),
+            self.admission.windows_native_allocation() == self.raw.is_windows_conversion(),
             "source purpose differs from the selected native artifact allocation"
         );
         if let Some(arena) = &self.arena {

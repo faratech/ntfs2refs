@@ -289,7 +289,7 @@ fn finalize_reopened<O: PreparationObserver>(
         &[pair.source.clone(), pair.shadow.clone()],
     )?;
     let budget = SourceMetadataBudget::from_resource_budget(resources)?;
-    let group = arena.reserve_group(ArtifactGroup::RecoveryCopy, budget.scratch_bytes)?;
+    let group = arena.reserve_required_group(ArtifactGroup::RecoveryCopy, budget.scratch_bytes)?;
     let scratch = SourceScratch::new_auxiliary_in_arena(budget, group.clone())?;
     let mut events = EventLog::new(observer);
     events.phase("resource-finalization-reopen");

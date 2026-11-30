@@ -6,11 +6,12 @@
 //! the same for a user's own volume, with the same code as the shipped
 //! `lab-volume-manifest` tool. Both listings and the report stay with the
 //! run's records. It costs two full reads of the volume.
+use crate::manifest_files::{self, CaptureSummary, Listing};
 use anyhow::{Context, Result};
-use n2r_win32::volume_manifest::{self, Comparison, PlainVerdict, Record};
+use n2r_win32::volume_manifest::{self, Comparison, PlainVerdict};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufWriter, Write},
     path::Path,
     time::Instant,
 };
@@ -24,56 +25,31 @@ const THREADS: usize = 8;
 /// kind and every count.
 const PRINTED: usize = 8;
 
-fn list(root: &str, path: &Path) -> Result<Vec<Record>> {
+fn list(root: &str, path: &Path) -> Result<CaptureSummary> {
     let started = Instant::now();
-    let records = volume_manifest::capture(Path::new(root), THREADS)
-        .with_context(|| format!("listing the volume at {root}"))?;
-    let mut out =
-        BufWriter::new(File::create(path).with_context(|| format!("creating {}", path.display()))?);
-    for record in &records {
-        serde_json::to_writer(&mut out, record)?;
-        out.write_all(b"\n")?;
-    }
-    out.flush()?;
-    out.get_ref().sync_all()?;
-    let unreadable = records
-        .iter()
-        .filter(|record| !record.errors.is_empty())
-        .count();
+    let summary = manifest_files::capture(Path::new(root), path, THREADS, true)?;
     println!(
         "Listed {} object(s), {} byte(s) of data, in {:.1} s{}: {}",
-        records.len(),
-        records.iter().map(|record| record.bytes).sum::<u64>(),
+        summary.objects,
+        summary.bytes,
         started.elapsed().as_secs_f64(),
-        if unreadable == 0 {
+        if summary.unreadable == 0 {
             String::new()
         } else {
-            format!("; {unreadable} could not be read in full")
+            format!("; {} could not be read in full", summary.unreadable)
         },
         path.display()
     );
-    Ok(records)
-}
-
-fn read(path: &Path) -> Result<Vec<Record>> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    BufReader::new(file)
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            serde_json::from_str(&line?)
-                .with_context(|| format!("{} line {}", path.display(), index + 1))
-        })
-        .collect()
+    Ok(summary)
 }
 
 /// Lists the volume as it is before the run changes anything, into the
-/// run's records. Nothing is kept in memory for the length of the run.
-pub(super) fn before(root: &str, run: &Path) -> Result<()> {
+/// run's records. Returns whether the source root was marked case-sensitive.
+pub(super) fn before(root: &str, run: &Path) -> Result<bool> {
     println!(
         "Listing the volume before the conversion (--compare-listing): every file is read in full."
     );
-    list(root, &run.join(BEFORE)).map(drop)
+    Ok(list(root, &run.join(BEFORE))?.root_marked)
 }
 
 /// What the comparison found, as the lines a run prints.
@@ -191,19 +167,11 @@ fn describe_plain(verdict: &PlainVerdict) -> Vec<String> {
     lines
 }
 
-/// Whether a listing shows the volume's root directory as marked
-/// case-sensitive.
-fn root_marked(listing: &[Record]) -> bool {
-    listing
-        .iter()
-        .any(|record| record.path == "\\" && record.directory && record.case_sensitive)
-}
-
 /// Lists the converted volume, compares it with the listing taken before,
 /// keeps the report and says what it found. `Ok(true)` when the two agree.
 /// `case_marks` is whether a run on this Windows, of this kind of volume,
-/// sets the directories' case-sensitive marks on the new volume; a root
-/// that the listing taken before shows as marked leaves the volume without.
+/// sets the directories' case-sensitive marks on the new volume, including
+/// the policy for a marked source root.
 /// `plain_ledger` is the run's record of the objects it made plain files:
 /// those are left out of the listing comparison and each is held by the
 /// content verdict instead (`volume_manifest::compare_with_plain`).
@@ -214,9 +182,11 @@ pub(super) fn after(
     plain_ledger: Option<&Path>,
 ) -> Result<bool> {
     println!("Listing the converted volume and comparing it with the listing taken before.");
-    let now = list(root, &run.join(AFTER))?;
-    let then = read(&run.join(BEFORE))?;
-    let case_marks = case_marks.with_source_root(root_marked(&then));
+    let before_path = run.join(BEFORE);
+    let after_path = run.join(AFTER);
+    list(root, &after_path)?;
+    let then = Listing::open(&before_path)?;
+    let now = Listing::open(&after_path)?;
     // A run is held to exactly what it said it leaves behind: a short name
     // it was asked to drop, and a case-sensitive mark where it said it does
     // not set one, are counted when they are gone, not differences. Where
@@ -226,29 +196,21 @@ pub(super) fn after(
         case_marks_not_carried: !case_marks.carried(),
     };
     let report = run.join(REPORT);
+    let verdict = match plain_ledger {
+        Some(path) => then.compare_with_plain(now, declared, path)?,
+        None => volume_manifest::Verdict {
+            listing: then.compare(now, false, declared)?,
+            ..volume_manifest::Verdict::default()
+        },
+    };
     let mut out = BufWriter::new(
         File::create(&report).with_context(|| format!("creating {}", report.display()))?,
     );
-    let verdict = match plain_ledger {
-        Some(path) => {
-            let ledger: n2r_win32::plain_ledger::PlainLedger =
-                serde_json::from_reader(BufReader::new(
-                    File::open(path).with_context(|| format!("opening {}", path.display()))?,
-                ))
-                .with_context(|| format!("reading {}", path.display()))?;
-            let verdict = volume_manifest::compare_with_plain(&then, &now, declared, &ledger);
-            serde_json::to_writer_pretty(&mut out, &verdict)?;
-            verdict
-        }
-        None => {
-            let listing = volume_manifest::compare_declared(&then, &now, declared);
-            serde_json::to_writer_pretty(&mut out, &listing)?;
-            volume_manifest::Verdict {
-                listing,
-                ..volume_manifest::Verdict::default()
-            }
-        }
-    };
+    if plain_ledger.is_some() {
+        serde_json::to_writer_pretty(&mut out, &verdict)?;
+    } else {
+        serde_json::to_writer_pretty(&mut out, &verdict.listing)?;
+    }
     out.flush()?;
     for line in describe(&verdict.listing, &report) {
         println!("{line}");
@@ -327,23 +289,6 @@ mod tests {
             text.contains("of which 15620 are the 8.3 names as links"),
             "{text}"
         );
-
-        // A root the listing shows as marked, and only the root.
-        let directory = |path: &str, case_sensitive: bool| Record {
-            path: path.to_owned(),
-            directory: true,
-            case_sensitive,
-            ..Record::default()
-        };
-        assert!(root_marked(&[
-            directory("\\", true),
-            directory("\\src", false)
-        ]));
-        assert!(!root_marked(&[
-            directory("\\", false),
-            directory("\\src", true)
-        ]));
-        assert!(!root_marked(&[]));
 
         // Marks the run said it leaves behind are counted in what it says,
         // and nothing is said of them where none was left.

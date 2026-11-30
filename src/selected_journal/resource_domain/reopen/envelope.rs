@@ -4477,6 +4477,18 @@ impl ReopenedPartitionResourceRecovery {
         let mut map_bindings = 0;
         let mut known_streams = 0;
         let mut extent_streams = 0;
+        // The walk of the converted volume keeps its rows in blocks, and its
+        // identity and name checks in sorted runs, which go to files of the
+        // index's group, beside it, when memory is short.
+        let spilled_rows = crate::general_composite_target::paged_memory::SpilledFiles::default();
+        let walk_payer = crate::general_composite_target::paged_memory::ArenaReportStorage::new(
+            crate::general_composite_target::paged_memory::ArenaReportMemory(arena.clone()),
+            group.clone(),
+            index_path
+                .parent()
+                .context("partition recovery index has no directory")?,
+            std::sync::Arc::clone(&spilled_rows),
+        );
         let restoration = if let Some(metadata) = metadata.as_ref() {
             let native = {
                 let readonly = guard.readonly_volume()?;
@@ -4497,9 +4509,7 @@ impl ReopenedPartitionResourceRecovery {
                             .map_err(io::Error::other)
                     },
                     n2r_win32::attestation::ResourceProfile::ResourceBoundedV4(Some(admission)),
-                    &crate::general_composite_target::paged_memory::ArenaReportMemory(
-                        arena.clone(),
-                    ),
+                    &walk_payer,
                     true,
                     events,
                 )?;

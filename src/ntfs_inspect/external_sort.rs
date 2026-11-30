@@ -2,7 +2,7 @@
 //! Keys are unique over the complete output, including across spill runs.
 use super::{
     paged_storage::{SourceRamLease, SourceScratch},
-    record_store::{RecordStorePin, SortedRecordStore, SortedRecordWriter},
+    record_store::{MemoryRecords, RecordStorePin, SortedRecordStore, SortedRecordWriter},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -453,8 +453,12 @@ impl ExternalSort {
             !runs.is_empty() && runs.len() <= self.fan_in,
             "sort merge fan-in differs"
         );
+        enum Input {
+            File(SortedRecordStore),
+            Ram(MemoryRecords),
+        }
         struct Head {
-            store: SortedRecordStore,
+            input: Input,
             ordinal: u64,
             key: Option<[u8; 16]>,
             json: Vec<u8>,
@@ -465,38 +469,97 @@ impl ExternalSort {
             .lease_ram((runs.len() * size_of::<Head>()) as u64)?;
         let mut heads = Vec::new();
         heads.try_reserve_exact(runs.len())?;
+        // The output has the same rows and directory entries. Input wire
+        // length is a planning estimate; the output writer funds actual growth.
+        let output_estimate = runs.iter().try_fold(0u64, |total, run| {
+            total
+                .checked_add(run.pin.data.wire_bytes)
+                .and_then(|n| n.checked_add(run.pin.directory.wire_bytes))
+                .context("merge output estimate overflow")
+        })?;
         for run in runs {
             let store = SortedRecordStore::open(&run.pin, &self.scratch)?;
+            let memory = if self.scratch.can_fund_merge(output_estimate)? {
+                None
+            } else {
+                store.try_hold_merge_segment(&self.scratch, self.batch_target, self.spill_room)?
+            };
+            let input = match memory {
+                Some(segment) => {
+                    // Transfer only a verified bounded segment. The directory
+                    // remains on disk until the output has closed successfully.
+                    drop(store);
+                    self.scratch.retire_created(&run.pin.data)?;
+                    n2r_win32::perf::add_bytes(
+                        n2r_win32::perf::Point::SortToRam,
+                        run.pin.data.wire_bytes,
+                    );
+                    n2r_win32::perf::add_call(n2r_win32::perf::Point::SortToRam);
+                    Input::Ram(segment)
+                }
+                None => Input::File(store),
+            };
+            // A run read from its file is read through one buffer, leased
+            // once at its largest record (each row had a lease and an
+            // allocation of its own).
+            let (json, ram) = match &input {
+                Input::File(store) if !store.is_empty() => {
+                    let largest = store.largest_record_bytes();
+                    let ram = self.scratch.lease_ram(largest)?;
+                    let mut json = Vec::new();
+                    json.try_reserve_exact(usize::try_from(largest)?)?;
+                    ensure!(
+                        json.capacity() as u64 <= largest,
+                        "source merge row capacity changed"
+                    );
+                    (json, Some(ram))
+                }
+                _ => (Vec::new(), None),
+            };
             heads.push(Head {
-                store,
+                input,
                 ordinal: 0,
                 key: None,
-                json: Vec::new(),
-                ram: None,
+                json,
+                ram,
             });
         }
-        fn advance(head: &mut Head, scratch: &SourceScratch) -> Result<()> {
-            head.json = Vec::new();
-            head.ram = None;
-            if head.ordinal == head.store.len() {
+        fn advance(head: &mut Head) -> Result<()> {
+            let store = match &head.input {
+                Input::Ram(segment) => {
+                    head.key = if head.ordinal == segment.len() {
+                        None
+                    } else {
+                        let (key, _) = segment.row(head.ordinal)?;
+                        head.ordinal += 1;
+                        Some(key)
+                    };
+                    return Ok(());
+                }
+                Input::File(store) => store,
+            };
+            if head.ordinal == store.len() {
                 head.key = None;
+                // The run is done: its buffer and lease go now.
+                head.json = Vec::new();
+                head.ram = None;
                 return Ok(());
             }
-            let bytes = head.store.record_bytes(head.ordinal)?;
-            let ram = scratch.lease_ram(bytes)?;
-            let json = head.store.get_json(head.ordinal)?;
+            // One directory entry for the row's key and range, and its bytes
+            // into the head's buffer.
+            let (key, offset, length) = store.entry(head.ordinal)?;
+            let capacity = head.json.capacity();
+            store.read_record_into(offset, length, &mut head.json)?;
             ensure!(
-                json.capacity() as u64 <= bytes,
+                head.json.capacity() == capacity,
                 "source merge row capacity changed"
             );
-            head.key = Some(head.store.key(head.ordinal)?);
-            head.json = json;
-            head.ram = Some(ram);
+            head.key = Some(key);
             head.ordinal += 1;
             Ok(())
         }
         for head in &mut heads {
-            advance(head, &self.scratch)?;
+            advance(head)?;
         }
         let path = self.next_path()?;
         let mut writer = SortedRecordWriter::new(&path, self.purpose, &self.scratch)?;
@@ -508,16 +571,26 @@ impl ExternalSort {
             .map(|(i, _)| i)
         {
             let head = &mut heads[index];
-            writer.push_json(head.key.context("merge head absent")?, &head.json)?;
-            advance(head, &self.scratch)?;
+            let json = match &head.input {
+                Input::Ram(segment) => segment.row(head.ordinal - 1)?.1,
+                Input::File(_) => &head.json,
+            };
+            writer.push_json(head.key.context("merge head absent")?, json)?;
+            advance(head)?;
         }
-        for head in &heads {
-            head.store.revalidate()?;
+        for (head, run) in heads.iter().zip(runs) {
+            match &head.input {
+                Input::File(store) => store.revalidate()?,
+                Input::Ram(segment) => segment.verify(&run.pin)?,
+            }
         }
         let pin = writer.finish()?;
-        drop(heads);
-        for run in runs {
-            self.scratch.retire_created(&run.pin.data)?;
+        for (head, run) in heads.into_iter().zip(runs) {
+            let on_disk = matches!(head.input, Input::File(_));
+            drop(head);
+            if on_disk {
+                self.scratch.retire_created(&run.pin.data)?;
+            }
             self.scratch.retire_created(&run.pin.directory)?;
         }
         self.retain(pin)
@@ -595,6 +668,59 @@ mod tests {
         (0..store.len())
             .map(|n| (store.key(n).unwrap(), store.get_json(n).unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn tight_merge_reclaims_the_verified_input_data_and_preserves_all_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: RAM,
+            scratch_bytes: 400 * 1024,
+            page_bytes: 4096,
+            record_bytes: 64 * 1024,
+            merge_fan_in: 4,
+        })
+        .unwrap();
+        let purpose = *b"N2RSORT1";
+        let mut sort =
+            ExternalSort::new(&directory.path().join("merge"), purpose, &scratch).unwrap();
+        let mut runs = Vec::new();
+        for parity in 0..2u64 {
+            let mut writer = SortedRecordWriter::new(
+                &directory.path().join(format!("input-{parity}")),
+                purpose,
+                &scratch,
+            )
+            .unwrap();
+            for i in 0..128u64 {
+                let ordinal = 2 * i + parity;
+                writer
+                    .push(
+                        (ordinal as u128).to_be_bytes(),
+                        &format!("{ordinal}-{}", "x".repeat(1024)),
+                    )
+                    .unwrap();
+            }
+            runs.push(sort.retain(writer.finish().unwrap()).unwrap());
+        }
+        let total = runs
+            .iter()
+            .map(|run| run.pin.data.wire_bytes + run.pin.directory.wire_bytes)
+            .sum();
+        assert!(!scratch.can_fund_merge(total).unwrap());
+        let sorted = sort.merge(&runs).unwrap();
+        let store = SortedRecordStore::open(&sorted.pin, &scratch).unwrap();
+        assert_eq!(store.len(), 256);
+        for i in 0..store.len() {
+            assert_eq!(store.key(i).unwrap(), (i as u128).to_be_bytes());
+            assert_eq!(
+                store.get::<String>(i).unwrap(),
+                format!("{i}-{}", "x".repeat(1024))
+            );
+        }
+        for run in runs {
+            assert!(!run.pin.data.path.exists() && !run.pin.directory.path.exists());
+        }
     }
 
     #[test]

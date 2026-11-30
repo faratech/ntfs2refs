@@ -59,7 +59,7 @@ pub use way_back::{
     CANCELLED_RECORD, CancelledRun, PreparedOfflineOutcome, WayBackReport,
     after_failure_in_windows, apply_forbidden, before_restart_lines, cancel_command,
     cancel_unapplied_run_in_windows, cancellation_of, cancelled_lines, describe_run_in_windows,
-    recognise_run, working_files_line,
+    recognise_run, utc_text, working_files_line,
 };
 
 /// Fixed reservation for the experimental owning-machine worker. This is a
@@ -140,8 +140,15 @@ impl Ledger {
             .bytes
             .checked_add(n.0)
             .and_then(|n| n.checked_add(1))
-            .filter(|n| *n <= self.maximum)
-            .ok_or_else(|| io::Error::other("partition alpha evidence budget exhausted"))?;
+            .ok_or_else(|| io::Error::other("partition alpha evidence byte count overflow"))?;
+        if end > self.maximum {
+            return Err(io::Error::other(format!(
+                "partition diagnostic ledger {} needs {end} bytes for its next checkpoint ({} written, {} admitted)",
+                self.run.display(),
+                self.bytes,
+                self.maximum,
+            )));
+        }
         self.poisoned = true;
         {
             let mut writer = io::BufWriter::with_capacity(65536, &mut self.file);
@@ -713,10 +720,13 @@ fn run_inner(
     // Full native intent quota and lifecycle/owner RAM were subtracted ABOVE.
     // Mutable intent/log/provider files are deliberately outside this root.
     let arena_root = output.join("arena");
-    let arena = ArtifactArena::new(
+    let arena = ArtifactArena::new_with_reserve(
         &arena_root,
         resources,
         &[binding.storage.clone(), shadow.binding.clone()],
+        remaining_independent,
+        // Required memory may grow to an explicit limit, as on the other routes.
+        n2r_win32::resource_native::memory_limit().filter(|limit| *limit > resources.ram_bytes),
     )?;
     let pair = GeneralSourceShadowBinding {
         source: binding.storage.clone(),
@@ -918,6 +928,7 @@ fn run_inner(
         let finalization = finalize_partition_handoff(
             owned,
             pending,
+            &output.join("terminal-walk"),
             &mut restoration,
             &mut events,
             |phase, events| {

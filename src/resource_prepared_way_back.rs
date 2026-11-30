@@ -552,7 +552,9 @@ fn read_bundle(
         Err(error) => return Ok(BundleRead::Undecodable(error.to_string())),
     };
     ensure!(
-        bundle.schema_version == 1 && bundle.kind == BUNDLE_KIND,
+        (bundle.schema_version == 1 && bundle.kind == BUNDLE_KIND)
+            || (bundle.schema_version == 2
+                && bundle.kind == n2r_win32::journal_file::PREPARED_VERIFY_FIRST_BUNDLE_KIND),
         "the record {} is not a sealed preparation of this route",
         path.display()
     );

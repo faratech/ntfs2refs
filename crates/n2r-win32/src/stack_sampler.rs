@@ -32,11 +32,14 @@ pub fn start(output: PathBuf) {
 
 /// The sampled thread entered a phase. Cheap when sampling is off.
 pub fn note_phase(name: &str) {
+    // Checks repeated once per step begin again here.
+    crate::verify_policy::step_began();
     imp::note(Some(name), None);
 }
 
 /// The sampled thread entered a step of the current phase.
 pub fn note_step(name: &str) {
+    crate::verify_policy::step_began();
     imp::note(None, Some(name));
 }
 
@@ -49,6 +52,9 @@ pub fn finish() {
 /// sampled too until the returned guard is dropped (on the same thread).
 /// Costs one atomic load when sampling is off.
 pub fn helper() -> Helper {
+    // Every helper thread says so here, sampled or not: the run's thread
+    // starts are counted with it.
+    crate::perf::add_call(crate::perf::Point::ThreadStarts);
     Helper(imp::helper())
 }
 

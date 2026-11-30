@@ -128,66 +128,126 @@ function Get-IntegrityVolumePaths($Session) {
     }
 }
 
-function Save-IntegrityEvents($Session, [datetime]$Started, [string]$Name, [string]$Output, $Acceptance, $BeforeVolumes) {
-    $data = Invoke-Command -Session $Session -ArgumentList $Started, $Name -ScriptBlock {
-        param($start, $name)
+function Get-IntegrityMountedVolume($Session) {
+    Invoke-Command -Session $Session -ScriptBlock {
+        $volume = Get-Volume -DriveLetter V -ErrorAction SilentlyContinue
+        $partition = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
+        $refs = if ($volume -and $volume.FileSystem -eq 'ReFS') { (& fsutil.exe fsinfo refsinfo V: 2>&1 | Out-String).Trim() }
+        @{
+            volume = $volume | Select-Object Path, UniqueId, FileSystem, AllocationUnitSize, HealthStatus
+            partition = $partition | Select-Object Guid, DiskNumber, PartitionNumber
+            other_volumes = @(Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter -ne 'V' -and $_.Path } | ForEach-Object Path)
+            refs = $refs
+        }
+    }
+}
+
+# Keep the image in place until its detach and event evidence have been read.
+function Invoke-IntegrityFixtureDetach($Session, [string]$Name, [string]$GuestRoot, [guid]$Partition, [int]$DiskNumber) {
+    Invoke-Command -Session $Session -ArgumentList $Name, $GuestRoot, $Partition, $DiskNumber -ErrorAction Stop -ScriptBlock {
+        param($name, $root, $partitionGuid, $diskNumber)
+        $base = Get-Item -LiteralPath 'S:\datalab' -ErrorAction Stop
+        $file = Get-Item -LiteralPath "S:\datalab\$name.vhdx" -ErrorAction Stop
+        if ($file.PSIsContainer -or $file.Directory.FullName -ine $base.FullName -or $file.Name -ine "$name.vhdx" -or
+            (($file.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Fixture detach requires the attempt's regular guest VHDX: $($file.FullName)"
+        }
+        $image = Get-DiskImage -ImagePath $file.FullName -ErrorAction Stop
+        $disk = if ($image.Attached) { $image | Get-Disk -ErrorAction Stop }
+        $current = Get-Partition -DriveLetter V -ErrorAction Stop
+        if (!$disk -or $disk.Number -ne $diskNumber -or $current.DiskNumber -ne $diskNumber -or [guid]$current.Guid -ne $partitionGuid) {
+            throw "Fixture detach identity differs for $($file.FullName) on V:"
+        }
+        $otherBefore = @{}
+        foreach ($other in (Get-Disk -ErrorAction Stop)) {
+            if ($other.Number -ne $diskNumber -and $other.UniqueId) { $otherBefore[[int]$other.Number] = $other.UniqueId }
+        }
+        $command = Join-Path $root 'detach.txt'
+        Set-Content -LiteralPath $command -Value ("select vdisk file=`"$($file.FullName)`"`r`ndetach vdisk") -Encoding ASCII -ErrorAction Stop
+        $started = [datetime]::UtcNow
+        $output = (& diskpart.exe /s $command 2>&1 | Out-String).Trim()
+        $exit = $LASTEXITCODE
+        $after = Get-DiskImage -ImagePath $file.FullName -ErrorAction Stop
+        if ($exit -ne 0 -or $after.Attached -or (Get-Partition -DriveLetter V -ErrorAction SilentlyContinue) -or
+            !(Test-Path -LiteralPath $file.FullName -PathType Leaf)) {
+            throw "Fixture detach did not close $($file.FullName) (diskpart exit ${exit}): $output"
+        }
+        $otherNumbers = @(foreach ($other in (Get-Disk -ErrorAction Stop)) {
+            if ($other.Number -ne $diskNumber -and $other.UniqueId -and
+                $otherBefore[[int]$other.Number] -ceq $other.UniqueId) { [int]$other.Number }
+        })
+        @{
+            schema = 1; verified_detached = $true; partition = $partitionGuid.ToString()
+            disk_number = $diskNumber; other_disk_numbers = $otherNumbers
+            started_utc = $started.ToString('o'); finished_utc = [datetime]::UtcNow.ToString('o')
+            image = $file.FullName; diskpart_output = $output
+        }
+    }
+}
+
+function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, [string]$Output, $Acceptance, $BeforeVolumes, $Mounted, $Detach) {
+    $data = Invoke-Command -Session $Session -ArgumentList $Started, $GuestRoot -ScriptBlock {
+        param($start, $root)
         # Get-WinEvent interprets StartTime as local wall-clock time.
         $ended = Get-Date
         try {
             $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $start.ToLocalTime(); EndTime = $ended } -ErrorAction Stop |
-                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport' -and ($_.Level -le 3 -or $_.Id -in 131, 134) })
+                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport' -and ($_.Level -le 3 -or $_.Id -in 51, 131, 134) })
         } catch {
             if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
             $events = @()
         }
-        $volume = Get-Volume -DriveLetter V -ErrorAction SilentlyContinue
-        $partition = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
-        $refs = if ($volume -and $volume.FileSystem -eq 'ReFS') { (& fsutil.exe fsinfo refsinfo V: 2>&1 | Out-String).Trim() }
         [pscustomobject]@{
             windows = (Get-CimInstance Win32_OperatingSystem).BuildNumber
-            volume = $volume | Select-Object Path, UniqueId, FileSystem, AllocationUnitSize, HealthStatus
-            partition = $partition | Select-Object Guid, DiskNumber, PartitionNumber
             ended_utc = $ended.ToUniversalTime().ToString('o')
-            other_volumes = @(Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter -ne 'V' -and $_.Path } | ForEach-Object Path)
-            refs = $refs
             events = @($events | ForEach-Object {
                 $created = $_.TimeCreated
                 $utc = if ($created) { $created.ToUniversalTime().ToString('o') }
                 @{ provider = $_.ProviderName; id = $_.Id; time = $created; time_utc = $utc; record = $_.RecordId; xml = $_.ToXml() }
             })
-            progress = Get-Content -LiteralPath "C:\n2r\datalab\$name\use-progress.log" -Tail 20 -ErrorAction SilentlyContinue
+            progress = Get-Content -LiteralPath (Join-Path $root 'use-progress.log') -Tail 20 -ErrorAction SilentlyContinue
         }
     }
     $steps = @()
     if ($Acceptance) { $steps = @($Acceptance.steps) }
     $initialTarget = if ($BeforeVolumes) { $BeforeVolumes.target }
-    $initialPartition = if ($BeforeVolumes) { $BeforeVolumes.partition }
+    $initialPartition = if ($BeforeVolumes -and $BeforeVolumes.partition) { ([guid]$BeforeVolumes.partition).ToString() }
     $initialOthers = if ($BeforeVolumes) { $BeforeVolumes.other }
-    $aliases = @($initialTarget, $data.volume.Path | Where-Object { $_ } | Sort-Object -Unique)
-    $otherAliases = @($data.other_volumes | Where-Object { $_ -in $initialOthers -and $_ -notin $aliases })
-    $scope = @{ completed = [bool]($initialTarget -and $data.volume.Path -and $initialPartition -and $data.partition.Guid -eq $initialPartition)
+    $finalTarget = if ($Mounted.volume) { $Mounted.volume.Path }
+    $finalPartition = if ($Mounted.partition -and $Mounted.partition.Guid) { ([guid]$Mounted.partition.Guid).ToString() }
+    $aliases = @($initialTarget, $finalTarget | Where-Object { $_ } | Sort-Object -Unique)
+    $otherAliases = @($Mounted.other_volumes | Where-Object { $_ -in $initialOthers -and $_ -notin $aliases })
+    $scope = @{ completed = [bool]($initialTarget -and $finalTarget -and $initialPartition -and $finalPartition -eq $initialPartition)
         started_utc = $Started.ToUniversalTime().ToString('o'); ended_utc = $data.ended_utc
-        aliases = $aliases; other_aliases = $otherAliases; partition = $data.partition.Guid }
+        aliases = $aliases; other_aliases = $otherAliases; partition = $finalPartition
+        detach = if ($Detach) { @{ schema = $Detach.schema; verified_detached = $Detach.verified_detached; partition = $Detach.partition
+                disk_number = $Detach.disk_number; other_disk_numbers = $Detach.other_disk_numbers
+                started_utc = $Detach.started_utc; finished_utc = $Detach.finished_utc } } }
     $events = @(foreach ($event in $data.events) {
         $xml = [xml]$event.xml
         $fields = @($xml.SelectNodes('//*[local-name()="EventData" or local-name()="UserData"]//*[not(*)]') | ForEach-Object InnerText)
         $attribution = Get-HostedEventAttribution $fields $aliases $otherAliases
+        $devices = @($fields | Where-Object { $_ -match '^\\Device\\Harddisk\d+\\DR\d+$' } | Sort-Object -Unique)
         $phase = 'test-window'
         if ($event.time_utc) {
             $time = [datetimeoffset]$event.time_utc
             $step = $steps | Where-Object { $_.started_utc -and $_.finished_utc -and
                 $time -ge [datetimeoffset]$_.started_utc -and $time -le [datetimeoffset]$_.finished_utc } | Select-Object -First 1
             if ($step) { $phase = $step.step }
+            if ($Detach -and $time -ge [datetimeoffset]$Detach.started_utc) { $phase = 'fixture-detach' }
         }
-        @{ provider = $event.provider; id = $event.id; time = $event.time; record = $event.record
+        @{ provider = $event.provider; id = $event.id; time = $event.time; time_utc = $event.time_utc; record = $event.record
+            storage_device = if ($devices.Count -eq 1) { $devices[0] }
             attribution = $attribution.attribution; volume = $attribution.volume; phase = $phase }
     })
+    $data | Add-Member -NotePropertyName mounted -NotePropertyValue $Mounted
+    $data | Add-Member -NotePropertyName detach -NotePropertyValue $Detach
     $data | Add-Member -NotePropertyName acceptance_steps -NotePropertyValue $steps
     $data | Add-Member -NotePropertyName event_scope -NotePropertyValue $scope
     $data | Add-Member -NotePropertyName attributed_events -NotePropertyValue $events
     $data | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Output 'storage-events.json') -Encoding utf8
     $serious = @(Get-RefsIntegrityFailures $events $aliases $otherAliases)
-    @{ windows = $data.windows; refs = $data.refs; volume = $data.volume; partition = $data.partition
+    @{ windows = $data.windows; refs = $Mounted.refs; volume = $Mounted.volume; partition = $Mounted.partition
         event_scope = $scope; serious_count = $serious.Count; events = $events }
 }
 
@@ -244,11 +304,11 @@ function Save-IntegrityGuestDumps($Session, [datetime]$Started, [string]$Output)
     $receipts.Count
 }
 
-function Save-IntegrityFailure($Session, [string]$Name, [string]$Output) {
+function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output) {
     $image = "S:\datalab\$Name.vhdx"
-    $bytes = Invoke-Command -Session $Session -ArgumentList $image, $Name -ScriptBlock {
-        param($path, $name)
-        $files = @(Get-Item -LiteralPath $path) + @(Get-ChildItem -LiteralPath "C:\n2r\datalab\$name" -Recurse -File -Force) +
+    $bytes = Invoke-Command -Session $Session -ArgumentList $image, $GuestRoot -ScriptBlock {
+        param($path, $root)
+        $files = @(Get-Item -LiteralPath $path) + @(Get-ChildItem -LiteralPath $root -Recurse -File -Force) +
             @(Get-ChildItem -LiteralPath 'S:\datalab\runs' -Recurse -File -Force -ErrorAction SilentlyContinue)
         ($files | Measure-Object Length -Sum).Sum
     }
@@ -259,7 +319,7 @@ function Save-IntegrityFailure($Session, [string]$Name, [string]$Output) {
         if ($info.Attached) { Dismount-DiskImage -ImagePath $path | Out-Null }
     }
     Copy-Item -FromSession $Session -LiteralPath $image -Destination (Join-Path $Output 'after.vhdx')
-    Copy-Item -FromSession $Session -LiteralPath "C:\n2r\datalab\$Name" -Destination (Join-Path $Output 'guest') -Recurse
+    Copy-Item -FromSession $Session -LiteralPath $GuestRoot -Destination (Join-Path $Output 'guest') -Recurse
     $runs = Invoke-Command -Session $Session -ScriptBlock { Get-ChildItem -LiteralPath 'S:\datalab\runs' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName }
     $destination = Join-Path $Output 'runs'
     $null = New-Item -ItemType Directory -Path $destination

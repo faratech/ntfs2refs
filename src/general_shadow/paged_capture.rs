@@ -3,6 +3,8 @@
 //! conversion into the legacy DeltaLayout/SelectedPlan exists here.
 use super::{
     capture_index::{CaptureBatchRange, CaptureIndexRange, ClosedCaptureIndex, OwnedCaptureIndex},
+    capture_memory::CaptureMemory,
+    literal_pack::LiteralPack,
     paged_candidate::PagedSourceBackedCandidateWithScope,
     source_backed::{CaptureBudget, CaptureProgress, ChangedClassCounters, ReadCounts},
 };
@@ -28,6 +30,31 @@ use std::{
 const CHUNK: usize = crate::ntfs_inspect::SESSION_READ_BYTES;
 const GRANULE: usize = 4096;
 const SELECTED_DIGEST: &str = "sha256-over-frames-and-xxh3-128-per-compared-chunk";
+
+// Capture has not published or applied any source writes. Its normal
+// cancellation records are already durable throughout this safe boundary.
+fn wait_for_capacity<T>(attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    retry_capacity(
+        attempt,
+        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(1),
+    )
+}
+fn retry_capacity<T>(
+    attempt: impl FnMut() -> Result<T>,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+) -> Result<T> {
+    // Only a shortage of actual free space is waited for: the run's own
+    // shares and quotas cannot clear while the capture sleeps.
+    crate::artifact_arena::retry_capacity(
+        "capture batch",
+        crate::artifact_arena::is_live_scratch_shortfall,
+        attempt,
+        timeout,
+        interval,
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,7 +285,13 @@ pub(crate) struct LiteralCapturePin {
 }
 pub(crate) struct ClosedCaptureLiteral {
     file: RefCell<File>,
+    disk_pack: Option<RefCell<LiteralPack>>,
+    logical_disk_bytes: u64,
     pin: LiteralCapturePin,
+    memory_prefix: Vec<u8>,
+    memory_segments: CaptureMemory,
+    prefix_digest: [u8; 32],
+    _prefix_ram: Option<SourceRamLease>,
     limit: u64,
     _ram: SourceRamLease,
     artifact: crate::artifact_arena::ArtifactLease,
@@ -266,6 +299,21 @@ pub(crate) struct ClosedCaptureLiteral {
 impl ClosedCaptureLiteral {
     pub(crate) fn pin(&self) -> &LiteralCapturePin {
         &self.pin
+    }
+    pub(crate) fn len(&self) -> u64 {
+        // Both stores together were checked against the maximum literal length
+        // before the writer was sealed.
+        self.logical_disk_bytes + self.memory_prefix_bytes() + self.memory_segments.len()
+    }
+    pub(crate) fn logical_disk_bytes(&self) -> u64 {
+        self.logical_disk_bytes
+    }
+    pub(crate) fn memory_segment_bytes(&self) -> u64 {
+        self.memory_segments.len()
+    }
+
+    pub(crate) fn memory_prefix_bytes(&self) -> u64 {
+        self.memory_prefix.len() as u64
     }
     /// Same-held-file metadata only. This never hashes or scans literal bytes
     /// and never replaces the stricter capture/admission revalidation.
@@ -292,12 +340,22 @@ impl ClosedCaptureLiteral {
         ensure!(
             offset
                 .checked_add(output.len() as u64)
-                .is_some_and(|end| end <= self.pin.snapshot.file_bytes),
+                .is_some_and(|end| end <= self.len()),
             "literal capture read escapes closed backing"
         );
-        let mut file = self.file.borrow_mut();
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(output)?;
+        read_literal(&self.memory_prefix, offset, output, |offset, bytes| {
+            self.memory_segments.read(offset, bytes, |offset, bytes| {
+                let mut file = self.file.borrow_mut();
+                if let Some(pack) = &self.disk_pack {
+                    return pack
+                        .borrow_mut()
+                        .read_at(&mut *file, offset, bytes)
+                        .map_err(std::io::Error::other);
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(bytes)
+            })
+        })?;
         Ok(())
     }
     pub(crate) fn revalidate(&self) -> Result<()> {
@@ -313,6 +371,18 @@ impl ClosedCaptureLiteral {
         &self,
         validate_artifact: impl FnOnce(&crate::artifact_arena::ArtifactLease) -> Result<()>,
     ) -> Result<()> {
+        if let Some(pack) = &self.disk_pack {
+            pack.borrow_mut().invalidate_read_cache();
+        }
+        self.memory_segments.verify(self.pin.digest)?;
+        if !self.memory_prefix.is_empty() {
+            let mut digest = n2r_win32::bulk_digest::Hasher::new(self.pin.digest)?;
+            digest.update(&self.memory_prefix)?;
+            ensure!(
+                digest.finish()? == self.prefix_digest,
+                "closed capture literal memory prefix digest differs"
+            );
+        }
         let mut file = self.file.borrow_mut();
         let position = file.stream_position()?;
         let modified = file.metadata()?.modified()?;
@@ -337,6 +407,53 @@ impl ClosedCaptureLiteral {
         );
         verified
     }
+}
+
+/// Read one logical stream even if a caller's range crosses the backing split.
+fn read_literal(
+    prefix: &[u8],
+    offset: u64,
+    output: &mut [u8],
+    read_suffix: impl FnOnce(u64, &mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let prefix_offset = offset.min(prefix.len() as u64) as usize;
+    let count = (prefix.len() - prefix_offset).min(output.len());
+    let (memory, disk) = output.split_at_mut(count);
+    memory.copy_from_slice(&prefix[prefix_offset..prefix_offset + count]);
+    if !disk.is_empty() {
+        read_suffix(offset + count as u64 - prefix.len() as u64, disk)?;
+    }
+    Ok(())
+}
+
+/// Grow an admitted prefix from spare RAM. If growth cannot leave the run's
+/// required headroom, keep the prefix already paid for and write the suffix
+/// to the ordinary held file. Each realloc pays for both buffers until it
+/// succeeds. The cap is a share of the actual RAM budget, not a file limit.
+fn admit_literal_prefix(
+    prefix: &mut Vec<u8>,
+    lease: &mut Option<SourceRamLease>,
+    append: usize,
+    limit: usize,
+    scratch: &SourceScratch,
+) -> Result<usize> {
+    let admitted = append.min(limit - prefix.len());
+    let required = prefix.len() + admitted;
+    if required <= prefix.capacity() {
+        return Ok(admitted);
+    }
+    let capacity = required.max(prefix.capacity().saturating_mul(2)).min(limit);
+    if let Ok(new_lease) = scratch.lease_spare_ram(capacity as u64)
+        && prefix.try_reserve_exact(capacity - prefix.len()).is_ok()
+    {
+        ensure!(
+            prefix.capacity() <= capacity,
+            "capture literal prefix exceeds its RAM payment"
+        );
+        *lease = Some(new_lease);
+        return Ok(admitted);
+    }
+    Ok(admitted.min(prefix.capacity() - prefix.len()))
 }
 
 /// Closed capture observations only. Its index/literal owners stay alive for
@@ -452,6 +569,7 @@ fn progress(
     new_zero_bytes: u64,
     ranges: u64,
     index_append: u64,
+    backing: (u64, u64),
 ) -> Result<CaptureProgress> {
     let next_literal = literal
         .checked_add(append)
@@ -464,20 +582,12 @@ fn progress(
             .and_then(|n| n.checked_sub(source_free))
             .context("OLD omission credit overlap")?
     };
-    // Unlike the legacy fixed metadata reserve admission, each actual row is
-    // conservatively charged too. This is a projection, not a journal format.
-    let metadata = n2r_win32::journal_file::JOURNAL_OVERHEAD_RESERVE
-        .checked_add(
-            ranges
-                .checked_mul(104)
-                .context("journal row projection overflow")?,
-        )
-        .context("journal metadata projection overflow")?;
-    let journal = stored_old
-        .checked_add(next_literal)
-        .and_then(|n| n.checked_add(source_free / 256))
-        .and_then(|n| n.checked_add(metadata))
-        .context("journal projection overflow")?;
+    let journal = crate::selected_journal::projected_capture_journal_bytes(
+        ranges,
+        stored_old,
+        next_literal,
+        source_free,
+    )?;
     let index = 256u64
         .checked_add(
             ranges
@@ -485,25 +595,36 @@ fn progress(
                 .context("index projection overflow")?,
         )
         .context("index projection overflow")?;
+    let (stored, disk_append) = backing;
+    let disk_literal = stored
+        .checked_add(disk_append)
+        .context("literal backing size overflow")?;
     let combined = journal
-        .checked_add(next_literal)
+        .checked_add(disk_literal)
         .and_then(|n| n.checked_add(index))
         .context("combined projection overflow")?;
-    ensure!(
-        changed <= budget.max_changed_bytes
-            && next_literal <= budget.max_literal_backing_bytes
-            && journal <= budget.max_journal_bytes
-            && combined <= budget.max_combined_backing_and_journal_bytes,
-        "paged capture capacity exhausted before accepting changed bytes: projected_changed_bytes={changed}, max_changed_bytes={}, projected_literal_bytes={next_literal}, max_literal_backing_bytes={}, projected_copy_bytes={copy_bytes}, projected_new_zero_bytes={new_zero_bytes}, projected_old_zero_bytes={old_zero}, projected_source_free_bytes={source_free}, projected_journal_bytes={journal}, max_journal_bytes={}, projected_combined_bytes={combined}, max_combined_bytes={}; these are measured so far, not final requirements",
+    if changed > budget.max_changed_bytes
+        || disk_literal > budget.max_literal_backing_bytes
+        || journal > budget.max_journal_bytes
+        || combined > budget.max_combined_backing_and_journal_bytes
+    {
+        let kind = if changed > budget.max_changed_bytes || journal > budget.max_journal_bytes {
+            std::io::ErrorKind::InvalidInput
+        } else {
+            std::io::ErrorKind::StorageFull
+        };
+        return Err(std::io::Error::new(kind, format!(
+        "paged capture capacity exhausted before accepting changed bytes: projected_changed_bytes={changed}, max_changed_bytes={}, logical_literal_bytes={next_literal}, projected_literal_backing_bytes={disk_literal}, max_literal_backing_bytes={}, projected_copy_bytes={copy_bytes}, projected_new_zero_bytes={new_zero_bytes}, projected_old_zero_bytes={old_zero}, projected_source_free_bytes={source_free}, projected_journal_bytes={journal}, max_journal_bytes={}, projected_combined_bytes={combined}, max_combined_bytes={}; these are measured so far, not final requirements",
         budget.max_changed_bytes,
         budget.max_literal_backing_bytes,
         budget.max_journal_bytes,
         budget.max_combined_backing_and_journal_bytes
-    );
+        )).into());
+    }
     Ok(CaptureProgress {
         changed_bytes: changed,
-        literal_backing_bytes: literal,
-        next_append_bytes: append
+        literal_backing_bytes: stored,
+        next_append_bytes: disk_append
             .checked_add(index_append)
             .context("capture append projection overflow")?,
         range_count: usize::try_from(ranges)?,
@@ -651,15 +772,29 @@ fn capture_selected_inner(
         crate::ntfs_inspect::allocation_domain::AllocationCursor<'_>,
     >() as u64)?;
     let mut allocation = candidate.allocation_cursor()?;
-    guard(progress(budget, 0, 0, 0, 0, 0, 0, 0, 0, 256)?)?;
-    let mut capacity_guard_calls = 1u64;
+    let initial = progress(budget, 0, 0, 0, 0, 0, 0, 0, 0, 256, (0, 0))?;
+    let mut capacity_guard_calls = 0u64;
+    let mut check_capacity = |plan| {
+        capacity_guard_calls = capacity_guard_calls.saturating_add(1);
+        guard(plan)
+    };
+    wait_for_capacity(|| check_capacity(initial))?;
     let mut capacity_batches = 0u64;
     let mut literal_growth_admissions = 0u64;
     let mut index_growth_admissions = 0u64;
     let mut index = OwnedCaptureIndex::create(index_path, image, &scratch, &capture_group)?;
-    let mut literal_permit = capture_group.reserve_file(literal_path, 0)?;
+    let mut literal_permit = capture_group.reserve_preparation_metadata(literal_path, 0)?;
     let literal_path = literal_permit.path().to_path_buf();
     let mut literal = literal_file(&literal_path, index_path, budget.max_literal_backing_bytes)?;
+    let prefix_limit =
+        (capture_group.arena().budget().ram_bytes / 64).min(budget.max_literal_backing_bytes);
+    let prefix_limit = usize::try_from(prefix_limit / GRANULE as u64 * GRANULE as u64)?;
+    let mut memory_prefix = Vec::new();
+    let mut memory_segments = CaptureMemory::default();
+    let mut prefix_ram = None;
+    let mut disk_pack = None;
+    let mut try_disk_pack = budget.selected_capacity_policy.allows_source_free();
+    let mut stored_literals = 0u64;
     let first_route = if candidate.routes().is_empty() {
         None
     } else {
@@ -683,6 +818,7 @@ fn capture_selected_inner(
     // again to compare it with this.
     let literal_digest = n2r_win32::bulk_digest::Algorithm::WRITTEN;
     let mut packed_digest = n2r_win32::bulk_digest::Hasher::new(literal_digest)?;
+    let mut prefix_digest = n2r_win32::bulk_digest::Hasher::new(literal_digest)?;
     let whole = selection.store.len() == 1
         && selection.range(0)?
             == ByteRange {
@@ -694,8 +830,8 @@ fn capture_selected_inner(
     } else {
         None
     };
-    let mut original = vec![0; CHUNK];
-    let mut new_bytes = vec![0; CHUNK];
+    let original = vec![0; CHUNK];
+    let new_bytes = vec![0; CHUNK];
     let mut copy_check = [0; GRANULE];
     // One plan retains only this already-read comparison chunk. Pay its actual
     // bounded vector before allocation and retain the payment through drop.
@@ -719,68 +855,91 @@ fn capture_selected_inner(
     // the comparison, on a lane of their own; the same chunks, in this order.
     candidate.read_originals_ahead(selection.store.len(), |ordinal| selection.range(ordinal))?;
     candidate.set_shadow_read_ahead(true);
-    for ordinal in 0..selection.store.len() {
-        let selected = selection.range(ordinal)?;
-        candidate.set_shadow_read_ahead_reach(
-            selected
-                .offset
-                .checked_add(selected.length)
-                .context("capture shadow reach overflow")?,
-        );
-        source_digest.update(selected.offset.to_le_bytes());
-        source_digest.update(selected.length.to_le_bytes());
-        candidate_digest.update(selected.offset.to_le_bytes());
-        candidate_digest.update(selected.length.to_le_bytes());
-        let mut done = 0;
-        while done < selected.length {
-            let count = (selected.length - done).min(CHUNK as u64) as usize;
-            let at = selected
-                .offset
-                .checked_add(done)
-                .context("capture selected offset overflow")?;
-            // Read the frozen source chunk first (from the multi-lane original
-            // prefetcher when active) so that under `checks_once()`, in-place
-            // routed spans in `read_capture_chunk_reusing_original` can reuse
-            // those already-read bytes without reading the same source offset
-            // a second time.
-            let original_xxh3 = candidate.read_original_exact(at, &mut original, count)?;
-            let orig_reuse = n2r_win32::verify_policy::checks_once().then_some(&original[..count]);
-            let chunk = candidate.read_capture_chunk_reusing_original(
-                at,
-                &mut new_bytes[..count],
-                true,
-                orig_reuse,
-            )?;
-            source_digest.update(original_xxh3);
-            let chunk_identical = &original[..count] == chunk.bytes();
-            let candidate_xxh3 = if chunk_identical {
-                original_xxh3
-            } else {
-                crate::parallel_digest::xxh3_128(chunk.bytes())
+    // The chunks are composed on this thread, in their order, a window
+    // ahead of the rest; where spare memory pays for them, workers compare
+    // each composed chunk with its source chunk and hash it meanwhile
+    // (`compare_chunk`, the one comparison either way). Everything that
+    // depends on the order of the chunks stays here, in their order: the
+    // digests, the classification of the changed granules, the COPY
+    // lookups, the index and the literal bytes.
+    let (mut workers, mut slots) = compare_workers(capture_group.arena(), original, new_bytes);
+    let window = workers.as_ref().map_or(1, CompareWorkers::window);
+    let mut chunks = SelectionChunks::new(selection.store.len());
+    let mut pending: std::collections::VecDeque<ComposedChunk> =
+        std::collections::VecDeque::with_capacity(window);
+    // A chunk that could not be composed is reported when the chunks before
+    // it have been taken, as the comparison reported it on one thread.
+    let mut deferred: Option<anyhow::Error> = None;
+    loop {
+        while deferred.is_none() && pending.len() < window {
+            let planned = match chunks.next(|ordinal| selection.range(ordinal)) {
+                Ok(Some(planned)) => planned,
+                Ok(None) => break,
+                Err(error) => {
+                    deferred = Some(error);
+                    break;
+                }
             };
-            candidate_digest.update(candidate_xxh3);
-            if let Some(hash) = &mut raw_digest {
-                hash.update(&original[..count])?;
+            let slot = slots.pop().unwrap_or_default();
+            match compose_next(&mut candidate, planned, slot, workers.as_mut()) {
+                Ok(composed) => pending.push_back(composed),
+                Err(error) => deferred = Some(error),
             }
-            if chunk_identical {
+        }
+        let Some(mut item) = pending.pop_front() else {
+            break;
+        };
+        if let Some(selected) = item.frame {
+            source_digest.update(selected.offset.to_le_bytes());
+            source_digest.update(selected.length.to_le_bytes());
+            candidate_digest.update(selected.offset.to_le_bytes());
+            candidate_digest.update(selected.length.to_le_bytes());
+        }
+        if matches!(item.compared, Compare::Waiting) {
+            let outcome = match workers.as_mut() {
+                Some(workers) => workers.take(),
+                None => Err(anyhow::anyhow!(
+                    "capture chunk was handed to a comparison worker that does not exist"
+                )),
+            };
+            match outcome {
+                Ok(outcome) => item.compared = Compare::Done(outcome),
+                Err(error) => return Err(deferred.take().unwrap_or(error)),
+            }
+        }
+        let consumed = (|| -> Result<()> {
+            let (Some(chunk), Compare::Done(outcome)) = (item.chunk.as_ref(), &item.compared)
+            else {
+                return Ok(());
+            };
+            let (at, count) = (item.at, item.count);
+            let original: &[u8] = &item.original[..count];
+            ensure!(
+                outcome.granules.len() == count.div_ceil(GRANULE) || outcome.identical,
+                "capture chunk comparison differs from its chunk"
+            );
+            source_digest.update(item.original_xxh3);
+            candidate_digest.update(outcome.candidate_xxh3);
+            if let Some(hash) = &mut raw_digest {
+                hash.update(original)?;
+            }
+            if outcome.identical {
                 add(&mut compared, count as u64)?;
-                done += count as u64;
-                continue;
+                return Ok(());
             }
             batch.clear();
             let packed_before = packed;
             let ranges_before = index.len();
             let mut planned_ranges = ranges_before;
             let mut planned_tail = index.last_range();
-            for local in (0..count).step_by(GRANULE) {
-                let old = &original[local..local + GRANULE];
-                let new = &chunk.bytes()[local..local + GRANULE];
-                if old == new {
+            for (local, &flags) in (0..count).step_by(GRANULE).zip(&outcome.granules) {
+                if flags & GRANULE_DIFFERS == 0 {
                     continue;
                 }
+                let new = &chunk.bytes()[local..local + GRANULE];
                 let destination = at + local as u64;
-                let new_zero = is_all_zero(new);
-                let was_zero = is_all_zero(old);
+                let new_zero = flags & GRANULE_NEW_ZERO != 0;
+                let was_zero = flags & GRANULE_OLD_ZERO != 0;
                 let ownership = allocation.granule(destination)?;
                 let free = budget.selected_capacity_policy.allows_source_free()
                     && ownership.is_source_free;
@@ -821,9 +980,12 @@ fn capture_selected_inner(
                     copy_source_offset: copy,
                 };
                 let previous = planned_tail;
-                let may_extend = !budget.selected_capacity_policy.allows_source_free()
-                    || (previous_free == free
-                        && previous.is_none_or(|r| r.old_is_zero == was_zero));
+                let may_extend = budget.selected_capacity_policy.can_coalesce_old(
+                    previous.map(|range| range.old_is_zero),
+                    was_zero,
+                    previous_free,
+                    free,
+                );
                 let (extends, projected) =
                     index.project_batch_range(previous, range, may_extend)?;
                 let next_ranges = planned_ranges
@@ -871,6 +1033,7 @@ fn capture_selected_inner(
                     next_new_zero,
                     next_ranges,
                     if extends { 0 } else { 80 },
+                    (stored_literals, 0),
                 )?;
                 ensure!(
                     batch.len() < maximum_batch,
@@ -938,33 +1101,142 @@ fn capture_selected_inner(
                 let index_append = additional_rows
                     .checked_mul(80)
                     .context("capture batch index append overflow")?;
+                let prefix_append = if packed_before == memory_prefix.len() as u64 {
+                    admit_literal_prefix(
+                        &mut memory_prefix,
+                        &mut prefix_ram,
+                        usize::try_from(literal_append)?,
+                        prefix_limit,
+                        &scratch,
+                    )?
+                } else {
+                    0
+                };
+                let disk_logical = literal_append - prefix_append as u64;
+                if try_disk_pack && disk_logical != 0 {
+                    disk_pack = LiteralPack::try_new(CHUNK, &scratch);
+                    try_disk_pack = false;
+                }
+                let mut staged = if let Some(pack) = &mut disk_pack {
+                    ensure!(
+                        prefix_append.is_multiple_of(GRANULE),
+                        "literal memory split is not granule aligned"
+                    );
+                    let granules = batch
+                        .iter()
+                        .filter(|row| is_literal(row))
+                        .skip(prefix_append / GRANULE)
+                        .map(|row| {
+                            let local = (row.range.offset - at) as usize;
+                            &chunk.bytes()[local..local + GRANULE]
+                        });
+                    pack.stage(granules, disk_logical, &scratch)?
+                } else {
+                    None
+                };
+                let mut disk_append = staged
+                    .as_ref()
+                    .map_or(disk_logical, |frame| frame.disk_bytes);
                 // Reserve exact classified growth, not a worst-case chunk.
                 // Tight volumes therefore need only the bytes this batch will
-                // actually append. No writes precede all three admissions.
-                guard(progress(
-                    budget,
-                    changed,
-                    old_zero,
-                    source_free,
-                    packed_before,
-                    literal_append,
-                    copied,
-                    new_zero_total,
-                    planned_ranges,
-                    index_append,
-                )?)?;
-                capacity_guard_calls = capacity_guard_calls.saturating_add(1);
-                if literal_append != 0 {
-                    literal_permit.extend(literal_append)?;
+                // append to disk. The journal still needs all literal bytes.
+                let project = |append| {
+                    progress(
+                        budget,
+                        changed,
+                        old_zero,
+                        source_free,
+                        packed_before,
+                        literal_append,
+                        copied,
+                        new_zero_total,
+                        planned_ranges,
+                        index_append,
+                        (stored_literals, append),
+                    )
+                };
+                // Even an entirely RAM-backed batch needs durable journal
+                // bytes. Refuse impossible format/aggregate limits immediately.
+                let ram_plan = project(0)?;
+                let mut index_funded = false;
+                let mut fund_index = || -> Result<()> {
+                    if !index_funded {
+                        index.reserve_batch_rows(additional_rows)?;
+                        index_funded = true;
+                    }
+                    Ok(())
+                };
+                let ram_batch = wait_for_capacity(|| {
+                    let attempt =
+                        project(disk_append)
+                            .and_then(&mut check_capacity)
+                            .and_then(|()| {
+                                fund_index()?;
+                                if disk_append != 0 {
+                                    literal_permit.extend(disk_append)?;
+                                }
+                                Ok(())
+                            });
+                    let error = match attempt {
+                        Ok(()) => return Ok(false),
+                        Err(error)
+                            if disk_append > 0
+                                && crate::artifact_arena::is_scratch_capacity_error(&error) =>
+                        {
+                            error
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    check_capacity(ram_plan)?;
+                    fund_index()?;
+                    let parts = batch
+                        .iter()
+                        .filter(|row| is_literal(row))
+                        .skip(prefix_append / GRANULE)
+                        .map(|row| {
+                            let local = (row.range.offset - at) as usize;
+                            &chunk.bytes()[local..local + GRANULE]
+                        });
+                    if memory_segments.try_append(
+                        packed_before - memory_prefix.len() as u64,
+                        usize::try_from(disk_logical)?,
+                        parts,
+                        &scratch,
+                        literal_digest,
+                    )? {
+                        return Ok(true);
+                    }
+                    Err(error.context(format!(
+                        "capture batch also needs {disk_logical} bytes of spare RAM"
+                    )))
+                })?;
+                if ram_batch {
+                    disk_append = 0;
+                    staged = None;
+                }
+                let packed_on_disk = staged.as_ref().is_some_and(|frame| frame.is_packed());
+                if disk_append != 0 {
                     literal_growth_admissions = literal_growth_admissions.saturating_add(1);
                 }
-                index.reserve_batch_rows(additional_rows)?;
                 if additional_rows != 0 {
                     index_growth_admissions = index_growth_admissions.saturating_add(1);
                 }
+                if packed_on_disk {
+                    let bytes = disk_pack
+                        .as_ref()
+                        .context("packed literal owner disappeared")?
+                        .bytes();
+                    ensure!(
+                        bytes.len() as u64 == disk_append,
+                        "packed literal write exceeds its admission"
+                    );
+                    literal.write_all(bytes)?;
+                    packed_digest.update(bytes)?;
+                }
                 // How many of the batch's granules have their literal bytes
-                // in the file already.
+                // in the capture backing already.
                 let mut written = 0;
+                let mut prefix_left = prefix_append;
                 for (position, planned) in batch.iter().enumerate() {
                     // Actual pending tokens and COPY checks remain ordered:
                     // earlier planned OLD rows must now be genuinely accepted.
@@ -994,29 +1266,72 @@ fn capture_selected_inner(
                         }
                         let local = usize::try_from(planned.range.offset - at)?;
                         let bytes = &chunk.bytes()[local..local + run * GRANULE];
-                        literal.write_all(bytes)?;
-                        packed_digest.update(bytes)?;
+                        let (ram, disk) = bytes.split_at(bytes.len().min(prefix_left));
+                        if !ram.is_empty() {
+                            memory_prefix.extend_from_slice(ram);
+                            prefix_digest.update(ram)?;
+                            prefix_left -= ram.len();
+                        }
+                        if !ram_batch && !packed_on_disk && !disk.is_empty() {
+                            literal.write_all(disk)?;
+                            packed_digest.update(disk)?;
+                        }
                         written = position + run;
                     }
                     index.append_accepted(pending)?;
                 }
                 index.finish_batch()?;
                 ensure!(
-                    index.len() == planned_ranges
+                    prefix_left == 0
+                        && index.len() == planned_ranges
                         && index.packed_bytes() == packed
                         && index.last_range() == planned_tail,
                     "actual capture acceptance differs from its admitted batch"
                 );
+                add(&mut stored_literals, disk_append)?;
+                if let Some(frame) = staged {
+                    disk_pack
+                        .as_mut()
+                        .context("literal frame owner disappeared")?
+                        .accept(frame)?;
+                }
                 capacity_batches = capacity_batches.saturating_add(1);
             }
-            done += count as u64;
             add(&mut compared, count as u64)?;
+            Ok(())
+        })();
+        if let Err(error) = consumed {
+            // A chunk composed after this one that failed poisons the
+            // candidate, and this one's COPY lookups then fail for it.
+            return Err(match deferred.take() {
+                Some(cause) => cause.context(format!(
+                    "the capture stopped at an earlier chunk as well: {error:#}"
+                )),
+                None => error,
+            });
         }
+        slots.push(item.into_slot());
     }
+    if let Some(error) = deferred {
+        return Err(error);
+    }
+    drop(workers);
     ensure!(
         compared == selection.bytes && index.packed_bytes() == packed,
         "capture comparison/index/backing accounting differs"
     );
+    let disk_literal_bytes = packed
+        .checked_sub(memory_prefix.len() as u64)
+        .and_then(|n| n.checked_sub(memory_segments.len()))
+        .context("capture literal memory prefix exceeds logical length")?;
+    if let Some(pack) = &disk_pack {
+        pack.validate_tail(disk_literal_bytes, stored_literals)?;
+    } else {
+        ensure!(
+            stored_literals == disk_literal_bytes,
+            "raw literal length differs"
+        );
+    }
     literal.sync_all()?;
     let literal_hash = hex::encode(packed_digest.finish()?);
     // NTFS can keep speculative growth allocation on the writable FILE_OBJECT
@@ -1029,7 +1344,7 @@ fn capture_selected_inner(
         let _allocation_ram = scratch.lease_ram(512 * 1024)?;
         let _allocation = n2r_win32::file_storage::normalize_allocation_at_eof(
             &literal,
-            packed,
+            stored_literals,
             budget.max_literal_backing_bytes,
             capture_group.arena().allocation_slack_bytes(),
         )
@@ -1042,7 +1357,7 @@ fn capture_selected_inner(
         budget.max_literal_backing_bytes,
     )?;
     ensure!(
-        snapshot.file_bytes == packed,
+        snapshot.file_bytes == stored_literals,
         "durable literal backing length differs"
     );
     // Bytes of the volume, hashed as they were written: held to that digest,
@@ -1051,12 +1366,18 @@ fn capture_selected_inner(
         literal_permit.verify_closed_handle_by(literal_digest, &readonly, &literal_hash)?;
     let literal = ClosedCaptureLiteral {
         file: RefCell::new(readonly),
+        disk_pack: disk_pack.map(RefCell::new),
+        logical_disk_bytes: disk_literal_bytes,
         pin: LiteralCapturePin {
             path: literal_path,
             sha256: literal_hash,
             digest: literal_digest,
             snapshot,
         },
+        memory_prefix,
+        memory_segments,
+        prefix_digest: prefix_digest.finish()?,
+        _prefix_ram: prefix_ram,
         limit: budget.max_literal_backing_bytes,
         _ram: scratch.lease_ram(65536)?,
         artifact,
@@ -1080,6 +1401,9 @@ fn capture_selected_inner(
         "selected_digest":SELECTED_DIGEST,"source_selected_sha256":hex::encode(source_digest.finalize()),
         "candidate_selected_sha256":hex::encode(candidate_digest.finalize()),"source_raw_sha256":raw_sha,
         "index":index.pin(),"literal":literal.pin(),"selection":selection.pin(),"read_counts":counts,"changed_classes":classes,
+        "literal_memory_prefix_bytes":literal.memory_prefix_bytes(),
+        "literal_memory_segment_bytes":literal.memory_segments.len(),
+        "literal_disk_logical_bytes":disk_literal_bytes,"literal_disk_file_bytes":stored_literals,
         "capacity_admission":{"batches":capacity_batches,"guard_calls":capacity_guard_calls,
             "literal_growth_checks":literal_growth_admissions,"index_growth_checks":index_growth_admissions},
         "activation_authorized":false,"conversion_qualified":false,"source_payload_writes":0,
@@ -1094,6 +1418,414 @@ fn capture_selected_inner(
     })
 }
 
+/// One granule of a compared chunk differs from the source's.
+const GRANULE_DIFFERS: u8 = 1;
+/// Its new bytes are all zero.
+const GRANULE_NEW_ZERO: u8 = 2;
+/// Its old bytes are all zero.
+const GRANULE_OLD_ZERO: u8 = 4;
+/// The most workers that compare a capture's chunks.
+const MOST_COMPARE_WORKERS: usize = 4;
+/// The chunks each of them may have in hand or queued.
+const COMPARE_DEPTH: usize = 2;
+/// A comparison worker's stack: it holds no buffer of its own.
+const COMPARE_STACK: usize = 256 * 1024;
+
+/// What comparing a source chunk with its candidate chunk found: whether
+/// they are identical, the candidate's XXH3-128 (the source's where they
+/// are), and, where they are not, a flag byte for each granule.
+struct Compared {
+    identical: bool,
+    candidate_xxh3: [u8; 16],
+    granules: Vec<u8>,
+}
+
+/// The comparison of one chunk, made by a worker or by the capturing
+/// thread alike: the bytes compared, the hash and the flags are the ones
+/// the capture computed for each chunk on its one thread.
+fn compare_chunk(
+    original: &[u8],
+    candidate: &[u8],
+    original_xxh3: [u8; 16],
+    mut granules: Vec<u8>,
+) -> Compared {
+    granules.clear();
+    if original == candidate {
+        return Compared {
+            identical: true,
+            candidate_xxh3: original_xxh3,
+            granules,
+        };
+    }
+    let candidate_xxh3 = crate::parallel_digest::xxh3_128(candidate);
+    for (old, new) in original.chunks(GRANULE).zip(candidate.chunks(GRANULE)) {
+        let mut flags = 0;
+        if old != new {
+            flags = GRANULE_DIFFERS;
+            if is_all_zero(new) {
+                flags |= GRANULE_NEW_ZERO;
+            }
+            if is_all_zero(old) {
+                flags |= GRANULE_OLD_ZERO;
+            }
+        }
+        granules.push(flags);
+    }
+    Compared {
+        identical: false,
+        candidate_xxh3,
+        granules,
+    }
+}
+
+/// The buffers of one chunk in the window: the source's bytes, the
+/// candidate's and the granule flags.
+#[derive(Default)]
+struct CaptureSlot {
+    original: Vec<u8>,
+    new: Vec<u8>,
+    granules: Vec<u8>,
+}
+
+impl CaptureSlot {
+    /// A slot of whole chunks, or `None` where Windows has not the memory.
+    fn allocate() -> Option<Self> {
+        let whole = || {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(CHUNK).ok()?;
+            buffer.resize(CHUNK, 0);
+            Some(buffer)
+        };
+        let mut granules = Vec::new();
+        granules.try_reserve_exact(CHUNK / GRANULE).ok()?;
+        Some(Self {
+            original: whole()?,
+            new: whole()?,
+            granules,
+        })
+    }
+
+    /// What one slot beyond the first costs: its two chunks, its flags and
+    /// the span workspace its composed chunk leases while it waits.
+    fn bytes() -> Option<u64> {
+        (2 * CHUNK as u64 + (CHUNK / GRANULE) as u64)
+            .checked_add(super::source_backed::candidate_span_workspace_bytes().ok()?)
+    }
+}
+
+/// Where a composed chunk's comparison is.
+enum Compare {
+    /// With the next worker in turn.
+    Waiting,
+    Done(Compared),
+    /// A range of no bytes: only its frame. The flags' buffer rides along.
+    Nothing(Vec<u8>),
+}
+
+/// A chunk composed and waiting for the capture to take it, in order.
+struct ComposedChunk {
+    /// The range this chunk begins, whose frame goes to the digests first.
+    frame: Option<ByteRange>,
+    at: u64,
+    count: usize,
+    original: std::sync::Arc<Vec<u8>>,
+    original_xxh3: [u8; 16],
+    chunk: Option<super::paged_candidate::PagedCandidateChunk<'static>>,
+    compared: Compare,
+}
+
+impl ComposedChunk {
+    /// The buffers back, for the next chunk. The workers let go of theirs
+    /// before they answer; a buffer still held elsewhere is made again.
+    fn into_slot(self) -> CaptureSlot {
+        let original = std::sync::Arc::try_unwrap(self.original).unwrap_or_default();
+        let new = self
+            .chunk
+            .and_then(super::paged_candidate::PagedCandidateChunk::into_buffer)
+            .unwrap_or_default();
+        let granules = match self.compared {
+            Compare::Done(compared) => compared.granules,
+            Compare::Nothing(granules) => granules,
+            Compare::Waiting => Vec::new(),
+        };
+        CaptureSlot {
+            original,
+            new,
+            granules,
+        }
+    }
+}
+
+/// The next chunk of a selection, in its order: where it begins a range,
+/// that range for its frame.
+struct Planned {
+    frame: Option<ByteRange>,
+    chunk: Option<(u64, usize)>,
+}
+
+/// The chunks of a selection's ranges, each of at most [`CHUNK`] bytes from
+/// its range's start, as the capture always cut them.
+struct SelectionChunks {
+    ordinal: u64,
+    ranges: u64,
+    current: Option<(ByteRange, u64)>,
+}
+
+impl SelectionChunks {
+    fn new(ranges: u64) -> Self {
+        Self {
+            ordinal: 0,
+            ranges,
+            current: None,
+        }
+    }
+
+    fn next(&mut self, range: impl Fn(u64) -> Result<ByteRange>) -> Result<Option<Planned>> {
+        let mut frame = None;
+        let (selected, done) = match self.current {
+            Some(current) => current,
+            None => {
+                if self.ordinal == self.ranges {
+                    return Ok(None);
+                }
+                let selected = range(self.ordinal)?;
+                self.ordinal += 1;
+                frame = Some(selected);
+                if selected.length == 0 {
+                    return Ok(Some(Planned { frame, chunk: None }));
+                }
+                (selected, 0)
+            }
+        };
+        let count = (selected.length - done).min(CHUNK as u64) as usize;
+        let at = selected
+            .offset
+            .checked_add(done)
+            .context("capture selected offset overflow")?;
+        let done = done + count as u64;
+        self.current = (done < selected.length).then_some((selected, done));
+        Ok(Some(Planned {
+            frame,
+            chunk: Some((at, count)),
+        }))
+    }
+}
+
+/// Reads the source chunk and composes the candidate chunk of `planned`,
+/// in the order of the chunks, and hands them to the next worker, or
+/// compares them here where there is none.
+fn compose_next(
+    candidate: &mut PagedSourceBackedCandidateWithScope<'_, '_, '_>,
+    planned: Planned,
+    mut slot: CaptureSlot,
+    workers: Option<&mut CompareWorkers>,
+) -> Result<ComposedChunk> {
+    if let Some(selected) = planned.frame {
+        candidate.set_shadow_read_ahead_reach(
+            selected
+                .offset
+                .checked_add(selected.length)
+                .context("capture shadow reach overflow")?,
+        );
+    }
+    let Some((at, count)) = planned.chunk else {
+        return Ok(ComposedChunk {
+            frame: planned.frame,
+            at: 0,
+            count: 0,
+            original: std::sync::Arc::new(slot.original),
+            original_xxh3: [0; 16],
+            chunk: None,
+            compared: Compare::Nothing(slot.granules),
+        });
+    };
+    // Read the frozen source chunk first (from the multi-lane original
+    // prefetcher when active) so that under `checks_once()`, in-place
+    // routed spans in `read_capture_chunk_reusing_original` can reuse
+    // those already-read bytes without reading the same source offset
+    // a second time.
+    let original_xxh3 = candidate.read_original_exact(at, &mut slot.original, count)?;
+    let orig_reuse = n2r_win32::verify_policy::checks_once().then_some(&slot.original[..count]);
+    let chunk = candidate.read_capture_chunk_shared(at, slot.new, count, true, orig_reuse)?;
+    let original = std::sync::Arc::new(slot.original);
+    let compared = match workers {
+        Some(workers) => {
+            workers.send(CompareJob {
+                original: std::sync::Arc::clone(&original),
+                candidate: chunk
+                    .shared()
+                    .context("composed capture chunk is not shared")?,
+                count,
+                original_xxh3,
+                granules: slot.granules,
+            })?;
+            Compare::Waiting
+        }
+        None => Compare::Done(compare_chunk(
+            &original[..count],
+            chunk.bytes(),
+            original_xxh3,
+            slot.granules,
+        )),
+    };
+    Ok(ComposedChunk {
+        frame: planned.frame,
+        at,
+        count,
+        original,
+        original_xxh3,
+        chunk: Some(chunk),
+        compared,
+    })
+}
+
+/// One chunk for a worker to compare.
+struct CompareJob {
+    original: std::sync::Arc<Vec<u8>>,
+    candidate: std::sync::Arc<Vec<u8>>,
+    count: usize,
+    original_xxh3: [u8; 16],
+    granules: Vec<u8>,
+}
+
+/// The workers that compare a capture's chunks. Chunks are dealt to them in
+/// turn and taken back in the same turn, so they come back in their order.
+struct CompareWorkers {
+    lanes: Vec<(
+        std::sync::mpsc::SyncSender<CompareJob>,
+        std::sync::mpsc::Receiver<Compared>,
+    )>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    sent: usize,
+    taken: usize,
+    _paid: crate::artifact_arena::ArenaRamLease,
+}
+
+impl CompareWorkers {
+    fn start(count: usize, paid: crate::artifact_arena::ArenaRamLease) -> std::io::Result<Self> {
+        let mut started = Self {
+            lanes: Vec::with_capacity(count),
+            workers: Vec::with_capacity(count),
+            sent: 0,
+            taken: 0,
+            _paid: paid,
+        };
+        for _ in 0..count {
+            let (jobs, queue) = std::sync::mpsc::sync_channel::<CompareJob>(COMPARE_DEPTH);
+            let (answers, results) = std::sync::mpsc::sync_channel::<Compared>(COMPARE_DEPTH);
+            // `started` ends the workers already running if this one
+            // cannot be.
+            let worker = std::thread::Builder::new()
+                .name("n2r-capture-compare".into())
+                .stack_size(COMPARE_STACK)
+                .spawn(move || {
+                    let _sampled = n2r_win32::stack_sampler::helper();
+                    for job in queue {
+                        let CompareJob {
+                            original,
+                            candidate,
+                            count,
+                            original_xxh3,
+                            granules,
+                        } = job;
+                        let compared = compare_chunk(
+                            &original[..count],
+                            &candidate[..count],
+                            original_xxh3,
+                            granules,
+                        );
+                        // The buffers go back to the capture with the answer.
+                        drop((original, candidate));
+                        if answers.send(compared).is_err() {
+                            return;
+                        }
+                    }
+                })?;
+            started.lanes.push((jobs, results));
+            started.workers.push(worker);
+        }
+        Ok(started)
+    }
+
+    /// The chunks that may be composed ahead of the capture.
+    fn window(&self) -> usize {
+        self.lanes.len() * COMPARE_DEPTH
+    }
+
+    fn send(&mut self, job: CompareJob) -> Result<()> {
+        let (jobs, _) = &self.lanes[self.sent % self.lanes.len()];
+        n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureCompareSendWait, || {
+            jobs.send(job)
+        })
+        .map_err(|_| anyhow::anyhow!("capture comparison worker stopped"))?;
+        self.sent += 1;
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<Compared> {
+        let (_, results) = &self.lanes[self.taken % self.lanes.len()];
+        let compared = n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureCompareWait, || {
+            results.recv()
+        })
+        .map_err(|_| anyhow::anyhow!("capture comparison worker stopped early"))?;
+        self.taken += 1;
+        Ok(compared)
+    }
+}
+
+impl Drop for CompareWorkers {
+    fn drop(&mut self) {
+        self.lanes.clear();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The comparison workers a capture may have, and the window of slots they
+/// need: as many workers as the processors allow, stepping down while the
+/// ledger refuses their spare memory, and none where it refuses even one's.
+/// The first slot holds the capture's own two chunks, as before.
+fn compare_workers(
+    arena: &crate::artifact_arena::ArtifactArena,
+    original: Vec<u8>,
+    new_bytes: Vec<u8>,
+) -> (Option<CompareWorkers>, Vec<CaptureSlot>) {
+    let mut slots = vec![CaptureSlot {
+        original,
+        new: new_bytes,
+        granules: Vec::with_capacity(CHUNK / GRANULE),
+    }];
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let wanted = (cores / 2).saturating_sub(1).min(MOST_COMPARE_WORKERS);
+    let Some(slot_bytes) = CaptureSlot::bytes() else {
+        return (None, slots);
+    };
+    for count in (1..=wanted).rev() {
+        let window = count * COMPARE_DEPTH;
+        let Some(bytes) = slot_bytes
+            .checked_mul((window - 1) as u64)
+            .and_then(|bytes| bytes.checked_add((count * COMPARE_STACK) as u64))
+        else {
+            continue;
+        };
+        let Ok(paid) = arena.reserve_spare_ram(bytes) else {
+            continue;
+        };
+        let Some(extra) = (1..window)
+            .map(|_| CaptureSlot::allocate())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if let Ok(workers) = CompareWorkers::start(count, paid) {
+            slots.extend(extra);
+            return (Some(workers), slots);
+        }
+    }
+    (None, slots)
+}
+
 #[inline]
 fn is_all_zero(bytes: &[u8]) -> bool {
     let mut chunks = bytes.chunks_exact(16);
@@ -1104,4 +1836,202 @@ fn is_all_zero(bytes: &[u8]) -> bool {
         }
     }
     chunks.remainder().iter().all(|&b| b == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selected_capacity::SelectedCapacityPolicy;
+
+    #[test]
+    fn literal_reads_cross_the_ram_and_disk_boundary() {
+        let prefix = b"abc";
+        let suffix = b"defgh";
+        for (offset, expected, disk_offset) in [
+            (0, &b"ab"[..], None),
+            (2, &b"cde"[..], Some(0)),
+            (3, &b"def"[..], Some(0)),
+            (5, &b"fgh"[..], Some(2)),
+            (8, &b""[..], None),
+        ] {
+            let mut result = vec![0; expected.len()];
+            let mut read_at = None;
+            read_literal(prefix, offset, &mut result, |at, out| {
+                read_at = Some(at);
+                let start = at as usize;
+                out.copy_from_slice(&suffix[start..start + out.len()]);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(read_at, disk_offset);
+        }
+    }
+
+    #[test]
+    fn capture_wait_retries_only_capacity_and_stops_at_deadline() {
+        use std::time::Duration;
+        let short = || {
+            std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                crate::artifact_arena::LiveScratchShortfall {
+                    root: "S:\\".into(),
+                    available: 1,
+                    required: 2,
+                },
+            )
+            .into()
+        };
+        let mut attempts = 0;
+        retry_capacity(
+            || {
+                attempts += 1;
+                if attempts == 1 { Err(short()) } else { Ok(()) }
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        let timeout =
+            retry_capacity::<()>(|| Err(short()), Duration::ZERO, Duration::ZERO).unwrap_err();
+        assert!(format!("{timeout:#}").contains("timed out"));
+        let integrity = retry_capacity::<()>(
+            || anyhow::bail!("hash differs"),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(integrity.to_string(), "hash differs");
+    }
+
+    #[test]
+    fn capture_prefix_grows_with_spare_ram_and_spills_on_refusal() {
+        use crate::artifact_arena::{ArtifactArena, ArtifactGroup};
+        use crate::ntfs_inspect::SourceMetadataBudget;
+        use n2r_win32::tree_resources::ResourceBudget;
+
+        let directory = tempfile::tempdir().unwrap();
+        let budget = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 65536,
+            max_row_bytes: 65536,
+            retained_index_bytes: 4 << 20,
+            handle_slots: 1024,
+        };
+        let arena = ArtifactArena::new(directory.path(), budget, &[]).unwrap();
+        let group = arena
+            .reserve_group(ArtifactGroup::Capture, 64 << 20)
+            .unwrap();
+        let scratch = SourceScratch::new_auxiliary_in_arena(
+            SourceMetadataBudget::from_resource_budget(budget).unwrap(),
+            group,
+        )
+        .unwrap();
+        let before = arena.usage().unwrap().leased_ram_bytes;
+        let mut segments = CaptureMemory::default();
+        let algorithm = n2r_win32::bulk_digest::Algorithm::WRITTEN;
+        assert!(
+            segments
+                .try_append(2, 2, [b"cd".as_slice()].into_iter(), &scratch, algorithm)
+                .unwrap()
+        );
+        assert!(
+            segments
+                .try_append(5, 2, [b"fg".as_slice()].into_iter(), &scratch, algorithm)
+                .unwrap()
+        );
+        segments.verify(algorithm).unwrap();
+        for start in 0..8 {
+            for end in start..=8 {
+                let mut out = vec![0; end - start];
+                segments
+                    .read(start as u64, &mut out, |disk_offset, buf| {
+                        let i = disk_offset as usize;
+                        buf.copy_from_slice(&b"abeh"[i..i + buf.len()]);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(out, b"abcdefgh"[start..end]);
+            }
+        }
+        drop(segments);
+        assert_eq!(arena.usage().unwrap().leased_ram_bytes, before);
+        let mut prefix = Vec::new();
+        let mut lease = None;
+        let first = GRANULE;
+        let limit = GRANULE * 2;
+        assert_eq!(
+            admit_literal_prefix(&mut prefix, &mut lease, first, limit, &scratch).unwrap(),
+            first,
+        );
+        assert_eq!(
+            arena.usage().unwrap().leased_ram_bytes - before,
+            first as u64
+        );
+        prefix.extend_from_slice(&[9; GRANULE]);
+
+        let needed = arena.reserve_ram(40 << 20).unwrap();
+        assert_eq!(
+            admit_literal_prefix(&mut prefix, &mut lease, first, limit, &scratch).unwrap(),
+            0,
+        );
+        assert_eq!(prefix, [9; GRANULE]);
+        drop(needed);
+        drop(lease);
+        assert_eq!(arena.usage().unwrap().leased_ram_bytes, before);
+    }
+
+    #[test]
+    fn verified_old_zeros_reduce_required_space_without_changing_selected_bytes() {
+        let legacy = CaptureBudget {
+            max_changed_bytes: 8 * 4096,
+            max_journal_bytes: 32 << 20,
+            max_literal_backing_bytes: 1 << 20,
+            max_combined_backing_and_journal_bytes: 32 << 20,
+            minimum_free_bytes: 1 << 20,
+            selected_capacity_policy: SelectedCapacityPolicy::ConservativeV1,
+        };
+        let before = progress(legacy, 4 * 4096, 2 * 4096, 0, 0, 0, 0, 0, 2, 0, (0, 0)).unwrap();
+        let mut exact = CaptureBudget {
+            selected_capacity_policy: SelectedCapacityPolicy::OldZeroActualBytesV1,
+            ..legacy
+        };
+        let after = progress(exact, 4 * 4096, 2 * 4096, 0, 0, 0, 0, 0, 2, 0, (0, 0)).unwrap();
+        assert_eq!(before.changed_bytes, after.changed_bytes);
+        assert_eq!(
+            before.projected_journal_bytes - after.projected_journal_bytes,
+            2 * 4096
+        );
+        assert_eq!(after.old_zero_bytes, Some(2 * 4096));
+        assert_eq!(after.source_free_bytes, None);
+        assert!(after.projected_journal_bytes < 64 * 1024);
+
+        exact.max_combined_backing_and_journal_bytes = after.projected_combined_bytes - 1;
+        assert!(progress(exact, 4 * 4096, 2 * 4096, 0, 0, 0, 0, 0, 2, 0, (0, 0)).is_err());
+    }
+
+    #[test]
+    fn literal_packing_pays_disk_bytes_but_preserves_the_full_journal_allowance() {
+        let mut budget = CaptureBudget {
+            max_changed_bytes: 8 * 4096,
+            max_journal_bytes: 128 << 10,
+            max_literal_backing_bytes: 1 << 20,
+            max_combined_backing_and_journal_bytes: 128 << 10,
+            minimum_free_bytes: 1 << 20,
+            selected_capacity_policy: SelectedCapacityPolicy::OldZeroActualBytesV1,
+        };
+        let raw = progress(budget, 4096, 0, 0, 0, 4096, 0, 0, 1, 80, (0, 4096)).unwrap();
+        let packed = progress(budget, 4096, 0, 0, 0, 4096, 0, 0, 1, 80, (0, 72)).unwrap();
+        assert_eq!(raw.projected_journal_bytes, packed.projected_journal_bytes);
+        assert_eq!(
+            raw.projected_combined_bytes - packed.projected_combined_bytes,
+            4096 - 72
+        );
+        assert_eq!(packed.next_append_bytes, 72 + 80);
+        budget.max_combined_backing_and_journal_bytes = packed.projected_combined_bytes;
+        assert!(progress(budget, 4096, 0, 0, 0, 4096, 0, 0, 1, 80, (0, 4096)).is_err());
+    }
 }

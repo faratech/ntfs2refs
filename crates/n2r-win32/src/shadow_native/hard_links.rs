@@ -211,13 +211,23 @@ pub(super) fn observe(
     let mut result = Vec::with_capacity(item.additional_names.len());
     for path in item.additional_names {
         let name = format!("{root}{}", path.join("\\"));
-        // Only the name's metadata is read through this handle.
-        let file = open_input_metadata(&name, item, protected)?;
+        // Only the name's metadata is read through this handle. Where the
+        // walk takes its object's type from its snapshot, so does each name:
+        // the same attributes of the same handle, asked for once.
+        let type_from_snapshot = protected && item.reparse.is_none() && observes_frozen_once();
+        let file = if type_from_snapshot {
+            super::relative_open::open_protected_at(root, path, &name, PROTECTED_METADATA_ACCESS)?
+        } else {
+            open_input_metadata(&name, item, protected)?
+        };
         let before = repeat_snapshot(&file, canonical);
+        if type_from_snapshot {
+            validate_open_type_from(&file, &before, item.directory)?;
+        }
         // On a volume held read-only (`protected`), in a run that verifies
         // once, the name is read once, as the walk reads its object once:
         // nothing can change it between two reads back to back.
-        let after = if protected && crate::verify_policy::verifies_once() {
+        let after = if protected && observes_frozen_once() {
             before.clone()
         } else {
             repeat_snapshot(&file, canonical)
@@ -350,20 +360,20 @@ impl MadeLinks {
 
 pub(super) fn create_owned(
     input: &[Input<'_>],
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
 ) -> io::Result<Vec<serde_json::Value>> {
     create_owned_domain(&SliceInputs(input), handles)
 }
 
 pub(super) fn create_owned_domain(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
 ) -> io::Result<Vec<serde_json::Value>> {
     create_owned_domain_inner(input, handles, None, false).map(|links| links.listed)
 }
 pub(super) fn create_owned_resource_domain(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_names: usize,
     root: &str,
     payer: &dyn report_memory::ReportMemoryAccountant,
@@ -372,7 +382,7 @@ pub(super) fn create_owned_resource_domain(
 }
 pub(super) fn reconcile_owned_resource_domain(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     maximum_names: usize,
     root: &str,
     payer: &dyn report_memory::ReportMemoryAccountant,
@@ -408,7 +418,7 @@ fn entry_by_name(path: &str) -> io::Result<Option<(Vec<u8>, u32)>> {
 
 fn create_owned_domain_inner(
     input: &impl InputDomain,
-    handles: &BTreeMap<usize, File>,
+    handles: &dyn super::private_tree::object_handles::HandleSource,
     resources: Option<(usize, &str, &dyn report_memory::ReportMemoryAccountant)>,
     recovering: bool,
 ) -> io::Result<MadeLinks> {
@@ -491,9 +501,10 @@ fn create_owned_domain_inner(
         if item.additional_names.is_empty() {
             return Ok((created, made));
         }
-        let file = handles
-            .get(&index)
+        let file_held = handles
+            .held(index)?
             .ok_or_else(|| invalid("owned canonical link handle missing"))?;
+        let file: &File = &file_held;
         if recovering && crate::reparse_native::capture(file)?.is_some() {
             validate_bound_type(file, item)?;
         } else {
@@ -510,9 +521,10 @@ fn create_owned_domain_inner(
             let &(parent_index, parent_children) = directories
                 .get(parent_path)
                 .ok_or_else(|| invalid("hard-link parent is not a canonical owned directory"))?;
-            let parent = handles
-                .get(&parent_index)
+            let parent_held = handles
+                .held(parent_index)?
                 .ok_or_else(|| invalid("hard-link parent handle missing"))?;
+            let parent: &File = &parent_held;
             let name = path.last().ok_or_else(|| invalid("empty hard-link name"))?;
             if lean {
                 if limits.is_some_and(|(maximum_names, _)| parent_children > maximum_names) {

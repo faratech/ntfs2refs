@@ -126,7 +126,8 @@ impl SupplyStreamSeen {
 /// One stream made ready for a helper: its files, what to ask of its
 /// prefix, and every workspace the asking takes.
 struct Ready<'tree> {
-    primary: Option<&'tree unwritten::PrivatePlaceholder>,
+    // Held open until the helper has observed it.
+    primary: Option<super::placeholders::Held>,
     sparse: Option<&'tree File>,
     route: Option<routed_prefix::Plan<'tree>>,
     closing: bool,
@@ -194,7 +195,7 @@ fn prepare<'tree>(
         .ok_or_else(|| invalid("supply batch requires V4 admission"))?;
     let (index, name) = (request.object_index, request.name_utf16);
     let key = StreamKey::named(index, name);
-    let primary = tree.files.get(&key);
+    let primary = tree.files.get(&key)?;
     let sparse = tree.sparse_targets.get(&key);
     // The two reservations of the stream's snapshot, in its order.
     let snapshot_memory = payer.reserve_spare(add(
@@ -230,6 +231,7 @@ fn prepare<'tree>(
             + std::mem::size_of::<SupplyStreamSeen>())
         + 2 * std::mem::size_of_val(name)) as u64;
     if let Some(bytes) = primary
+        .as_ref()
         .map(|file| file.mapping_workspace_bytes())
         .transpose()?
         .flatten()
@@ -264,7 +266,7 @@ fn prepare<'tree>(
 /// reports it when it comes to it there, and never comes to what follows.
 fn observe_stream(ready: &Ready<'_>) -> Observed {
     let mut observed = Observed {
-        snapshot: supply_snapshot::observe_prepaid(ready.primary, ready.sparse),
+        snapshot: supply_snapshot::observe_prepaid(ready.primary.as_deref(), ready.sparse),
         route: None,
         closing: None,
         closing_route: None,
@@ -283,7 +285,7 @@ fn observe_stream(ready: &Ready<'_>) -> Observed {
     if !ready.closing {
         return observed;
     }
-    if let Some(file) = ready.primary {
+    if let Some(file) = &ready.primary {
         let mut placements = [None, None, None];
         let mut held = true;
         if crate::verify_policy::verifies_once() {
@@ -335,7 +337,12 @@ fn prepare_batch<'tree>(
 ) -> Option<Prepared<'tree>> {
     let payer = payer_beside(tree, batches)?;
     let mut ready: Vec<Ready<'_>> = Vec::new();
-    for (slot, request) in streams.iter().enumerate() {
+    // Each stream's placeholder is held open until its helper has observed
+    // it: a batch takes no more than the placeholders' window leaves for
+    // it beside the other batches that may observe at once. The streams
+    // beyond are taken by themselves or handed over again.
+    let most = (tree.files.round_limit() / batches.max(1)).max(1);
+    for (slot, request) in streams.iter().take(most).enumerate() {
         match prepare(
             tree,
             payer.as_ref(),

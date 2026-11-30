@@ -417,7 +417,14 @@ struct ComparedViews {
 #[derive(Deserialize)]
 struct ComparedCheck {
     matched: bool,
-    detail: String,
+    detail: Option<String>,
+}
+impl ComparedCheck {
+    fn refusal_detail(&self) -> &str {
+        self.detail
+            .as_deref()
+            .unwrap_or("source comparison failed without a detail")
+    }
 }
 #[derive(Deserialize)]
 struct ComparedTimestamps {
@@ -428,16 +435,27 @@ struct ComparedTimestamps {
 #[derive(Deserialize)]
 struct SecurityFacts {
     stored_sha256: String,
-    api_descriptor_hex: String,
+    api_descriptor_hex: Option<String>,
     api_matches_stored: bool,
     api_stable: bool,
     target_must_reproduce_both_views: bool,
+}
+impl SecurityFacts {
+    fn into_api_security(self) -> Result<Option<Vec<u8>>> {
+        if self.api_matches_stored {
+            return Ok(None);
+        }
+        let descriptor = self
+            .api_descriptor_hex
+            .context("different API security descriptor absent from the source comparison")?;
+        Ok(Some(hex::decode(descriptor)?))
+    }
 }
 impl From<crate::ntfs_source_view::SecurityView> for SecurityFacts {
     fn from(view: crate::ntfs_source_view::SecurityView) -> Self {
         Self {
             stored_sha256: view.stored_sha256,
-            api_descriptor_hex: view.api_descriptor_hex,
+            api_descriptor_hex: Some(view.api_descriptor_hex),
             api_matches_stored: view.api_matches_stored,
             api_stable: view.api_stable,
             target_must_reproduce_both_views: view.target_must_reproduce_both_views,
@@ -1018,13 +1036,14 @@ fn build_object(
                 .directory_case
                 .context("the comparison of a directory holds no case-sensitivity check")?;
             if !check.matched {
-                return Err(anyhow::anyhow!("{}", check.detail)).with_context(case_mark_context);
+                return Err(anyhow::anyhow!("{}", check.refusal_detail()))
+                    .with_context(case_mark_context);
             }
             Some(row.case_sensitive_mark)
         } else {
             None
         };
-        ensure!(row.metadata.matched, "{}", row.metadata.detail);
+        ensure!(row.metadata.matched, "{}", row.metadata.refusal_detail());
         (
             case_sensitive,
             row.timestamps
@@ -1198,11 +1217,7 @@ fn build_object(
                 & !plain_cleared,
             ntfs_compression_normalized: normalized,
             security: stored,
-            api_security: if views.api_matches_stored {
-                None
-            } else {
-                Some(hex::decode(views.api_descriptor_hex)?)
-            },
+            api_security: views.into_api_security()?,
             extended_attributes: Some(extended_attributes),
             reparse: if wof
                 || cloud
@@ -1496,7 +1511,10 @@ impl Projecting<'_> {
             std::thread::scope(|scope| -> Result<Vec<_>> {
                 let handles: Vec<_> = chunks
                     .into_iter()
-                    .map(|chunk| scope.spawn(|| chunk.into_iter().map(&encode).collect::<Vec<_>>()))
+                    .map(|chunk| {
+                        n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
+                        scope.spawn(|| chunk.into_iter().map(&encode).collect::<Vec<_>>())
+                    })
                     .collect();
                 let mut out = Vec::with_capacity(built);
                 for handle in handles {
@@ -1586,6 +1604,10 @@ enum AtOnce {
 }
 
 impl SourceExpectedDomain {
+    pub(super) fn largest_encoded_object(&self) -> u64 {
+        self.objects.largest_record_bytes()
+    }
+
     /// Linear current-code equality proof for an authenticated saved body.
     /// Native rows are visited in source ordinal order; no projection stores,
     /// sort runs or replacement expected file are produced.
@@ -1596,6 +1618,7 @@ impl SourceExpectedDomain {
         aliases: &crate::boot_alias::WindowsAliasDomain,
         expected: &crate::shadow_tree::PagedExpectedTree,
         scratch: &SourceScratch,
+        spill: Option<(&SourceScratch, &Path)>,
     ) -> Result<()> {
         aliases.require_source(source)?;
         source.require_paged_source(admission.source_pages, admission.semantic_byte_budget())?;
@@ -1616,7 +1639,36 @@ impl SourceExpectedDomain {
             .checked_mul(256)
             .and_then(|n| n.checked_add(65536))
             .context("cached expected equality index RAM overflow")?;
-        let _index = scratch.lease_ram(index_bytes)?;
+        // The index of every expected object's digest is held in memory
+        // where its lease is granted. Where it is not and the caller gave
+        // working storage, both sides are sorted there by record number and
+        // compared by a merge, with the same refusals.
+        let _index = match spill {
+            None => Some(scratch.lease_ram(index_bytes)?),
+            Some(_) => scratch.lease_ram(index_bytes).ok(),
+        };
+        let mut sorted = match (&_index, spill) {
+            (Some(_), _) => None,
+            (None, Some((spill_scratch, directory))) => {
+                std::fs::create_dir(directory).with_context(|| {
+                    format!(
+                        "creating the working directory {} for the cached expected equality index",
+                        directory.display()
+                    )
+                })?;
+                Some((
+                    ExternalSort::new(&directory.join("expected"), *b"N2RCEQE1", spill_scratch)?,
+                    ExternalSort::new(&directory.join("current"), *b"N2RCEQC1", spill_scratch)?,
+                ))
+            }
+            (None, None) => anyhow::bail!("cached expected equality index has no lease"),
+        };
+        let equality_key = |record: u64, ordinal: u64| {
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&record.to_be_bytes());
+            key[8..].copy_from_slice(&ordinal.to_be_bytes());
+            key
+        };
         let _row = scratch.lease_ram(
             admission
                 .budget
@@ -1629,6 +1681,13 @@ impl SourceExpectedDomain {
         for index in 0..expected.len() {
             let object = expected.object_leased(index)?;
             let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&*object)?).into();
+            if let Some((expected_sort, _)) = &mut sorted {
+                expected_sort.push(
+                    equality_key(object.record_number, index as u64),
+                    &hex::encode(hash),
+                )?;
+                continue;
+            }
             ensure!(
                 hashes.insert(object.record_number, hash).is_none(),
                 "cached expected repeats a source identity"
@@ -1660,11 +1719,18 @@ impl SourceExpectedDomain {
                 false,
             )?;
             let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&object)?).into();
-            ensure!(
-                hashes.remove(&object.record_number) == Some(hash),
-                "cached expected differs from current typed projection at FILE {}",
-                object.record_number
-            );
+            if let Some((_, current_sort)) = &mut sorted {
+                current_sort.push(
+                    equality_key(object.record_number, ordinal),
+                    &hex::encode(hash),
+                )?;
+            } else {
+                ensure!(
+                    hashes.remove(&object.record_number) == Some(hash),
+                    "cached expected differs from current typed projection at FILE {}",
+                    object.record_number
+                );
+            }
             for stream in object.data_streams() {
                 logical = logical
                     .checked_add(stream.length)
@@ -1679,8 +1745,24 @@ impl SourceExpectedDomain {
                 roles.push("root:$TXF_DATA (not yet admitted for replacement)".to_owned());
             }
         }
+        let mut uncovered = !hashes.is_empty();
+        if let Some((expected_sort, current_sort)) = sorted.take() {
+            let (spill_scratch, directory) =
+                spill.context("cached expected equality working storage absent")?;
+            uncovered = Self::merge_cached_equality(
+                spill_scratch,
+                expected_sort.finish()?,
+                current_sort.finish()?,
+            )?;
+            std::fs::remove_dir(directory).with_context(|| {
+                format!(
+                    "removing the working directory {} of the cached expected equality index",
+                    directory.display()
+                )
+            })?;
+        }
         ensure!(
-            hashes.is_empty()
+            !uncovered
                 && logical == expected.logical_bytes()
                 && roles.as_slice() == expected.internal_replacement_pending(),
             "cached expected user coverage/logical total/roles differ"
@@ -1689,6 +1771,64 @@ impl SourceExpectedDomain {
         native.revalidate()?;
         expected.revalidate()?;
         Ok(())
+    }
+    /// The merge of the expected objects' digests with the current
+    /// projection's, both sorted by record number: refused where the
+    /// expected tree repeats a record ("cached expected repeats a source
+    /// identity", checked over all of them first, as the index made in
+    /// memory checks it before anything is projected) or where a projected
+    /// object is not the one expected of its record ("differs ... at FILE",
+    /// at the first such record, which is the first in source order).
+    /// Returns whether expected objects were left that nothing projected.
+    fn merge_cached_equality(
+        scratch: &SourceScratch,
+        expected_pin: RecordStorePin,
+        current_pin: RecordStorePin,
+    ) -> Result<bool> {
+        let record =
+            |key: [u8; 16]| -> Result<u64> { Ok(u64::from_be_bytes(key[..8].try_into()?)) };
+        let left = {
+            let expected = SortedRecordStore::open(&expected_pin, scratch)?;
+            let current = SortedRecordStore::open(&current_pin, scratch)?;
+            let mut previous = None;
+            for ordinal in 0..expected.len() {
+                let number = record(expected.key(ordinal)?)?;
+                ensure!(
+                    previous != Some(number),
+                    "cached expected repeats a source identity"
+                );
+                previous = Some(number);
+            }
+            let mut next = 0u64;
+            for ordinal in 0..current.len() {
+                let number = record(current.key(ordinal)?)?;
+                let hash: String = current.get(ordinal)?;
+                // Expected objects of lower records stay unmatched.
+                while next < expected.len() && record(expected.key(next)?)? < number {
+                    next += 1;
+                }
+                let matched = next < expected.len()
+                    && record(expected.key(next)?)? == number
+                    && expected.get::<String>(next)? == hash;
+                ensure!(
+                    matched,
+                    "cached expected differs from current typed projection at FILE {}",
+                    number
+                );
+                // Taken: a second object of the same record finds none.
+                next += 1;
+            }
+            expected.revalidate()?;
+            current.revalidate()?;
+            // Every expected object was taken in order where as many were
+            // projected as are expected, each matched once.
+            current.len() != expected.len()
+        };
+        for pin in [&expected_pin, &current_pin] {
+            scratch.retire_created(&pin.data)?;
+            scratch.retire_created(&pin.directory)?;
+        }
+        Ok(left)
     }
     /// What a projection reserves at the most in one reservation it cannot
     /// do without: its row working allowance.
@@ -1907,11 +2047,16 @@ impl SourceExpectedDomain {
         // Parallelize JSON serialization and case-folded NameRow generation in
         // spare-RAM batches of up to 256 objects, falling back to single-object
         // inline encoding if spare RAM is unavailable.
-        let _serialize_spare = scratch.lease_spare_ram(SERIALIZE_BATCH_SPARE_BYTES).ok();
-        let serialize_batch_limit = if _serialize_spare.is_some() {
-            SERIALIZE_BATCH
-        } else {
-            1
+        // The largest batch the ledger grants, down to sixteen objects;
+        // below that, one at a time.
+        let (_serialize_spare, serialize_batch_limit) = match scratch.lease_spare_units(
+            0,
+            SERIALIZE_BATCH_SPARE_BYTES / SERIALIZE_BATCH as u64,
+            SERIALIZE_BATCH,
+            16,
+        ) {
+            Some((lease, units)) => (Some(lease), units),
+            None => (None, 1),
         };
         let serialize_workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
@@ -1980,14 +2125,26 @@ impl SourceExpectedDomain {
         let declared = n2r_win32::plain_ledger::declared();
         let mut left_out = std::collections::BTreeSet::new();
         let at_once = match (compared, once.as_ref()) {
+            // The batch being built and the one being read beside it, each
+            // of the largest size the ledger grants down to an eighth.
             (Some(rows), Some(once)) if helpers >= 1 => scratch
-                // The batch being built and the one being read beside it.
-                .lease_spare_ram(AT_ONCE_SPARE_BYTES)
-                .ok()
-                .map(|workspace| (rows, once, workspace)),
+                .lease_spare_units(
+                    2 * AT_ONCE_OBJECT_BYTES,
+                    2 * (AT_ONCE_BATCH_BYTES / 16),
+                    16,
+                    2,
+                )
+                .map(|(workspace, units)| {
+                    (
+                        rows,
+                        once,
+                        workspace,
+                        units as u64 * (AT_ONCE_BATCH_BYTES / 16),
+                    )
+                }),
             _ => None,
         };
-        if let Some((rows, once, _workspace)) = at_once {
+        if let Some((rows, once, _workspace, at_once_batch_bytes)) = at_once {
             let end = source.file_count();
             let mut next = 0u64;
             let mut stopped = false;
@@ -1999,7 +2156,7 @@ impl SourceExpectedDomain {
                     while !stopped
                         && next < end
                         && batch.len() < AT_ONCE_OBJECTS
-                        && bytes < AT_ONCE_BATCH_BYTES
+                        && bytes < at_once_batch_bytes
                     {
                         let ordinal = next;
                         next += 1;
@@ -2160,9 +2317,15 @@ impl SourceExpectedDomain {
             // each is decoded and pushed in turn, as before.
             let record_limit = scratch.budget().record_bytes;
             let at_once = (n2r_win32::verify_policy::verifies_once() && helpers >= 1)
-                .then(|| scratch.lease_spare_ram(ALIAS_SPARE_BYTES).ok())
+                .then(|| {
+                    scratch
+                        .lease_spare_units(0, ALIAS_SPARE_BYTES / 16, 16, 2)
+                        .map(|(workspace, units)| {
+                            (workspace, units as u64 * (ALIAS_BATCH_BYTES / 16))
+                        })
+                })
                 .flatten();
-            if let Some(_workspace) = at_once {
+            if let Some((_workspace, alias_batch_bytes)) = at_once {
                 let end = aliases.len();
                 let mut next = 0u64;
                 let mut stopped = false;
@@ -2174,7 +2337,7 @@ impl SourceExpectedDomain {
                         while !stopped
                             && next < end
                             && batch.len() < ALIAS_BATCH
-                            && bytes < ALIAS_BATCH_BYTES
+                            && bytes < alias_batch_bytes
                         {
                             let ordinal = next;
                             next += 1;
@@ -2307,7 +2470,7 @@ impl SourceExpectedDomain {
             drop(row_ram);
         }
         let object_pin = objects.finish()?;
-        let row_ram = scratch.lease_ram(row_working_bytes)?;
+        let mut row_ram = scratch.lease_ram(row_working_bytes)?;
         let objects = SortedRecordStore::open(&object_pin, scratch)?;
         ensure!(
             objects.len() == admission.new_tree_objects()? && directories > 0,
@@ -2368,6 +2531,14 @@ impl SourceExpectedDomain {
         }
         source.revalidate()?;
         native.revalidate()?;
+        // The complete projection has finished its joins and ordering work.
+        // Its remaining readers load one typed object from the held store.
+        if admission.uses_compact_expected_digest()
+            && let Some(bytes) =
+                super::pages::projected_read_workspace(objects.largest_record_bytes())
+        {
+            row_ram.shrink_to(bytes.min(row_ram.held_bytes()))?;
+        }
         let value = Self {
             objects,
             windows_ea_normalizations,
@@ -2554,6 +2725,25 @@ impl Serialize for SourceExpectedDomain {
 #[cfg(test)]
 mod descriptor_cache_tests {
     use super::*;
+
+    #[test]
+    fn comparison_requires_the_api_bytes_when_security_views_differ() {
+        let read = |matches, bytes: Option<&str>| {
+            serde_json::from_value::<SecurityFacts>(serde_json::json!({
+                "stored_sha256": "the stored descriptor's digest",
+                "api_descriptor_hex": bytes,
+                "api_matches_stored": matches,
+                "api_stable": true,
+                "target_must_reproduce_both_views": true,
+            }))
+            .unwrap()
+            .into_api_security()
+        };
+        assert_eq!(read(true, Some("0102")).unwrap(), None);
+        assert_eq!(read(true, None).unwrap(), None);
+        assert!(read(false, None).is_err());
+        assert_eq!(read(false, Some("0102")).unwrap(), Some(vec![1, 2]));
+    }
 
     /// The cache keeps descriptors only as far as its fixed lease holds them,
     /// and hands back what it kept, byte for byte.

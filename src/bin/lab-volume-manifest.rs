@@ -10,11 +10,12 @@
 //! only. `compare` exits 0 when the listings match and 2 when they do not.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use n2r_win32::volume_manifest::{self, Record};
+use n2r_win32::volume_manifest;
+use ntfs2refs::manifest_files::Listing;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
-    path::{Path, PathBuf},
+    io::{BufWriter, Write},
+    path::PathBuf,
     process::ExitCode,
 };
 
@@ -71,19 +72,6 @@ enum Command {
     },
 }
 
-fn read(path: &Path) -> Result<Vec<Record>> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    BufReader::new(file)
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let line = line?;
-            serde_json::from_str(&line)
-                .with_context(|| format!("{} line {}", path.display(), index + 1))
-        })
-        .collect()
-}
-
 fn main() -> Result<ExitCode> {
     match Args::parse().command {
         Command::Capture {
@@ -94,27 +82,13 @@ fn main() -> Result<ExitCode> {
             #[cfg(windows)]
             {
                 let started = std::time::Instant::now();
-                let records = volume_manifest::capture(&root, threads)
-                    .with_context(|| format!("listing {}", root.display()))?;
-                let mut out = BufWriter::new(
-                    File::create(&output)
-                        .with_context(|| format!("creating {}", output.display()))?,
-                );
-                for record in &records {
-                    serde_json::to_writer(&mut out, record)?;
-                    out.write_all(b"\n")?;
-                }
-                out.flush()?;
-                let unreadable = records
-                    .iter()
-                    .filter(|record| !record.errors.is_empty())
-                    .count();
+                let summary = ntfs2refs::manifest_files::capture(&root, &output, threads, false)?;
                 println!(
                     "{}",
                     serde_json::json!({
-                        "objects": records.len(),
-                        "unreadable": unreadable,
-                        "bytes": records.iter().map(|record| record.bytes).sum::<u64>(),
+                        "objects": summary.objects,
+                        "unreadable": summary.unreadable,
+                        "bytes": summary.bytes,
                         "seconds": started.elapsed().as_secs_f64(),
                     })
                 );
@@ -135,27 +109,16 @@ fn main() -> Result<ExitCode> {
             case_marks_not_carried,
             plain_ledger,
         } => {
-            let (before, after) = (read(&before)?, read(&after)?);
             let declared = volume_manifest::Declared {
                 short_names_dropped,
                 case_marks_not_carried,
             };
+            let before = Listing::open(&before)?;
+            let after = Listing::open(&after)?;
             let verdict = match &plain_ledger {
-                Some(path) => {
-                    let ledger: n2r_win32::plain_ledger::PlainLedger =
-                        serde_json::from_reader(BufReader::new(
-                            File::open(path)
-                                .with_context(|| format!("opening {}", path.display()))?,
-                        ))
-                        .with_context(|| format!("reading {}", path.display()))?;
-                    volume_manifest::compare_with_plain(&before, &after, declared, &ledger)
-                }
+                Some(path) => before.compare_with_plain(after, declared, path)?,
                 None => volume_manifest::Verdict {
-                    listing: if exact {
-                        volume_manifest::compare_exact(&before, &after)
-                    } else {
-                        volume_manifest::compare_declared(&before, &after, declared)
-                    },
+                    listing: before.compare(after, exact, declared)?,
                     ..volume_manifest::Verdict::default()
                 },
             };

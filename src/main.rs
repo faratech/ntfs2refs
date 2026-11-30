@@ -3,6 +3,12 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::{fs::OpenOptions, io::Write, path::Path, process::ExitCode};
 
+/// The allocator experiment (`--features mimalloc`, lab/README.md): the
+/// executable's allocations go to mimalloc instead of the process heap.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// What `--help` ends with: the order to do things in, and where the rest is.
 const AFTER_HELP: &str = "\
 Start with these, from an elevated terminal:
@@ -397,6 +403,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
+            n2r_win32::console::finish();
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }

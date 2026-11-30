@@ -291,6 +291,10 @@ pub(crate) struct PreparedOfflineAvailable {
     _memory: SourceRamLease,
 }
 impl PreparedOfflineHandoff {
+    pub(crate) fn is_fresh_apply(&self) -> bool {
+        matches!(self.qualification, PreparedTerminalQualification::Fresh(_))
+    }
+
     /// No boot selection or source GPT changes here. SDK proves closed HND,
     /// removes every source writer and only then makes the physical disk
     /// available with target BASIC+READONLY unchanged for metadata operations.

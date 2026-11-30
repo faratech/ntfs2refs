@@ -32,9 +32,38 @@ use std::sync::mpsc;
 /// Buffers in flight: one this thread fills, one queued, one being written.
 const BUFFERS: usize = 3;
 
-/// Overlapped async write queue depth (4 KiB-aligned `WRITE` buffers) when
-/// spare memory allows.
-const OVERLAPPED_DEPTH: usize = 4;
+/// The most slots of the overlapped write queue (4 KiB-aligned `WRITE`
+/// buffers) when spare memory allows; half as many where it allows only
+/// that. How many of them are in flight follows the measured throughput
+/// (`io_profile::DepthTuner`), from the disk's reported depth.
+const OVERLAPPED_DEPTH: usize = 8;
+
+/// The forward read window for descriptors and NEW payloads: a row's
+/// descriptor, OLD and NEW lie together, and a window of a megabyte reads a
+/// run of small rows in one call where 64 KiB took one or two a row.
+const JOURNAL_READ_WINDOW: usize = 1024 * 1024;
+
+/// The window where spare memory does not allow the larger one.
+const SMALL_JOURNAL_READ_WINDOW: usize = 64 * 1024;
+
+/// A read of the journal at an offset, without a seek of its own.
+trait ReadAt {
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()>;
+}
+
+impl ReadAt for &mut NativeSelectedJournal {
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+        NativeSelectedJournal::read_exact_at(self, offset, bytes)
+    }
+}
+
+#[cfg(test)]
+impl<T: AsRef<[u8]>> ReadAt for std::io::Cursor<T> {
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(bytes)
+    }
+}
 
 /// The longest write: the writer's limit, one native request.
 const WRITE: usize = n2r_win32::BorrowedPagedWriter::MAX_WRITE;
@@ -42,6 +71,71 @@ const WRITE: usize = n2r_win32::BorrowedPagedWriter::MAX_WRITE;
 pub(super) struct StagedBuffers {
     buffers: Vec<Vec<u8>>,
     overlapped_depth: usize,
+    read_ahead: Option<(Vec<u8>, crate::artifact_arena::ArenaRamLease)>,
+}
+
+/// Used only over the held, sealed journal during fresh apply. COPY reads may
+/// jump to distant OLD bytes, so they use the file directly and leave the
+/// forward window intact. Every direct I/O uses an absolute offset.
+struct JournalReader<R> {
+    file: R,
+    length: u64,
+    position: u64,
+    buffer: Vec<u8>,
+    cached: std::ops::Range<u64>,
+    window_hits: u64,
+    file_reads: u64,
+    file_bytes: u64,
+}
+
+impl<R: Read + Seek + ReadAt> Read for JournalReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let count = self
+            .length
+            .saturating_sub(self.position)
+            .min(out.len() as u64) as usize;
+        if count == 0 {
+            return Ok(0);
+        }
+        let out = &mut out[..count];
+        let end = self.position + count as u64;
+        let read = if self.cached.start <= self.position && end <= self.cached.end {
+            let start = (self.position - self.cached.start) as usize;
+            out.copy_from_slice(&self.buffer[start..start + count]);
+            self.window_hits += 1;
+            count
+        } else if count <= self.buffer.len() / 2 {
+            let start = self.position / GRANULE * GRANULE;
+            let length = (self.length - start).min(self.buffer.len() as u64) as usize;
+            self.cached = 0..0;
+            self.file.read_exact_at(start, &mut self.buffer[..length])?;
+            self.file_reads += 1;
+            self.file_bytes += length as u64;
+            self.cached = start..start + length as u64;
+            let offset = (self.position - start) as usize;
+            out.copy_from_slice(&self.buffer[offset..offset + count]);
+            count
+        } else {
+            self.file.read_exact_at(self.position, out)?;
+            self.file_reads += 1;
+            self.file_bytes += count as u64;
+            count
+        };
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl<R: Read + Seek + ReadAt> Seek for JournalReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.position = match position {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.length.checked_add_signed(delta),
+        }
+        .ok_or_else(|| std::io::Error::other("journal read position overflow"))?;
+        Ok(self.position)
+    }
 }
 
 /// Cuts the changed ranges, taken in ascending order, into writes of up to
@@ -118,7 +212,7 @@ pub(super) struct Written {
 }
 
 /// What the reading thread staged.
-struct Read {
+struct StagedRead {
     ranges: u64,
     bytes: u64,
     serial: u64,
@@ -142,16 +236,15 @@ pub(super) fn reserve(
     arena: &crate::artifact_arena::ArtifactArena,
 ) -> Option<(crate::artifact_arena::ArenaRamLease, StagedBuffers)> {
     // Prefer reserving both the staging buffers and the overlapped write
-    // queue's aligned slots; fall back to staging buffers alone if tight.
-    let (lease, overlapped_depth) = arena
-        .reserve_spare_ram(u64::try_from((BUFFERS + OVERLAPPED_DEPTH) * WRITE).ok()?)
-        .ok()
-        .map(|lease| (lease, OVERLAPPED_DEPTH))
-        .or_else(|| {
+    // queue's aligned slots, as many as are granted; fall back to staging
+    // buffers alone if tight.
+    let (lease, overlapped_depth) = [OVERLAPPED_DEPTH, OVERLAPPED_DEPTH / 2, 0]
+        .into_iter()
+        .find_map(|depth| {
             arena
-                .reserve_spare_ram(u64::try_from(BUFFERS * WRITE).ok()?)
+                .reserve_spare_ram(u64::try_from((BUFFERS + depth) * WRITE).ok()?)
                 .ok()
-                .map(|lease| (lease, 0))
+                .map(|lease| (lease, depth))
         })?;
     let mut buffers = Vec::with_capacity(BUFFERS);
     for _ in 0..BUFFERS {
@@ -160,11 +253,23 @@ pub(super) fn reserve(
         buffer.resize(WRITE, 0);
         buffers.push(buffer);
     }
+    let read_ahead = [JOURNAL_READ_WINDOW, SMALL_JOURNAL_READ_WINDOW]
+        .into_iter()
+        .find_map(|window| {
+            let lease = arena.reserve_spare_ram(window as u64).ok()?;
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(window).ok()?;
+            (buffer.capacity() == window).then(|| {
+                buffer.resize(window, 0);
+                (buffer, lease)
+            })
+        });
     Some((
         lease,
         StagedBuffers {
             buffers,
             overlapped_depth,
+            read_ahead,
         },
     ))
 }
@@ -184,7 +289,21 @@ pub(super) fn write_ranges(
     let StagedBuffers {
         buffers,
         overlapped_depth,
+        read_ahead,
     } = staged_buffers;
+    let (buffer, _read_ahead_ram) = read_ahead
+        .map(|(buffer, lease)| (buffer, Some(lease)))
+        .unwrap_or_default();
+    let mut journal = JournalReader {
+        file: journal,
+        length: domain.facts().journal_length,
+        position: 0,
+        buffer,
+        cached: 0..0,
+        window_hits: 0,
+        file_reads: 0,
+        file_bytes: 0,
+    };
     let (recycle, free) = mpsc::channel::<Vec<u8>>();
     for buffer in buffers {
         recycle
@@ -194,7 +313,14 @@ pub(super) fn write_ranges(
     let (stage, staged) = mpsc::sync_channel::<Staged>(BUFFERS);
     let (read, written) = std::thread::scope(|scope| {
         let writer = scope.spawn(move || write_staged(target, staged, recycle, overlapped_depth));
-        let read = read_staged(journal, domain, range_count, &free, stage, journal_path);
+        let read = read_staged(
+            &mut journal,
+            domain,
+            range_count,
+            &free,
+            stage,
+            journal_path,
+        );
         (read, writer.join())
     });
     // The writer's error, if it has one, is about ranges before any the
@@ -204,6 +330,10 @@ pub(super) fn write_ranges(
         Ok(written) => written?,
     };
     let read = read?;
+    eprintln!(
+        "apply-journal-forward: {} file reads, {} bytes read, {} requests served from the window (excludes COPY reads)",
+        journal.file_reads, journal.file_bytes, journal.window_hits
+    );
     Ok(Written {
         ranges: read.ranges,
         bytes: read.bytes,
@@ -215,14 +345,17 @@ pub(super) fn write_ranges(
 /// The reading thread: every range's descriptor and NEW bytes, staged in
 /// order, ranges that follow one another directly in one write.
 fn read_staged(
-    journal: &mut NativeSelectedJournal,
+    journal: &mut JournalReader<&mut NativeSelectedJournal>,
     domain: &ResourceJournalDomain<'_>,
     range_count: u64,
     free: &mpsc::Receiver<Vec<u8>>,
     stage: mpsc::SyncSender<Staged>,
     journal_path: &Path,
-) -> Result<Read> {
-    let send = |item: Staged| stage.send(item).map_err(|_| WriterStopped);
+) -> Result<StagedRead> {
+    let send = |item: Staged| {
+        n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyReaderWait, || stage.send(item))
+            .map_err(|_| WriterStopped)
+    };
     let mut cuts = Cuts::new(WRITE);
     let mut staging: Option<Stage> = None;
     let mut staged_bytes = 0u64;
@@ -271,7 +404,10 @@ fn read_staged(
                 staging = Some(Stage {
                     offset,
                     length: 0,
-                    bytes: free.recv().map_err(|_| WriterStopped)?,
+                    bytes: n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyReaderWait, || {
+                        free.recv()
+                    })
+                    .map_err(|_| WriterStopped)?,
                     first: ordinal,
                     last: ordinal,
                 });
@@ -284,14 +420,12 @@ fn read_staged(
                     && open.length + count <= open.bytes.len(),
                 "apply: changed range {ordinal} at source offset {offset} does not continue its staged write"
             );
-            read_new(
-                domain,
-                journal,
-                row,
-                ordinal,
-                within,
-                &mut open.bytes[open.length..open.length + count],
-            )
+            let bytes = &mut open.bytes[open.length..open.length + count];
+            if row.capture.copy_source_offset.is_some() {
+                read_new(domain, journal.file, row, ordinal, within, bytes)
+            } else {
+                read_new(domain, journal, row, ordinal, within, bytes)
+            }
             .with_context(context)?;
             open.length += count;
             open.last = ordinal;
@@ -303,7 +437,7 @@ fn read_staged(
     if let Some(complete) = staging.take() {
         send(Staged::Write(complete))?;
     }
-    Ok(Read {
+    Ok(StagedRead {
         ranges: range_count,
         bytes: staged_bytes,
         serial,
@@ -319,10 +453,17 @@ fn write_staged(
     overlapped_depth: usize,
 ) -> Result<u64> {
     let _sampled = n2r_win32::stack_sampler::helper();
-    if overlapped_depth >= 2 && target.io_profile().queue_depth >= 2 {
+    let reported = target.io_profile().queue_depth;
+    if overlapped_depth >= 2 && reported >= 2 {
         if let Ok(mut queue) = target.open_overlapped_writer(overlapped_depth) {
+            // From the disk's reported depth, as many in flight as the
+            // measured throughput rewards, never more than the slots leased.
+            let mut depth = n2r_win32::io_profile::DepthTuner::new(reported, queue.slots());
+            queue.set_limit(depth.depth());
             let mut writes = 0u64;
-            for item in staged {
+            while let Ok(item) =
+                n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || staged.recv())
+            {
                 let Stage {
                     offset,
                     length,
@@ -348,16 +489,24 @@ fn write_staged(
                     .submit(offset, &bytes[..length])
                     .with_context(context)?;
                 writes += 1;
+                queue.set_limit(depth.moved(length as u64));
                 let _ = recycle.send(bytes);
             }
             queue
                 .drain()
                 .context("apply: draining overlapped writes at end of pass")?;
+            eprintln!(
+                "apply-write-depth: {} writes in flight at the end, from {reported}, at most {}",
+                depth.depth(),
+                queue.slots()
+            );
             return Ok(writes);
         }
     }
     let mut writes = 0u64;
-    for item in staged {
+    while let Ok(item) =
+        n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || staged.recv())
+    {
         let Stage {
             offset,
             length,
@@ -394,6 +543,45 @@ mod tests {
     use super::*;
 
     const KIB: u64 = 1024;
+
+    #[test]
+    fn forward_journal_window_survives_a_distant_copy_read() {
+        let bytes: Vec<_> = (0..3 * JOURNAL_READ_WINDOW + 5)
+            .map(|index| ((index ^ (index >> 8)) % 251) as u8)
+            .collect();
+        let mut reader = JournalReader {
+            file: std::io::Cursor::new(&bytes),
+            length: bytes.len() as u64,
+            position: 0,
+            buffer: vec![0; JOURNAL_READ_WINDOW],
+            cached: 0..0,
+            window_hits: 0,
+            file_reads: 0,
+            file_bytes: 0,
+        };
+        let mut out = [0; 16];
+        at(&mut reader, 7, &mut out).unwrap();
+        assert_eq!(out, bytes[7..23]);
+        assert_eq!(reader.file.position(), JOURNAL_READ_WINDOW as u64);
+
+        let copy_offset = 2 * JOURNAL_READ_WINDOW;
+        at(&mut reader.file, copy_offset as u64, &mut out).unwrap();
+        assert_eq!(out, bytes[copy_offset..copy_offset + out.len()]);
+        let copy_end = reader.file.position();
+        at(&mut reader, 64, &mut out).unwrap();
+        assert_eq!(out, bytes[64..80]);
+        assert_eq!(reader.file.position(), copy_end);
+        assert_eq!(reader.file_reads, 1);
+        assert_eq!(reader.window_hits, 1);
+
+        let boundary = JOURNAL_READ_WINDOW - 8;
+        at(&mut reader, boundary as u64, &mut out).unwrap();
+        assert_eq!(out, bytes[boundary..boundary + out.len()]);
+        reader.seek(SeekFrom::End(-5)).unwrap();
+        assert_eq!(reader.read(&mut out).unwrap(), 5);
+        assert_eq!(out[..5], bytes[bytes.len() - 5..]);
+        assert_eq!(reader.read(&mut out).unwrap(), 0);
+    }
 
     /// The writes `read_staged` makes of `ranges` (offset, length), cut
     /// as it cuts them, with a hold before range `hold`: each write's offset

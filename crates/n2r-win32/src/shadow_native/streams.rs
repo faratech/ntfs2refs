@@ -290,15 +290,74 @@ pub(super) fn observe(
     clusters: u64,
     region_bytes: Option<usize>,
 ) -> io::Result<Vec<Report>> {
+    observe_with_tails(
+        root,
+        item,
+        canonical,
+        protected,
+        hash,
+        clusters,
+        region_bytes,
+        &[],
+    )
+    .map(|(reports, _)| reports)
+}
+
+/// A named stream's name and the digest of its residual tail.
+pub(super) type NamedTail = (Vec<u16>, String);
+
+/// [`observe`], which also reads the residual tail of each named stream that
+/// `residuals` names (the object's expectations; its default stream's are
+/// left to the caller) through the stream's own handle, after its other
+/// queries and before its closing snapshot, and returns its digest beside
+/// the stream's name. The tail was read through a handle of its own, opened
+/// again by path and held to the identity this observation had just read.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn observe_with_tails(
+    root: &str,
+    item: &Input<'_>,
+    canonical: &Snapshot,
+    protected: bool,
+    hash: bool,
+    clusters: u64,
+    region_bytes: Option<usize>,
+    residuals: &[LayoutResidualExpectation],
+) -> io::Result<(Vec<Report>, Vec<NamedTail>)> {
     let mut reports = Vec::with_capacity(item.named_streams.len());
+    let mut tails = Vec::new();
     for named in &item.named_streams {
         let path = path(root, item.components, named.name_utf16)?;
-        let mut file = if protected {
-            open_protected_readonly(&path, false)?
+        // On a volume held read-only, in a run that verifies once, the
+        // stream's type is held to the basic information its snapshot reads
+        // just after, as the walk does for its object: the same attributes
+        // of the same handle, asked for once.
+        let type_from_snapshot = protected && observes_frozen_once();
+        // The handle reads the stream's data only where its contents are
+        // hashed, its residual tail is read, or it is sparse, as the walk
+        // chooses for its object; otherwise it carries metadata rights
+        // alone. Its snapshot, mapping, initialized regions and integrity
+        // are asked with any access.
+        let reads_data = hash
+            || named.sparse.is_some()
+            || residuals
+                .iter()
+                .any(|residual| residual.stream_name_utf16 == named.name_utf16);
+        let protected_access = if reads_data {
+            PROTECTED_READ_ACCESS
+        } else {
+            PROTECTED_METADATA_ACCESS
+        };
+        let mut file = if type_from_snapshot {
+            open_protected_unchecked(&path, protected_access)?
+        } else if protected {
+            open_protected(&path, false, protected_access)?
         } else {
             open(&path, false, false)?
         };
         let before = snapshot(&file);
+        if type_from_snapshot {
+            validate_open_type_from(&file, &before, false)?;
+        }
         let standard = query_bytes(&before, 1, 24)?;
         if query_bytes(&before, 18, 24)? != query_bytes(canonical, 18, 24)?
             || layout::u64_at(standard, 8)? != named.expected_length
@@ -412,6 +471,14 @@ pub(super) fn observe(
         } else {
             None
         };
+        for residual in residuals
+            .iter()
+            .filter(|residual| residual.stream_name_utf16 == named.name_utf16)
+        {
+            let sha =
+                read_residual_sha(&mut file, residual.logical_offset, residual.length as usize)?;
+            tails.push((residual.stream_name_utf16.clone(), sha));
+        }
         let after = snapshot(&file);
         if before != after {
             return Err(invalid("named stream metadata changed during observation"));
@@ -436,7 +503,7 @@ pub(super) fn observe(
             integrity,
         });
     }
-    Ok(reports)
+    Ok((reports, tails))
 }
 
 pub(super) fn verify(item: &Input<'_>, object: &ObjectReport, hash: bool) -> io::Result<()> {

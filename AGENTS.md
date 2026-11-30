@@ -53,7 +53,8 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   under half full). Each is an `n2r_win32::evict::Evictable`: a reservation
   the run needs, or a cache that is asked for now, that finds no room gives
   up the thread's caches, the one used longest ago first and one at a
-  time. A store or a reader that is read through its pages for a while asks
+  time; inside a batching pass a spare request may give up those not
+  used since the pass began (owner, 2026-11-29). A store or a reader that is read through its pages for a while asks
   to be held again. A new cache follows that pattern; it never holds memory
   without a lease, and nothing may depend on its being there. Without its
   cache a lookup in a store decodes megabytes: a store that cannot be held
@@ -85,6 +86,13 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   per-run pinned helper scripts (PIDs, hashes, sizes).
 - Keep every check that protects the source before the first write, and the
   journal/apply protocol. Do not weaken a check to make a run pass.
+  For speed (owner, 2026-11-29) a repeated observation may be dropped from
+  `--verify fast` where the volume is frozen, read-only or held by this
+  process alone, both observations are of one handle or file object with
+  only queries between them, and another kept check still observes the fact
+  once. A fact taken from another source instead is decided case by case.
+  `--verify thorough` and `--recheck-everything` keep every check; the guide
+  lists what fast mode skips.
 - One commit per code change, with a message saying what changed and why.
   No commits that only record run state.
 - Ask before deleting anything under `.lab`.
@@ -92,7 +100,7 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
 ## Lab
 
 - Host: 16 logical CPUs, 64 GB RAM. `cargo` is at `%USERPROFILE%\.cargo\bin`
-  (not on PATH), toolchain 1.100.0. Build both binaries first: `cargo build
+  (not on PATH), toolchain 1.100.1. Build both binaries first: `cargo build
   --locked --release --bin ntfs2refs --bin lab-volume-manifest`.
 - VM `ntfs2refs-reference-isolated`, Id `8f7fc646-8c9f-41d0-b65a-ecfadccfc36a`,
   generation 2, Secure Boot on, no network adapter. Guest credential:
@@ -172,8 +180,10 @@ Keep it that way. Before a change is committed:
    `-InterruptAt apply-seal-recorded` (sealed for the verification, before
    finalization) and `-InterruptAt handoff-sealed` (handed off). New
    whole-disk runs in both verification modes hand off after read-only
-   verification. The partition backend and existing preparation
-   continuation hand off during apply. A change to a
+   verification. Version 2 Windows-prepared restart bundles follow that
+   order in WinRE. Version 1 and existing preparation continuations hand
+   off during apply. Direct live partition apply is an internal backend.
+   A change to a
    per-object path also passes a full run (several defects only showed at
    full size), and one to source inspection or stream planning also converts
    data volumes of 512-byte clusters and on a 4Kn disk, to both target units,
@@ -196,12 +206,15 @@ reorder the work:
 
 1. Stabilize conversion and qualify the signed candidate. Preserve evidence
    for #253 and keep recovery results tied to the tested build and mode.
-   Complete late handoff for new partition runs with their own protocol.
-2. Walk rows already spill. A 500,511-object conversion passed on an 8 GB VM
-   under memory pressure (#129). Constructor handles, identities and
-   validation indexes still scale with object count. Measure conversion and
-   recovery at two million files before moving a validation index to working
-   storage. Batch workspaces take spare memory (`ArtifactArena::reserve_spare_ram`).
+   Qualify the version 2 WinRE late handoff. Direct live partition apply
+   needs its own late-handoff protocol and native qualification before
+   public use.
+2. Two million files on a 2 GiB machine (owner, 2026-11-29). Walk rows
+   spill; every phase's ledger follows `--memory-limit`; batches step down
+   (`ArtifactArena::reserve_spare_units`). Per-file state moves to working
+   storage behind a leased window, and the constructor's shadow handles are
+   windowed and reopened by file ID (owner, 2026-11-29). Lab qualification
+   of that count is still owed.
 3. Speed (#140, `docs/performance.md`). More threads help where a pass
    opens and queries, not where it changes ReFS metadata; measure with
    undisturbed runs and rank steps by `timing-steps:`.

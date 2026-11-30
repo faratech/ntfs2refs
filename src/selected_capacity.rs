@@ -1,5 +1,7 @@
 //! Explicit resource accounting for selected capture. This policy never grants
 //! source admission, raw writes, journal replay or permission to skip bytes.
+#[cfg(windows)]
+use n2r_win32::general_layout::GeneralDiskLayoutProfile;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,5 +28,53 @@ impl SelectedCapacityPolicy {
 
     pub fn allows_source_free(&self) -> bool {
         matches!(self, Self::SourceFreeActualBytesV1)
+    }
+
+    /// Whole-disk data conversion can move files through NTFS to avoid target
+    /// collisions. Offline Windows uses its fresh frozen allocation proof
+    /// directly and leaves extent placement untouched before the freeze.
+    #[cfg(windows)]
+    pub(crate) fn uses_live_prealignment(&self, layout: GeneralDiskLayoutProfile) -> bool {
+        self.allows_source_free() && layout != GeneralDiskLayoutProfile::OfflineWindows
+    }
+
+    /// Preserve exact zero runs so the journal can recreate them without
+    /// storing their old payload. Historical admission keeps its grouping.
+    pub(crate) fn can_coalesce_old(
+        self,
+        previous_zero: Option<bool>,
+        old_zero: bool,
+        previous_free: bool,
+        source_free: bool,
+    ) -> bool {
+        self.is_conservative()
+            || (previous_free == source_free && previous_zero.is_none_or(|zero| zero == old_zero))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SelectedCapacityPolicy::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_windows_uses_free_space_encoding_without_live_moves() {
+        use super::GeneralDiskLayoutProfile::{DedicatedData, OfflineWindows, SharedData};
+
+        assert!(SourceFreeActualBytesV1.allows_source_free());
+        assert!(!SourceFreeActualBytesV1.uses_live_prealignment(OfflineWindows));
+        assert!(SourceFreeActualBytesV1.uses_live_prealignment(DedicatedData));
+        assert!(SourceFreeActualBytesV1.uses_live_prealignment(SharedData));
+        assert!(!OldZeroActualBytesV1.uses_live_prealignment(DedicatedData));
+        assert!(!ConservativeV1.uses_live_prealignment(DedicatedData));
+    }
+
+    #[test]
+    fn exact_zero_runs_stay_separate_from_nonzero_rollback_payload() {
+        assert!(ConservativeV1.can_coalesce_old(Some(false), true, false, false));
+        assert!(!OldZeroActualBytesV1.can_coalesce_old(Some(false), true, false, false));
+        assert!(!OldZeroActualBytesV1.can_coalesce_old(Some(true), false, false, false));
+        assert!(OldZeroActualBytesV1.can_coalesce_old(Some(true), true, false, false));
+        assert!(!SourceFreeActualBytesV1.can_coalesce_old(Some(false), false, true, false));
     }
 }

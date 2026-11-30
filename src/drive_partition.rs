@@ -218,7 +218,11 @@ fn automatic(
         .scratch_available_bytes
         .checked_sub(keep)
         .context("working reserve underflow")?;
-    let evidence = align(usable / 256);
+    // Preparing a restart journals native owner observations while its staged
+    // image is built. These records can exhaust a small fractional allowance
+    // even when both byte stores otherwise fit the independent working volume.
+    // Reserve the extra space here so neither the arena nor staging can use it.
+    let evidence = align(usable / if staging { 64 } else { 256 });
     let intent = if staging {
         let parent = OpenOptions::new()
             .access_mode(0x80)
@@ -518,6 +522,8 @@ pub(super) fn convert(
 }
 
 fn require_shared_conversion_backend() -> Result<()> {
+    // The live backend remains gated. A shared-disk CLI conversion uses
+    // the prepared WinRE route, which has its own lifecycle policy.
     anyhow::bail!(
         "this volume is on the disk of the running Windows, which cannot be taken offline while Windows runs. It is converted through a restart: mount Windows installation media (an ISO of this Windows) and run again with --restart-media <its drive>, and with --scratch-directory on an NTFS volume of another disk. Nothing was changed."
     )

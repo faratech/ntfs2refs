@@ -206,6 +206,9 @@ fn spawn_batch<'scope, 'env, R: Sync, O: Send + 'scope>(
                         done.push((index, observe(object)));
                     }
                 }
+                // No parent directory a walk opened relative to stays open
+                // past the batch.
+                crate::shadow_native::relative_open::release_thread();
                 done
             })
         })
@@ -254,6 +257,9 @@ pub(crate) fn observe_batch<R: Sync, O: Send>(
                             done.push((index, observe(object)));
                         }
                     }
+                    // No parent directory a walk opened relative to stays
+                    // open past the batch.
+                    crate::shadow_native::relative_open::release_thread();
                     done
                 })
             })

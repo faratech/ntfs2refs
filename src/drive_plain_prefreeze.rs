@@ -732,6 +732,7 @@ fn hydrate_within(
     timeout: std::time::Duration,
 ) -> std::result::Result<(), String> {
     let (sent, answer) = std::sync::mpsc::channel();
+    n2r_win32::perf::add_call(n2r_win32::perf::Point::ThreadStarts);
     std::thread::spawn(move || {
         let _ = sent.send(if read_through {
             read_whole(&at)

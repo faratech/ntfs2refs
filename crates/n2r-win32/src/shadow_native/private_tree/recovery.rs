@@ -547,7 +547,10 @@ fn adopt_recovery_domain(
             &root_id[..8],
         )?;
     }
-    let mut files = BTreeMap::new();
+    // Placeholders are opened again by their file IDs on this volume when
+    // the run's memory has room for only some of them open.
+    let mut files = placeholders::Placeholders::new(Some(payer.clone()));
+    files.bind(&enrollment.volume, &enrollment.pair.shadow.volume_path()?)?;
     let reopen_placeholder = if payloads_ready {
         unwritten::PrivatePlaceholder::reopen_payloads
     } else if placed_ready {
@@ -738,7 +741,7 @@ fn adopt_recovery_domain(
                                 "recovered carrier has extra streams or changed EOF",
                             ));
                         }
-                        files.insert(key.clone(), file);
+                        files.insert(key.clone(), file)?;
                     }
                     sparse_targets.insert(key, target);
                 } else {
@@ -767,7 +770,7 @@ fn adopt_recovery_domain(
                     } else {
                         require_base_identity(&namespace, item.components, file.metadata_handle())?;
                     }
-                    files.insert(key, file);
+                    files.insert(key, file)?;
                 }
             }
             objects.push(|| serde_json::json!({"object_index":index,"disposition":if placed_ready {"fresh-native-placed-prefix-owner"}else{"fresh-native-unwritten-owner"},"historical_creator_claimed":false}));
@@ -800,26 +803,14 @@ fn adopt_recovery_domain(
             payer.as_ref(),
         )?;
     }
-    let mut stream_slots = BTreeMap::new();
-    let mut next = input.len();
-    for key in files.keys() {
-        let slot = if key.name_utf16.is_empty() {
-            key.object_index
-        } else {
-            let slot = next;
-            next += 1;
-            slot
-        };
-        let guard = memory.working(memory::slot_bytes(key)?)?;
-        stream_slots.insert(slot, key.clone());
-        memory.retain(guard, memory::slot_bytes(key)?)?;
-    }
+    let stream_slots = StreamSlots::new(input.len(), &files);
+    stream_slots.retain(&memory)?;
     let digest = {
         let _guard = memory.metadata_digest()?;
         metadata::input_digest_domain(input)?
     };
     let token = Arc::new(());
-    let tree = PrivateTree {
+    let mut tree = PrivateTree {
         files,
         stream_slots,
         sparse_targets,
@@ -839,8 +830,8 @@ fn adopt_recovery_domain(
         } else {
             None
         },
-        original_coordinates: BTreeMap::new(),
-        materialized_tails: BTreeMap::new(),
+        original_coordinates: placeholders::Coordinates::new(),
+        materialized_tails: placeholders::Tails::default(),
         placement_started: true,
         placement_complete: false,
         recovery_origin: Some(token.clone()),
@@ -850,12 +841,14 @@ fn adopt_recovery_domain(
         system_payloads_started: false,
         system_payloads_complete: false,
         metadata_targets,
+        metadata_files: None,
         metadata_input_sha256: digest,
         metadata_object_limit: usize::try_from(admission.objects()?).map_err(io::Error::other)?,
         metadata_resource_admission: Some(admission),
         construction_enrollment: Some(observation),
         memory: Some(memory),
     };
+    tree.bound_placeholder_handles()?;
     tree.require_source_excluded()?;
     tree.require_dedicated_shadow_boundary()?;
     placement::audit_recovered_maps(&tree, remaining_bytes, remaining_submissions)?;
@@ -926,7 +919,7 @@ impl PrivateTree {
         } else {
             info(
                 self.files
-                    .get(&key)
+                    .get(&key)?
                     .ok_or_else(|| invalid("recovered tail file absent"))?
                     .metadata_handle(),
                 18,

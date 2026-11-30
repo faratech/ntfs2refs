@@ -16,7 +16,7 @@ pub(crate) struct PreparedOfflineReplayRun {
     pub(crate) selected: SelectedResult,
     pub(crate) qualification: OfflinePreparedReplayQualification,
     pub(crate) boot: RecoveryBootGuard,
-    pub(crate) closed: OfflineClosedJournalObservation,
+    pub(crate) closed: Option<OfflineClosedJournalObservation>,
     pub(crate) policy: n2r_win32::HeldPagedWritePolicy,
     pub(crate) index_owner: ArtifactLease,
     pub(crate) readiness: PreparedRecoveryReadiness,
@@ -35,6 +35,56 @@ fn checkpoint(
     Ok(())
 }
 impl BoundJournalObservation<'_> {
+    pub(crate) fn prove_prepared_interrupted_handoff(
+        owner: &mut BoundNativeRecoveryJournal,
+        ticket: &SelectedTicket,
+        group: &ArtifactGroupPermit,
+        scratch: &SourceScratch,
+        path: &Path,
+        max_index_bytes: u64,
+        source: &mut OfflinePreparedSource,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<()> {
+        let mut proof = BoundJournalObservation::open_with_marker_state(
+            owner,
+            ticket,
+            group,
+            scratch,
+            path,
+            max_index_bytes,
+            ObservedMarkerState::TornPreparedHandoff,
+        )?;
+        proof.verify_prepared_interrupted_handoff(source, events)?;
+        proof.retire()
+    }
+
+    fn verify_prepared_interrupted_handoff(
+        &mut self,
+        source: &mut OfflinePreparedSource,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<()> {
+        self.observation.revalidate_index()?;
+        let ticket = self.observation.ticket;
+        let facts = &self.facts;
+        let pins = n2r_win32::PagedRecoveryPins {
+            journal_binding: facts.binding,
+            journal_identity: facts.identity,
+            journal_path: facts.path,
+            journal_profile: facts.profile,
+            digest: ticket.digest_algorithm(),
+            immutable_sha256: ticket.immutable_sha256,
+            old_selected_sha256: ticket.old_selected_sha256,
+            old_restored_selected_sha256: ticket.old_restored_selected_sha256,
+            new_selected_sha256: ticket.new_selected_sha256,
+        };
+        source.verify_interrupted_handoff(
+            &self.observation.index,
+            self.observation.journal.markerless_recovery_file()?,
+            &pins,
+            events,
+        )?;
+        Ok(())
+    }
     pub(crate) fn replay_windows_prepared(
         mut self,
         bundle: &mut HeldWindowsPreparedBundle,
@@ -219,22 +269,27 @@ impl BoundJournalObservation<'_> {
                 },
             "actual AP/RB changed before prepared recovery terminal marker"
         );
-        sj::write_lifecycle_marker(
-            self.observation.journal,
-            ticket,
-            if forward {
-                MarkerKind::Handoff
-            } else {
-                MarkerKind::Aborted
-            },
-        )?;
-        self.observation
-            .journal
-            .require_native_mount_barriers(ticket)?;
-        let closed = self
-            .observation
-            .journal
-            .close_offline_prepared_replay(source, &policy, &pins, direction, events)?;
+        let closed = if forward && bundle.core().verify_before_handoff() {
+            None
+        } else {
+            sj::write_lifecycle_marker(
+                self.observation.journal,
+                ticket,
+                if forward {
+                    MarkerKind::Handoff
+                } else {
+                    MarkerKind::Aborted
+                },
+            )?;
+            self.observation
+                .journal
+                .require_native_mount_barriers(ticket)?;
+            Some(
+                self.observation
+                    .journal
+                    .close_offline_prepared_replay(source, &policy, &pins, direction, events)?,
+            )
+        };
         boot.require_current_boot(&source.owner_token(), events)?;
         bundle.revalidate()?;
         checkpoint(events, &mut drain)?;
@@ -242,7 +297,7 @@ impl BoundJournalObservation<'_> {
             selected_sha256,
             selected_bytes: ticket.selected_bytes,
             range_count: ticket.range_count,
-            replay_closed: true,
+            replay_closed: closed.is_some(),
             whole_image_verified: false,
             conversion_qualified: false,
             old_restoration_bytes: restored,

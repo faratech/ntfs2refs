@@ -2,7 +2,8 @@
 use crate::artifact_arena::{ArenaRamLease, ArtifactArena};
 use crate::artifact_arena::{ArtifactGroupPermit, ArtifactLease, ArtifactPathPermit};
 use n2r_win32::shadow_native::report_memory::{
-    ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource,
+    BatchingPass, BatchingPassGuard, ReportMemoryAccountant, ReportMemoryLease, SpillFile,
+    SpillSource,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct ArenaReportMemory(pub ArtifactArena);
+/// A batching pass of the arena, for a pass in the native crate.
+pub(crate) struct ArenaPass(pub crate::artifact_arena::BatchingPass);
+impl BatchingPassGuard for ArenaPass {
+    fn raise(&self, bytes: u64) {
+        self.0.raise(bytes);
+    }
+}
 struct ArenaReportLease(ArenaRamLease);
 impl ReportMemoryLease for ArenaReportLease {
     fn shrink_to(&mut self, bytes: u64) -> io::Result<()> {
@@ -34,8 +42,21 @@ impl ReportMemoryAccountant for ArenaReportMemory {
             self.0.reserve_spare_ram(bytes).map_err(io::Error::other)?,
         )))
     }
+    #[track_caller]
+    fn reserve_if_room(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+        Ok(Box::new(ArenaReportLease(
+            self.0
+                .reserve_ram_if_room(bytes)
+                .map_err(io::Error::other)?,
+        )))
+    }
     fn has_memory_to_spare(&self) -> bool {
         self.0.needs_under_half()
+    }
+    fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        BatchingPass::new(Box::new(ArenaPass(
+            self.0.begin_batching_pass(largest_required),
+        )))
     }
     fn lease_heap_bytes(&self) -> u64 {
         std::mem::size_of::<ArenaReportLease>() as u64
@@ -84,8 +105,15 @@ impl ReportMemoryAccountant for ArenaReportStorage {
     fn reserve_spare(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
         self.memory.reserve_spare(bytes)
     }
+    #[track_caller]
+    fn reserve_if_room(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+        self.memory.reserve_if_room(bytes)
+    }
     fn has_memory_to_spare(&self) -> bool {
         self.memory.has_memory_to_spare()
+    }
+    fn begin_batching_pass(&self, largest_required: u64) -> BatchingPass {
+        self.memory.begin_batching_pass(largest_required)
     }
     fn spill_source(&self) -> Option<Box<dyn SpillSource>> {
         Some(Box::new(ArenaSpillSource {
@@ -118,20 +146,21 @@ impl SpillSource for ArenaSpillSource {
             .native()?;
         let permit = self
             .group
-            .reserve_file(&path, FIRST_RESERVATION)
-            .map_err(io::Error::other)?;
+            .reserve_file(&path, INITIAL_RESERVATION)
+            .map_err(crate::artifact_arena::scratch_write_error)?;
         Ok(Box::new(ArenaSpillFile {
             permit,
-            reserved: FIRST_RESERVATION,
+            reserved: INITIAL_RESERVATION,
             written: 0,
             budget,
             files: Arc::clone(&self.files),
         }))
     }
 }
-/// What a spill file reserves of its group before anything is written, and
-/// the least it reserves more at a time.
-const FIRST_RESERVATION: u64 = 16 * 1024 * 1024;
+/// Pays for the initial metadata framing and up to the first small record.
+const INITIAL_RESERVATION: u64 = 256;
+/// Avoid an arena check per small write while space is plentiful.
+const GROWTH_BATCH: u64 = 16 * 1024 * 1024;
 
 struct ArenaSpillFile {
     permit: ArtifactPathPermit,
@@ -148,15 +177,40 @@ impl SpillFile for ArenaSpillFile {
         self.budget
     }
     fn extend(&mut self, bytes: u64) -> io::Result<()> {
-        self.written = self
+        let next = self
             .written
             .checked_add(bytes)
             .ok_or_else(|| io::Error::other("spill file size overflow"))?;
-        if self.written > self.reserved {
-            let more = (self.written - self.reserved).max(FIRST_RESERVATION);
-            self.permit.extend(more).map_err(io::Error::other)?;
-            self.reserved += more;
+        if next > self.reserved {
+            let needed = next - self.reserved;
+            if next > self.budget.max_file_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "report exceeds its pinned file allowance",
+                ));
+            }
+            let mut growth = needed
+                .max(GROWTH_BATCH)
+                .min(self.budget.max_file_bytes - self.reserved);
+            if let Err(error) = self.permit.extend(growth) {
+                if growth == needed || !crate::artifact_arena::is_scratch_capacity_error(&error) {
+                    return Err(crate::artifact_arena::scratch_write_error(error));
+                }
+                growth = needed;
+                self.permit
+                    .extend(growth)
+                    .map_err(crate::artifact_arena::scratch_write_error)?;
+            }
+            self.reserved += growth;
         }
+        self.written = next;
+        Ok(())
+    }
+    fn refund_unwritten(&mut self, bytes: u64) -> io::Result<()> {
+        self.written = self
+            .written
+            .checked_sub(bytes)
+            .ok_or_else(|| io::Error::other("spill refund exceeds its complete write allowance"))?;
         Ok(())
     }
     fn close(self: Box<Self>, sha256: &str) -> io::Result<()> {

@@ -4,8 +4,8 @@
 use super::*;
 use crate::selected_journal::{
     self, BUFFER, PinHash, RecordHashes, RowDigest, SelectedRange, SelectedTicket, ZeroDigests,
-    aggregate_pin_hash, at, burst_pin_hash, capture_free_selected, copy_selected_with, finish,
-    frame, get_u32, get_u64, pin_hash, put_u32, put_u64, verify_zero_selected_with,
+    aggregate_pin_hash, at, burst_pin_hash, capture_free_selected, finish, frame, get_u32, get_u64,
+    pin_hash, put_u32, put_u64, verify_zero_selected_with,
 };
 use crate::{
     general_reconstruct::selected_native_journal::{
@@ -91,6 +91,9 @@ impl PartitionProtectedPreparedJournal<'_, '_, '_, '_, '_> {
             "phase":"native-journal-prepared-before-publication","metadata_queries_only":true,
             "admitted_arena_ram_bytes":arena.budget().ram_bytes,
             "capture_literal_file_bytes":literal.snapshot.file_bytes,
+            "capture_literal_disk_logical_bytes":capture.literal().logical_disk_bytes(),
+            "capture_literal_memory_prefix_bytes":capture.literal().memory_prefix_bytes(),
+            "capture_literal_memory_segment_bytes":capture.literal().memory_segment_bytes(),
             "capture_literal_recorded_allocation_bytes":literal.snapshot.allocation_bytes,
             "capture_literal_current_allocation_bytes":literal_allocation.as_ref().ok().copied(),
             "capture_literal_allocation_error":literal_allocation.as_ref().err().map(ToString::to_string),
@@ -593,6 +596,7 @@ fn encode_record(
     bytes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_candidate_checked<S: ReadSeek, R: ReadSeek, J: Write>(
     domain: &ResourceJournalDomain<'_>,
     source: &mut R,
@@ -604,6 +608,7 @@ fn copy_candidate_checked<S: ReadSeek, R: ReadSeek, J: Write>(
     compare_buffer: &mut [u8],
     same_captured_source: bool,
     records: &mut RecordHashes,
+    pool: Option<&CandidatePool>,
 ) -> Result<RowDigest> {
     let range = SelectedRange {
         offset: row.capture.offset,
@@ -614,37 +619,152 @@ fn copy_candidate_checked<S: ReadSeek, R: ReadSeek, J: Write>(
     let mut done = 0u64;
     while done < range.length {
         let count = usize::try_from((range.length - done).min(BUFFER as u64))?;
-        at(
-            candidate,
-            add(range.offset, done)?,
-            &mut candidate_buffer[..count],
-        )?;
-        if !same_captured_source {
-            if let Some(copy_source) = row.capture.copy_source_offset {
-                at(
-                    source,
-                    add(copy_source, done)?,
-                    &mut compare_buffer[..count],
-                )?;
-            } else {
-                domain.capture.literal().read_exact_at(
-                    add(row.capture.packed_offset, done)?,
-                    &mut compare_buffer[..count],
-                )?;
+        // Read into a buffer of the pool where there is one, so that the
+        // two digests hash the bytes where they lie instead of copying them.
+        let mut pooled = pool.map(CandidatePool::take).transpose()?;
+        {
+            let bytes: &mut [u8] = match pooled.as_mut() {
+                Some(buffer) => &mut buffer[..count],
+                None => &mut candidate_buffer[..count],
+            };
+            at(candidate, add(range.offset, done)?, bytes)?;
+            if !same_captured_source {
+                if let Some(copy_source) = row.capture.copy_source_offset {
+                    at(
+                        source,
+                        add(copy_source, done)?,
+                        &mut compare_buffer[..count],
+                    )?;
+                } else {
+                    domain.capture.literal().read_exact_at(
+                        add(row.capture.packed_offset, done)?,
+                        &mut compare_buffer[..count],
+                    )?;
+                }
+                ensure!(
+                    *bytes == compare_buffer[..count],
+                    "candidate differs from captured literal or retained COPY source"
+                );
             }
-            ensure!(
-                candidate_buffer[..count] == compare_buffer[..count],
-                "candidate differs from captured literal or retained COPY source"
-            );
+            if row.capture.copy_source_offset.is_none() {
+                journal.write_all(bytes)?;
+            }
         }
-        if row.capture.copy_source_offset.is_none() {
-            journal.write_all(&candidate_buffer[..count])?;
+        match (pool, pooled) {
+            (Some(pool), Some(buffer)) => {
+                let shared = pool.share(buffer, count);
+                hash.update_shared(shared.clone())?;
+                aggregate.update_shared(shared)?;
+            }
+            _ => {
+                hash.update(&candidate_buffer[..count])?;
+                aggregate.update(&candidate_buffer[..count])?;
+            }
         }
-        hash.update(&candidate_buffer[..count])?;
-        aggregate.update(&candidate_buffer[..count])?;
         done = add(done, count as u64)?;
     }
     hash.finish(None)
+}
+
+/// `selected_journal::copy_selected_with` for the source's OLD bytes. Where the source holds
+/// the next bytes in a buffer it shares (a read lane's span), they are
+/// written to the journal from there and handed to the digests as they lie,
+/// rather than copied into `buffer` and then into each digest's own buffer.
+/// The bytes, their order, and so every digest, are the same.
+fn copy_old_selected<R: ReadSeek, J: Write>(
+    input: &mut R,
+    range: &SelectedRange,
+    journal: &mut J,
+    selected: &mut PinHash,
+    buffer: &mut [u8],
+    mut restored: Option<&mut PinHash>,
+    records: &mut RecordHashes,
+) -> Result<RowDigest> {
+    input.seek(SeekFrom::Start(range.offset))?;
+    frame(selected, range)?;
+    if let Some(restored) = restored.as_deref_mut() {
+        frame(restored, range)?;
+    }
+    let mut hash = records.begin()?;
+    let mut remaining = range.length;
+    while remaining > 0 {
+        let count = usize::try_from(remaining.min(BUFFER as u64))?;
+        if let Some(shared) = input.shared_next(count)? {
+            let length = shared.len();
+            ensure!(
+                length != 0 && length <= count,
+                "journal preparation: the source handed over {length} bytes at a time, not between one and {count}"
+            );
+            journal.write_all(shared.as_slice())?;
+            if let Some(restored) = restored.as_deref_mut() {
+                restored.update_shared(shared.clone())?;
+            }
+            selected.update_shared(shared.clone())?;
+            hash.update_shared(shared)?;
+            remaining -= length as u64;
+            continue;
+        }
+        input.read_exact(&mut buffer[..count])?;
+        journal.write_all(&buffer[..count])?;
+        selected.update(&buffer[..count])?;
+        if let Some(restored) = restored.as_deref_mut() {
+            restored.update(&buffer[..count])?;
+        }
+        hash.update(&buffer[..count])?;
+        remaining -= count as u64;
+    }
+    hash.finish(None)
+}
+
+/// How many buffers of [`BUFFER`] bytes the candidate's NEW bytes are read
+/// into while the digests of earlier ones still hash them.
+const CANDIDATE_BUFFERS: usize = 8;
+
+/// Buffers the candidate's NEW bytes are read into and then shared with the
+/// digests of their row and of the journal's NEW aggregate, which hash them
+/// where they lie. A buffer comes back once both have let go of it. Paid for
+/// as spare memory; without it each digest copies the bytes, as before.
+struct CandidatePool {
+    free: std::sync::mpsc::Receiver<Vec<u8>>,
+    home: std::sync::mpsc::SyncSender<Vec<u8>>,
+    _lease: crate::ntfs_inspect::paged_storage::SourceRamLease,
+}
+
+impl CandidatePool {
+    fn lease(domain: &ResourceJournalDomain<'_>) -> Option<Self> {
+        let lease = domain
+            .scratch
+            .lease_spare_ram((CANDIDATE_BUFFERS * BUFFER) as u64)
+            .ok()?;
+        let (home, free) = std::sync::mpsc::sync_channel(CANDIDATE_BUFFERS);
+        for _ in 0..CANDIDATE_BUFFERS {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(BUFFER).ok()?;
+            buffer.resize(BUFFER, 0);
+            home.try_send(buffer).ok()?;
+        }
+        Some(Self {
+            free,
+            home,
+            _lease: lease,
+        })
+    }
+
+    /// The next free buffer: waits for the digests to let go of one.
+    fn take(&self) -> Result<Vec<u8>> {
+        n2r_win32::perf::waited(n2r_win32::perf::Point::JournalDigestWait, || {
+            self.free.recv()
+        })
+        .map_err(|_| anyhow::anyhow!("journal preparation: the candidate's buffers are gone"))
+    }
+
+    /// The first `length` bytes of `buffer`, shared with the digests.
+    fn share(&self, buffer: Vec<u8>, length: usize) -> n2r_win32::bulk_digest::SharedBytes {
+        let home = self.home.clone();
+        n2r_win32::bulk_digest::SharedBytes::pooled(buffer, length, move |buffer| {
+            let _ = home.try_send(buffer);
+        })
+    }
 }
 
 /// Zero bytes for [`old_zero_unread_selected`] to give the digests: part of
@@ -728,9 +848,17 @@ const MOST_OWED_BYTES: u64 = READ_BACK_BUFFERS as u64 * BUFFER as u64;
 /// megabyte by megabyte, 34 s of the full Windows volume's journal.
 const READ_BACK_BUFFERS: usize = 16;
 
-/// The preparation's workspace with room for the read-back bursts.
+/// How many buffers each of the three workers of the rows' own digests may
+/// fall behind where the workspace has room for the bursts. With two the
+/// preparing thread waited for them at nearly every hand-over (24% of a
+/// journal's preparation). The bytes the source's read lanes and the
+/// candidate's pool share with them cost them no buffer.
+const RECORD_BUFFERS: usize = 6;
+
+/// The preparation's workspace with room for the read-back bursts and the
+/// deeper workers of the rows' digests.
 const PREPARATION_BUFFERS_WITH_BURSTS: u64 =
-    PREPARATION_BUFFERS + 2 * (READ_BACK_BUFFERS as u64 - 2);
+    PREPARATION_BUFFERS + 2 * (READ_BACK_BUFFERS as u64 - 2) + 3 * (RECORD_BUFFERS as u64 - 2);
 
 /// Leases the workspace of a journal's preparation: with room for the
 /// read-back bursts where that can be paid, and otherwise as it was, with
@@ -779,6 +907,16 @@ impl WrittenHashes {
             whole.update(bytes)?;
         }
         self.immutable.update(bytes)?;
+        Ok(())
+    }
+
+    /// [`Self::update`] with a batch shared with the thread that writes it:
+    /// the body's digest hashes it where it lies.
+    fn update_shared(&mut self, bytes: n2r_win32::bulk_digest::SharedBytes) -> Result<()> {
+        if let Some(whole) = self.whole.as_mut() {
+            whole.update(bytes.as_slice())?;
+        }
+        self.immutable.update_shared(bytes)?;
         Ok(())
     }
 }
@@ -954,10 +1092,15 @@ fn complete_staged_rows<J: DurableIo>(
         stage[rel..rel + f.record_size].copy_from_slice(&record[..f.record_size]);
     }
     if let Some(writer) = writer {
+        // One buffer for the writing thread and the body's digest alike: the
+        // digest hashes the batch where it lies, and the buffer comes back
+        // for another batch once both have let go of it.
+        let shared = writer.share(std::mem::take(stage));
         if let Some(written) = written {
-            written.update(stage)?;
+            written.update_shared(shared.clone())?;
         }
-        *stage = writer.submit(base, std::mem::take(stage))?;
+        writer.submit_shared(base, shared)?;
+        *stage = writer.next_buffer()?;
         return Ok(());
     }
     let at = file.stream_position()?;
@@ -1011,7 +1154,7 @@ pub(crate) fn prepare_diagnostic<'domain, 'capture, R: ReadSeek, S: ReadSeek>(
         "diagnostic source/candidate length differs"
     );
     let (memory, read_back_buffers) = lease_preparation(domain)?;
-    let permit = group.reserve_file(path, f.journal_length)?;
+    let permit = group.reserve_required_file(path, f.journal_length)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1191,12 +1334,18 @@ fn prepare_native_inner<'journal, 'domain, 'capture, S: ReadSeek>(
             && facts.journal_quota.maximum_bytes()? == quota_bytes,
         "native journal creation facts differ from frozen owners or admitted capacity"
     );
-    let volume = format!("{}\\", facts.binding.disk.volume_path()?);
-    let space = n2r_win32::discovery::observe_volume_space(&volume)?;
-    ensure!(
-        space.available_bytes_to_caller >= f.journal_length,
-        "native journal volume lacks the calculated available space"
-    );
+    // The one-shot borrow verified the held file's physical preallocation
+    // for a buffered journal. Marker construction still needs free backing.
+    if facts.marker_profile.is_some() {
+        let volume = format!("{}\\", facts.binding.disk.volume_path()?);
+        let space = n2r_win32::discovery::observe_volume_space(&volume)?;
+        ensure!(
+            space.available_bytes_to_caller >= f.journal_length,
+            "native marker journal at {volume} requires {} bytes; {} are free",
+            f.journal_length,
+            space.available_bytes_to_caller
+        );
+    }
     // The journal takes the source's changed ranges in ascending order, read
     // ahead to the end of each group of ranges that lie close together, as
     // the apply's passes read them (`AscendingRanges`): a window that ran a
@@ -1543,9 +1692,16 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
     // computed on two workers, one for the old payloads and one for the new,
     // while this thread reads on: the payloads of a few rows are written
     // first, and then their descriptors, in the same places as before.
-    let mut old_records = RecordHashes::overlapped(algorithm)?;
-    let mut new_records = RecordHashes::overlapped(algorithm)?;
-    let mut check_records = RecordHashes::overlapped(algorithm)?;
+    // Deeper where the workspace was leased with room for the bursts.
+    let record_buffers = if read_back_buffers > 2 {
+        RECORD_BUFFERS
+    } else {
+        2
+    };
+    let mut old_records = RecordHashes::overlapped_with(algorithm, record_buffers)?;
+    let mut new_records = RecordHashes::overlapped_with(algorithm, record_buffers)?;
+    let mut check_records = RecordHashes::overlapped_with(algorithm, record_buffers)?;
+    let candidate_pool = CandidatePool::lease(domain);
     let mut owed: Vec<OwedRow> = Vec::with_capacity(MOST_OWED_ROWS);
     let mut owed_bytes = 0u64;
     let mut stage_start: Option<u64> = None;
@@ -1652,7 +1808,7 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
                     &mut old_records,
                 )?
             } else {
-                let digest = copy_selected_with(
+                let digest = copy_old_selected(
                     source,
                     &range,
                     buf,
@@ -1697,6 +1853,7 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
                     &mut compare,
                     same_captured_source,
                     &mut new_records,
+                    candidate_pool.as_ref(),
                 )?;
                 if row.capture.copy_source_offset.is_none() {
                     position = position
@@ -1768,7 +1925,7 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
                 &mut old_records,
             )?
         } else {
-            let digest = copy_selected_with(
+            let digest = copy_old_selected(
                 source,
                 &range,
                 &mut file,
@@ -1813,6 +1970,7 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
                 &mut compare,
                 same_captured_source,
                 &mut new_records,
+                candidate_pool.as_ref(),
             )?;
             if row.capture.copy_source_offset.is_none() {
                 position = position

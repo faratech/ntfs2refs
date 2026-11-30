@@ -81,7 +81,7 @@ and can refuse volumes that have them. See the [conversion guide](docs/cli-workf
 cargo build --locked --release --bin ntfs2refs --bin ntfs2refs-recovery
 ```
 
-Rust 1.100.0, Windows x64 (MSVC). Contributors: [AGENTS.md](AGENTS.md) and the [lab guide](lab/README.md).
+Rust 1.100.1, Windows x64 (MSVC). Contributors: [AGENTS.md](AGENTS.md) and the [lab guide](lab/README.md).
 
 ## Licence
 

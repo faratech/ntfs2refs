@@ -146,7 +146,7 @@ pub(super) fn finish_prepared(
         "post-close J changed while proving clear lifecycle"
     );
     let manifest = output.join("control/windows-prepared-offline-apply-bundle.json");
-    let proof = serde_json::json!({"schema_version":1,"kind":"windows-prepared-offline-apply-bundle-v1",
+    let proof = serde_json::json!({"schema_version":2,"kind":n2r_win32::journal_file::PREPARED_VERIFY_FIRST_BUNDLE_KIND,
         "core":&core,"producer_handles_closed":true,"postclose_source_BasicReadonly_native19_verified":true,
         "postclose_source_ntfs_primary_sha256":hex::encode(sha2::Sha256::digest(primary)),
         "postclose_prepared_journal_prefix_bytes":8192,"postclose_prepared_journal_prefix_sha256":hex::encode(sha2::Sha256::digest(prefix)),

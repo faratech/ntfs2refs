@@ -45,6 +45,105 @@ impl IoProfile {
     }
 }
 
+/// The bytes a [`DepthTuner`] measures throughput over before it decides.
+pub const TUNING_WINDOW_BYTES: u64 = 128 * 1024 * 1024;
+
+/// How many requests a pass keeps in flight, following the throughput it
+/// measures. It starts from the profile's depth and, after each window of
+/// [`TUNING_WINDOW_BYTES`] moved, takes one more while the window moved at
+/// least 5% faster than the one before (and after the first window, to find
+/// out), one fewer when it moved 5% slower, and otherwise keeps the depth.
+/// The rise that follows a step down is the step's recovery, not a reason
+/// to step up again: it is held, so the depth does not swing between two.
+/// Never more than `ceiling`, the requests the pass holds buffers for, nor
+/// fewer than one. It changes how many requests wait at once, never which
+/// bytes are moved, where, or in what order.
+#[derive(Clone, Debug)]
+pub struct DepthTuner {
+    depth: usize,
+    ceiling: usize,
+    window_bytes: u64,
+    moved: u64,
+    started: Option<std::time::Instant>,
+    last_rate: Option<f64>,
+    /// The last step: up, down or none.
+    last_step: Step,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Up,
+    Down,
+    Held,
+}
+
+impl DepthTuner {
+    pub fn new(start: usize, ceiling: usize) -> Self {
+        Self::with_window(start, ceiling, TUNING_WINDOW_BYTES)
+    }
+
+    pub fn with_window(start: usize, ceiling: usize, window_bytes: u64) -> Self {
+        let ceiling = ceiling.max(1);
+        Self {
+            depth: start.clamp(1, ceiling),
+            ceiling,
+            window_bytes: window_bytes.max(1),
+            moved: 0,
+            started: None,
+            last_rate: None,
+            last_step: Step::Held,
+        }
+    }
+
+    /// The requests to keep in flight now.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// `bytes` more were moved; the depth to keep in flight from here.
+    pub fn moved(&mut self, bytes: u64) -> usize {
+        self.moved_at(bytes, std::time::Instant::now())
+    }
+
+    pub fn moved_at(&mut self, bytes: u64, now: std::time::Instant) -> usize {
+        let started = *self.started.get_or_insert(now);
+        self.moved = self.moved.saturating_add(bytes);
+        if self.moved < self.window_bytes {
+            return self.depth;
+        }
+        let seconds = now.saturating_duration_since(started).as_secs_f64();
+        if seconds > 0.0 {
+            let rate = self.moved as f64 / seconds;
+            let step = Self::next(self.last_step, self.last_rate, rate);
+            let depth = match step {
+                Step::Up => (self.depth + 1).min(self.ceiling),
+                Step::Down => self.depth.saturating_sub(1).max(1),
+                Step::Held => self.depth,
+            };
+            self.last_step = if depth == self.depth {
+                Step::Held
+            } else {
+                step
+            };
+            self.depth = depth;
+            self.last_rate = Some(rate);
+        }
+        self.moved = 0;
+        self.started = Some(now);
+        self.depth
+    }
+
+    /// The rule, apart from the clock and the bounds.
+    fn next(last_step: Step, last: Option<f64>, rate: f64) -> Step {
+        match last {
+            None => Step::Up,
+            Some(last) if rate >= last * 1.05 && last_step != Step::Down => Step::Up,
+            Some(last) if rate <= last * 0.95 => Step::Down,
+            Some(_) => Step::Held,
+        }
+    }
+}
+
 fn query(file: &File, property: u32, capacity: usize) -> io::Result<Vec<u8>> {
     // STORAGE_PROPERTY_QUERY: PropertyId, QueryType = PropertyStandardQuery,
     // one byte of AdditionalParameters (padded to the structure size).
@@ -137,6 +236,7 @@ pub fn read_throughput(
         let mut readers = Vec::new();
         for lane in 0..queue_depth as u64 {
             let path = &path;
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
             readers.push(scope.spawn(move || -> io::Result<()> {
                 let mut file = OpenOptions::new()
                     .read(true)

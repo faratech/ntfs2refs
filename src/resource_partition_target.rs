@@ -230,18 +230,20 @@ fn prepare_partition_target_capture_inner(
         .context("partition native resource profile absent")?;
     let mut private = {
         let (source, native_admission, _) = context.source_admission_and_inspection();
+        let memory = Arc::new(ArenaReportMemory(arena.clone()));
         let enrollment =
             n2r_win32::shadow_native::private_tree::enroll_partition_with_resource_profile(
                 source,
                 native_admission,
                 &request.pair,
                 native_profile,
+                memory.as_ref(),
             )?;
         n2r_win32::shadow_native::private_tree::allocate_enrolled_partition_domain_with_memory(
             enrollment,
             &inputs,
             native_profile,
-            Arc::new(ArenaReportMemory(arena.clone())),
+            memory,
         )?
     };
     ensure!(
@@ -310,11 +312,11 @@ fn prepare_partition_target_capture_inner(
                     .with_closing_bytes(closing);
             let mut capacity = |progress: CaptureProgress| -> Result<()> {
                 let available = n2r_win32::discovery::observe_volume_space(&scratch_root)?;
-                ensure!(
-                    available.available_bytes_to_caller >= progress.required_available_bytes()?,
-                    "partition capture lacks remaining journal/reserve capacity"
-                );
-                Ok(())
+                progress.require_available(
+                    &scratch_root,
+                    available.available_bytes_to_caller,
+                    arena.allocation_slack_bytes(),
+                )
             };
             capture_target_selected(
                 candidate,

@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod enrollment;
 mod memory;
 pub(super) mod metadata;
+pub(in crate::shadow_native) mod object_handles;
+mod parallel;
+mod placeholders;
+use placeholders::StreamSlots;
 mod placement;
 pub mod recovery;
 mod routed_prefix;
@@ -177,8 +181,8 @@ fn recorded_tail_range(logical_length: u64, offset: u64, length: usize) -> Optio
 pub struct PrivateTree {
     // Files close before the volume and privilege lease on drop. No drop path
     // restores public permissions over uninitialized scratch contents.
-    files: BTreeMap<StreamKey, unwritten::PrivatePlaceholder>,
-    stream_slots: BTreeMap<usize, StreamKey>,
+    files: placeholders::Placeholders,
+    stream_slots: StreamSlots,
     sparse_targets: BTreeMap<StreamKey, sparse_stream::Target>,
     carrier_directory: Option<sparse_stream::CarrierDirectory>,
     // The shadow's root, held open from the first observation of a routed
@@ -194,8 +198,8 @@ pub struct PrivateTree {
     events: Vec<NativeEvent>,
     privileges: Privileges,
     reparse_privileges: Option<Privileges>,
-    original_coordinates: BTreeMap<StreamKey, Vec<(u64, u64, u64)>>,
-    materialized_tails: BTreeMap<StreamKey, MaterializedTail>,
+    original_coordinates: placeholders::Coordinates,
+    materialized_tails: placeholders::Tails,
     placement_started: bool,
     placement_complete: bool,
     recovery_origin: Option<std::sync::Arc<()>>,
@@ -209,6 +213,9 @@ pub struct PrivateTree {
     // Constructor-owned identity anchors, never reconstructed from a report.
     // Directories/root stay open without DELETE sharing for the whole session.
     metadata_targets: BTreeMap<usize, File>,
+    // The file objects' metadata handles during completion, a window of
+    // them open (`object_handles`); closed with the anchors above.
+    metadata_files: Option<object_handles::WindowedHandles>,
     metadata_input_sha256: [u8; 32],
     metadata_object_limit: usize,
     metadata_resource_admission: Option<crate::tree_resources::SourceResourceAdmission>,
@@ -236,7 +243,7 @@ fn register_sparse(
     directory: &Option<sparse_stream::CarrierDirectory>,
     key: StreamKey,
     target: sparse_stream::Target,
-    files: &mut BTreeMap<StreamKey, unwritten::PrivatePlaceholder>,
+    files: &mut placeholders::Placeholders,
     targets: &mut BTreeMap<StreamKey, sparse_stream::Target>,
     partition: u64,
 ) -> io::Result<()> {
@@ -259,7 +266,7 @@ fn register_sparse(
             target.dense_length,
             partition,
         )?;
-        files.insert(key.clone(), carrier);
+        files.insert(key.clone(), carrier)?;
     }
     targets.insert(key, target);
     Ok(())
@@ -344,25 +351,19 @@ impl PrivateTree {
         sha256: String,
         native_file_id: Vec<u8>,
     ) -> io::Result<()> {
-        let prefix = crate::target_cluster::floor(logical_length);
-        if let Some(memory) = &self.memory {
-            memory.tail(key)?;
+        // A stream's entry is charged once, when it is first made; one
+        // taken back and recorded again keeps its place.
+        let charge = self
+            .memory
+            .as_ref()
+            .map(|memory| memory.working(placeholders::Tails::entry_bytes(key)))
+            .transpose()?;
+        let new = self
+            .materialized_tails
+            .insert(key, logical_length, &sha256, &native_file_id)?;
+        if let (Some(memory), Some(charge), true) = (&self.memory, charge, new) {
+            memory.retain(charge, placeholders::Tails::entry_bytes(key))?;
         }
-        self.materialized_tails.insert(
-            key.clone(),
-            MaterializedTail {
-                scope: "constructor-owned-plain-tail-materialization-v1",
-                object_index: key.object_index,
-                stream_name_utf16: key.name_utf16.clone(),
-                logical_length,
-                offset: prefix,
-                bytes: logical_length - prefix,
-                sha256,
-                readback_verified: true,
-                native_file_id,
-                source_prefix_contents_verified: false,
-            },
-        );
         Ok(())
     }
 
@@ -385,16 +386,18 @@ impl PrivateTree {
             .materialized_tails
             .get(key)
             .ok_or_else(|| invalid("digest-free partial stream tail was not materialized"))?;
+        let held;
         let handle = if let Some(target) = self.sparse_targets.get(key) {
             if target.sparse_mode {
                 return Err(invalid("digest-free sparse tail is outside this profile"));
             }
             &target.file
         } else {
-            self.files
-                .get(key)
-                .ok_or_else(|| invalid("materialized tail file absent"))?
-                .metadata_handle()
+            held = self
+                .files
+                .get(key)?
+                .ok_or_else(|| invalid("materialized tail file absent"))?;
+            held.metadata_handle()
         };
         if proof.logical_length != length
             || proof.offset != prefix
@@ -438,7 +441,7 @@ impl PrivateTree {
         let mut tails = Vec::new();
         for (key, target) in std::mem::take(&mut self.sparse_targets) {
             self.before_backing_mutation(crate::target_cluster::bytes())?;
-            let (file, tail) = target.finish(self.files.remove(&key))?;
+            let (file, tail) = target.finish(self.files.remove(&key)?)?;
             if let Some(tail) = tail {
                 tails.push((key.clone(), tail));
             }
@@ -454,19 +457,33 @@ impl PrivateTree {
         }
         Ok((result, tails))
     }
-    fn file_by_slot(&self, slot: usize) -> io::Result<&unwritten::PrivatePlaceholder> {
-        self.stream_slots
-            .get(&slot)
-            .and_then(|key| self.files.get(key))
+    /// The stream of a placement slot.
+    fn slot_key(&self, slot: usize) -> Option<StreamKey> {
+        self.stream_slots.key(slot, &self.files)
+    }
+    /// Every placement slot with its stream, in slot order.
+    fn slot_keys(&self) -> impl Iterator<Item = (usize, StreamKey)> + '_ {
+        self.stream_slots.iter(&self.files)
+    }
+    /// How many placement slots there are.
+    fn slot_count(&self) -> usize {
+        self.stream_slots.len(&self.files)
+    }
+    /// The open placeholder of a placement slot; it is not closed while held.
+    fn file_by_slot(&self, slot: usize) -> io::Result<placeholders::Held> {
+        let key = self
+            .slot_key(slot)
+            .ok_or_else(|| invalid("stream placement slot absent"))?;
+        self.files
+            .get(&key)?
             .ok_or_else(|| invalid("stream placement slot absent"))
     }
     fn file_by_slot_mut(&mut self, slot: usize) -> io::Result<&mut unwritten::PrivatePlaceholder> {
         let key = self
-            .stream_slots
-            .get(&slot)
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.files
-            .get_mut(key)
+            .get_mut(&key)?
             .ok_or_else(|| invalid("stream placement file absent"))
     }
     fn place_slot_with_evidence(
@@ -478,9 +495,7 @@ impl PrivateTree {
         guard: impl FnMut(&unwritten::DestinationWindows) -> io::Result<()>,
     ) -> io::Result<serde_json::Value> {
         let key = self
-            .stream_slots
-            .get(&slot)
-            .cloned()
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.place_named_with_evidence(key.object_index, &key.name_utf16, vcn, lcn, clusters, guard)
     }
@@ -493,9 +508,7 @@ impl PrivateTree {
         guard: impl FnMut(&unwritten::DestinationWindows) -> io::Result<()>,
     ) -> io::Result<serde_json::Value> {
         let key = self
-            .stream_slots
-            .get(&slot)
-            .cloned()
+            .slot_key(slot)
             .ok_or_else(|| invalid("stream placement slot absent"))?;
         self.reposition_named_with_evidence(
             key.object_index,
@@ -524,12 +537,11 @@ impl PrivateTree {
         self.placement_complete = false;
         self.original_coordinates.clear();
         let key = self
-            .stream_slots
-            .get(&slot)
+            .slot_key(slot)
             .ok_or_else(|| invalid("resource stream slot absent"))?;
         let file = self
             .files
-            .get_mut(key)
+            .get_mut(&key)?
             .ok_or_else(|| invalid("resource placeholder absent"))?;
         if !file.resource_placement_enabled() {
             return Err(invalid("resource placeholder not enrolled"));
@@ -650,7 +662,7 @@ impl PrivateTree {
             ));
         }
         let backing_guard = self.backing_guard.clone();
-        for file in self.files.values_mut() {
+        self.files.for_each_mut(|_, file| {
             let prefix = crate::target_cluster::floor(file.logical_length());
             if prefix > 0 && !file.revalidate_recovered_prefix(prefix)? {
                 if let Some(guard) = &backing_guard {
@@ -659,7 +671,8 @@ impl PrivateTree {
                 file.advance_valid_data(prefix, true).map_err(|e|io::Error::new(e.kind(),
                     format!("source-backed prefix initialization failed: path={:?}, prefix={prefix}: {e}",file.path)))?;
             }
-        }
+            Ok(())
+        })?;
         self.require_source_excluded()
     }
 
@@ -783,7 +796,7 @@ impl PrivateTree {
         self.require_source_excluded()?;
         let key = self.validate_stream_shape_metadata(index, name, components, length)?;
         self.files
-            .get(&key)
+            .get(&key)?
             .map_or(Ok(()), |file| match placements {
                 Some(seen) => seen,
                 None => file.check_placements(),
@@ -805,7 +818,7 @@ impl PrivateTree {
             {
                 return Err(invalid("sparse stream identity differs"));
             }
-            if let Some(file) = self.files.get(&key) {
+            if let Some(file) = self.files.get(&key)? {
                 if file.logical_length() != target.dense_length {
                     return Err(invalid("sparse carrier length differs"));
                 }
@@ -816,7 +829,7 @@ impl PrivateTree {
         }
         let file = self
             .files
-            .get(&StreamKey::named(index, name))
+            .get(&StreamKey::named(index, name))?
             .ok_or_else(|| invalid("private verification stream absent"))?;
         let path = streams::path(&self.pair.shadow.volume_path()?, components, name)?;
         let standard = info(file.metadata_handle(), 1, 24)?;
@@ -921,7 +934,7 @@ impl PrivateTree {
             }
             let file = self
                 .files
-                .get_mut(&key)
+                .get_mut(&key)?
                 .ok_or_else(|| invalid("sparse materialization carrier absent"))?;
             for part in parts {
                 let local = (part.logical - offset) as usize;
@@ -950,7 +963,7 @@ impl PrivateTree {
             ));
         }
         self.files
-            .get_mut(&key)
+            .get_mut(&key)?
             .ok_or_else(|| invalid("private materialized stream absent"))?
             .read_initialized_at(offset, output)
     }
@@ -971,6 +984,12 @@ impl PrivateTree {
         name: &[u16],
     ) -> io::Result<u64> {
         supply::workspace_bytes(self, object_index, name)
+    }
+    /// At least the largest [`Self::supply_stream_workspace_bytes`] of any
+    /// stream of the tree, without opening any: what a supply pass declares
+    /// when it opens a batching pass.
+    pub fn largest_supply_stream_workspace_bytes(&self) -> io::Result<u64> {
+        supply::largest_workspace_bytes(self)
     }
 
     /// Observe one live private stream in logical order, including sparse holes.
@@ -1111,7 +1130,7 @@ impl PrivateTree {
         self.original_coordinates.clear();
         let file = self
             .files
-            .get_mut(&StreamKey::named(object_index, name))
+            .get_mut(&StreamKey::named(object_index, name))?
             .ok_or_else(|| invalid("private user file absent"))?;
         let proof = file.place_with_evidence(&self.volume, vcn, lcn, clusters, guard);
         self.require_source_excluded()?;
@@ -1155,7 +1174,7 @@ impl PrivateTree {
         self.original_coordinates.clear();
         let file = self
             .files
-            .get_mut(&StreamKey::named(object_index, name))
+            .get_mut(&StreamKey::named(object_index, name))?
             .ok_or_else(|| invalid("private reposition file absent"))?;
         let proof = file.reposition_with_evidence(&self.volume, vcn, lcn, clusters, guard);
         self.require_source_excluded()?;
@@ -1181,7 +1200,7 @@ impl PrivateTree {
             }
             if self
                 .files
-                .get(&key)
+                .get(&key)?
                 .is_none_or(|f| f.valid_prefix() != target.dense_length)
             {
                 return Err(invalid(
@@ -1192,7 +1211,7 @@ impl PrivateTree {
         }
         self.before_backing_mutation(0)?;
         self.files
-            .get_mut(&StreamKey::named(object_index, name))
+            .get_mut(&StreamKey::named(object_index, name))?
             .ok_or_else(|| invalid("private user file absent"))?
             .advance_valid_data(bytes, true)?;
         self.require_source_excluded()
@@ -1219,7 +1238,7 @@ impl PrivateTree {
             if target.dense_length != 0
                 && self
                     .files
-                    .get(&key)
+                    .get(&key)?
                     .is_none_or(|f| f.valid_prefix() != target.dense_length)
             {
                 return Err(invalid("sparse carrier is not prepared"));
@@ -1230,7 +1249,7 @@ impl PrivateTree {
         }
         self.before_backing_mutation(0)?;
         self.files
-            .get_mut(&StreamKey::named(object_index, name))
+            .get_mut(&StreamKey::named(object_index, name))?
             .ok_or_else(|| invalid("private tail file absent"))?
             .prepare_unplaced_prefix(bytes)?;
         self.require_source_excluded()?;
@@ -1412,31 +1431,25 @@ impl PrivateTree {
                 ));
             }
         }
-        let first_key = ordered[0].0.clone();
-        let last_key = ordered[ordered.len() - 1].0.clone();
+        // The batch's placeholders, open together (and held open) on this
+        // thread before any helper starts.
+        let keys: Vec<StreamKey> = ordered.iter().map(|(key, _, _)| key.clone()).collect();
+        let files = match self.files.batch_mut(&keys) {
+            Ok(files) => files,
+            Err(error) => {
+                return Err(items[ordered[0].1].error(TailTarget::Absent, error));
+            }
+        };
         let mut work = Vec::with_capacity(ordered.len());
-        let mut cursor = 0usize;
-        for (key, file) in self.files.range_mut(first_key..=last_key) {
-            if cursor >= ordered.len() {
-                break;
+        for ((_, idx, expected_path), file) in ordered.iter().zip(files) {
+            let item = &items[*idx];
+            if file.path != *expected_path || file.logical_length() != item.logical_length {
+                return Err(item.error(
+                    TailTarget::Direct,
+                    invalid("private materialization object binding differs"),
+                ));
             }
-            if *key == ordered[cursor].0 {
-                let item = &items[ordered[cursor].1];
-                if file.path != ordered[cursor].2 || file.logical_length() != item.logical_length {
-                    return Err(item.error(
-                        TailTarget::Direct,
-                        invalid("private materialization object binding differs"),
-                    ));
-                }
-                work.push((ordered[cursor].1, file));
-                cursor += 1;
-            }
-        }
-        if work.len() != ordered.len() {
-            return Err(items[ordered[cursor].1].error(
-                TailTarget::Absent,
-                invalid("private materialization file absent"),
-            ));
+            work.push((*idx, file));
         }
         let workers = std::thread::available_parallelism()
             .map_or(1, |cores| cores.get())
@@ -1450,6 +1463,7 @@ impl PrivateTree {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for chunk in work.chunks_mut(chunk_size) {
+                crate::perf::add_call(crate::perf::Point::ThreadStarts);
                 handles.push(scope.spawn(move || {
                     let mut out = Vec::with_capacity(chunk.len());
                     for (idx, file) in chunk.iter_mut() {
@@ -1494,6 +1508,8 @@ impl PrivateTree {
                 }
             }
         });
+        drop(work);
+        self.files.end_batch();
         let mut asked = Vec::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             let (native_file_id, recorded, digest) = results[idx]
@@ -1620,7 +1636,7 @@ impl PrivateTree {
                 let backing_guard = self.backing_guard.clone();
                 let file = self
                     .files
-                    .get_mut(&key)
+                    .get_mut(&key)?
                     .ok_or_else(|| invalid("sparse materialization carrier absent"))?;
                 for part in parts {
                     let local = (part.logical - offset) as usize;
@@ -1679,7 +1695,7 @@ impl PrivateTree {
         self.before_backing_mutation(bytes.len() as u64)?;
         let file = self
             .files
-            .get_mut(&key)
+            .get_mut(&key)?
             .ok_or_else(|| invalid("private materialization file absent"))?;
         if file.path != expected_path || file.logical_length() != logical_length {
             return Err(invalid("private materialization object binding differs"));
@@ -1721,11 +1737,46 @@ impl PrivateTree {
         result
     }
 
+    /// The handles the admission leaves for open placeholders: its slots,
+    /// less what the fences count beside them (sparse targets, metadata
+    /// handles, the carrier directory, the dedicated source, the shadow's
+    /// root and the eight for the volume, privileges and control opens),
+    /// the two the placeholders' own reopening holds (a duplicate of the
+    /// volume and the shadow's root), and what the helpers of two supply
+    /// batches at once may hold (three for each available core, as
+    /// `supply_snapshot::handles_admit_helpers` admits them).
+    fn placeholder_handle_limit(&self) -> Option<usize> {
+        let admission = self.metadata_resource_admission?;
+        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get()) as u64;
+        let beside = (self.sparse_targets.len() as u64)
+            .saturating_add(self.metadata_targets.len() as u64)
+            .saturating_add(u64::from(self.carrier_directory.is_some()))
+            .saturating_add(u64::from(self.dedicated_source.is_some()))
+            .saturating_add(1)
+            .saturating_add(8)
+            .saturating_add(2)
+            .saturating_add(threads.saturating_mul(3 * 2));
+        Some(
+            usize::try_from(admission.budget.handle_slots.saturating_sub(beside))
+                .unwrap_or(usize::MAX),
+        )
+    }
+
+    /// Holds the placeholders' window to the admission's handles
+    /// ([`Self::placeholder_handle_limit`]), closing what is beyond.
+    fn bound_placeholder_handles(&mut self) -> io::Result<()> {
+        match self.placeholder_handle_limit() {
+            Some(limit) => self.files.set_handle_limit(limit),
+            None => Ok(()),
+        }
+    }
+
     fn require_source_excluded_now(&self) -> io::Result<()> {
         let _timed = crate::perf::scope(crate::perf::Point::Fence);
         if let Some(admission) = self.metadata_resource_admission {
             admission.validate()?;
-            let held = (self.files.len() as u64)
+            // The placeholders open now, not every one the tree has.
+            let held = (self.files.open_handles() as u64)
                 .checked_add(self.sparse_targets.len() as u64)
                 .and_then(|n| n.checked_add(self.metadata_targets.len() as u64))
                 .and_then(|n| n.checked_add(u64::from(self.carrier_directory.is_some())))
@@ -1804,7 +1855,9 @@ impl PrivateTree {
     pub fn report(&self) -> io::Result<serde_json::Value> {
         self.require_source_excluded()?;
         let mut files = Vec::with_capacity(self.files.len());
-        for (key, file) in &self.files {
+        let (mut readback_bytes, mut materialized_bytes, mut verification_read_bytes) =
+            (0u64, 0u64, 0u64);
+        self.files.for_each(|key, file| {
             let mut row =
                 file_observation(key.object_index, &file.path, file.metadata_handle(), 1)?;
             if !key.name_utf16.is_empty() {
@@ -1816,18 +1869,16 @@ impl PrivateTree {
             row["valid_prefix_bytes"] = file.valid_prefix().into();
             row["verification_read_bytes"] = file.verification_read_bytes().into();
             files.push(row);
-        }
-        let readback_bytes = self.files.values().try_fold(0u64, |n, f| {
-            n.checked_add(f.readback_bytes())
-                .ok_or_else(|| invalid("private readback total overflow"))
-        })?;
-        let materialized_bytes = self.files.values().try_fold(0u64, |n, f| {
-            n.checked_add(f.materialized_bytes())
-                .ok_or_else(|| invalid("private materialization total overflow"))
-        })?;
-        let verification_read_bytes = self.files.values().try_fold(0u64, |n, f| {
-            n.checked_add(f.verification_read_bytes())
-                .ok_or_else(|| invalid("private verify total overflow"))
+            readback_bytes = readback_bytes
+                .checked_add(file.readback_bytes())
+                .ok_or_else(|| invalid("private readback total overflow"))?;
+            materialized_bytes = materialized_bytes
+                .checked_add(file.materialized_bytes())
+                .ok_or_else(|| invalid("private materialization total overflow"))?;
+            verification_read_bytes = verification_read_bytes
+                .checked_add(file.verification_read_bytes())
+                .ok_or_else(|| invalid("private verify total overflow"))?;
+            Ok(())
         })?;
         self.require_source_excluded()?;
         Ok(
@@ -2574,7 +2625,10 @@ fn allocate_domain_with_memory(
     };
     pair.shadow
         .validate_volume_extent(&ctl(&volume, 0x00560000, &[], 1024)?)?;
-    let mut files = BTreeMap::new();
+    // Placeholders are opened again by their file IDs on this volume when
+    // the run's memory has room for only some of them open.
+    let mut files = placeholders::Placeholders::new(memory.as_ref().map(|m| m.payer()));
+    files.bind(&volume, &pair.shadow.volume_path()?)?;
     let mut sparse_targets = BTreeMap::new();
     let needs_carriers = input.any(|item| {
         item.sparse.is_some_and(|s| !s.allocated.is_empty())
@@ -2689,10 +2743,40 @@ fn allocate_domain_with_memory(
     // Its descriptor is constant rather than derived from source ACLs.
     let sd = private_descriptor()?;
     let mut system_directory_indices = Vec::new();
+    // Directories and ordinary files made ahead (`parallel`), taken here in
+    // index order. Off without a payer, or switched off.
+    let create_payer = memory
+        .as_ref()
+        .map(|m| m.payer())
+        .zip(parallel::create_helpers());
+    let mut ahead = parallel::Ahead::default();
     (|| -> io::Result<()> {
         for index in 0..input.len() {
             failing_object.set(index);
             allocation_progress(1, index as u64);
+            if let Some((payer, helpers)) = &create_payer
+                && ahead.wants_look_at(index)
+            {
+                ahead = parallel::look_ahead(
+                    index,
+                    input,
+                    &root,
+                    pair.shadow.identity.partition_bytes,
+                    payer.as_ref(),
+                    *helpers,
+                    files.round_limit(),
+                    |at| {
+                        failing_object.set(at);
+                        input.before_mutation(0)
+                    },
+                    |at, item| {
+                        failing_object.set(at);
+                        input.before_mutation(0)?;
+                        make_private_directory(&root, item, &sd, at)
+                    },
+                )?;
+                failing_object.set(index);
+            }
             let owner = input.object(index)?;
             let item = owner.input();
             let row_memory = memory
@@ -2751,8 +2835,7 @@ fn allocate_domain_with_memory(
                     // Fresh-only CreateDirectory refuses every collision. Do not
                     // merge, adopt, clear or delete an existing child directory.
                     input.before_mutation(0)?;
-                    create(&path, &private, index, None)?;
-                    let handle = open(&path, true, true)?;
+                    let handle = create_directory_with_handle(&path, &private, index)?;
                     let id = info(&handle, 18, 24)?;
                     if id[..8] != info(&metadata_targets[&0], 18, 24)?[..8]
                         || system_identities
@@ -2820,39 +2903,16 @@ fn allocate_domain_with_memory(
                 continue;
             }
             if item.directory {
-                let private = Input {
-                    components: item.components,
-                    additional_names: &[],
-                    directory: true,
-                    times: item.times,
-                    attributes: 16,
-                    security: &sd,
-                    expected_api_security: None,
-                    extended_attributes: None,
-                    reparse: None,
-                    // The directory is made with its source's mark, while
-                    // it is empty: what is made inside it afterwards may
-                    // depend on the mark.
-                    case_sensitive: item.case_sensitive,
-                    payload: &[],
-                    expected_length: None,
-                    expected_sha256: None,
-                    source_offset: None,
-                    source_runs: vec![],
-                    named_streams: Vec::new(),
-                    sparse: None,
+                // A directory made ahead had its mutation check before it
+                // was made.
+                let handle = match ahead.take_directory(index) {
+                    Some(made) => made?,
+                    None => {
+                        input.before_mutation(0)?;
+                        make_private_directory(&root, &item, &sd, index)?
+                    }
                 };
-                input.before_mutation(0)?;
-                create(
-                    &format!("{root}{}", item.components.join("\\")),
-                    &private,
-                    index,
-                    None,
-                )?;
-                metadata_targets.insert(
-                    index,
-                    open(&format!("{root}{}", item.components.join("\\")), true, true)?,
-                );
+                metadata_targets.insert(index, handle);
                 // A directory's named streams, made beside it as a file's
                 // are: their data is placed and supplied like any other
                 // named stream's. (Admitted only where they are carried.)
@@ -2889,12 +2949,16 @@ fn allocate_domain_with_memory(
                             pair.shadow.identity.partition_bytes,
                             base,
                         )?;
-                        files.insert(key, stream);
+                        files.insert(key, stream)?;
                     }
                 }
             } else {
                 let key = StreamKey::unnamed(index);
-                input.before_mutation(0)?;
+                // A file made ahead had its mutation check before it was made.
+                let made = ahead.take(index);
+                if made.is_none() {
+                    input.before_mutation(0)?;
+                }
                 if let Some(layout) = item.sparse {
                     let target = sparse_stream::Target::create(
                         &root,
@@ -2914,22 +2978,27 @@ fn allocate_domain_with_memory(
                         pair.shadow.identity.partition_bytes,
                     )?;
                 } else {
-                    files.insert(
-                        key.clone(),
-                        unwritten::PrivatePlaceholder::allocate_named(
+                    let placeholder = match made {
+                        Some(made) => made?,
+                        None => unwritten::PrivatePlaceholder::allocate_named(
                             &root,
                             item.components,
                             item.logical_length(),
                             pair.shadow.identity.partition_bytes,
                         )?,
-                    );
+                    };
+                    files.insert(key.clone(), placeholder)?;
                 }
                 for named in &item.named_streams {
                     input.before_mutation(0)?;
+                    let held;
                     let base = if let Some(target) = sparse_targets.get(&key) {
                         &target.file
                     } else {
-                        files[&key].metadata_handle()
+                        held = files
+                            .get(&key)?
+                            .ok_or_else(|| invalid("private base placeholder absent"))?;
+                        held.metadata_handle()
                     };
                     if let Some(layout) = named.sparse {
                         let target = sparse_stream::Target::create(
@@ -2978,7 +3047,7 @@ fn allocate_domain_with_memory(
                             pair.shadow.identity.partition_bytes,
                             base,
                         )?;
-                        files.insert(StreamKey::named(index, named.name_utf16), stream);
+                        files.insert(StreamKey::named(index, named.name_utf16), stream)?;
                     }
                 }
             }
@@ -3012,30 +3081,15 @@ fn allocate_domain_with_memory(
         input.before_mutation(0)?;
         crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
     }
-    let mut stream_slots = BTreeMap::new();
-    let mut next = input.len();
-    for key in files.keys() {
-        let slot = if key.name_utf16.is_empty() {
-            key.object_index
-        } else {
-            let n = next;
-            next += 1;
-            n
-        };
-        let slot_memory = memory
-            .as_ref()
-            .map(|m| memory::slot_bytes(key).and_then(|n| m.working(n)))
-            .transpose()?;
-        stream_slots.insert(slot, key.clone());
-        if let (Some(memory), Some(guard)) = (&memory, slot_memory) {
-            memory.retain(guard, memory::slot_bytes(key)?)?;
-        }
+    let stream_slots = StreamSlots::new(input.len(), &files);
+    if let Some(memory) = &memory {
+        stream_slots.retain(memory)?;
     }
     let metadata_input_sha256 = {
         let _digest_memory = memory.as_ref().map(|m| m.metadata_digest()).transpose()?;
         metadata::input_digest_domain(input)?
     };
-    let tree = PrivateTree {
+    let mut tree = PrivateTree {
         files,
         stream_slots,
         sparse_targets,
@@ -3051,8 +3105,8 @@ fn allocate_domain_with_memory(
         events,
         privileges,
         reparse_privileges,
-        original_coordinates: BTreeMap::new(),
-        materialized_tails: BTreeMap::new(),
+        original_coordinates: placeholders::Coordinates::new(),
+        materialized_tails: placeholders::Tails::default(),
         placement_started: false,
         placement_complete: false,
         recovery_origin: None,
@@ -3062,12 +3116,14 @@ fn allocate_domain_with_memory(
         system_payloads_started: false,
         system_payloads_complete: false,
         metadata_targets,
+        metadata_files: None,
         metadata_input_sha256,
         metadata_object_limit: maximum_objects,
         metadata_resource_admission: resource_admission,
         construction_enrollment,
         memory,
     };
+    tree.bound_placeholder_handles()?;
     tree.require_source_excluded()?;
     tree.require_dedicated_shadow_boundary()?;
     if let Some(memory) = &tree.memory {
@@ -3082,6 +3138,41 @@ fn allocate_domain_with_memory(
     drop(sd);
     drop(global_query_memory);
     Ok(tree)
+}
+
+/// A directory of the user namespace, made fresh with the private
+/// descriptor and its source's case-sensitive mark, while it is empty: what
+/// is made inside it afterwards may depend on the mark.
+fn make_private_directory(
+    root: &str,
+    item: &Input<'_>,
+    sd: &[u8],
+    index: usize,
+) -> io::Result<File> {
+    let private = Input {
+        components: item.components,
+        additional_names: &[],
+        directory: true,
+        times: item.times,
+        attributes: 16,
+        security: sd,
+        expected_api_security: None,
+        extended_attributes: None,
+        reparse: None,
+        case_sensitive: item.case_sensitive,
+        payload: &[],
+        expected_length: None,
+        expected_sha256: None,
+        source_offset: None,
+        source_runs: vec![],
+        named_streams: Vec::new(),
+        sparse: None,
+    };
+    create_directory_with_handle(
+        &format!("{root}{}", item.components.join("\\")),
+        &private,
+        index,
+    )
 }
 
 pub(super) fn private_descriptor() -> io::Result<Vec<u8>> {

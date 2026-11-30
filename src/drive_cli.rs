@@ -25,6 +25,19 @@ mod resource;
 #[path = "drive_staging.rs"]
 mod staging;
 
+/// The value of `--progress`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressMode {
+    /// A bar where the output is a console, JSON rows where it is not.
+    Auto,
+    /// A bar with the time left, redrawn in place.
+    Bar,
+    /// One JSON row every two seconds, as scripts read it.
+    Json,
+    /// No progress.
+    None,
+}
+
 /// The value of `--verify`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyMode {
@@ -132,6 +145,15 @@ pub struct DriveArgs {
     /// clusters most data is copied through the working storage instead.
     #[arg(long, requires = "drive", value_parser = ["4096", "65536"])]
     pub target_cluster_bytes: Option<String>,
+    /// Exclude this program's own process from Microsoft Defender real-time
+    /// scanning until the run ends (`add`), or not (`skip`). Without it a
+    /// run at a terminal asks once the volume is confirmed, and an
+    /// unattended one (--yes, no terminal) adds nothing. Only an exclusion
+    /// this run added is removed: when the run ends, or by --recover after
+    /// an interruption. With --check, says what `add` would do.
+    #[arg(long, requires = "drive", value_enum, value_name = "add|skip",
+        conflicts_with_all = ["list", "recover"])]
+    pub defender_exclusion: Option<crate::defender_exclusion::Choice>,
     /// Finish an interrupted run from its conversion directory, as printed
     /// in its "To recover:" line. With --rollback, undo it instead.
     // (The checksum is asked for where the directory is read: the folder of
@@ -180,14 +202,23 @@ pub struct DriveArgs {
     /// native verification. Older journals retain their recorded policy.
     #[arg(long, requires = "drive", value_enum, value_name = "MODE")]
     pub verify: Option<VerifyMode>,
+    /// How progress is shown: a bar with the time left where the output is
+    /// a console, one JSON row every two seconds where it is redirected
+    /// (auto, the default); or bar, json or none.
+    #[arg(long, value_enum, value_name = "auto|bar|json|none")]
+    pub progress: Option<ProgressMode>,
+    /// Say why as well as what before the question: what the verification
+    /// proves, what is left to Windows and where the recovery records are.
+    #[arg(long, requires = "drive")]
+    pub explain: bool,
     /// The earlier spelling of --verify thorough, kept for scripts.
     #[arg(long, hide = true, requires = "drive")]
     pub verify_full_content: bool,
-    /// Experimental: reduce the working storage by not saving what unused
-    /// NTFS space holds, so a rollback does not restore it. It first moves
-    /// files on the volume through NTFS; those moves are not undone if the
-    /// run stops later. Refused with --verify thorough and on a volume with
-    /// shadow copies.
+    /// Experimental: reduce working storage by omitting unused NTFS bytes
+    /// from the rollback payload. Whole-disk data conversions can move files
+    /// through NTFS before freezing, and those moves survive cancellation.
+    /// Offline Windows uses allocation from the frozen source directly.
+    /// Requires fast verification and a volume without shadow copies.
     #[arg(long, requires = "drive", conflicts_with = "verify_full_content")]
     pub minimize_scratch: bool,
     /// Check the volume while it stays online: nothing is frozen, formatted
@@ -238,13 +269,11 @@ pub struct DriveArgs {
     /// the same.
     #[arg(long, requires = "drive", conflicts_with_all = ["list", "recover", "rollback"])]
     pub recheck_everything: bool,
-    /// A ceiling on the memory the run may use, in MiB. Without it a run
-    /// fits itself to the machine: it takes up to two thirds of the memory
-    /// that is free when it starts and, where a volume needs more, goes on
-    /// with the page file and is slower. With a limit it never goes beyond
-    /// it: --check says what a volume needs at least, and a limit below
-    /// that is refused before anything is built. Give a recovery the limit
-    /// too if it should keep to one.
+    /// A ceiling on the run's tracked memory reservations, in MiB. The
+    /// Windows process can use more memory than the reservation ceiling.
+    /// Without a limit the run sizes its budget from the machine and can
+    /// use the page file if needed. --check estimates the volume's needs.
+    /// Recovery also accepts the option.
     #[arg(long, value_name = "MIB", conflicts_with = "list", value_parser = clap::value_parser!(u64).range(256..=16_777_216))]
     pub memory_limit: Option<u64>,
     /// Laboratory: sample the worker's call stack a hundred times a second
@@ -358,8 +387,10 @@ fn confirmation_prompt(mode: crate::execution_mode::ExecutionMode) -> &'static s
 fn describe_verification(policy: crate::verification_policy::VerificationPolicy) -> &'static str {
     if policy.is_full_content() {
         "Verification: thorough (--verify thorough): every stream's complete contents are read and hashed."
-    } else {
+    } else if crate::explain::on() {
         "Verification: fast, the default: data that stays in place is proven by the identity of its extents; everything else is read and checksummed. --verify thorough reads every stream in full."
+    } else {
+        "Verification: fast, the default (--verify thorough reads every stream in full)."
     }
 }
 
@@ -382,7 +413,7 @@ impl DriveArgs {
     pub const DIAGNOSE_REFUSES: &'static [(&'static str, &'static str)] = &[
         (
             "--minimize-scratch",
-            "it moves files on the source before preparation starts",
+            "it can move files on the source before preparation starts",
         ),
         (
             "--restart-media",
@@ -523,6 +554,13 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             n2r_win32::stack_sampler::start(output.clone());
         }
         crate::panic_report::install();
+        crate::explain::set(args.explain);
+        n2r_win32::console::set_mode(match args.progress.unwrap_or(ProgressMode::Auto) {
+            ProgressMode::Auto => None,
+            ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
+            ProgressMode::Json => Some(n2r_win32::console::Mode::Json),
+            ProgressMode::None => Some(n2r_win32::console::Mode::None),
+        });
         // Says once if Windows' drive optimization runs during a conversion (#132).
         if args.drive.is_some() || args.recover.is_some() {
             n2r_win32::maintenance_watch::start();
@@ -532,6 +570,7 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let result = windows::run(args);
+                n2r_win32::console::finish();
                 n2r_win32::perf::finish();
                 result
             })
@@ -1104,6 +1143,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 std::path::absolute(&directory)
                     .with_context(|| format!("resolving the folder {}", directory.display()))?
             };
+            // Whatever the recovery finds: the Defender exclusion an
+            // interrupted run added goes now, before anything can stop it.
+            crate::defender_exclusion::settle_interrupted(&named);
             if let Some(run) = crate::resource_partition_alpha::recognise_run(&named)? {
                 ensure!(
                     args.recovery_sha256.is_none() && args.resume_workspace.is_none(),
@@ -1299,6 +1341,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             None
         };
         if selected.partition.contains_running_windows == Some(true) {
+            not_on_a_restart_route(args.defender_exclusion);
             return running_windows_route(&args, &inventory, &selected, mode);
         }
         // Inventory is routing only. The partition path independently probes
@@ -1367,6 +1410,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 !n2r_win32::mbr_layout::is_mbr_disk(&before.binding.identity.disk_guid),
                 "the selected volume's disk is MBR, and the converter takes volumes on GPT disks only. Nothing was changed."
             );
+            not_on_a_restart_route(args.defender_exclusion);
             return super::partition::convert(&args, selected, before, windows, &authority);
         }
         ensure!(
@@ -1552,27 +1596,44 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             n2r_win32::target_cluster::bytes() / 1024
         );
-        println!(
-            "Windows will report the converted volume's actual developer designation and trust state."
-        );
+        let explain = crate::explain::on();
+        if explain {
+            println!(
+                "Windows will report the converted volume's actual developer designation and trust state."
+            );
+        }
         let verification_policy = args.verification_policy()?;
-        println!(
-            "Mode: allocation-bounded (compares and writes only the ranges the new ReFS allocates; free space is not verified)"
-        );
+        if explain {
+            println!(
+                "Mode: allocation-bounded (compares and writes only the ranges the new ReFS allocates; free space is not verified)"
+            );
+        } else {
+            println!("Mode: allocation-bounded (free space is not verified)");
+        }
         println!("{}", describe_verification(verification_policy));
-        if verification_policy.is_fast()
+        if explain
+            && verification_policy.is_fast()
             && !args.recheck_everything
             && mode != crate::execution_mode::ExecutionMode::Diagnose
         {
             println!("{VERIFIES_ONCE}");
         }
-        println!(
-            "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
-        );
+        if explain {
+            println!(
+                "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
+            );
+        }
         if args.minimize_scratch {
             println!(
                 "Reduced scratch: rollback restores allocated NTFS data and metadata; unused-space contents may change. Volumes with VSS snapshots or hosted diff areas are refused."
             );
+            if crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
+                .uses_live_prealignment(before.binding.layout_profile)
+            {
+                println!(
+                    "NTFS may move files before the source is frozen. Those moves survive cancellation and rollback."
+                );
+            }
         }
         if let Some(decision) = boot_geometry {
             super::boot::describe_geometry(decision);
@@ -1610,6 +1671,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             Some(super::boot::GeometryDecision::Shrink { shrink_bytes, .. }) => Some(shrink_bytes),
             _ => None,
         };
+        let mut observed_handles = None;
         if !args.windows_boot_volume {
             // A data volume's objects with a feature ReFS does not have are
             // counted and listed, and made plain only once agreed below.
@@ -1646,6 +1708,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         println!("Note: {note}");
                     }
                     if let Some(estimate) = &report.estimate {
+                        observed_handles = Some(estimate.projected_handles()?);
                         println!("Nothing was found that refuses it. What this run takes:");
                         for line in super::precheck::describe(estimate, target_cluster) {
                             println!("  {line}");
@@ -1685,6 +1748,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         ""
                     }
                 ),
+                super::precheck::Outcome::ScratchLimited { reason } => println!(
+                    "The online check ran out of working storage. {reason}. The run examines the volume again once it is frozen."
+                ),
             }
             if let (Some(shrink_bytes), crate::execution_mode::ExecutionMode::Diagnose) =
                 (shrink, mode)
@@ -1694,6 +1760,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 return Ok(match checked {
                     super::precheck::Outcome::Changing { .. } => EXIT_CHECK_INCONCLUSIVE,
+                    super::precheck::Outcome::ScratchLimited { .. } => 1,
                     super::precheck::Outcome::Read(_) => 0,
                 });
             }
@@ -1707,7 +1774,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             current.binding == before.binding && current.filesystem == "NTFS",
             "selected drive identity changed while awaiting confirmation"
         );
-        convert_selected(
+        let defender = crate::defender_exclusion::offer(args.defender_exclusion)?;
+        // Added once the run's folder exists, and removed here whichever
+        // way the run returns; a process that is ended leaves it to
+        // --recover, by the record in that folder.
+        let mut exclusion = None;
+        let result = convert_selected(
             args.scratch_directory,
             before,
             selected,
@@ -1717,7 +1789,25 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             mode,
             boot_geometry,
             listing_root,
-        )
+            observed_handles,
+            defender,
+            &mut exclusion,
+        );
+        if let Some(exclusion) = exclusion {
+            exclusion.finish();
+        }
+        result
+    }
+    /// What a run that converts after a restart says of
+    /// `--defender-exclusion add`: the conversion runs in Windows' recovery
+    /// environment, where Defender does not run, and a restart is an end of
+    /// this process that nothing here could remove an exclusion at.
+    fn not_on_a_restart_route(choice: Option<crate::defender_exclusion::Choice>) {
+        if choice == Some(crate::defender_exclusion::Choice::Add) {
+            println!(
+                "Microsoft Defender exclusion: not added, because this volume is converted after a restart, in Windows' recovery environment, where Defender does not scan."
+            );
+        }
     }
     /// What a run says, before it asks, of the partitions that share the
     /// source's disk: which they are, and what happens to their volumes.
@@ -1891,16 +1981,26 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         windows: [u32; 3],
         target_format: &str,
         target_cluster: u64,
+        target_sector: u32,
     ) {
         let qualification = crate::capability_evidence::release_qualification().ok();
         let edition = n2r_win32::run_environment::windows_edition(windows).ok();
+        let revision = n2r_win32::run_environment::windows_revision().ok();
         let evidence = qualification
             .as_ref()
             .map(|record| record.profiles.as_slice())
             .zip(edition);
         println!(
             "{}",
-            target_qualification_line(evidence, route, windows[2], target_format, target_cluster)
+            target_qualification_line(
+                evidence,
+                route,
+                windows[2],
+                revision,
+                target_format,
+                target_cluster,
+                target_sector,
+            )
         );
     }
 
@@ -1908,8 +2008,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         evidence: Option<(&[crate::capability_evidence::ReleaseProfile], u32)>,
         route: &str,
         build: u32,
+        revision: Option<u32>,
         target_format: &str,
         target_cluster: u64,
+        target_sector: u32,
     ) -> String {
         let Some((profiles, edition)) = evidence else {
             return "Release qualification evidence is unavailable for this executable.".into();
@@ -1920,8 +2022,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 row.route == route
                     && row.windows_build == build
                     && row.windows_edition == edition
+                    && row
+                        .windows_revision
+                        .is_none_or(|observed| Some(observed) == revision)
                     && row.target_format == target_format
                     && u64::from(row.target_cluster_bytes) == target_cluster
+                    && row
+                        .target_sector_bytes
+                        .is_none_or(|observed| observed == target_sector)
             })
             .map(|row| (clean(&row.refs_version), clean(&row.case_id)))
             .unzip();
@@ -1934,7 +2042,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         cases.sort_unstable();
         cases.dedup();
         format!(
-            "Release qualification exercised this Windows and target profile with ReFS {}. See adjacent QUALIFICATION.json for case IDs {}.",
+            "Release qualification recorded matching Windows and target cases with ReFS {}. See adjacent QUALIFICATION.json for case IDs {} and their observed geometry.",
             versions.join(", "),
             cases.join(", ")
         )
@@ -2113,7 +2221,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             target_cluster / 1024
         );
-        print_target_qualification("data", windows, &target_format.to_string(), target_cluster);
+        print_target_qualification(
+            "data",
+            windows,
+            &target_format.to_string(),
+            target_cluster,
+            before.binding.identity.logical_sector_bytes,
+        );
         if let super::boot::GeometryDecision::Shrink {
             target_bytes,
             shrink_bytes,
@@ -2130,6 +2244,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 n2r_win32::windows_build::lab_builds()
             );
         }
+        // What `--defender-exclusion add` would do, from Defender's own
+        // answers; nothing is changed.
+        println!("{}", crate::defender_exclusion::check());
         let (os_root, work_root, journal) =
             working_volume(args.scratch_directory.as_deref(), &before)?;
         let parent = working_directory(args.scratch_directory.clone(), &os_root, &work_root)?;
@@ -2179,6 +2296,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     fn check_exit_code(outcome: &super::precheck::Outcome) -> u8 {
         match outcome {
             super::precheck::Outcome::Changing { .. } => EXIT_CHECK_INCONCLUSIVE,
+            super::precheck::Outcome::ScratchLimited { .. } => 1,
             super::precheck::Outcome::Read(report) if !report.refusals.is_empty() => {
                 EXIT_CHECK_REFUSALS
             }
@@ -2198,19 +2316,18 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         boot_geometry: Option<super::boot::GeometryDecision>,
         // The drive root to list before and after, for --compare-listing.
         compare_listing: Option<String>,
+        observed_handles: Option<u64>,
+        defender: Option<crate::defender_exclusion::Offer>,
+        exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
     ) -> Result<u8> {
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
-        ensure!(
-            space.available_bytes_to_caller >= 4 * 1024 * 1024 * 1024,
-            "working volume {work_root} lacks space for the conversion: {} bytes available, 4 GiB required",
+        let journal_bytes = super::resource::bootstrap_journal_budget(
+            space.available_bytes_to_caller,
+        ).with_context(|| format!(
+            "working volume {work_root} has {} free bytes and cannot reserve the recovery journal",
             space.available_bytes_to_caller
-        );
-        let reserve = (space.available_bytes_to_caller / 4).min(16 * 1024 * 1024 * 1024);
-        // Journal and literal backing share one measured pool. Encoded
-        // zeros/copies must not strand an unused fixed backing fraction.
-        let usable = space.available_bytes_to_caller - reserve;
-        let journal_bytes = usable / 4096 * 4096;
+        ))?;
         let id = new_run_id()?;
         let parent = working_directory(scratch, &os_root, &work_root)?;
         let run = parent.join(&id);
@@ -2231,6 +2348,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             &run.join(super::left_behind::TOKEN_RECORD),
             &super::left_behind::TokenRecord::of_this_process(token),
         )?;
+        // Before the run opens the volume's files; its record is in `run`.
+        *exclusion = defender.and_then(|offer| offer.add_for_run(&run));
         let mut selection = serde_json::json!({"selected":selected,"source":before,"confirmation":"interactive affirmative","journal_budget_bytes":journal_bytes,"requested_target_format":target_format,"explicit_trust_or_filter_configuration_requested":false,"source_write_authority":false,"lab_hold_point":n2r_win32::lab_hold::armed()});
         if crate::review::chosen() {
             // Read back only to refuse resuming this run's preparation
@@ -2247,10 +2366,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             &format!("{}\\", before.binding.volume_path()?),
             mode,
         )?;
-        if let Some(root) = &compare_listing {
-            // Before anything of this run touches the volume.
-            super::listing::before(root, &run)?;
-        }
+        let compare_listing = if let Some(root) = compare_listing {
+            let marked_root = super::listing::before(&root, &run)?;
+            Some((root, marked_root))
+        } else {
+            None
+        };
         // The ledger of what this run makes plain files of is kept here.
         crate::plain_consent::keep_ledger_in(&run);
         let native_creation_admission =
@@ -2364,12 +2485,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             if minimize_scratch {
                 crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
             } else {
-                Default::default()
+                crate::selected_capacity::SelectedCapacityPolicy::OldZeroActualBytesV1
             },
             provider_commitment,
             0,
             staged.staging_allocation_meter(),
             mode,
+            observed_handles,
         );
         let output = run.join("conversion");
         match result {
@@ -2475,14 +2597,15 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     "Conversion completed. Recovery records: {}",
                     output.display()
                 );
-                if let Some(root) = &compare_listing {
+                if let Some((root, marked_root)) = &compare_listing {
                     // The conversion stands whatever this finds or fails at.
                     // The decision the run took when it admitted the
                     // source, for the same Windows and kind of volume.
                     let case_marks = n2r_win32::directory_case::CaseMarkCarry::of_this_windows(
                         before.binding.layout_profile
                             == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
-                    )?;
+                    )?
+                    .with_source_root(*marked_root);
                     // The objects this run made plain files, as it kept
                     // them when the source was frozen: held apart by the
                     // content verdict, and left out of the listing's.
@@ -2680,15 +2803,22 @@ mod tests {
             route: "data".into(),
             windows_build: 26300,
             windows_edition: 48,
+            windows_revision: None,
             refs_version: "3.14".into(),
             target_format: "dev-drive".into(),
             target_cluster_bytes: 4096,
+            target_sector_bytes: None,
+            source_fixture_geometry: None,
             boot_files: None,
         };
         let profiles = [
             data("lived-in"),
             data("lived-in"),
-            data("converted-idle"),
+            ReleaseProfile {
+                windows_revision: Some(9457),
+                target_sector_bytes: Some(512),
+                ..data("converted-idle")
+            },
             ReleaseProfile {
                 route: "boot".into(),
                 ..data("full-system")
@@ -2707,21 +2837,39 @@ mod tests {
                 Some((&profiles, 48)),
                 "data",
                 26300,
+                Some(9457),
                 "dev-drive",
-                4096
+                4096,
+                512,
             ),
-            "Release qualification exercised this Windows and target profile with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs converted-idle, lived-in."
+            "Release qualification recorded matching Windows and target cases with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs converted-idle, lived-in and their observed geometry."
         );
         assert_eq!(
             windows::target_qualification_line(
                 Some((&profiles, 79)),
                 "data",
                 26300,
+                Some(9457),
                 "dev-drive",
-                4096
+                4096,
+                512,
             ),
             "This Windows and target profile was not exercised by the release qualification."
         );
+        for (revision, sectors) in [(Some(9458), 512), (Some(9457), 4096), (None, 512)] {
+            assert_eq!(
+                windows::target_qualification_line(
+                    Some((&profiles[2..3], 48)),
+                    "data",
+                    26300,
+                    revision,
+                    "dev-drive",
+                    4096,
+                    sectors,
+                ),
+                "This Windows and target profile was not exercised by the release qualification."
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -2734,9 +2882,12 @@ mod tests {
             route: "restart".into(),
             windows_build: 26300,
             windows_edition: 48,
+            windows_revision: Some(9457),
             refs_version: "3.14".into(),
             target_format: format.into(),
             target_cluster_bytes: 4096,
+            target_sector_bytes: None,
+            source_fixture_geometry: None,
             boot_files: None,
         };
         let profiles = [
@@ -2756,17 +2907,19 @@ mod tests {
                 Some((&profiles, edition)),
                 "restart",
                 build,
+                Some(9457),
                 target,
                 4096,
+                512,
             )
         };
         assert_eq!(
             line(26300, 48, "dev-drive"),
-            "Release qualification exercised this Windows and target profile with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-w11-postflush-resume."
+            "Release qualification recorded matching Windows and target cases with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-w11-postflush-resume and their observed geometry."
         );
         assert_eq!(
             line(26300, 48, "standard"),
-            "Release qualification exercised this Windows and target profile with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-standard."
+            "Release qualification recorded matching Windows and target cases with ReFS 3.14. See adjacent QUALIFICATION.json for case IDs restart-standard and their observed geometry."
         );
         for mismatch in [line(26100, 48, "dev-drive"), line(26300, 79, "standard")] {
             assert_eq!(
@@ -2775,7 +2928,15 @@ mod tests {
             );
         }
         assert_eq!(
-            windows::target_qualification_line(None, "restart", 26300, "dev-drive", 4096),
+            windows::target_qualification_line(
+                None,
+                "restart",
+                26300,
+                None,
+                "dev-drive",
+                4096,
+                512
+            ),
             "Release qualification evidence is unavailable for this executable."
         );
     }
@@ -2934,6 +3095,40 @@ mod tests {
         );
         assert!(said.contains("--recovery-sha256 ab --rollback"), "{said}");
         assert!(said.contains("writable"), "{said}");
+    }
+
+    #[test]
+    fn a_defender_exclusion_is_asked_for_by_name_and_said_by_a_check() {
+        use crate::defender_exclusion::Choice;
+        assert_eq!(parse(&[]).unwrap().defender_exclusion, None);
+        assert_eq!(
+            parse(&["--defender-exclusion", "add"])
+                .unwrap()
+                .defender_exclusion,
+            Some(Choice::Add)
+        );
+        assert_eq!(
+            parse(&["--defender-exclusion", "skip", "--yes"])
+                .unwrap()
+                .defender_exclusion,
+            Some(Choice::Skip)
+        );
+        // A check takes it, to say what a run with it would do.
+        assert!(parse(&["--defender-exclusion", "add", "--check"]).is_ok());
+        assert!(parse(&["--defender-exclusion", "always"]).is_err());
+        // Not without a volume, and not with a recovery, which removes an
+        // exclusion its run added by that run's record.
+        assert!(Cli::try_parse_from(["ntfs2refs", "--defender-exclusion", "add"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ntfs2refs",
+                "--recover",
+                "S:\\run",
+                "--defender-exclusion",
+                "add"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -91,6 +91,27 @@ impl LaneSource for n2r_win32::GeneralFrozenPartition {
             }))
     }
 }
+/// The live partition the data-volume check reads, still in use: its lanes
+/// read a little earlier than the reader would, which the check admits.
+impl LaneSource for n2r_win32::GeneralPartitionReader {
+    fn source_length(&self) -> u64 {
+        self.byte_len()
+    }
+    fn prefetch_lanes(&self, count: usize) -> io::Result<Option<Lanes>> {
+        let mut events = Vec::new();
+        Ok(self
+            .read_lanes_if_available(count, &mut events)?
+            .map(|lanes| {
+                (
+                    lanes
+                        .into_iter()
+                        .map(|lane| Box::new(lane) as Box<dyn LaneRead>)
+                        .collect(),
+                    n2r_win32::GeneralPartitionReader::MAX_READ_BYTES,
+                )
+            }))
+    }
+}
 impl<T: LaneSource + ?Sized> LaneSource for &mut T {
     fn prefetch_lanes(&self, count: usize) -> io::Result<Option<Lanes>> {
         (**self).prefetch_lanes(count)
@@ -341,8 +362,31 @@ impl LanePrefetch {
     ) -> Result<Option<Self>> {
         if !n2r_win32::verify_policy::verifies_once()
             || n2r_win32::verify_policy::full_unremembered()
-            || source.source_length() != length
         {
+            return Ok(None);
+        }
+        Self::open_lanes(source, length, scratch)
+    }
+    /// [`Self::open`] for the inspection of a volume still in use, which
+    /// admits nothing and runs before the run's verification policy is set:
+    /// lanes wherever the run does not recheck everything. What it hashes
+    /// of streams is nothing, so nothing of their contents is read ahead.
+    pub(crate) fn open_for_preparation<S: LaneSource + ?Sized>(
+        source: &S,
+        length: u64,
+        scratch: &SourceScratch,
+    ) -> Result<Option<Self>> {
+        if crate::resource_preparation::recheck_everything() {
+            return Ok(None);
+        }
+        Self::open_lanes(source, length, scratch)
+    }
+    fn open_lanes<S: LaneSource + ?Sized>(
+        source: &S,
+        length: u64,
+        scratch: &SourceScratch,
+    ) -> Result<Option<Self>> {
+        if source.source_length() != length {
             return Ok(None);
         }
         // Each lane: its device buffer, its handle and its thread's stack.
@@ -352,7 +396,7 @@ impl LanePrefetch {
             return Ok(None);
         };
         let Some(lanes) = source.prefetch_lanes(LANES).context(
-            "source inspection: opening read lanes of the frozen source to read the MFT scan's reads ahead",
+            "source inspection: opening read lanes of the source to read the MFT scan's reads ahead",
         )?
         else {
             return Ok(None);

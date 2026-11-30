@@ -273,6 +273,7 @@ impl<'a> PreparedView<'a> {
 pub(crate) struct OfflinePreparedVerification {
     metadata: ReopenedVerificationMetadata,
     owner: n2r_win32::offline_environment::OfflineSourceOwnerToken,
+    policy: crate::verification_policy::VerificationPolicy,
 }
 impl OfflinePreparedVerification {
     pub(crate) fn open(
@@ -285,7 +286,11 @@ impl OfflinePreparedVerification {
         Ok(Self {
             metadata,
             owner: owner.clone(),
+            policy: recovery.verification_policy(),
         })
+    }
+    pub(crate) fn policy(&self) -> crate::verification_policy::VerificationPolicy {
+        self.policy
     }
     pub(crate) fn expected(&self) -> &PagedExpectedTree {
         self.metadata.expected()
@@ -359,9 +364,11 @@ impl ReopenedVerificationMetadata {
         let maps = match recovery.map_artifact() {
             Some(artifact) => {
                 let budget = admission.map_page_budget()?;
+                // The reader's pages and one chunk at a time, as for a
+                // reopened map (`super::ReopenedVerificationMetadata`): not
+                // the largest row the budget admits.
                 let bytes = u64::from(budget.max_page_bytes)
                     .checked_mul(8)
-                    .and_then(|n| n.checked_add(admission.budget.max_row_bytes))
                     .and_then(|n| n.checked_add(1024 * 1024))
                     .context("recovered map working memory overflow")?;
                 let ram = arena.reserve_ram(bytes)?;

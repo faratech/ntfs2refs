@@ -127,6 +127,35 @@ impl ResourceBudget {
     }
 }
 
+/// How native row payloads consume the separately enforced wire budget.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum NativeRowAccounting {
+    #[default]
+    LegacyHex,
+    RawChunks,
+}
+
+impl NativeRowAccounting {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::LegacyHex)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ExpectedDigestEncoding {
+    #[default]
+    LegacyPrettyJson,
+    CompactJsonV1,
+}
+
+impl ExpectedDigestEncoding {
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::LegacyPrettyJson)
+    }
+}
+
 /// Complete actual source counts, authenticated by the caller's frozen raw
 /// inspection pin. Saved JSON preserves these facts for recovery; it cannot
 /// recreate the frozen owner, native observation or fresh Apply certificate.
@@ -145,6 +174,10 @@ pub struct SourceResourceAdmission {
     pub native_pages: MetadataPageBudget,
     pub expected_pages: MetadataPageBudget,
     pub map_pages: MetadataPageBudget,
+    #[serde(default, skip_serializing_if = "NativeRowAccounting::is_legacy")]
+    native_row_accounting: NativeRowAccounting,
+    #[serde(default, skip_serializing_if = "ExpectedDigestEncoding::is_legacy")]
+    expected_digest_encoding: ExpectedDigestEncoding,
 }
 impl SourceResourceAdmission {
     pub fn new(
@@ -170,6 +203,8 @@ impl SourceResourceAdmission {
             native_pages: pages,
             expected_pages: pages,
             map_pages: pages,
+            native_row_accounting: NativeRowAccounting::RawChunks,
+            expected_digest_encoding: ExpectedDigestEncoding::CompactJsonV1,
         };
         value.validate()?;
         Ok(value)
@@ -199,16 +234,136 @@ impl SourceResourceAdmission {
         value.validate()?;
         Ok(value)
     }
+    /// Schema 3: the admission of a new run, which counts the handles a
+    /// run actually holds and the per-object indexes it actually leases
+    /// ([`Self::held_handles`], [`Self::leased_index_bytes`]) rather than a
+    /// handle for every object and stream and 384 bytes an object
+    /// (schemas 1 and 2, whose arithmetic recorded publications keep).
+    /// `windows` pins the Windows native allocation as schema 2 does; its
+    /// pages tell a schema-3 admission's purpose
+    /// ([`Self::windows_native_allocation`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_held(
+        source_inspection_sha256: [u8; 32],
+        mft_records: u64,
+        raw_identities: u64,
+        files: u64,
+        directories: u64,
+        data_streams: u64,
+        budget: ResourceBudget,
+        windows: bool,
+    ) -> io::Result<Self> {
+        let pages = budget.page_budget()?;
+        let value = Self {
+            schema_version: 3,
+            source_inspection_sha256,
+            mft_records,
+            raw_identities,
+            files,
+            directories,
+            data_streams,
+            budget,
+            source_pages: pages,
+            native_pages: if windows {
+                budget.windows_native_page_budget()?
+            } else {
+                pages
+            },
+            expected_pages: pages,
+            map_pages: pages,
+            native_row_accounting: NativeRowAccounting::RawChunks,
+            expected_digest_encoding: ExpectedDigestEncoding::CompactJsonV1,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+    /// Whether this admission pins the Windows native allocation: schema 2,
+    /// or schema 3 with the Windows native pages. (The two native page
+    /// budgets never coincide: a workable budget's scratch is at least
+    /// 3,584 bytes, and an eighth of it equals three sixteenths only below
+    /// 32.)
+    pub fn windows_native_allocation(self) -> bool {
+        match self.schema_version {
+            2 => true,
+            3 => self
+                .budget
+                .windows_native_page_budget()
+                .is_ok_and(|windows| self.native_pages == windows),
+            _ => false,
+        }
+    }
+    /// Whether `other` admits the very same resources as this one: the same
+    /// source pin, counts, budget, page shares (the Windows native
+    /// allocation among them) and artifact formats, whichever of the
+    /// Windows schemas (2, or 3 with the Windows pages) each was recorded
+    /// with. A cache made under schema 2 is the same contract as a
+    /// schema-3 admission of the same facts; any fact that differs is not.
+    pub fn same_windows_resources_as(self, other: Self) -> bool {
+        let mut neutral = self;
+        neutral.schema_version = other.schema_version;
+        matches!(self.schema_version, 2 | 3)
+            && matches!(other.schema_version, 2 | 3)
+            && self.windows_native_allocation()
+            && other.windows_native_allocation()
+            && neutral == other
+    }
+    /// The data-stream handles a schema-3 run is projected to hold at once:
+    /// a window of the handle slots, a quarter of them, never more than
+    /// there are files. The constructor holds a file's handles while it
+    /// writes it, not for the whole run.
+    pub fn data_stream_handle_window(self) -> u64 {
+        self.files.min(self.budget.handle_slots / 4)
+    }
+    /// The handles a schema-3 run is projected to hold at once: every
+    /// directory and named-stream carrier, which stay open, the window of
+    /// data-stream handles, and the eight the volume's fences count. The
+    /// carriers are counted as the named streams (`data_streams - files`),
+    /// one each at most; a sparse stream's target is not counted here (the
+    /// admission has no count of them): the tree holds every handle it
+    /// opens to the same slots as it opens it.
+    pub fn held_handles(self) -> io::Result<u64> {
+        let overflow = || io::Error::other("source owned handle count overflow");
+        let named = self
+            .data_streams
+            .checked_sub(self.files)
+            .ok_or_else(overflow)?;
+        self.directories
+            .checked_add(named)
+            .and_then(|n| n.checked_add(self.data_stream_handle_window()))
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(overflow)
+    }
+    /// The per-object indexes a schema-3 run leases: the native
+    /// observation's two row directories (24 bytes a row each, a row a raw
+    /// identity) and the expected tree's object directory (24 bytes an
+    /// object). What else a run holds of an object it holds in working
+    /// storage, through a window of the ledger.
+    pub fn leased_index_bytes(self) -> io::Result<u64> {
+        self.raw_identities
+            .checked_mul(48)
+            .and_then(|n| {
+                self.objects()
+                    .ok()
+                    .and_then(|o| o.checked_mul(24))
+                    .and_then(|o| n.checked_add(o))
+            })
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| io::Error::other("source index byte count overflow"))
+    }
     pub fn objects(self) -> io::Result<u64> {
         self.files
             .checked_add(self.directories)
             .ok_or_else(|| io::Error::other("source object count overflow"))
     }
     pub fn projected_handles(self) -> io::Result<u64> {
-        self.data_streams
+        Self::handles_for(self.files, self.directories, self.data_streams)
+    }
+    /// Count every projected object/stream owner before a new budget is pinned.
+    pub fn handles_for(files: u64, directories: u64, streams: u64) -> io::Result<u64> {
+        streams
             .checked_mul(2)
-            .and_then(|n| n.checked_add(self.files))
-            .and_then(|n| n.checked_add(self.directories))
+            .and_then(|n| n.checked_add(files))
+            .and_then(|n| n.checked_add(directories))
             .and_then(|n| n.checked_add(8))
             .ok_or_else(|| io::Error::other("source owned handle count overflow"))
     }
@@ -218,17 +373,33 @@ impl SourceResourceAdmission {
         let native_pages = match self.schema_version {
             1 => pages,
             2 => self.budget.windows_native_page_budget()?,
+            // Either share; which one says the run's purpose.
+            3 if self.windows_native_allocation() => self.budget.windows_native_page_budget()?,
+            3 => pages,
             _ => return Err(io::Error::other("unknown source resource admission schema")),
         };
-        // Per-entry state covers scalar source/native identity indexes and
-        // target/map ordinal indexes. Large bytes remain in paged records.
-        let indexes = self.raw_identities.checked_mul(256).and_then(|n| {
-            self.objects()
-                .ok()
-                .and_then(|o| o.checked_add(self.data_streams))
-                .and_then(|o| o.checked_mul(64))
-                .and_then(|o| n.checked_add(o))
-        });
+        // Schemas 1 and 2: per-entry state covers scalar source/native
+        // identity indexes and target/map ordinal indexes, and a handle is
+        // projected for every object and two for every stream. Schema 3:
+        // what the run leases per object and the handles it holds at once.
+        let (indexes, handles) = if self.schema_version == 3 {
+            // More files than streams is refused below with the rest.
+            (
+                self.leased_index_bytes().ok(),
+                self.held_handles().unwrap_or(u64::MAX),
+            )
+        } else {
+            (
+                self.raw_identities.checked_mul(256).and_then(|n| {
+                    self.objects()
+                        .ok()
+                        .and_then(|o| o.checked_add(self.data_streams))
+                        .and_then(|o| o.checked_mul(64))
+                        .and_then(|o| n.checked_add(o))
+                }),
+                self.projected_handles()?,
+            )
+        };
         if self.source_inspection_sha256 == [0; 32]
             || self.directories == 0
             || self.raw_identities == 0
@@ -237,7 +408,7 @@ impl SourceResourceAdmission {
             || self.objects()? > self.raw_identities
             || self.files > self.data_streams
             || !indexes.is_some_and(|n| n <= self.budget.retained_index_bytes)
-            || self.projected_handles()? > self.budget.handle_slots
+            || handles > self.budget.handle_slots
             || self.source_pages != pages
             || self.native_pages != native_pages
             || self.expected_pages != pages
@@ -278,10 +449,38 @@ impl SourceResourceAdmission {
     pub fn semantic_byte_budget(self) -> u64 {
         self.budget.scratch_bytes / 16
     }
-    /// Decoded native row bytes occupy the same HEX-encoded native artifact;
-    /// this is not an additional disk reservation or constructor allowance.
+    /// Keep the recorded artifact formats when rebuilding a selector for a
+    /// held observation. The new selector still derives its live counts,
+    /// identity and resource budget independently.
+    pub fn with_artifact_formats_of(mut self, observed: Self) -> Self {
+        self.native_row_accounting = observed.native_row_accounting;
+        self.expected_digest_encoding = observed.expected_digest_encoding;
+        self
+    }
+
+    pub fn uses_compact_expected_digest(self) -> bool {
+        !self.expected_digest_encoding.is_legacy()
+    }
+
+    /// New expected-tree digests consume the encoded compact rows. The
+    /// physical expected-page limit already bounds that complete stream.
+    pub fn expected_semantic_byte_budget(self) -> u64 {
+        if self.uses_compact_expected_digest() {
+            self.expected_pages.max_file_bytes
+        } else {
+            self.semantic_byte_budget()
+        }
+    }
+
+    /// Native row bytes occupy the same, separately bounded page file.
+    /// Existing admissions keep the recorded allowance for hex chunks. New
+    /// admissions count raw payload bytes against the full wire allowance;
+    /// the page writer still charges framing, keys and page indexes to it.
     pub fn native_semantic_byte_budget(self) -> u64 {
-        self.native_pages.max_file_bytes / 2
+        match self.native_row_accounting {
+            NativeRowAccounting::LegacyHex => self.native_pages.max_file_bytes / 2,
+            NativeRowAccounting::RawChunks => self.native_pages.max_file_bytes,
+        }
     }
     /// How many streams, runs, extents and planned steps the placement of
     /// the new volume's data may index.
@@ -301,6 +500,39 @@ impl SourceResourceAdmission {
         usize::try_from(self.budget.retained_index_bytes / 128).map_err(io::Error::other)
     }
     pub fn validate_constructor_metadata(self, value: &impl Serialize) -> io::Result<u64> {
+        // Constructor inputs stream from the authenticated expected tree one
+        // row at a time. New trees charge the compact view against that tree's
+        // admitted wire allowance. The pretty representation was only counted,
+        // but its whitespace could exhaust the legacy share after the actual
+        // objects had already fit and been validated.
+        self.count_metadata(
+            value,
+            self.expected_semantic_byte_budget(),
+            self.uses_compact_expected_digest(),
+            "constructor metadata",
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn validate_allocation_witness_metadata(
+        self,
+        value: &impl Serialize,
+    ) -> io::Result<u64> {
+        self.count_metadata(
+            value,
+            self.semantic_byte_budget(),
+            false,
+            "allocation witness",
+        )
+    }
+
+    fn count_metadata(
+        self,
+        value: &impl Serialize,
+        maximum: u64,
+        compact: bool,
+        kind: &str,
+    ) -> io::Result<u64> {
         self.validate()?;
         struct Counter {
             used: u64,
@@ -312,20 +544,25 @@ impl SourceResourceAdmission {
                     .used
                     .checked_add(bytes.len() as u64)
                     .filter(|n| *n <= self.maximum)
-                    .ok_or_else(|| {
-                        io::Error::other("constructor metadata exceeds pinned resource budget")
-                    })?;
+                    .ok_or_else(|| io::Error::other("serialized byte limit exceeded"))?;
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let mut counter = Counter {
-            used: 0,
-            maximum: self.semantic_byte_budget(),
+        let mut counter = Counter { used: 0, maximum };
+        let result = if compact {
+            serde_json::to_writer(&mut counter, value)
+        } else {
+            serde_json::to_writer_pretty(&mut counter, value)
         };
-        serde_json::to_writer_pretty(&mut counter, value).map_err(io::Error::other)?;
+        result.map_err(|error| {
+            io::Error::other(format!(
+                "{kind} serialization failed after {} bytes (admitted {maximum}): {error}",
+                counter.used
+            ))
+        })?;
         Ok(counter.used)
     }
     #[cfg(windows)]
@@ -695,6 +932,91 @@ mod tests {
     use crate::plain_ledger::{
         DeclaredDrops, LEDGER_KIND, LedgerRow, LedgerState, PlainKind, PlainLedger, declare,
     };
+
+    #[test]
+    fn native_row_accounting_preserves_legacy_admissions_and_wire_caps() {
+        let resource = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 1 << 30,
+            scratch_bytes: 8 << 30,
+            page_bytes: METADATA_PAGE_BYTES,
+            max_row_bytes: 4 << 20,
+            retained_index_bytes: 256 << 20,
+            handle_slots: 10_000,
+        };
+        for new in [
+            SourceResourceAdmission::new,
+            SourceResourceAdmission::new_windows,
+        ] {
+            let current = new([7; 32], 100, 30, 10, 5, 10, resource).unwrap();
+            let mut legacy_json = serde_json::to_value(current).unwrap();
+            assert_eq!(
+                legacy_json
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("native_row_accounting"),
+                Some(serde_json::json!("raw-chunks"))
+            );
+            assert_eq!(
+                legacy_json
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("expected_digest_encoding"),
+                Some(serde_json::json!("compact-json-v1"))
+            );
+            let legacy: SourceResourceAdmission =
+                serde_json::from_value(legacy_json.clone()).unwrap();
+            legacy.validate().unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(), legacy_json);
+            assert_eq!(legacy.native_pages, current.native_pages);
+            assert_eq!(legacy.budget, current.budget);
+            assert_eq!(
+                legacy.native_semantic_byte_budget(),
+                legacy.native_pages.max_file_bytes / 2
+            );
+            assert_eq!(
+                current.native_semantic_byte_budget(),
+                current.native_pages.max_file_bytes
+            );
+            assert_eq!(
+                legacy.expected_semantic_byte_budget(),
+                legacy.semantic_byte_budget()
+            );
+            assert_eq!(
+                current.expected_semantic_byte_budget(),
+                current.expected_pages.max_file_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_stream_uses_its_recorded_encoding_and_budget() {
+        let budget = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 64 << 20,
+            scratch_bytes: 8 << 20,
+            page_bytes: 4096,
+            max_row_bytes: 4096,
+            retained_index_bytes: 1 << 20,
+            handle_slots: 1024,
+        };
+        let current = SourceResourceAdmission::new([7; 32], 100, 30, 10, 5, 10, budget).unwrap();
+        let legacy = SourceResourceAdmission {
+            expected_digest_encoding: ExpectedDigestEncoding::LegacyPrettyJson,
+            ..current
+        };
+        let rows = vec![0u8; (current.semantic_byte_budget() / 2) as usize];
+        assert_eq!(
+            current.validate_constructor_metadata(&rows).unwrap(),
+            current.semantic_byte_budget() + 1,
+        );
+        assert!(legacy.validate_constructor_metadata(&rows).is_err());
+        #[cfg(windows)]
+        assert!(current.validate_allocation_witness_metadata(&rows).is_err());
+
+        let too_large = vec![0u8; (current.expected_semantic_byte_budget() / 2) as usize];
+        assert!(current.validate_constructor_metadata(&too_large).is_err());
+    }
 
     #[test]
     fn the_new_tree_is_counted_with_exactly_its_declared_drops() {

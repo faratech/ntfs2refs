@@ -57,7 +57,22 @@ try {
     $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($png)
     $decoder = Wait-Result ($decoderType::CreateAsync($stream)) $decoderType
     $bitmap = Wait-Result ($decoder.GetSoftwareBitmapAsync()) $bitmapType
-    (Wait-Result ($engine.RecognizeAsync($bitmap)) $resultType).Lines | ForEach-Object { $_.Text }
+    $lines = @((Wait-Result ($engine.RecognizeAsync($bitmap)) $resultType).Lines | ForEach-Object {
+        $first = $_.Words | Select-Object -First 1
+        [pscustomobject]@{ Y = $first.BoundingRect.Y; X = $first.BoundingRect.X; Text = $_.Text }
+    } | Sort-Object Y, X | ForEach-Object { $_.Text })
+    # WinRT can drop the middle of this WinPE prompt where the cursor meets
+    # the console border. Normalize only the observed, standalone final line.
+    # The harness retains the original frame and checks the runner's receipt.
+    if ($lines.Count -gt 0 -and $lines[-1] -ceq 'X: stem32>') {
+        $lines[-1] = 'X:\Windows\System32>'
+    }
+    foreach ($line in $lines) {
+        # The console font can make the digit in this standalone receipt look
+        # like a capital I. The echoed command contains %errorlevel% instead.
+        if ($line -ceq 'LAB-ROLLBACK-EXIT-I') { 'LAB-ROLLBACK-EXIT-1' }
+        else { $line }
+    }
 } finally {
     if ($bitmap) { $bitmap.Dispose() }
     if ($stream) { $stream.Dispose() }

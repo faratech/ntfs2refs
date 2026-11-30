@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 };
 
 pub(crate) fn ioctl(file: &File, code: u32, input: &[u8], capacity: usize) -> IoctlQuery {
+    crate::perf::add_call(crate::perf::Point::Controls);
     // The response is written into this thread's query buffer; the bytes the
     // call reports as returned are the only ones copied out.
     let (bytes, native_error) = crate::query_scratch::with(capacity, |response| {
@@ -228,24 +229,6 @@ pub(crate) fn retrieval_capture_resource(
         crate::retrieval_paging::Limits::for_resource_bytes(evidence_bytes)?,
     )
 }
-/// A file's mapping from VCN `start` to `limit` and no further, within the
-/// limits of a resource row of `evidence_bytes`: what a move of that range
-/// is held to by a run that verifies each thing once. The file's complete
-/// mapping takes a query for every thousand extents it is in; this takes
-/// one for a range that lies in a few.
-pub(crate) fn retrieval_range_capture_resource(
-    file: &File,
-    evidence_bytes: usize,
-    start: u64,
-    limit: u64,
-) -> io::Result<crate::retrieval_paging::Capture> {
-    crate::retrieval_paging::assemble_range_while_asking(
-        crate::retrieval_paging::Limits::for_resource_bytes(evidence_bytes)?,
-        start,
-        limit,
-        |vcn, capacity| ioctl(file, layout::GET_RETRIEVAL, &vcn.to_le_bytes(), capacity),
-    )
-}
 fn retrieval_capture_with_limits(
     file: &File,
     limits: crate::retrieval_paging::Limits,
@@ -311,6 +294,7 @@ fn info_kept(
     length: usize,
     meaningful: impl FnOnce(&[u8]) -> usize,
 ) -> Query {
+    crate::perf::add_call(crate::perf::Point::Queries);
     crate::query_scratch::with(length, |response| {
         // SAFETY: aligned fixed-size output and a live borrowed handle.
         let ok = unsafe {
@@ -348,8 +332,13 @@ fn binding(q: &Query, r: &Request, id: &FileIdentity) -> io::Result<()> {
     }
     Ok(())
 }
-fn named(file: &File, r: &Request, name: &[u16]) -> io::Result<File> {
-    named_on_volume(file, &r.volume, name)
+fn named(
+    file: &File,
+    r: &Request,
+    name: &[u16],
+    root: Option<&crate::file_storage::HeldVolumeRoot>,
+) -> io::Result<File> {
+    named_on_volume_held(file, &r.volume, name, root)
 }
 
 /// Opens the named stream of a held file. The file is named by its path
@@ -357,14 +346,30 @@ fn named(file: &File, r: &Request, name: &[u16]) -> io::Result<File> {
 /// which is checked to lie on the pinned volume: the volume-GUID form of the
 /// same question goes to the mount manager for every stream, and its
 /// answers stall unpredictably.
+#[cfg(test)]
 fn named_on_volume(file: &File, volume_root: &str, name: &[u16]) -> io::Result<File> {
-    let device_path =
-        crate::file_storage::device_path_on_volume(file, volume_root).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("source path is outside pinned volume: {error}"),
-            )
-        })?;
+    named_on_volume_held(file, volume_root, name, None)
+}
+
+/// [`named_on_volume`], with the volume's device taken from `root`, held by
+/// the caller, where it is given: the root is then not opened and closed
+/// again for every stream.
+fn named_on_volume_held(
+    file: &File,
+    volume_root: &str,
+    name: &[u16],
+    root: Option<&crate::file_storage::HeldVolumeRoot>,
+) -> io::Result<File> {
+    let device_path = match root {
+        Some(root) => root.device_path_on_volume(file, volume_root),
+        None => crate::file_storage::device_path_on_volume(file, volume_root),
+    }
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("source path is outside pinned volume: {error}"),
+        )
+    })?;
     // The same object by its device path, through the global root of the
     // object namespace.
     let mut path: Vec<u16> = r"\\?\GLOBALROOT"
@@ -381,6 +386,7 @@ fn named_on_volume(file: &File, volume_root: &str, name: &[u16]) -> io::Result<F
         return Err(io::Error::other("named stream path exceeds bound"));
     }
     path.push(0);
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: terminated bounded path; read attributes only, share all and
     // open reparse points themselves. The new handle's identity is verified
     // before issuing any retrieval query.
@@ -412,6 +418,7 @@ const READ_FLAGS: u32 = 0x0220_0000;
 const _: () = assert!(READ_FLAGS & 0x0010_0000 == 0);
 
 fn read_handle(file: &File, id: &FileIdentity, named_stream: bool) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     // Named streams originated from CreateFileW, so ReOpenFile retains their
     // stream. Default streams reopen by ID using the existing volume hint.
     let h = if named_stream {
@@ -607,8 +614,8 @@ fn hash_stream(
         // Windows reads only if the stream's valid data runs to its end
         // (past it Windows reads zeros), and the raw reading's valid data
         // length is what made it plain. So Windows is asked that, without
-        // reading the stream; its identity and EOF are still queried here,
-        // before and after. Where it does not answer that the valid data
+        // reading the stream; its identity and EOF are still queried here
+        // before (and after, in a run that does not verify once). Where it does not answer that the valid data
         // runs to the end (the query fails, is not supported, or says
         // otherwise), the stream is read as every other stream is.
         let valid = skip_read
@@ -629,6 +636,15 @@ fn hash_stream(
             crate::logical_hash::read(&mut data, expected, budget)
         }
     };
+    // In a run that verifies once, a stream whose contents were not read
+    // (proved by its extents, or plain with its valid data to its end) is
+    // not asked for its identity and size again: only the region query, if
+    // any, was made through this handle since, on the frozen source.
+    if not_read(&out) && crate::verify_policy::verifies_once() {
+        out.identity_after = out.identity_before.clone();
+        out.standard_after = out.standard_before.clone();
+        return out;
+    }
     let after = info(&data, 18, 24);
     let valid = binding(&after, r, id);
     out.identity_after = Some(after);
@@ -648,9 +664,25 @@ fn hash_stream(
     }
     out
 }
+/// Whether a stream's observation read none of its contents: it was proved
+/// by its extents, or is plain and Windows said its valid data runs to its
+/// end.
+fn not_read(hash: &StreamHash) -> bool {
+    matches!(
+        hash.outcome.status,
+        crate::logical_hash::Status::NotReadExtentIdentityV1
+            | crate::logical_hash::Status::NotReadPlainRunsV1
+    )
+}
 /// `extent_identity_streams` are the selectors that prove this object's
 /// streams by their extents: the request's own, or with paged selectors the
 /// object's row of them (borrowed, where a request was once cloned per object).
+///
+/// `known_identity`: the FILE_ID_INFO the caller has just read through
+/// `file`, with only queries since. Where the first stream listed is the
+/// default one, it is that stream's identity before its observation, not
+/// asked for again. `root`: the volume's root held by the caller, through
+/// which each named stream's device path is found.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture(
     file: &File,
@@ -661,7 +693,10 @@ pub(crate) fn capture(
     evidence_limit: usize,
     extent_context: Option<ExtentContext>,
     plain: &[Vec<u16>],
+    known_identity: Option<&Query>,
+    root: Option<&crate::file_storage::HeldVolumeRoot>,
 ) -> (StreamCapture, Vec<StreamHash>) {
+    let mut known_identity = known_identity;
     let mut hashes = vec![];
     let resource = match request_resource_bytes(r) {
         Ok(resource) => resource,
@@ -726,10 +761,13 @@ pub(crate) fn capture(
             retrieval: None,
             retrieval_continuation: vec![],
         };
+        // Only the first stream's observation follows the caller's query
+        // with nothing but queries between.
+        let known = known_identity.take();
         let owned = if entry.name.is_empty() {
             None
         } else {
-            match named(file, r, &entry.name) {
+            match named(file, r, &entry.name, root) {
                 Ok(f) => Some(f),
                 Err(e) => {
                     q.open_error = Some(e.raw_os_error().unwrap_or(13));
@@ -740,7 +778,10 @@ pub(crate) fn capture(
             }
         };
         let f = owned.as_ref().unwrap_or(file);
-        let before = info(f, 18, 24);
+        let before = match known {
+            Some(known) if owned.is_none() => known.clone(),
+            _ => info(f, 18, 24),
+        };
         if let Err(e) = binding(&before, r, id) {
             q.binding_error = Some(e.to_string());
             q.identity_before = Some(before);
@@ -809,8 +850,16 @@ pub(crate) fn capture(
                 skip_read,
             )
         };
+        // As in `hash_stream`: where the stream's contents were not read, in
+        // a run that verifies once, only its mapping was asked of this handle
+        // since its identity, which is not asked for again.
+        let after = if not_read(&hash) && crate::verify_policy::verifies_once() {
+            q.identity_before.clone()
+        } else {
+            None
+        };
         hashes.push(hash);
-        let after = info(f, 18, 24);
+        let after = after.unwrap_or_else(|| info(f, 18, 24));
         if let Err(e) = binding(&after, r, id) {
             q.binding_error = Some(e.to_string());
         }

@@ -11,7 +11,10 @@ use crate::plain_ledger::{
     REPARSE_POINT, SPARSE_FILE,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+};
 
 pub const SYMLINK_TAG: u32 = 0xa000_000c;
 const SYSTEM_VOLUME_INFORMATION: &str = "\\System Volume Information";
@@ -221,6 +224,113 @@ impl Comparison {
 }
 
 const DIFFERENCE_LIMIT: usize = 500;
+
+#[derive(Default)]
+struct DifferenceReport {
+    count: usize,
+    kinds: BTreeMap<String, usize>,
+    first: BinaryHeap<RankedDifference>,
+}
+
+struct RankedDifference {
+    difference: Difference,
+    ordinal: usize,
+}
+
+impl RankedDifference {
+    fn key(&self) -> (&str, &str, usize) {
+        (&self.difference.path, &self.difference.what, self.ordinal)
+    }
+}
+
+impl PartialEq for RankedDifference {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for RankedDifference {}
+
+impl Ord for RankedDifference {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl PartialOrd for RankedDifference {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl DifferenceReport {
+    fn push(&mut self, path: &str, kind: &str, what: String) {
+        let ordinal = self.count;
+        self.count += 1;
+        match self.kinds.get_mut(kind) {
+            Some(count) => *count += 1,
+            None => {
+                self.kinds.insert(kind.to_owned(), 1);
+            }
+        }
+        if self.has_room_for(path, &what, ordinal) {
+            self.keep(RankedDifference {
+                difference: Difference {
+                    path: path.to_owned(),
+                    kind: kind.to_owned(),
+                    what,
+                },
+                ordinal,
+            });
+        }
+    }
+
+    fn has_room_for(&self, path: &str, what: &str, ordinal: usize) -> bool {
+        self.first.len() < DIFFERENCE_LIMIT
+            || self
+                .first
+                .peek()
+                .is_some_and(|last| (path, what, ordinal) < last.key())
+    }
+
+    fn keep(&mut self, candidate: RankedDifference) {
+        if self.first.len() == DIFFERENCE_LIMIT {
+            *self.first.peek_mut().expect("full difference heap") = candidate;
+        } else {
+            self.first.push(candidate);
+        }
+    }
+
+    // The nested comparison has already counted all differences and kept its
+    // first details. Any detail it discarded also falls outside our first
+    // details. Ties keep the old observation order across both comparisons.
+    fn merge(&mut self, other: Comparison) {
+        for (offset, difference) in other.differences.into_iter().enumerate() {
+            let ordinal = self.count + offset;
+            if self.has_room_for(&difference.path, &difference.what, ordinal) {
+                self.keep(RankedDifference {
+                    difference,
+                    ordinal,
+                });
+            }
+        }
+        self.count += other.difference_count;
+        for (kind, count) in other.difference_kinds {
+            *self.kinds.entry(kind).or_default() += count;
+        }
+    }
+
+    fn finish(self) -> (usize, BTreeMap<String, usize>, Vec<Difference>) {
+        let details = self
+            .first
+            .into_sorted_vec()
+            .into_iter()
+            .map(|entry| entry.difference)
+            .collect();
+        (self.count, self.kinds, details)
+    }
+}
+
 /// Every difference the comparison accepts, by the name it is counted
 /// under in `Comparison::allowed`. Anything else is reported. Short names that
 /// became same-directory links are counted apart, in `short_names_as_links`.
@@ -318,6 +428,241 @@ pub fn compare_without_short_names(before: &[Record], after: &[Record]) -> Compa
     )
 }
 
+struct ManifestPaths<'a> {
+    before: &'a [Record],
+    after: &'a [Record],
+    unordered: Option<UnorderedManifestPaths<'a>>,
+}
+
+struct UnorderedManifestPaths<'a> {
+    before: BTreeSet<&'a str>,
+    after: BTreeMap<&'a str, &'a Record>,
+}
+
+impl<'a> ManifestPaths<'a> {
+    fn new(before: &'a [Record], after: &'a [Record]) -> Self {
+        // Capture writes records in path order. Walk those records directly
+        // when each path is unique, keeping the original lookup behavior for
+        // inputs written in a different order or containing duplicate paths.
+        let ordered =
+            |records: &[Record]| records.windows(2).all(|pair| pair[0].path < pair[1].path);
+        let unordered = (!ordered(before) || !ordered(after)).then(|| UnorderedManifestPaths {
+            before: before.iter().map(|record| record.path.as_str()).collect(),
+            after: after
+                .iter()
+                .map(|record| (record.path.as_str(), record))
+                .collect(),
+        });
+        Self {
+            before,
+            after,
+            unordered,
+        }
+    }
+
+    // The normal scan only moves forward. Alias lookups are independent of
+    // that scan and can ask for paths in any order.
+    fn ordered_get(
+        records: &'a [Record],
+        path: &str,
+        cursor: Option<&mut usize>,
+    ) -> Option<&'a Record> {
+        let at = if let Some(cursor) = cursor {
+            while records
+                .get(*cursor)
+                .is_some_and(|record| record.path.as_str() < path)
+            {
+                *cursor += 1;
+            }
+            *cursor
+        } else {
+            records.partition_point(|record| record.path.as_str() < path)
+        };
+        records.get(at).filter(|record| record.path == path)
+    }
+
+    fn after(&self, path: &str, cursor: Option<&mut usize>) -> Option<&'a Record> {
+        match &self.unordered {
+            Some(index) => index.after.get(path).copied(),
+            None => Self::ordered_get(self.after, path, cursor),
+        }
+    }
+
+    fn before_contains(&self, path: &str, cursor: Option<&mut usize>) -> bool {
+        match &self.unordered {
+            Some(index) => index.before.contains(path),
+            None => Self::ordered_get(self.before, path, cursor).is_some(),
+        }
+    }
+}
+
+fn link_groups(
+    records: &[Record],
+    include_system_volume_information: bool,
+) -> BTreeSet<BTreeSet<&str>> {
+    let mut by_group: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for record in records {
+        if let Some(group) = &record.link_group
+            && (include_system_volume_information
+                || !inside_system_volume_information(&record.path))
+        {
+            by_group
+                .entry(group)
+                .or_default()
+                .insert(record.path.as_str());
+        }
+    }
+    by_group
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .collect()
+}
+
+fn compare_link_groups<P: Ord + AsRef<str>>(
+    before: &BTreeSet<BTreeSet<P>>,
+    after: &BTreeSet<BTreeSet<P>>,
+    exact: bool,
+    differences: &mut DifferenceReport,
+) {
+    if exact {
+        for names in before.symmetric_difference(after) {
+            differences.push(
+                names.first().expect("nonempty hard-link group").as_ref(),
+                "hard-link set changed",
+                format!("hard-link set of {} names is not the same", names.len()),
+            );
+        }
+    } else {
+        for names in before.difference(after) {
+            differences.push(
+                names.first().expect("nonempty hard-link group").as_ref(),
+                "hard-link set not preserved",
+                format!("hard-link set of {} names is not preserved", names.len()),
+            );
+        }
+    }
+}
+
+fn report_appeared(
+    record: &Record,
+    exact: bool,
+    result: &mut Comparison,
+    differences: &mut DifferenceReport,
+) {
+    if !exact && inside_system_volume_information(&record.path) {
+        allow(ALLOWED_SYSTEM_VOLUME_INFORMATION, &mut result.allowed);
+    } else {
+        let kind = if exact {
+            "appeared afterwards"
+        } else {
+            "appeared after conversion"
+        };
+        differences.push(&record.path, kind, kind.to_owned());
+    }
+}
+
+fn advance_ordered<E>(
+    records: &mut impl Iterator<Item = Result<Record, E>>,
+    current: &mut Option<Record>,
+    groups: &mut BTreeMap<String, BTreeSet<String>>,
+    exact: bool,
+) -> Result<bool, E> {
+    let record = current.take().expect("current ordered record");
+    *current = records.next().transpose()?;
+    if current
+        .as_ref()
+        .is_some_and(|next| next.path <= record.path)
+    {
+        return Ok(false);
+    }
+    if let Some(group) = record.link_group
+        && (exact || !inside_system_volume_information(&record.path))
+    {
+        groups.entry(group).or_default().insert(record.path);
+    }
+    Ok(true)
+}
+
+/// Compare two path-ordered listings without retaining their records.
+/// Unordered or duplicate paths and declared short-name alias checks need
+/// the full comparison. In those cases the caller can rewind and use it.
+pub fn compare_ordered<E>(
+    mut before: impl Iterator<Item = Result<Record, E>>,
+    mut after: impl Iterator<Item = Result<Record, E>>,
+    exact: bool,
+    declared: Declared,
+) -> Result<Option<Comparison>, E> {
+    let mut result = Comparison::default();
+    let mut differences = DifferenceReport::default();
+    let mut before_groups = BTreeMap::new();
+    let mut after_groups = BTreeMap::new();
+    let mut was = before.next().transpose()?;
+    let mut is = after.next().transpose()?;
+    while was.is_some() || is.is_some() {
+        let order = match (&was, &is) {
+            (Some(was), Some(is)) => was.path.cmp(&is.path),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        if order != Ordering::Greater {
+            let record = was.as_ref().expect("current source record");
+            if !exact
+                && record
+                    .short_name
+                    .as_deref()
+                    .is_some_and(|short| short != parent_and_leaf(&record.path).1)
+            {
+                return Ok(None);
+            }
+            let matched = if order == Ordering::Equal {
+                is.as_ref()
+            } else {
+                None
+            };
+            result.before_objects += 1;
+            if exact {
+                compare_exact_record(record, matched, &mut differences);
+            } else {
+                report_declared_unreadable_before(record, &mut differences);
+                compare_declared_record(record, matched, declared, &mut result, &mut differences);
+            }
+            if !advance_ordered(&mut before, &mut was, &mut before_groups, exact)? {
+                return Ok(None);
+            }
+        }
+        if order != Ordering::Less {
+            result.after_objects += 1;
+            if order == Ordering::Greater {
+                report_appeared(
+                    is.as_ref().expect("current target record"),
+                    exact,
+                    &mut result,
+                    &mut differences,
+                );
+            }
+            if !advance_ordered(&mut after, &mut is, &mut after_groups, exact)? {
+                return Ok(None);
+            }
+        }
+    }
+    let before_groups = before_groups
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .collect();
+    let after_groups = after_groups
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .collect();
+    compare_link_groups(&before_groups, &after_groups, exact, &mut differences);
+    (
+        result.difference_count,
+        result.difference_kinds,
+        result.differences,
+    ) = differences.finish();
+    Ok(Some(result))
+}
+
 /// The comparison for a run that declared what it leaves behind.
 pub fn compare_declared(before: &[Record], after: &[Record], declared: Declared) -> Comparison {
     let dropped = declared.short_names_dropped;
@@ -326,31 +671,14 @@ pub fn compare_declared(before: &[Record], after: &[Record], declared: Declared)
         after_objects: after.len(),
         ..Comparison::default()
     };
-    let mut differences: Vec<Difference> = Vec::new();
-    let allow = |kind: &str, allowed: &mut BTreeMap<String, usize>| {
-        *allowed.entry(kind.to_owned()).or_default() += 1;
-    };
-    let after_by_path: BTreeMap<&str, &Record> = after
-        .iter()
-        .map(|record| (record.path.as_str(), record))
-        .collect();
-    let before_paths: BTreeSet<&str> = before.iter().map(|record| record.path.as_str()).collect();
+    let mut differences = DifferenceReport::default();
+    let paths = ManifestPaths::new(before, after);
+    let mut after_cursor = 0;
     let mut explained_after: BTreeSet<String> = BTreeSet::new();
 
     for record in before {
-        let mut differ = |kind: &str, what: String| {
-            differences.push(Difference {
-                path: record.path.clone(),
-                kind: kind.to_owned(),
-                what,
-            })
-        };
-        for error in &record.errors {
-            differ(
-                "unreadable before conversion",
-                format!("could not be read before conversion: {error}"),
-            );
-        }
+        report_declared_unreadable_before(record, &mut differences);
+        let mut differ = |kind: &str, what: String| differences.push(&record.path, kind, what);
         // An 8.3 name must survive as a same-directory link to the long name.
         // The converter links every separately stored short name whose text
         // is not exactly the long name, so the same test decides it here.
@@ -358,7 +686,7 @@ pub fn compare_declared(before: &[Record], after: &[Record], declared: Declared)
             let (parent, leaf) = parent_and_leaf(&record.path);
             if short != leaf {
                 let alias = join(parent, short);
-                match after_by_path.get(alias.as_str()) {
+                match paths.after(&alias, None) {
                     Some(link)
                         if link.reparse_tag == Some(SYMLINK_TAG)
                             && link.relative_link_target.as_deref() == Some(leaf)
@@ -367,7 +695,7 @@ pub fn compare_declared(before: &[Record], after: &[Record], declared: Declared)
                         result.short_names_as_links += 1;
                         explained_after.insert(alias);
                     }
-                    Some(_) if before_paths.contains(alias.as_str()) => {
+                    Some(_) if paths.before_contains(&alias, None) => {
                         // A real object of that name exists; it is compared on its own.
                     }
                     Some(_) => differ(
@@ -379,185 +707,183 @@ pub fn compare_declared(before: &[Record], after: &[Record], declared: Declared)
                 }
             }
         }
-        let Some(now) = after_by_path.get(record.path.as_str()) else {
-            if inside_system_volume_information(&record.path) {
-                allow(ALLOWED_SYSTEM_VOLUME_INFORMATION, &mut result.allowed);
-            } else {
-                differ(
-                    "missing after conversion",
-                    "missing after conversion".to_owned(),
-                );
-            }
-            continue;
-        };
-        if inside_system_volume_information(&record.path) {
-            allow(ALLOWED_SYSTEM_VOLUME_INFORMATION, &mut result.allowed);
-            continue;
-        }
-        for error in &now.errors {
-            differ(
-                "unreadable after conversion",
-                format!("could not be read after conversion: {error}"),
-            );
-        }
-        if now.directory != record.directory {
-            differ(
-                "file/directory kind changed",
-                "file/directory kind changed".to_owned(),
-            );
-            continue;
-        }
-        let (was, is) = (
-            attributes_for_comparison(record.attributes),
-            attributes_for_comparison(now.attributes),
+        compare_declared_record(
+            record,
+            paths.after(&record.path, Some(&mut after_cursor)),
+            declared,
+            &mut result,
+            &mut differences,
         );
-        if was != is {
-            if was & !COMPRESSED == is {
-                allow(ALLOWED_COMPRESSION_FLAG, &mut result.allowed);
-            } else {
-                differ(
-                    "attributes changed",
-                    format!(
-                        "attributes {:#x} became {:#x}",
-                        record.attributes, now.attributes
-                    ),
-                );
-            }
-        }
-        for (name, was, is) in [
-            ("creation time", record.created, now.created),
-            ("last write time", record.written, now.written),
-            ("change time", record.changed, now.changed),
-        ] {
-            if was != is {
-                differ(
-                    &format!("{name} changed"),
-                    format!("{name} {was} became {is}"),
-                );
-            }
-        }
-        if !record.directory && record.bytes != now.bytes {
-            differ(
-                "size changed",
-                format!("size {} became {}", record.bytes, now.bytes),
-            );
-        }
-        if record.sha256 != now.sha256 {
-            differ("content differs", "content differs".to_owned());
-        }
-        if record.streams != now.streams {
-            differ("named streams differ", "named streams differ".to_owned());
-        }
-        match (&record.security, &now.security) {
-            (Some(was), Some(is)) if was == is => (),
-            (Some(was), Some(is)) => {
-                let (was_base, _) = security_for_comparison(was);
-                let (is_base, _) = security_for_comparison(is);
-                if was_base == is_base {
-                    allow(ALLOWED_EMPTY_SYSTEM_ACL, &mut result.allowed);
-                } else {
-                    differ("security changed", format!("security {was} became {is}"));
-                }
-            }
-            (None, None) => (),
-            _ => differ(
-                "security unreadable on one side",
-                "security could not be read on one side".to_owned(),
-            ),
-        }
-        if record.reparse_tag != now.reparse_tag || record.reparse_sha256 != now.reparse_sha256 {
-            differ("reparse point differs", "reparse point differs".to_owned());
-        }
-        if record.extended_attributes != now.extended_attributes {
-            differ(
-                "extended attributes differ",
-                "extended attributes differ".to_owned(),
-            );
-        }
-        if let Some(what) = feature_view_differs(record, now) {
-            differ("feature view differs", what);
-        }
-        match (record.case_sensitive, now.case_sensitive) {
-            (true, false) if declared.case_marks_not_carried => result.case_marks_not_carried += 1,
-            (true, false) => differ(
-                "case-sensitive mark lost",
-                "the directory was marked case-sensitive and is not any more".to_owned(),
-            ),
-            (false, true) => differ(
-                "case-sensitive mark appeared",
-                "the directory was not marked case-sensitive and now is".to_owned(),
-            ),
-            _ => (),
-        }
-        if now.kernel_cache_attributes > record.kernel_cache_attributes {
-            differ(
-                "kernel cache attributes appeared",
-                "kernel cache attributes appeared".to_owned(),
-            );
-        } else if now.kernel_cache_attributes < record.kernel_cache_attributes {
-            allow(ALLOWED_KERNEL_CACHE, &mut result.allowed);
-        }
-        if record.links != now.links {
-            differ(
-                "hard-link count changed",
-                format!("hard-link count {} became {}", record.links, now.links),
-            );
-        }
     }
 
     // The same names must share one file before and after.
-    let groups = |records: &[Record]| -> BTreeSet<BTreeSet<String>> {
-        let mut by_group: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for record in records {
-            if let Some(group) = &record.link_group {
-                if !inside_system_volume_information(&record.path) {
-                    by_group
-                        .entry(group)
-                        .or_default()
-                        .insert(record.path.clone());
-                }
-            }
-        }
-        by_group
-            .into_values()
-            .filter(|names| names.len() > 1)
-            .collect()
-    };
-    let (before_groups, after_groups) = (groups(before), groups(after));
-    for names in before_groups.difference(&after_groups) {
-        differences.push(Difference {
-            path: names.iter().next().cloned().unwrap_or_default(),
-            kind: "hard-link set not preserved".to_owned(),
-            what: format!("hard-link set of {} names is not preserved", names.len()),
-        });
-    }
+    let (before_groups, after_groups) = (link_groups(before, false), link_groups(after, false));
+    compare_link_groups(&before_groups, &after_groups, false, &mut differences);
 
+    let mut before_cursor = 0;
     for record in after {
-        if before_paths.contains(record.path.as_str()) || explained_after.contains(&record.path) {
+        if paths.before_contains(&record.path, Some(&mut before_cursor))
+            || explained_after.contains(&record.path)
+        {
             continue;
         }
+        report_appeared(record, false, &mut result, &mut differences);
+    }
+
+    (
+        result.difference_count,
+        result.difference_kinds,
+        result.differences,
+    ) = differences.finish();
+    result
+}
+
+fn allow(kind: &str, allowed: &mut BTreeMap<String, usize>) {
+    *allowed.entry(kind.to_owned()).or_default() += 1;
+}
+
+fn report_declared_unreadable_before(record: &Record, differences: &mut DifferenceReport) {
+    for error in &record.errors {
+        differences.push(
+            &record.path,
+            "unreadable before conversion",
+            format!("could not be read before conversion: {error}"),
+        );
+    }
+}
+
+fn compare_declared_record(
+    record: &Record,
+    now: Option<&Record>,
+    declared: Declared,
+    result: &mut Comparison,
+    differences: &mut DifferenceReport,
+) {
+    let mut differ = |kind: &str, what: String| differences.push(&record.path, kind, what);
+    let Some(now) = now else {
         if inside_system_volume_information(&record.path) {
             allow(ALLOWED_SYSTEM_VOLUME_INFORMATION, &mut result.allowed);
         } else {
-            differences.push(Difference {
-                path: record.path.clone(),
-                kind: "appeared after conversion".to_owned(),
-                what: "appeared after conversion".to_owned(),
-            });
+            differ(
+                "missing after conversion",
+                "missing after conversion".to_owned(),
+            );
+        }
+        return;
+    };
+    if inside_system_volume_information(&record.path) {
+        allow(ALLOWED_SYSTEM_VOLUME_INFORMATION, &mut result.allowed);
+        return;
+    }
+    for error in &now.errors {
+        differ(
+            "unreadable after conversion",
+            format!("could not be read after conversion: {error}"),
+        );
+    }
+    if now.directory != record.directory {
+        differ(
+            "file/directory kind changed",
+            "file/directory kind changed".to_owned(),
+        );
+        return;
+    }
+    let (was, is) = (
+        attributes_for_comparison(record.attributes),
+        attributes_for_comparison(now.attributes),
+    );
+    if was != is {
+        if was & !COMPRESSED == is {
+            allow(ALLOWED_COMPRESSION_FLAG, &mut result.allowed);
+        } else {
+            differ(
+                "attributes changed",
+                format!(
+                    "attributes {:#x} became {:#x}",
+                    record.attributes, now.attributes
+                ),
+            );
         }
     }
-
-    differences.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.what.cmp(&b.what)));
-    result.difference_count = differences.len();
-    for difference in &differences {
-        *result
-            .difference_kinds
-            .entry(difference.kind.clone())
-            .or_default() += 1;
+    for (name, was, is) in [
+        ("creation time", record.created, now.created),
+        ("last write time", record.written, now.written),
+        ("change time", record.changed, now.changed),
+    ] {
+        if was != is {
+            differ(
+                &format!("{name} changed"),
+                format!("{name} {was} became {is}"),
+            );
+        }
     }
-    differences.truncate(DIFFERENCE_LIMIT);
-    result.differences = differences;
-    result
+    if !record.directory && record.bytes != now.bytes {
+        differ(
+            "size changed",
+            format!("size {} became {}", record.bytes, now.bytes),
+        );
+    }
+    if record.sha256 != now.sha256 {
+        differ("content differs", "content differs".to_owned());
+    }
+    if record.streams != now.streams {
+        differ("named streams differ", "named streams differ".to_owned());
+    }
+    match (&record.security, &now.security) {
+        (Some(was), Some(is)) if was == is => (),
+        (Some(was), Some(is)) => {
+            let (was_base, _) = security_for_comparison(was);
+            let (is_base, _) = security_for_comparison(is);
+            if was_base == is_base {
+                allow(ALLOWED_EMPTY_SYSTEM_ACL, &mut result.allowed);
+            } else {
+                differ("security changed", format!("security {was} became {is}"));
+            }
+        }
+        (None, None) => (),
+        _ => differ(
+            "security unreadable on one side",
+            "security could not be read on one side".to_owned(),
+        ),
+    }
+    if record.reparse_tag != now.reparse_tag || record.reparse_sha256 != now.reparse_sha256 {
+        differ("reparse point differs", "reparse point differs".to_owned());
+    }
+    if record.extended_attributes != now.extended_attributes {
+        differ(
+            "extended attributes differ",
+            "extended attributes differ".to_owned(),
+        );
+    }
+    if let Some(what) = feature_view_differs(record, now) {
+        differ("feature view differs", what);
+    }
+    match (record.case_sensitive, now.case_sensitive) {
+        (true, false) if declared.case_marks_not_carried => result.case_marks_not_carried += 1,
+        (true, false) => differ(
+            "case-sensitive mark lost",
+            "the directory was marked case-sensitive and is not any more".to_owned(),
+        ),
+        (false, true) => differ(
+            "case-sensitive mark appeared",
+            "the directory was not marked case-sensitive and now is".to_owned(),
+        ),
+        _ => (),
+    }
+    if now.kernel_cache_attributes > record.kernel_cache_attributes {
+        differ(
+            "kernel cache attributes appeared",
+            "kernel cache attributes appeared".to_owned(),
+        );
+    } else if now.kernel_cache_attributes < record.kernel_cache_attributes {
+        allow(ALLOWED_KERNEL_CACHE, &mut result.allowed);
+    }
+    if record.links != now.links {
+        differ(
+            "hard-link count changed",
+            format!("hard-link count {} became {}", record.links, now.links),
+        );
+    }
 }
 
 /// What the listing records of a feature ReFS does not have (EFS, WOF, a
@@ -597,180 +923,150 @@ pub fn compare_exact(before: &[Record], after: &[Record]) -> Comparison {
         after_objects: after.len(),
         ..Comparison::default()
     };
-    let mut differences: Vec<Difference> = Vec::new();
-    let after_by_path: BTreeMap<&str, &Record> = after
-        .iter()
-        .map(|record| (record.path.as_str(), record))
-        .collect();
-    let before_paths: BTreeSet<&str> = before.iter().map(|record| record.path.as_str()).collect();
+    let mut differences = DifferenceReport::default();
+    let paths = ManifestPaths::new(before, after);
+    let mut after_cursor = 0;
 
     for record in before {
-        let mut differ = |kind: &str, what: String| {
-            differences.push(Difference {
-                path: record.path.clone(),
-                kind: kind.to_owned(),
-                what,
-            })
-        };
-        for error in &record.errors {
-            differ(
-                "unreadable before",
-                format!("could not be read before: {error}"),
-            );
-        }
-        let Some(now) = after_by_path.get(record.path.as_str()) else {
-            differ("missing afterwards", "missing afterwards".to_owned());
-            continue;
-        };
-        for error in &now.errors {
-            differ(
-                "unreadable afterwards",
-                format!("could not be read afterwards: {error}"),
-            );
-        }
-        if now.directory != record.directory {
-            differ(
-                "file/directory kind changed",
-                "file/directory kind changed".to_owned(),
-            );
-            continue;
-        }
-        if record.attributes != now.attributes {
-            differ(
-                "attributes changed",
-                format!(
-                    "attributes {:#x} became {:#x}",
-                    record.attributes, now.attributes
-                ),
-            );
-        }
-        for (name, was, is) in [
-            ("creation time", record.created, now.created),
-            ("last write time", record.written, now.written),
-            ("change time", record.changed, now.changed),
-        ] {
-            if was != is {
-                differ(
-                    &format!("{name} changed"),
-                    format!("{name} {was} became {is}"),
-                );
-            }
-        }
-        if record.bytes != now.bytes {
-            differ(
-                "size changed",
-                format!("size {} became {}", record.bytes, now.bytes),
-            );
-        }
-        if record.short_name != now.short_name {
-            differ(
-                "short name changed",
-                format!(
-                    "short name {:?} became {:?}",
-                    record.short_name, now.short_name
-                ),
-            );
-        }
-        if record.sha256 != now.sha256 {
-            differ("content differs", "content differs".to_owned());
-        }
-        if record.streams != now.streams {
-            differ("named streams differ", "named streams differ".to_owned());
-        }
-        if record.security != now.security {
-            differ(
-                "security changed",
-                format!("security {:?} became {:?}", record.security, now.security),
-            );
-        }
-        if record.reparse_tag != now.reparse_tag
-            || record.reparse_sha256 != now.reparse_sha256
-            || record.relative_link_target != now.relative_link_target
-        {
-            differ("reparse point differs", "reparse point differs".to_owned());
-        }
-        if record.extended_attributes != now.extended_attributes {
-            differ(
-                "extended attributes differ",
-                "extended attributes differ".to_owned(),
-            );
-        }
-        if let Some(what) = feature_view_differs(record, now) {
-            differ("feature view differs", what);
-        }
-        if record.case_sensitive != now.case_sensitive {
-            differ(
-                "case-sensitive mark changed",
-                format!(
-                    "case-sensitive mark {} became {}",
-                    record.case_sensitive, now.case_sensitive
-                ),
-            );
-        }
-        if record.kernel_cache_attributes != now.kernel_cache_attributes {
-            differ(
-                "kernel cache attributes changed",
-                format!(
-                    "kernel cache attributes {} became {}",
-                    record.kernel_cache_attributes, now.kernel_cache_attributes
-                ),
-            );
-        }
-        if record.links != now.links {
-            differ(
-                "hard-link count changed",
-                format!("hard-link count {} became {}", record.links, now.links),
-            );
-        }
+        compare_exact_record(
+            record,
+            paths.after(&record.path, Some(&mut after_cursor)),
+            &mut differences,
+        );
     }
 
     // The same names must share one file before and afterwards. A group's
     // identifier means something only within its own listing.
-    let groups = |records: &[Record]| -> BTreeSet<BTreeSet<String>> {
-        let mut by_group: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for record in records {
-            if let Some(group) = &record.link_group {
-                by_group
-                    .entry(group)
-                    .or_default()
-                    .insert(record.path.clone());
-            }
-        }
-        by_group
-            .into_values()
-            .filter(|names| names.len() > 1)
-            .collect()
-    };
-    let (before_groups, after_groups) = (groups(before), groups(after));
-    for names in before_groups.symmetric_difference(&after_groups) {
-        differences.push(Difference {
-            path: names.iter().next().cloned().unwrap_or_default(),
-            kind: "hard-link set changed".to_owned(),
-            what: format!("hard-link set of {} names is not the same", names.len()),
-        });
-    }
+    let (before_groups, after_groups) = (link_groups(before, true), link_groups(after, true));
+    compare_link_groups(&before_groups, &after_groups, true, &mut differences);
 
+    let mut before_cursor = 0;
     for record in after {
-        if !before_paths.contains(record.path.as_str()) {
-            differences.push(Difference {
-                path: record.path.clone(),
-                kind: "appeared afterwards".to_owned(),
-                what: "appeared afterwards".to_owned(),
-            });
+        if !paths.before_contains(&record.path, Some(&mut before_cursor)) {
+            report_appeared(record, true, &mut result, &mut differences);
         }
     }
 
-    differences.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.what.cmp(&b.what)));
-    result.difference_count = differences.len();
-    for difference in &differences {
-        *result
-            .difference_kinds
-            .entry(difference.kind.clone())
-            .or_default() += 1;
-    }
-    differences.truncate(DIFFERENCE_LIMIT);
-    result.differences = differences;
+    (
+        result.difference_count,
+        result.difference_kinds,
+        result.differences,
+    ) = differences.finish();
     result
+}
+
+fn compare_exact_record(record: &Record, now: Option<&Record>, differences: &mut DifferenceReport) {
+    let mut differ = |kind: &str, what: String| differences.push(&record.path, kind, what);
+    for error in &record.errors {
+        differ(
+            "unreadable before",
+            format!("could not be read before: {error}"),
+        );
+    }
+    let Some(now) = now else {
+        differ("missing afterwards", "missing afterwards".to_owned());
+        return;
+    };
+    for error in &now.errors {
+        differ(
+            "unreadable afterwards",
+            format!("could not be read afterwards: {error}"),
+        );
+    }
+    if now.directory != record.directory {
+        differ(
+            "file/directory kind changed",
+            "file/directory kind changed".to_owned(),
+        );
+        return;
+    }
+    if record.attributes != now.attributes {
+        differ(
+            "attributes changed",
+            format!(
+                "attributes {:#x} became {:#x}",
+                record.attributes, now.attributes
+            ),
+        );
+    }
+    for (name, was, is) in [
+        ("creation time", record.created, now.created),
+        ("last write time", record.written, now.written),
+        ("change time", record.changed, now.changed),
+    ] {
+        if was != is {
+            differ(
+                &format!("{name} changed"),
+                format!("{name} {was} became {is}"),
+            );
+        }
+    }
+    if record.bytes != now.bytes {
+        differ(
+            "size changed",
+            format!("size {} became {}", record.bytes, now.bytes),
+        );
+    }
+    if record.short_name != now.short_name {
+        differ(
+            "short name changed",
+            format!(
+                "short name {:?} became {:?}",
+                record.short_name, now.short_name
+            ),
+        );
+    }
+    if record.sha256 != now.sha256 {
+        differ("content differs", "content differs".to_owned());
+    }
+    if record.streams != now.streams {
+        differ("named streams differ", "named streams differ".to_owned());
+    }
+    if record.security != now.security {
+        differ(
+            "security changed",
+            format!("security {:?} became {:?}", record.security, now.security),
+        );
+    }
+    if record.reparse_tag != now.reparse_tag
+        || record.reparse_sha256 != now.reparse_sha256
+        || record.relative_link_target != now.relative_link_target
+    {
+        differ("reparse point differs", "reparse point differs".to_owned());
+    }
+    if record.extended_attributes != now.extended_attributes {
+        differ(
+            "extended attributes differ",
+            "extended attributes differ".to_owned(),
+        );
+    }
+    if let Some(what) = feature_view_differs(record, now) {
+        differ("feature view differs", what);
+    }
+    if record.case_sensitive != now.case_sensitive {
+        differ(
+            "case-sensitive mark changed",
+            format!(
+                "case-sensitive mark {} became {}",
+                record.case_sensitive, now.case_sensitive
+            ),
+        );
+    }
+    if record.kernel_cache_attributes != now.kernel_cache_attributes {
+        differ(
+            "kernel cache attributes changed",
+            format!(
+                "kernel cache attributes {} became {}",
+                record.kernel_cache_attributes, now.kernel_cache_attributes
+            ),
+        );
+    }
+    if record.links != now.links {
+        differ(
+            "hard-link count changed",
+            format!("hard-link count {} became {}", record.links, now.links),
+        );
+    }
 }
 
 /// What the content verdict found for the objects a run converted to plain
@@ -983,19 +1279,19 @@ fn declared_after(row: &LedgerRow, before: &Record) -> Result<Record, String> {
 /// - The two results are reported apart (`differences`, and
 ///   `plain_conversions` with `plain_failures`), and [`Verdict::identical`]
 ///   needs both clean.
-pub fn compare_with_plain(
-    before: &[Record],
-    after: &[Record],
+pub fn compare_with_plain<'a>(
+    before: &'a [Record],
+    after: &'a [Record],
     declared: Declared,
-    ledger: &PlainLedger,
+    ledger: &'a PlainLedger,
 ) -> Verdict {
-    let mut failures: Vec<Difference> = Vec::new();
-    let mut fail = |path: &str, kind: &str, what: String| {
-        failures.push(Difference {
-            path: path.to_owned(),
-            kind: kind.to_owned(),
-            what,
-        })
+    let mut failures = DifferenceReport::default();
+    // Conversion counts must still know about failures outside the display
+    // limit. Keep only references to their paths, without diagnostic text.
+    let mut failing = BTreeSet::new();
+    let mut fail = |path: &'a str, kind: &str, what: String| {
+        failing.insert(path);
+        failures.push(path, kind, what);
     };
     if let Err(why) = ledger.validate() {
         fail("\\", "ledger not valid", why);
@@ -1169,31 +1465,16 @@ pub fn compare_with_plain(
     // The listing comparison itself, on what the declared transforms make.
     let held = compare_declared(&expected, &plain_after, declared);
 
-    let mut verdict = PlainVerdict {
-        failure_count: failures.len() + held.difference_count,
-        ..PlainVerdict::default()
-    };
-    for failure in &failures {
-        *verdict
-            .failure_kinds
-            .entry(failure.kind.clone())
-            .or_default() += 1;
-    }
-    for (kind, count) in &held.difference_kinds {
-        *verdict.failure_kinds.entry(kind.clone()).or_default() += count;
-    }
+    let mut verdict = PlainVerdict::default();
     // Rows are counted as converted only while every failure is known by
     // its path: the held comparison keeps its first differences only.
-    let complete = held.differences.len() == held.difference_count;
-    failures.extend(held.differences);
-    let failing: BTreeSet<&str> = failures.iter().map(|f| f.path.as_str()).collect();
-    if complete {
+    if held.differences.len() == held.difference_count {
+        let held_failing: BTreeSet<&str> =
+            held.differences.iter().map(|f| f.path.as_str()).collect();
         for row in &ledger.rows {
-            if row
-                .paths
-                .iter()
-                .all(|path| !failing.contains(path.as_str()))
-            {
+            if row.paths.iter().all(|path| {
+                !failing.contains(path.as_str()) && !held_failing.contains(path.as_str())
+            }) {
                 *verdict
                     .conversions
                     .entry(row.kind.name().to_owned())
@@ -1201,102 +1482,126 @@ pub fn compare_with_plain(
             }
         }
     }
-    failures.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.what.cmp(&b.what)));
-    failures.truncate(DIFFERENCE_LIMIT);
-    verdict.failures = failures;
+    failures.merge(held);
+    (
+        verdict.failure_count,
+        verdict.failure_kinds,
+        verdict.failures,
+    ) = failures.finish();
     Verdict {
         listing,
         plain: verdict,
     }
 }
 
-/// Runs `work` over every item on up to `threads` threads, each with its own
-/// `state`, and returns one output per item in no particular order.
-///
-/// A panic in `work` fails the whole run and names the item. Dropping what a
-/// panicked thread had finished would leave a listing that looks complete and
-/// later compares as if objects had gone missing or appeared.
+/// Observe a bounded batch at a time and emit its results in input order.
+/// Each worker keeps its workspace across batches. An observation panic
+/// fails the capture and identifies the item it was observing.
 #[cfg(any(windows, test))]
-fn run_all<T: Send, S, R: Send>(
+fn observe_ordered<T: Send, S, R: Send>(
     items: Vec<T>,
     threads: usize,
     state: impl Fn() -> S + Sync,
     label: impl Fn(&T) -> String + Sync,
     work: impl Fn(&mut S, T) -> R + Sync,
-) -> std::io::Result<Vec<R>> {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+    mut emit: impl FnMut(R) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::{
+        io,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{Mutex, mpsc},
     };
-    let total = items.len();
-    let slots: Vec<Mutex<Option<T>>> = items
-        .into_iter()
-        .map(|item| Mutex::new(Some(item)))
-        .collect();
-    let cursor = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let finished: Vec<Result<Vec<R>, String>> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.clamp(1, 64).min(total.max(1)))
-            .map(|_| {
-                scope.spawn(|| {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let threads = threads.clamp(1, 64).min(items.len());
+    let window = threads * crate::ordered_observation::OBJECTS_PER_HELPER;
+    let (send_work, pending) = mpsc::channel::<(usize, T)>();
+    let pending = Mutex::new(pending);
+    let (send_result, ready) = mpsc::channel::<io::Result<(usize, R)>>();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let state = &state;
+            let label = &label;
+            let work = &work;
+            let pending = &pending;
+            let sender = send_result.clone();
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
+            scope.spawn(move || {
+                let worked = catch_unwind(AssertUnwindSafe(|| {
                     let mut own = state();
-                    let mut done = Vec::new();
-                    while !stop.load(Ordering::Acquire) {
-                        let index = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(slot) = slots.get(index) else {
-                            break;
-                        };
-                        let item = slot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take();
-                        let Some(item) = item else {
-                            continue;
+                    loop {
+                        let task = pending.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((index, item)) = task else {
+                            return Ok(());
                         };
                         let name = label(&item);
-                        let observed =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                work(&mut own, item)
-                            }));
-                        match observed {
-                            Ok(output) => done.push(output),
+                        let observed = catch_unwind(AssertUnwindSafe(|| work(&mut own, item)));
+                        let value = match observed {
+                            Ok(value) => value,
                             Err(payload) => {
-                                stop.store(true, Ordering::Release);
                                 let message = payload
                                     .downcast_ref::<&str>()
-                                    .map(|text| (*text).to_owned())
-                                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                                    .unwrap_or_else(|| "no message".to_owned());
-                                return Err(format!(
+                                    .copied()
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(String::as_str)
+                                    })
+                                    .unwrap_or("no message");
+                                return Err(io::Error::other(format!(
                                     "capture worker panicked while observing {name}: {message}"
-                                ));
+                                )));
                             }
+                        };
+                        if sender.send(Ok((index, value))).is_err() {
+                            return Ok(());
                         }
                     }
-                    Ok(done)
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| {
-                worker.join().unwrap_or_else(|_| {
-                    Err("capture worker panicked outside an observation".to_owned())
-                })
-            })
-            .collect()
-    });
-    let mut outputs = Vec::with_capacity(total);
-    for result in finished {
-        outputs.extend(result.map_err(std::io::Error::other)?);
-    }
-    if outputs.len() != total {
-        return Err(std::io::Error::other(format!(
-            "capture observed {} of {total} listed objects",
-            outputs.len()
-        )));
-    }
-    Ok(outputs)
+                }));
+                let problem = match worked {
+                    Ok(Ok(())) => None,
+                    Ok(Err(problem)) => Some(problem),
+                    Err(_) => Some(io::Error::other(
+                        "capture worker panicked outside an observation",
+                    )),
+                };
+                if let Some(problem) = problem {
+                    let _ = sender.send(Err(problem));
+                }
+            });
+        }
+        drop(send_result);
+        let result = (|| {
+            let mut items = items.into_iter();
+            while !items.as_slice().is_empty() {
+                let count = items.len().min(window);
+                // A complete batch is the only outstanding work.
+                for (index, item) in items.by_ref().take(count).enumerate() {
+                    send_work
+                        .send((index, item))
+                        .map_err(|_| io::Error::other("capture workers stopped"))?;
+                }
+                let mut ordered: Vec<_> = (0..count).map(|_| None).collect();
+                for _ in 0..count {
+                    let (index, value) = ready
+                        .recv()
+                        .map_err(|_| io::Error::other("capture batch ended early"))??;
+                    let slot = ordered
+                        .get_mut(index)
+                        .ok_or_else(|| io::Error::other("capture result index differs"))?;
+                    if slot.replace(value).is_some() {
+                        return Err(io::Error::other("a capture item was observed twice"));
+                    }
+                }
+                for item in ordered {
+                    emit(item.ok_or_else(|| io::Error::other("capture batch omitted an item"))?)?;
+                }
+            }
+            Ok(())
+        })();
+        drop(send_work);
+        drop(ready);
+        result
+    })
 }
 
 /// Calls `query` with `buffer`, doubling the buffer while Windows reports that
@@ -1326,13 +1631,14 @@ fn query_growing(
 }
 
 #[cfg(windows)]
-pub use capture::capture;
+pub use capture::{capture, capture_ordered, capture_output_is_separate};
 
 #[cfg(windows)]
 mod capture {
     use super::{Record, SYMLINK_TAG, Stream};
     use sha2::{Digest, Sha256};
     use std::{
+        collections::BTreeMap,
         fs::File,
         io::{self, Read, Seek, SeekFrom},
         os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -1933,8 +2239,7 @@ mod capture {
         record
     }
 
-    /// Lists every object on the volume mounted at `root` (for example `D:\`).
-    pub fn capture(root: &Path, threads: usize) -> io::Result<Vec<Record>> {
+    fn volume_prefix(root: &Path) -> io::Result<String> {
         let text: Vec<u16> = root.as_os_str().encode_wide().collect();
         let text = String::from_utf16(&text)
             .map_err(|_| io::Error::other("volume root is not Unicode"))?;
@@ -1945,7 +2250,48 @@ mod capture {
         {
             return Err(io::Error::other("volume root must be a drive such as D:\\"));
         }
-        let prefix = format!("\\\\?\\{drive}");
+        Ok(format!("\\\\?\\{drive}"))
+    }
+
+    /// A temporary listing can be written here while observing `root`.
+    /// Query the actual directories, since a drive alias or junction can
+    /// refer to the volume being listed.
+    pub fn capture_output_is_separate(root: &Path, directory: &Path) -> bool {
+        let serial = |path: &Path| -> io::Result<u64> {
+            let file = File::options()
+                .access_mode(0x80) // FILE_READ_ATTRIBUTES
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(path)?;
+            let mut identity = [0u64; 3];
+            information(&file, 18, &mut identity)?; // FileIdInfo
+            Ok(identity[0])
+        };
+        let Ok(prefix) = volume_prefix(root) else {
+            return false;
+        };
+        match (serial(Path::new(&format!("{prefix}\\"))), serial(directory)) {
+            (Ok(source), Ok(output)) => source != 0 && output != 0 && source != output,
+            _ => false,
+        }
+    }
+
+    /// Lists every object on the volume mounted at `root` (for example `D:\`).
+    pub fn capture(root: &Path, threads: usize) -> io::Result<Vec<Record>> {
+        let mut records = Vec::new();
+        capture_ordered(root, threads, |record| {
+            records.push(record);
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    /// Lists a volume in path order and emits each bounded batch of records.
+    pub fn capture_ordered(
+        root: &Path,
+        threads: usize,
+        mut emit: impl FnMut(Record) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let prefix = volume_prefix(root)?;
         let _privileges = crate::attestation_native::Privileges::enable_for(&[
             "SeBackupPrivilege",
             "SeSecurityPrivilege",
@@ -1968,7 +2314,7 @@ mod capture {
             bytes: 0,
             short_name: None,
         }];
-        let mut listing_errors = Vec::new();
+        let mut listing_errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut entries = vec![0u64; 32 * 1024];
         let mut next = 0usize;
         while next < pending.len() {
@@ -1992,24 +2338,27 @@ mod capture {
                 {
                     return Err(error);
                 }
-                listing_errors.push((path, error.to_string()));
+                listing_errors
+                    .entry(path)
+                    .or_default()
+                    .push(format!("directory listing: {error}"));
             }
         }
 
-        let mut records: Vec<Record> = super::run_all(
+        pending.sort_by(|a, b| a.path.cmp(&b.path));
+        super::observe_ordered(
             pending,
             threads,
             Workspace::new,
             |entry: &Pending| entry.path.clone(),
             |workspace, entry| observe(&prefix, entry, workspace),
-        )?;
-        for (path, error) in listing_errors {
-            if let Some(record) = records.iter_mut().find(|record| record.path == path) {
-                record.errors.push(format!("directory listing: {error}"));
-            }
-        }
-        records.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(records)
+            |mut record| {
+                if let Some(errors) = listing_errors.remove(&record.path) {
+                    record.errors.extend(errors);
+                }
+                emit(record)
+            },
+        )
     }
 }
 
@@ -2040,6 +2389,144 @@ mod tests {
             links: 1,
             ..Record::default()
         }
+    }
+
+    #[test]
+    fn ordered_manifest_scan_matches_the_unordered_lookup() {
+        let mut a = file(r"\a", "11");
+        let mut b = file(r"\b", "11");
+        a.link_group = Some("same-file".to_owned());
+        b.link_group = a.link_group.clone();
+        a.links = 2;
+        b.links = 2;
+        let mut long = file(r"\folder\z.txt", "22");
+        long.short_name = Some("Z~1.TXT".to_owned());
+        let before = vec![a.clone(), b, long.clone(), file(r"\missing", "33")];
+        let mut alias = file(r"\folder\Z~1.TXT", "22");
+        alias.reparse_tag = Some(SYMLINK_TAG);
+        alias.relative_link_target = Some("z.txt".to_owned());
+        long.short_name = None;
+        let after = vec![a, file(r"\b", "44"), alias, long, file(r"\new", "55")];
+        assert!(ManifestPaths::new(&before, &after).unordered.is_none());
+
+        let mut before_reversed = before.clone();
+        before_reversed.reverse();
+        let mut after_reversed = after.clone();
+        after_reversed.reverse();
+        assert!(
+            ManifestPaths::new(&before_reversed, &after)
+                .unordered
+                .is_some()
+        );
+        let report = compare(&before, &after);
+        assert_eq!(report.short_names_as_links, 1);
+        for compare in [
+            compare as fn(&[Record], &[Record]) -> Comparison,
+            compare_exact,
+        ] {
+            let ordered = serde_json::to_value(compare(&before, &after)).unwrap();
+            assert_eq!(
+                ordered,
+                serde_json::to_value(compare(&before_reversed, &after)).unwrap()
+            );
+            assert_eq!(
+                ordered,
+                serde_json::to_value(compare(&before, &after_reversed)).unwrap()
+            );
+        }
+
+        let mut duplicate = after.clone();
+        duplicate.insert(1, file(r"\a", "changed"));
+        let lookup = ManifestPaths::new(&before, &duplicate);
+        let index: BTreeMap<_, _> = duplicate
+            .iter()
+            .map(|record| (record.path.as_str(), record))
+            .collect();
+        assert!(lookup.unordered.is_some());
+        assert_eq!(
+            lookup.after(r"\a", None).unwrap().sha256,
+            index[r"\a"].sha256
+        );
+
+        let stream = |before: &[Record], after: &[Record], exact| {
+            compare_ordered(
+                before
+                    .iter()
+                    .cloned()
+                    .map(Ok::<_, std::convert::Infallible>),
+                after.iter().cloned().map(Ok::<_, std::convert::Infallible>),
+                exact,
+                Declared::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            serde_json::to_value(stream(&before, &after, true).unwrap()).unwrap(),
+            serde_json::to_value(compare_exact(&before, &after)).unwrap()
+        );
+        assert!(
+            stream(&before, &after, false).is_none(),
+            "aliases need the full lookup"
+        );
+        assert!(stream(&before, &duplicate, true).is_none());
+        assert!(stream(&before, &after_reversed, true).is_none());
+        let mut before_without_alias = before;
+        before_without_alias[2].short_name = None;
+        assert_eq!(
+            serde_json::to_value(stream(&before_without_alias, &after, false).unwrap()).unwrap(),
+            serde_json::to_value(compare(&before_without_alias, &after)).unwrap()
+        );
+    }
+
+    #[test]
+    fn difference_details_match_a_stable_full_sort_after_merging() {
+        let mut report = DifferenceReport::default();
+        let mut nested = DifferenceReport::default();
+        let mut all = Vec::new();
+        for i in 0..550 {
+            let kind = if i % 2 == 0 { "even" } else { "odd" };
+            report.push(r"\b", kind, "tied".to_owned());
+            all.push(Difference {
+                path: r"\b".to_owned(),
+                kind: kind.to_owned(),
+                what: "tied".to_owned(),
+            });
+        }
+        for i in 0..620 {
+            let path = if i < 545 { r"\z" } else { r"\a" };
+            nested.push(path, "nested", "tied".to_owned());
+            all.push(Difference {
+                path: path.to_owned(),
+                kind: "nested".to_owned(),
+                what: "tied".to_owned(),
+            });
+        }
+        assert_eq!(report.first.len(), DIFFERENCE_LIMIT);
+        assert_eq!(nested.first.len(), DIFFERENCE_LIMIT);
+        let (difference_count, difference_kinds, differences) = nested.finish();
+        report.merge(Comparison {
+            difference_count,
+            difference_kinds,
+            differences,
+            ..Comparison::default()
+        });
+        assert_eq!(report.first.len(), DIFFERENCE_LIMIT);
+        let (count, kinds, details) = report.finish();
+        assert_eq!(count, all.len());
+        assert_eq!(
+            kinds,
+            BTreeMap::from([
+                ("even".to_owned(), 275),
+                ("odd".to_owned(), 275),
+                ("nested".to_owned(), 620)
+            ])
+        );
+        all.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.what.cmp(&b.what)));
+        all.truncate(DIFFERENCE_LIMIT);
+        assert_eq!(
+            serde_json::to_value(details).unwrap(),
+            serde_json::to_value(all).unwrap()
+        );
     }
 
     /// System Volume Information below its own folders, not carried over:
@@ -2220,6 +2707,25 @@ mod tests {
         assert!(!verdict.identical());
         assert_eq!(verdict.listing.difference_count, 1);
         assert_eq!(verdict.plain.failure_count, 0);
+    }
+
+    #[test]
+    fn plain_failures_past_the_detail_limit_are_not_counted_as_conversions() {
+        let (before, after) = temporary_volume();
+        let wrong_count = DIFFERENCE_LIMIT + 1;
+        let mut rows: Vec<_> = (0..wrong_count)
+            .map(|i| cleared_row(&[&format!(r"\missing-{i:04}")], 0x120, 0x20))
+            .collect();
+        rows.push(cleared_row(&[r"\t.tmp"], 0x120, 0x20));
+        let verdict = compare_with_plain(&before, &after, Declared::default(), &ledger(rows));
+        assert_eq!(verdict.listing.difference_count, 0);
+        assert_eq!(verdict.plain.failure_count, wrong_count);
+        assert_eq!(verdict.plain.failures.len(), DIFFERENCE_LIMIT);
+        assert_eq!(
+            verdict.plain.failure_kinds["ledger names what was not there before"],
+            wrong_count
+        );
+        assert_eq!(verdict.plain.conversions["attributes_cleared"], 1);
     }
 
     #[test]
@@ -3189,7 +3695,8 @@ mod tests {
 
     #[test]
     fn every_item_is_observed_once_and_a_panic_fails_the_run_naming_the_item() {
-        let mut outputs = run_all(
+        let mut outputs = Vec::new();
+        observe_ordered(
             (0..1000u32).collect(),
             8,
             || 0u32,
@@ -3198,12 +3705,15 @@ mod tests {
                 *seen += 1;
                 number * 2
             },
+            |value| {
+                outputs.push(value);
+                Ok(())
+            },
         )
         .unwrap();
-        outputs.sort_unstable();
         assert_eq!(outputs, (0..1000u32).map(|n| n * 2).collect::<Vec<_>>());
 
-        let error = run_all(
+        let error = observe_ordered(
             (0..1000u32).collect(),
             8,
             || (),
@@ -3212,6 +3722,7 @@ mod tests {
                 assert_ne!(number, 617, "boom");
                 number
             },
+            |_| Ok(()),
         )
         .unwrap_err();
         let text = error.to_string();
@@ -3220,8 +3731,51 @@ mod tests {
             "{text}"
         );
 
-        let none = run_all(Vec::<u32>::new(), 8, || (), |n| n.to_string(), |(), n| n).unwrap();
-        assert!(none.is_empty());
+        observe_ordered(
+            Vec::<u32>::new(),
+            8,
+            || (),
+            |n| n.to_string(),
+            |(), n| n,
+            |_| panic!("an empty input must not emit an observation"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ordered_capture_keeps_one_batch_and_propagates_sink_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Observation<'a>(&'a AtomicUsize);
+        impl Drop for Observation<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let mut written = 0;
+        let error = observe_ordered(
+            (0..4096).collect::<Vec<_>>(),
+            4,
+            || (),
+            |n| n.to_string(),
+            |(), _| {
+                peak.fetch_max(live.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                Observation(&live)
+            },
+            |_| {
+                written += 1;
+                if written == 1000 {
+                    return Err(std::io::Error::other("writer stopped"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "writer stopped");
+        assert_eq!(written, 1000);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert!(peak.load(Ordering::Relaxed) <= 4 * crate::ordered_observation::OBJECTS_PER_HELPER);
     }
 
     /// A backslash and nine three-byte characters (U+65E5): 28 bytes, in which

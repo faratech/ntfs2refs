@@ -25,6 +25,7 @@ pub mod bulk_digest;
 #[cfg(windows)]
 pub mod cloud_lab_provider;
 pub mod cloud_native;
+pub mod console;
 pub mod content_digest;
 #[cfg(windows)]
 pub mod directory_case;

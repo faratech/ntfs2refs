@@ -20,8 +20,10 @@ and the [recovery matrix](recovery-matrix.md).
 3. **Working storage on another disk**, given with `--scratch-directory`.
    The run builds the new file system there, on a virtual disk as large as the
    volume that takes only the space its contents need, and keeps there the
-   old content of every sector it changes. Leave it alone until the
-   conversion has finished and you have looked at the result.
+   old content of every sector it changes. Spare RAM can hold some of the
+   temporary capture payload, which reduces its writes to working storage.
+   The recovery journal is still durable on the working disk. Leave it
+   alone until the conversion has finished and you have looked at the result.
 4. **The volume's layout.** A data volume has to be on a disk that is not
    the disk of the running Windows. The disk may be GPT or MBR (on MBR, a
    primary partition) and may hold other partitions; they
@@ -88,9 +90,10 @@ seconds on one of 23,000 files. It prints:
   security descriptors in place of `$Secure`. Nothing is upgraded first.
 - **What a conversion would take:** the number of files, directories and
   streams; how much data stays where it is and how much is copied, for the
-  cluster size asked for (`--target-cluster-bytes`); the working storage and
-  the free memory it needs at least; and a range for the time, from the lab's
-  runs on virtual disks.
+  cluster size asked for (`--target-cluster-bytes`); estimates for working
+  storage and free memory; and a time range based on the lab's virtual disks.
+  The data-volume check uses measured source counts for resource admission.
+  Conversion still enforces the memory budget when it reserves space for each stage.
 - **Geometry and release evidence:** the source's NTFS file-record and
   index-record sizes (with a note where the lab has not converted that size) and
   the ReFS versions the release exercised with this Windows build, edition and
@@ -121,9 +124,9 @@ Decided only when the volume is frozen for a conversion: that the NTFS log close
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Working storage: at least 4102 MiB (4 GiB and what is copied, twice); 117.1 GiB are free there.
-  Memory: at least 95 MiB free; 15.3 GiB are free now.
-  Time: roughly 2 min to 4 min, from the lab's runs on virtual disks; a slower disk takes longer.
+  Working storage: planning estimate 4102 MiB (4 GiB for metadata plus copied data twice); 117.1 GiB are free there.
+  Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
+  Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```
 
 | Exit code | Meaning |
@@ -142,8 +145,13 @@ inspection itself decides against (a reparse point it does not recreate, two
 names that differ only by case) is read twice and then reported, because a
 conversion would find it too.
 
-The working-storage figure is a floor, not a forecast: the lab's Windows
-volume, with 22.9 GB in use, used about 30 GB.
+When the artifact arena exhausts a scratch reservation, the check reports
+that allocation and exits 1 after cleaning up its temporary files.
+
+The working-storage figure helps plan capacity. The converter checks
+the actual space needed by the shadow, its working files, and the recovery
+journal before applying changes. One full Windows lab volume with 22.9 GB in
+use consumed about 30 GB of working storage.
 
 ## Rehearse: `--diagnose`
 
@@ -324,7 +332,7 @@ Not carried over, and said so by the run:
 
 | What | Why | What happens |
 |---|---|---|
-| Object IDs of files and directories | Windows gives one to the target of a shortcut; ReFS has none | Each is matched with the volume's object-ID index and kept in the run's records (`internal-indexes\object-ids-not-carried-over`); the run prints their number. A shortcut still finds its target by path |
+| Object IDs of files and directories | The converter records and drops the NTFS object IDs | Each is matched with the volume's object-ID index and kept in the run's records (`internal-indexes\object-ids-not-carried-over`); the run prints their number. A shortcut still finds its target by path |
 | NTFS compression | ReFS stores the data uncompressed | The data is the same; the volume needs room for it |
 | The change journal | It describes the NTFS volume | The converted volume starts a new one |
 | Disk quotas: quota management, limits and the entries for users | ReFS has no NTFS quotas | Both quota indexes are read in full and every entry, with its limits and usage, is kept in the run's records (`internal-indexes\quotas-not-carried-over.jsonl`); `--check` and the lines before the question say so. The converted volume has no limits. (A volume that holds a Windows still needs quota management off, with no entries) |
@@ -339,7 +347,7 @@ provider in a note. Software that keeps track of which parts of a volume
 changed since its last backup will not recognise the converted volume: make
 a full backup afterwards.
 
-Refused before anything is written, each with what was found and what to do:
+Refusal before journal application gives the finding and the next step:
 
 | Found | Do |
 |---|---|
@@ -349,7 +357,8 @@ Refused before anything is written, each with what was found and what to do:
 | A shadow-copy provider of backup software (any but Windows' own, Hyper-V's and Windows Server's for remote file shares) that holds a shadow copy on the machine, or does not answer when Windows asks it | The provider is named, and the shadow copy. Delete its shadow copies or let the backup that made them finish; a provider that does not answer has to be repaired or removed |
 | EFS-encrypted files this account cannot decrypt (each named), or encrypted with named streams, or compressed or sparse | Run as the user who encrypted them, import that user's EFS key, or run as the data recovery agent; or `cipher /d` |
 | An OFFLINE file with a reparse point (a storage manager's) that could not be recalled before the freeze, unless you agreed to leave it out; a folder with a storage manager's tag; any on a Windows boot volume | Start the storage manager, or recall the file by opening it; or agree to leave it out (`--leave-out-cloud`) |
-| Data Deduplication, and a `compact /exe` file on a Windows boot volume or backed by a WIM image | The kind is named, with the record number to find the file by; a `compact /exe` file with `compact /u /exe <file>` |
+| Data Deduplication on a boot volume, with an unsupported stream layout, or with the Data Deduplication filter unavailable | Rehydrate the files on Windows Server with `Start-DedupJob -Type Unoptimization -Volume <drive>:`. An admitted data volume can convert the files to plain data with the filter and explicit consent |
+| A `compact /exe` file on a Windows boot volume or backed by a WIM image | The run reports the record number. Use `compact /u /exe <file>` to expand it before conversion |
 | Cloud placeholders (OneDrive and other Cloud Files API providers) not wholly on this device that could not be downloaded before the freeze (each is named; a provider serves only the account that runs it), or a folder its provider has not listed in full, that you did not agree to leave out; one the Cloud Files API cannot report on; any on a Windows boot volume | Each is named. Start the provider, or make the files always available on this device; or agree to leave them out (`--leave-out-cloud`) |
 | A named data stream on the root directory or on a reparse-point directory, or one on a directory that is encrypted, compressed or sparse | Remove the stream. A plain named stream on any other directory is carried over as the same directory's named stream on ReFS (shown in the lab by `ds3-dirstream-minimal` and `ds3-dirstream-lived-in`: identical listings, acceptance passed) |
 | Two names in one directory that differ only by case (both are given) | Rename one of them, then `fsutil file setCaseSensitiveInfo <directory> disable` |
@@ -387,10 +396,10 @@ plain silently. This version converts:
   the frozen volume into a copy in the run's directory and the new file is
   made from it, plain; a directory has only its encrypted mark taken off.
   Anyone the file's permissions allow can then read it. Working storage
-  contains plaintext, which may remain after an interruption so recovery can
-  finish. Ordinary cleanup deletes those files. A file with named streams,
-  or compressed or sparse
-  and encrypted, is still refused;
+  contains plaintext in the run's private directory, which may remain after
+  an interruption so recovery can finish. Ordinary cleanup deletes those
+  files. EFS files with named streams, compression or sparse allocation are
+  refused;
 - a cloud provider's placeholder (`cloud_placeholder_plain`): OneDrive Files
   On-Demand and any other provider of the Cloud Files API. `--check`, and
   the check before a conversion's question, ask the Cloud Files API what of
@@ -525,6 +534,45 @@ schtasks /Change /TN "\Microsoft\Windows\Defrag\ScheduledDefrag" /Disable
 schtasks /Change /TN "\Microsoft\Windows\Defrag\ScheduledDefrag" /Enable
 ```
 
+### Microsoft Defender
+
+A conversion opens every file of the volume, often millions of them, and
+Microsoft Defender's real-time protection scans each file a program opens
+unless that program is excluded. A run can exclude its own process for as long
+as it lasts, and only with your agreement:
+
+- **What is excluded:** this executable's process, named by its full path
+  (`Add-MpPreference -ExclusionProcess '<path of ntfs2refs.exe>'`). Only the
+  files this program opens go unscanned; no folder, volume or other program is
+  excluded.
+- **When it is asked:** once the volume is confirmed, a run at a terminal asks
+  one yes/no question. `--defender-exclusion add` agrees without the
+  question and `--defender-exclusion skip` declines it. An unattended run
+  (`--yes`, or no terminal) without the option adds nothing: `--yes` does not
+  agree to it.
+- **For how long:** from the moment the run's folder exists until the run
+  ends. It is removed when the run returns, whether it converted, was
+  refused or failed, and the run says so.
+- **After an interruption:** a run whose process is ended (Ctrl+C, a crash, a
+  power cut) cannot remove it. It wrote `defender-exclusion.json` in its run
+  folder before it added the exclusion, and `--recover` on that run (the
+  printed command, with or without `--rollback`, which is also how a cut-off
+  preparation is cancelled) removes the exclusion first, if Defender still
+  lists it. By hand, as administrator: `Remove-MpPreference -ExclusionProcess
+  '<path>'`, with the path the run printed.
+- **An exclusion that was there before** (the same path, or the bare name
+  `ntfs2refs.exe`) is left alone: nothing is added and nothing is removed.
+- **Where nothing is added:** where Defender's PowerShell module does not
+  answer (another antivirus, a Windows without Defender, the recovery
+  environment), where real-time protection is off, and on the routes that
+  convert after a restart (`--drive C`, `--restart-media`). A refusal by
+  tamper protection, a group policy or access rights is said in one line, and
+  the run goes on with Defender scanning.
+
+`--check` says in one line whether real-time protection is on, whether
+Defender already excludes the executable, and what `--defender-exclusion add`
+would do; it changes nothing.
+
 ### How large a volume can be
 
 There is no fixed limit. Memory and working storage decide how many files,
@@ -540,28 +588,26 @@ small files. One historical 500,000-file conversion took 1,815 seconds.
 Disk activity, memory and workload shape affect timing. See the
 [recorded performance measurements](performance.md).
 
-**Memory is what limits the number of files today.** A run keeps a ledger of
-the memory it may use, two thirds of what is free when it starts. What it
-holds there for every file and directory until the conversion is complete
-sets the limit: 400 MiB of free memory and about 15 KiB for every file
-(1.8 GiB for 100,000 files, 7.5 GiB for 500,000). `--check`, and the reading a run makes
-before it asks, give that figure.
+**Object count still affects memory and handle use.** The native walks spill
+their rows to working storage. Constructor handles, identity tables and
+some validation indexes still grow with the number and shape of objects.
+Use `--check` for the estimate on this source and consult the
+[recorded resource measurements](performance.md) for tested workloads.
 
-**A run fits itself to the memory there is.** With less free than the figure,
-it goes ahead and says that it will be slower: what it cannot do without and
-cannot hold in its share of the free memory comes from the page file. The
-same happens when other programs take memory while it runs. It does not stop
-for that; it stops for memory only where Windows has no more to give, memory
-and page file together, and then with the volume unchanged or with the
-recovery command it printed. Closing other programs before a run makes it
-faster.
+**A run adapts within its admitted memory and working storage.** When memory
+is tight, it can release caches and use smaller observation batches. Admission
+can refuse a run whose required RAM or working storage is unavailable. A page
+file can support Windows paging, and the converter still checks available
+physical memory for admission. `--check` reports the current estimates.
 
 What a run holds only to go faster follows the machine while it runs. A few
 times a second it looks at the memory Windows has available: where more has
 become free it uses it, and where another program has taken memory it gives
-its caches back, those it used longest ago first, so that a tenth of the
-machine's memory (at least 1 GiB) stays free and Windows does not have to
-page for them. A run with `--memory-limit` keeps to its limit instead.
+its least recently used caches back. On a 2 GiB guest it keeps 256 MiB
+of physical headroom for optional work. The headroom grows to 1 GiB
+at 8 GiB of RAM and to a tenth of RAM on larger machines when that
+exceeds 1 GiB. A run with `--memory-limit` keeps tracked reservations within
+its specified budget.
 
 What a run holds in memory only to go faster (stores it looks things up in,
 objects it has decoded) it gives back when the memory is needed for
@@ -572,16 +618,42 @@ that stops for memory all the same says which reservations were the largest,
 and every run prints how high its reservations went and, step by step, what
 held them (`memory-steps:`).
 
-`--memory-limit <MiB>` sets the most memory a run may use, where it would
-otherwise use up to two thirds of what is free: for a machine that has to
-keep memory for something else, or to see how a volume does with little. A
-run with less memory holds less in memory and takes longer. A limit is a
-ceiling: a run given one does not go beyond it, so a limit below what the
-volume needs is refused before anything is built, and the refusal says what
-the limit would have to be. A recovery takes the option too. The recovery
-that converting the running Windows starts by itself after a restart keeps
-to the limit the conversion was given; if it does not finish under it, it
-is made once more without it.
+`--memory-limit <MiB>` caps tracked memory reservations. Windows measures
+process memory separately. Both private bytes and working set can exceed
+the reservation ceiling. With a smaller budget the converter can evict more
+caches and run slower. `--check` estimates the memory the volume needs, and
+admission can refuse an insufficient reservation budget before building the
+shadow. Recovery accepts the option too. The automatic recovery of a running
+Windows conversion uses the conversion's configured ceiling. Older staged
+sessions retain their recorded recovery behavior, including an automatic
+retry under the default budget.
+
+Every phase samples available physical memory and commit, including when
+a memory ceiling is set. Under `--memory-limit`, preparation, finalization,
+recovery and the partition route can each grow what they cannot do without
+to the limit once caches are given up; an eighth of the limit stays free of
+caches. Work done in batches steps down to smaller batches when memory is
+short instead of falling to one object at a time. Native walk blocks can
+stay in leased RAM when scratch is tight, spill when disk space returns,
+and stay in RAM again when memory pressure subsides. Fresh conversions
+share one pool on the selected working volume: metadata files and the
+capture's working files draw from it as they grow and return unused
+reservations when verified or retired. Each free-space check also counts
+the journal the capture will need, so the two never count on the same
+free space. The aggregate working-storage budget and each file's format
+limit are set at the start of the run. Space freed later can fund a
+reservation within those limits. A merge can move a small, verified sort
+input into leased RAM to reclaim its temporary data file. During capture
+a temporary literal batch can stay in RAM if its disk allocation is
+refused. The full journal and recovery reserve must still fit on
+persistent storage.
+
+Before any required write, in any phase, the converter waits while another
+program holds the working volume's free space: up to five minutes for one
+write and thirty minutes for the run's ledger in all. It waits only for a
+real shortage of free space, not for one of the run's own shares, and
+reports the shortage if the wait expires. Each wait is timed on the
+`timing:` line as "wait for working storage".
 
 ## A partition on the Windows disk
 
@@ -890,12 +962,15 @@ differences it accepts.
 | `--list` | Lists disks and partitions, and whether each NTFS partition can be converted |
 | `--drive <letter or disk>` `[--partition N]` | Selects the volume |
 | `--scratch-directory <dir>` | Working storage, on another disk |
-| `--memory-limit <MiB>` | The most memory the run may use; without it, up to two thirds of what is free |
+| `--memory-limit <MiB>` | Ceiling on tracked memory reservations |
 | `--check` | Reads the volume while it stays online: what would refuse it, and what a conversion takes |
 | `--compare-listing` | Lists the volume before and after the conversion and compares the two |
 | `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
 | `--target-cluster-bytes 4096\|65536` | ReFS cluster size |
 | `--target-format dev-drive\|standard` | How Windows formats the new file system; standard is the default on Windows Server, dev-drive elsewhere |
+| `--progress auto\|bar\|json\|none` | How progress is shown: at a console a bar with the time left, redrawn in place (a range at first, one figure once the run's pace is known); where the output is redirected one JSON row every two seconds, as before. `auto`, the default, chooses between the two. Under the bar the run's timing lines are left out; `N2R_TIMING=1` prints them |
+| `--explain` | Says why as well as what before the question: what the verification proves, what is left to Windows, where the recovery records are. Without it the run prints the volume, the target, the mode, the verification and the way back only |
+| `--defender-exclusion add\|skip` | Excludes this program's process from Microsoft Defender scanning until the run ends, or not; without it a run at a terminal asks. See "Microsoft Defender" |
 | `--short-names refuse\|drop` | What to do with a data volume's 8.3 short names: convert without them and keep a list (the default; said before the question), or refuse the volume |
 | `--accept-plain <sha256>` | With `--yes`: agrees to the list of objects converted to plain files, by its SHA-256 as `--check` prints it |
 | `--leave-out-cloud <sha256>` | With `--yes --accept-plain`, agrees to omit the exact placeholders listed by `--check`. Retrieval of omitted content depends on the provider or storage manager |
@@ -904,15 +979,14 @@ differences it accepts.
 | `--recover <dir> --recovery-sha256 <sum>` `[--rollback]` | Finishes, or undoes, an interrupted run |
 | `--review` | Stops before the conversion is committed, with the volume mounted read-only as ReFS; see below |
 | `--yes` `--volume-serial XXXX-XXXX` | Runs without asking; see below |
-| `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. Both commit only after the converted volume passes read-only verification |
+| `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. See the route's handoff policy below |
 | `--recheck-everything` | Repeats the full re-reads at every checkpoint |
 | `--minimize-scratch` | Experimental: less working storage; see below |
 
 ### Without the prompt
 
-A script passes `--yes`, which answers every question of the run. Because the
-question it answers is the one that shows which volume is about to be
-converted, a conversion or a diagnose run then also needs
+A script passes `--yes` to answer the conversion confirmation. A conversion
+or diagnose run then also needs
 `--volume-serial XXXX-XXXX`, the volume's serial number as `--list` and `vol`
 print it. A run whose drive letter leads to another volume is refused before
 anything is opened. A recovery needs only `--yes`: its checksum already binds
@@ -954,7 +1028,12 @@ plain").
     is held to Windows' map of it, Windows confirms, without reading it,
     that its valid data runs to its end (a stream it does not say that of
     is read through Windows like any other), and the checksum of its raw
-    reading is what the new volume is checked against.
+    reading is what the new volume is checked against. An object's extended
+    attributes are listed without asking its handle for its mode and its
+    identity before and after (as its reparse point already was), and a
+    stream whose contents are not read is not asked for its identity and
+    size again once it has been observed: the source is offline, read-only
+    and held, and a handle names one object for as long as it is open.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a
@@ -962,12 +1041,20 @@ plain").
     their metadata is restored. Where each stream lies on the source is
     checked when its copy is planned and not again when the copy is
     verified: the source stays offline and read-only, and its metadata is
-    read again at the gate before the first write.
-  - **Placing the new volume's extents.** After each move only the mapping
-    of the moved range is read, to see that it landed where it was sent.
-    Each file's complete mapping is compared with every piece placed for it
-    once, when placement ends, instead of after every move. Both views of
-    the destination's allocation are still read before every move.
+    read again at the gate before the first write. A read-only duplicate of
+    the handle of one of the new volume's files is not held to the
+    original's identity: a duplicate is the same open file. The walks open
+    each object by its full path; `N2R_RELATIVE_OPENS=1` makes them open it
+    by its name in its parent directory instead, for measuring.
+  - **Placing the new volume's extents.** A move that Windows reports as
+    done is not read back on its own. Each file's complete mapping is
+    compared with every piece placed for it once, when placement ends, and
+    again whenever its validity is advanced or its payload supplied; where
+    its supplied prefix is then proven ready, that same reading of the
+    mapping is the one the proof records, not a second one. Both
+    views of the destination's
+    allocation are read when a move fails, to tell a destination that was
+    taken in the meantime from any other refusal.
   - **Writing the changes.** Each changed range is held to its old contents
     once, before the apply marker, then written and read back against its
     new contents. It is not read again immediately before it is written.
@@ -986,8 +1073,10 @@ plain").
   also writes a range that needs writing without reading it first (every
   range was classified before the first write and everything written is
   read back) and probes a converted Windows volume's short-name links once,
-  as the conversion did; the recovery of a thorough run makes both checks
-  as before. A fast run's
+  as the conversion did. Its walk of a volume held read-only observes each
+  object, hard link and hashed stream once, as the conversion's does, and
+  takes each object's type from that observation. The recovery of a
+  thorough run makes all of these checks as before. A fast run's
   preparation that was cut off is therefore not resumed: it is cancelled
   with the `--rollback` command the run printed at its start ([A run that
   is cut off while it prepares](#a-run-that-is-cut-off-while-it-prepares)),
@@ -1010,10 +1099,16 @@ plain").
   every checkpoint instead of once at the gate. With `--verify fast` it also
   makes every check a fast run leaves out. Much slower.
 
-A partition on the disk of the running Windows, a conversion with
-`--restart-media`, and the existing interrupted-preparation continuation
-commit before final native verification. Rollback closes at their handoff.
-A resumed preparation says so before it writes to the volume.
+New Windows-prepared restart bundles (version 2) verify the ReFS partition
+read-only in WinRE before recording handoff. Recovery before handoff offers
+resume or rollback from the protected WinRE prompt. After a durable handoff,
+the next WinRE boot finishes restoration.
+
+Version 1 restart bundles and existing interrupted-preparation continuations
+use their apply-time handoff. Rollback closes at the recorded handoff in
+each route. A resumed preparation reports its policy before it applies
+changes. The public route for a data partition sharing the running Windows
+disk uses WinRE and requires `--restart-media`.
 
 **If read-only verification fails before handoff**, the run ends with an
 error describing the failure and leaves the conversion sealed for retry or
@@ -1087,11 +1182,17 @@ The lab judges every conversion by listing the volume before and after and
 comparing the two: every file's name, size and contents, its streams, hard
 links, times, attributes, security, reparse points and extended attributes.
 `--compare-listing` does that for your volume, with the same code. The run
-lists the volume after you confirm and before it touches anything, converts,
-lists it again and compares. It prints the result, keeps both listings and the
+takes the first listing after confirmation and any agreed placeholder
+hydration or recall. It converts the volume, takes the second listing and
+compares them. It prints the result, keeps both listings and the
 report in the run's directory (`listing-before.jsonl`, `listing-after.jsonl`,
 `listing-report.json`), and exits 6 if they differ. The conversion stands
 either way.
+
+On a separate working volume, the listing records are written in batches.
+Ordinary ordered comparisons read the two listings incrementally. A plain
+conversion ledger or separately stored 8.3 aliases can still require both
+listings in memory. The path enumeration also grows with the file count.
 
 It costs two full reads of the volume. What a conversion is meant to change
 is accepted and counted (the NTFS compression flag, what Windows keeps in
@@ -1119,12 +1220,17 @@ after any run:
 
 ### Experimental and older options
 
-`--minimize-scratch` reduces the working storage by not saving the content of
-unused NTFS space. It first moves files on the volume through NTFS, and those
-moves are not undone if the run stops; a rollback then restores files and
-metadata but not what unused space held. It is refused on a volume with shadow
-copies. The lab's `scratch-minimized` cases cover conversion, resume after
-interrupted apply, and rollback with an exact NTFS listing comparison.
+`--minimize-scratch` reduces working storage by omitting the rollback payload
+for ranges proven free on frozen NTFS. Rollback restores allocated files and
+metadata, and the contents of unused space may change. A whole-disk data
+conversion can also move files through NTFS before the freeze. Those moves
+survive cancellation and rollback. An offline Windows conversion uses the
+frozen allocation proof directly. Temporary capture can pack zero-filled
+regions before writing the journal. The journal receives the original bytes
+it needs for recovery. The option requires fast verification and
+refuses volumes with VSS snapshots or hosted diff areas. The lab's
+`scratch-minimized` data cases cover conversion, resume after interrupted
+apply, and rollback with an exact NTFS listing comparison.
 
 The routes and commands of earlier designs
 were removed with 0.0.1: `--whole-image-verification`, the thin temporary

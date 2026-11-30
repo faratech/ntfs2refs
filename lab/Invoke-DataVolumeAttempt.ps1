@@ -67,6 +67,7 @@ param(
     # example '^standard' or '^Dev Drive'; a volume it reports as anything
     # else makes the outcome converted-but-target-differs.
     [string]$ExpectTarget,
+    [ValidateSet('', 'in-place', 'shadow-copy')][string]$ExpectMajorityPayload = '',
     # ReFS allocation unit of the target, passed as --target-cluster-bytes; 0 leaves the converter's default.
     [int]$TargetClusterBytes = 0,
     [ValidateSet('system', 'administrator')][string]$RunAs = 'system',
@@ -134,11 +135,16 @@ param(
     [switch]$Ntfs12Chkdsk,
     [int]$DirectoryEntries = 20000,
     [int]$BigFileGB = 6,
+    [switch]$BigFileCompressed,
+    [switch]$ExpectFragmentedNearFull,
     # Files of the 'manyfiles' feature: a volume for measuring how a run
     # grows with their number. The verdict's "resources" has what the run
     # took: the converter's peak memory and the working storage at its
     # largest, sampled every two seconds.
     [int]$FileCount = 500000,
+    # Put guest manifests and worker records on the scratch VHDX. Host
+    # verdicts stay in the normal attempts directory.
+    [switch]$GuestRecordsOnScratch,
     # Further converter arguments, for example '--diagnose'.
     [string[]]$ConverterArgs = @(),
     # The converter's --verify: fast (its default), whose handoff follows the
@@ -152,6 +158,9 @@ param(
     # run is then recovered with the command it printed.
     [string]$InterruptAt,
     [ValidateSet('resume', 'rollback')][string]$RecoverMode = 'resume',
+    # Limit just the recovery process of an interrupted conversion.
+    # With no override, resource measurements keep the conversion's limit.
+    [ValidateRange(1, 2147483647)][int]$RecoveryMemoryLimitMiB,
     # Damage the test's optional transformation report while the first
     # worker is stopped, then restore it for independent listing comparison.
     [switch]$CorruptPlainReportOnRecovery,
@@ -211,9 +220,12 @@ param(
     # the binary); the profile lands in stacks.txt.
     [switch]$SampleStacks,
     # Islands of the sparse file that -Content many makes.
-    [int]$Islands = 70000,
+    [ValidateRange(1, 2147483647)][int]$Islands = 70000,
+    [ValidateRange(1, 2147483647)][int]$NamedStreams = 200,
     [string]$Binary,
     [string]$ManifestBinary,
+    # Existing host directory under which the attempt's records are made.
+    [string]$RecordsDirectory,
     [int]$TimeoutMinutes = 60,
     # After a conversion whose listing is identical, use the volume: write,
     # change, rename and delete files, fill it and free it, snapshot it, mount
@@ -285,6 +297,8 @@ param(
     # and convert; it must not stop for memory.
     [int]$TakeMemoryMB = 0,
     [string]$TakeMemoryAt = 'payload_supply',
+    # Return the helper's memory during this worker and require an observed return.
+    [ValidateRange(0, 7200)][int]$ReleaseTakenMemoryAfterSeconds = 0,
     [switch]$SourceMbr,
     [switch]$MbrBeside,
     # The working directory is on an MBR disk of its own (M:\runs, a virtual
@@ -357,6 +371,9 @@ foreach ($file in $Binary, $ManifestBinary) { if (-not (Test-Path -LiteralPath $
 if ($ClusterBytes -lt 512 -or $ClusterBytes -gt 2097152 -or ($ClusterBytes -band ($ClusterBytes - 1))) { throw "-ClusterBytes $ClusterBytes is not a power of two from 512 to 2097152" }
 if ($ClusterBytes -lt $SectorBytes) { throw "-ClusterBytes $ClusterBytes is smaller than the $SectorBytes-byte sector" }
 if ($StopDuringPreparation -and ($InterruptAt -or $Diagnose)) { throw '-StopDuringPreparation is a run of its own: not with -InterruptAt or -Diagnose' }
+if ($RecoveryMemoryLimitMiB -and (-not $InterruptAt -or $Diagnose -or $CheckOnly -or $NativeRefsControl)) {
+    throw '-RecoveryMemoryLimitMiB requires an interrupted conversion'
+}
 if ($CorruptPlainReportOnRecovery -and (-not $InterruptAt -or $Review -or $Diagnose)) { throw '-CorruptPlainReportOnRecovery requires an interrupted conversion' }
 if ($RecoveryTestBinary -and (-not $InterruptAt -or $Review -or $Diagnose -or -not (Test-Path -LiteralPath $RecoveryTestBinary -PathType Leaf))) {
     throw '-RecoveryTestBinary requires an existing binary and an interrupted conversion'
@@ -395,7 +412,17 @@ if ($ntfs12) {
 if ($Ntfs12Chkdsk -and -not $ntfs12Any) { throw '-Ntfs12Chkdsk is for -Features ntfs12 or ntfs12-version' }
 if ($RestartForLfs2 -and -not $lfs2) { throw '-RestartForLfs2 is for -Features lfs2' }
 
-$records = Join-Path $workspace ".lab\hyperv\attempts\$Name"
+$recordsParent = if ($RecordsDirectory) {
+    $parent = Get-Item -LiteralPath $RecordsDirectory -ErrorAction Stop
+    if (!$parent.PSIsContainer -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The alternate host records directory must be an existing ordinary directory'
+    }
+    $parent.FullName
+} else { Join-Path $workspace '.lab\hyperv\attempts' }
+$records = Join-Path $recordsParent $Name
+if ($RecordsDirectory -and (Split-Path -Parent ([IO.Path]::GetFullPath($records))) -ine $recordsParent) {
+    throw 'The attempt records must be directly under the alternate host records directory'
+}
 if (Test-Path -LiteralPath $records) { throw "Attempt '$Name' already has records at $records; choose another -Name" }
 $null = New-Item -ItemType Directory -Path $records
 $progress = Join-Path $records 'progress.log'
@@ -413,7 +440,103 @@ if ($ExpectProtectedPlainScratch -and (-not $InterruptAt -or 'efs' -notin $Featu
     throw '-ExpectProtectedPlainScratch needs an interrupted EFS conversion on the regular scratch disk'
 }
 $originalScratchDacl = $null
+$privateScratch = $null
 function Save-Verdict { [IO.File]::WriteAllText((Join-Path $records 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false)) }
+
+function Get-MemoryLimitArguments([string[]]$Arguments) {
+    if (!$Arguments) { return }
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        if ($Arguments[$i] -clike '--memory-limit=*') {
+            $Arguments[$i]
+        } elseif ($Arguments[$i] -ceq '--memory-limit') {
+            if ($i + 1 -ge $Arguments.Count) { throw '--memory-limit needs a value' }
+            $Arguments[$i]
+            $i++
+            $Arguments[$i]
+        }
+    }
+}
+
+$readPayloadSupply = {
+    param([string]$Working, [string]$Conversion)
+    $root = [IO.Path]::GetFullPath($Working).TrimEnd('\') + '\'
+    $run = [IO.Path]::GetFullPath($Conversion)
+    if (!$run.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Leaf $run) -cne 'conversion') {
+        throw 'The printed conversion folder is outside this fixture working directory'
+    }
+    $log = Join-Path (Split-Path -Parent $run) 'native-events.log'
+    if (!(Test-Path -LiteralPath $log -PathType Leaf)) { return }
+    $supply = $null
+    $stream = [IO.File]::OpenRead($log)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $header = $reader.ReadBytes(128)
+            if ($header.Length -ne 128 -or [Text.Encoding]::ASCII.GetString($header, 0, 8) -cne 'N2REVLG1' -or
+                [BitConverter]::ToUInt64($header, 8) -ne 1 -or [BitConverter]::ToUInt64($header, 16) -lt $stream.Length) {
+                throw 'Unknown or invalid native event ledger header'
+            }
+            $chain = [byte[]]::new(32)
+            $zeroFrame = [byte[]]::new(80)
+            $utf8 = [Text.UTF8Encoding]::new($false, $true)
+            while ($stream.Position -lt $stream.Length) {
+                $offset = $stream.Position
+                $frame = $reader.ReadBytes(80)
+                if ([Convert]::ToBase64String($frame) -ceq [Convert]::ToBase64String($zeroFrame, 0, $frame.Length)) { break }
+                if ($frame.Length -ne 80) { throw "Truncated native event frame at byte $offset" }
+                $length = [BitConverter]::ToUInt64($frame, 0)
+                if (!$length -or $length -gt [int]::MaxValue -or $length -gt ($stream.Length - $stream.Position - 40) -or
+                    [BitConverter]::ToUInt64($frame, 72) -ne 0 -or
+                    [Convert]::ToBase64String($frame, 40, 32) -cne [Convert]::ToBase64String($chain)) {
+                    throw "Invalid native event frame at byte $offset"
+                }
+                $body = $reader.ReadBytes([int]$length)
+                $commit = $reader.ReadBytes(40)
+                $chain = $hash.ComputeHash([byte[]]($chain + $frame[0..39]))
+                if ($body.Length -ne $length -or $commit.Length -ne 40 -or
+                    [Convert]::ToBase64String($hash.ComputeHash($body)) -cne [Convert]::ToBase64String($frame, 8, 32) -or
+                    [Text.Encoding]::ASCII.GetString($commit, 0, 8) -cne 'N2REVCMT' -or
+                    [Convert]::ToBase64String($commit, 8, 32) -cne [Convert]::ToBase64String($chain)) {
+                    throw "Native event digest or commit differs at byte $offset"
+                }
+                $json = $utf8.GetString($body)
+                if ($json -notmatch '"kind"\s*:\s*"private-routed-prefix-verification"') { continue }
+                $row = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+                if ($row.kind -cne 'private-routed-prefix-verification') { continue }
+                if ($supply -or $row.success -isnot [bool] -or !$row.success -or $row.routed_plan_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+                    throw 'Ambiguous or failed routed payload verification receipt'
+                }
+                $counts = @($row.logical_bytes, $row.same_coordinate_reference_bytes, $row.relocated_prefix_routed_bytes,
+                    $row.shadow_materialized_bytes, $row.hole_bytes)
+                if (@($counts | Where-Object { ($_ -isnot [int] -and $_ -isnot [long]) -or $_ -lt 0 }).Count -or
+                    [decimal]$row.logical_bytes -ne ([decimal]$row.same_coordinate_reference_bytes + $row.relocated_prefix_routed_bytes +
+                        $row.shadow_materialized_bytes + $row.hole_bytes)) {
+                    throw 'The routed payload counts do not account for the full logical byte total'
+                }
+                $supply = @{ logical_bytes = $row.logical_bytes; same_coordinate_reference_bytes = $row.same_coordinate_reference_bytes
+                    relocated_prefix_routed_bytes = $row.relocated_prefix_routed_bytes; shadow_materialized_bytes = $row.shadow_materialized_bytes
+                    hole_bytes = $row.hole_bytes; routed_plan_sha256 = $row.routed_plan_sha256 }
+            }
+        } finally {
+            $hash.Dispose()
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+    $supply
+}
+
+function Get-MajorityPayloadPath($Supply) {
+    if (!$Supply) { return 'unknown' }
+    $inPlace = [decimal]$Supply.same_coordinate_reference_bytes
+    $copied = [decimal]$Supply.shadow_materialized_bytes
+    $routed = [decimal]$Supply.relocated_prefix_routed_bytes
+    if ($inPlace -gt $copied + $routed) { return 'in-place' }
+    if ($copied -gt $inPlace + $routed) { return 'shadow-copy' }
+    'mixed'
+}
 
 function Add-WorkerLedgerEvidence([System.Collections.IDictionary]$Resources, [string[]]$Lines) {
     $steps = @($Lines | Where-Object { $_ -like 'memory-steps: *' })
@@ -474,12 +597,14 @@ function Invoke-UseTest([string]$Root) {
     $use
 }
 
+if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $TakeMemoryMB -le 0) { throw 'A timed memory release requires -TakeMemoryMB' }
 $vm = Get-VM -Id $VmId
 if ($vm.State -ne 'Running') { throw "VM $($vm.Name) is $($vm.State). Start its control OS first: Invoke-BootConversionAttempt.ps1 -Name <n> -NoConvert -KeepScratch -VmId $VmId" }
 if (-not $CredentialPath) { $CredentialPath = Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml' }
 $saved = Import-Clixml -LiteralPath $CredentialPath
 $credential = [pscredential]::new('LabAdmin', $saved.Password)
 $integrityBeforeVolumes = $null
+$integrityDetached = $false
 if ($IntegrityRecords) {
     if ((-not $Acceptance -and -not $NativeRefsControl) -or $SectorBytes -ne 512 -or $ClusterBytes -ne 4096 -or $TargetClusterBytes -ne 4096 -or $Siblings -or $WorkingMbr) {
         throw 'Integrity qualification needs an isolated 4 KiB acceptance volume in a guest VHDX'
@@ -538,14 +663,27 @@ function Restart-ControlOs([string]$Why) {
     throw "the control OS did not come back within 15 minutes of its restart ($Why)"
 }
 $lfs2Restarted = $false
-$guestRoot = "C:\n2r\datalab\$Name"
+$attemptGuestRoot = if ($GuestRecordsOnScratch) { "S:\datalab\records\$Name" } else { "C:\n2r\datalab\$Name" }
+$guestRoot = $attemptGuestRoot
+$verdict.guest_records_directory = $attemptGuestRoot
 # format.com spells an allocation unit as bytes up to 8192 and as K or M above.
 $unit = if ($ClusterBytes -ge 1048576) { '{0}M' -f ($ClusterBytes / 1048576) } elseif ($ClusterBytes -ge 16384) { '{0}K' -f ($ClusterBytes / 1024) } else { "$ClusterBytes" }
 try {
     Say "attempt ${Name}: NTFS $ClusterBytes-byte clusters on $SectorBytes-byte sectors$(if ($LargeRecords) { ', 4096-byte file records' }), $PartitionMB MiB, content '$Content', as $RunAs"
-    $ready = Invoke-Command -Session $session -ArgumentList $guestRoot -ScriptBlock {
-        param($root)
+    $ready = Invoke-Command -Session $session -ArgumentList $guestRoot, ([bool]$GuestRecordsOnScratch) -ScriptBlock {
+        param($root, $recordsOnScratch)
         if (-not (Test-Path -LiteralPath 'S:\')) { throw 'The control OS has no scratch volume S:. Prepare it with Invoke-BootConversionAttempt.ps1 -NoConvert -KeepScratch.' }
+        if ($recordsOnScratch) {
+            $recordsParent = 'S:\datalab\records'
+            $scratchParent = New-Item -ItemType Directory -Path 'S:\datalab' -Force -ErrorAction Stop
+            if ($scratchParent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'The guest scratch lab root is a reparse point' }
+            $parent = New-Item -ItemType Directory -Path $recordsParent -Force -ErrorAction Stop
+            if (($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Split-Path -Parent ([IO.Path]::GetFullPath($root))) -ine $parent.FullName -or
+                (Test-Path -LiteralPath $root)) {
+                throw "Expected a fresh guest records directory directly under $recordsParent"
+            }
+        }
         $null = New-Item -ItemType Directory -Path $root, 'S:\datalab\runs' -Force
         # A volume an earlier attempt left at V: is detached, never reused.
         $old = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
@@ -661,14 +799,21 @@ try {
     $style = if ($SourceMbr) { 'mbr' } else { 'gpt' }
     $working = if ($WorkingMbr) { 'M:\runs' } else { 'S:\datalab\runs' }
     if ($ExpectProtectedPlainScratch) {
+        $privateScratch = [IO.Path]::Combine($working, ('efs-acl-' + [guid]::NewGuid().ToString('N')))
+        $working = $privateScratch
         $originalScratchDacl = Invoke-Command -Session $session -ArgumentList $working -ScriptBlock {
             param($path)
-            $acl = Get-Acl -LiteralPath $path
+            # -ErrorAction on each, not $ErrorActionPreference: a script
+            # block run in a session sets the session's preference, and
+            # under Stop the converter's first line on stderr (the
+            # disclaimer) ends every later step that runs it (#349).
+            $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
             $original = $acl.GetSecurityDescriptorSddlForm('Access')
             $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
                 $everyone, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-            Set-Acl -LiteralPath $path -AclObject $acl
+            Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop
             $original
         }
     }
@@ -755,24 +900,101 @@ try {
         if ($volume.FileSystem -ne $wanted) { throw "format.com $($arguments -join ' ') left V: as '$($volume.FileSystem)':`n$format" }
         $ntfs = (& fsutil.exe fsinfo $(if ($native) { 'refsinfo' } else { 'ntfsinfo' }) V: 2>&1 | Out-String)
         $partition = Get-Partition -DriveLetter V
+        $os = Get-CimInstance Win32_OperatingSystem
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
             bytes = $partition.Size; offset = $partition.Offset; logical_sector = (Get-Disk -Number $partition.DiskNumber).LogicalSectorSize
-            windows_build = (Get-CimInstance Win32_OperatingSystem).BuildNumber
-            windows_edition = (Get-CimInstance Win32_OperatingSystem).OperatingSystemSKU }
+            windows_build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
+            windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR }
     }
     Set-Content -LiteralPath (Join-Path $records 'volume.log') -Value ($made.diskpart, $made.format, $made.ntfsinfo) -Encoding UTF8
     $verdict.windows_build = $made.windows_build
     $verdict.windows_edition = $made.windows_edition
+    $verdict.windows_revision = $made.windows_revision
     # Where the source is, for the steps that look at its disk while it has no letter.
     $sourceDisk = $made.disk; $sourceOffset = $made.offset
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
     $verdict.source.observed = [ordered]@{ bytes_per_sector = & $field 'Bytes Per Sector'; bytes_per_cluster = & $field 'Bytes Per Cluster'
+        ntfs_version = if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] }
+        bytes_per_physical_sector = & $field 'Bytes Per Physical Sector'
         bytes_per_file_record = & $field 'Bytes Per FileRecord Segment'; partition_bytes = $made.bytes; partition_offset = $made.offset; disk_logical_sector = $made.logical_sector }
     Say "source V: disk $($made.disk) partition $($made.partition), $($made.bytes) bytes; NTFS reports $($verdict.source.observed.bytes_per_sector)-byte sectors, $($verdict.source.observed.bytes_per_cluster)-byte clusters, $($verdict.source.observed.bytes_per_file_record)-byte file records"
     if (-not $NativeRefsControl -and $verdict.source.observed.bytes_per_cluster -ne $ClusterBytes) { throw "the volume has $($verdict.source.observed.bytes_per_cluster)-byte clusters, not the $ClusterBytes asked for" }
+    if ($LargeRecords -and -not $NativeRefsControl -and $verdict.source.observed.bytes_per_file_record -ne 4096) {
+        throw "format /L on V: (disk $($made.disk), partition $($made.partition)) did not produce 4096-byte NTFS file records. Observed: $($verdict.source.observed.bytes_per_file_record). See volume.log for the native format and fsutil output."
+    }
 
-    $filled = Invoke-Command -Session $session -ArgumentList $Content, $ClusterBytes, $Islands -ScriptBlock {
-        param($content, $cluster, $islands)
+    $makeNamedStreams = {
+        param([string]$Path, [int]$Count)
+        if (-not ('N2RLabNamedStreams' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class N2RLabNamedStreams {
+    const uint GenericWrite = 0x40000000;
+    const uint CreateNew = 1;
+    const uint FileAttributeNormal = 0x80;
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    public static void Write(string path, int count) {
+        for (int n = 0; n < count; n++) {
+            string stream = path + ":stream" + n.ToString("d3", CultureInfo.InvariantCulture);
+            string word = "stream " + n.ToString(CultureInfo.InvariantCulture) + " ";
+            var content = new StringBuilder(word.Length * (1 + n % 7) + 2);
+            for (int i = 0; i < 1 + n % 7; i++) content.Append(word);
+            content.Append("\r\n");
+            byte[] bytes = Encoding.ASCII.GetBytes(content.ToString());
+            using (var handle = CreateFileW(stream, GenericWrite, 0, IntPtr.Zero, CreateNew, FileAttributeNormal, IntPtr.Zero)) {
+                if (handle.IsInvalid)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Creating named fixture stream " + stream);
+                using (var output = new FileStream(handle, FileAccess.Write, 1)) output.Write(bytes, 0, bytes.Length);
+            }
+        }
+    }
+}
+'@
+        }
+        [N2RLabNamedStreams]::Write($Path, $Count)
+        $measured = (Get-Item -LiteralPath $Path -Stream '*' -ErrorAction Stop |
+            Where-Object Stream -NE ':$DATA' | Measure-Object).Count
+        if ($measured -ne $Count) { throw "Fixture $Path has $measured named streams, expected $Count" }
+        $measured
+    }
+    $measureSparseIslands = {
+        param([string]$Path, [int]$ExpectedCount)
+        $info = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if (!($info.Attributes -band [IO.FileAttributes]::SparseFile)) { throw "Fixture file $Path is not sparse" }
+        $ranges = [ordered]@{ range_count = 0; allocated_bytes = 0L; logical_bytes = $info.Length }
+        $priorEnd = 0L
+        & fsutil.exe sparse queryrange $Path 2>&1 | ForEach-Object {
+            if (!"$_".Trim()) { return }
+            if ("$_" -notmatch '^\s*Allocated range\[\d+\]:\s*Offset:\s*0x([a-f0-9]+)\s+Length:\s*0x([a-f0-9]+)\s*$') {
+                throw "Unexpected allocated-range output for $Path`: $_"
+            }
+            $offset = [Convert]::ToInt64($Matches[1], 16)
+            $length = [Convert]::ToInt64($Matches[2], 16)
+            if ($offset -lt 0 -or $length -le 0 -or $offset -gt $info.Length - $length -or
+                ($ranges.range_count -gt 0 -and $offset -le $priorEnd)) {
+                throw "Fixture $Path has overlapping, adjacent or invalid sparse ranges"
+            }
+            $priorEnd = $offset + $length
+            $ranges.range_count++
+            $ranges.allocated_bytes += $length
+        }
+        if ($LASTEXITCODE -ne 0 -or $ranges.range_count -ne $ExpectedCount) {
+            throw "Fixture $Path has $($ranges.range_count) observed allocated ranges, expected $ExpectedCount (fsutil exit $LASTEXITCODE)"
+        }
+        $ranges
+    }
+    $filled = Invoke-Command -Session $session -ArgumentList $Content, $ClusterBytes, $Islands, $NamedStreams, $makeNamedStreams.ToString(), $measureSparseIslands.ToString() -ScriptBlock {
+        param($content, $cluster, $islands, $namedStreams, $makeNamedStreams, $measureSparseIslands)
         $random = [Random]::new(20261112)
         $bytes = { param([int]$n) $b = New-Object byte[] $n; $random.NextBytes($b); , $b }
         if ($content -eq 'minimal') { [IO.File]::WriteAllBytes('V:\one.bin', (& $bytes 100000)); return 'one file' }
@@ -781,16 +1003,24 @@ try {
             # one file (64), and separately allocated runs of one stream
             # (65,536), which a sparse file with that many islands has.
             [IO.File]::WriteAllBytes('V:\many-streams.bin', (& $bytes 5000))
-            foreach ($n in 0..199) { Set-Content -LiteralPath 'V:\many-streams.bin' -Stream ('stream{0:d3}' -f $n) -Value ("stream $n " * (1 + $n % 7)) -Encoding ASCII }
+            $observedStreams = & ([scriptblock]::Create($makeNamedStreams)) 'V:\many-streams.bin' $namedStreams
             $null = New-Item -ItemType File -Path 'V:\many-islands.bin' -Force
             $null = & fsutil.exe sparse setflag 'V:\many-islands.bin'
+            if ($LASTEXITCODE -ne 0 -or !((Get-Item -LiteralPath 'V:\many-islands.bin').Attributes -band [IO.FileAttributes]::SparseFile)) {
+                throw 'Windows could not make the many-island fixture sparse'
+            }
             # One island in every second allocation granule of a sparse stream.
             $granule = if ($cluster -le 4096) { 16 * $cluster } else { [Math]::Max(65536, $cluster) }
             $one = & $bytes 512
-            $file = [IO.File]::Open('V:\many-islands.bin', 'Open', 'Write'); $file.SetLength([long]$islands * 2 * $granule)
-            for ($i = 0; $i -lt $islands; $i++) { $file.Position = [long]$i * 2 * $granule; $file.Write($one, 0, $one.Length) }
-            $file.Dispose()
-            return "a file with 200 named streams; a sparse file with $islands islands"
+            $file = [IO.File]::Open('V:\many-islands.bin', 'Open', 'Write')
+            try {
+                $file.SetLength([long]$islands * 2 * $granule)
+                for ($i = 0; $i -lt $islands; $i++) { $file.Position = [long]$i * 2 * $granule; $file.Write($one, 0, $one.Length) }
+                $file.Flush($true)
+            } finally { $file.Dispose() }
+            $observedIslands = & ([scriptblock]::Create($measureSparseIslands)) 'V:\many-islands.bin' $islands
+            return [pscustomobject]@{ description = "a file with $observedStreams named streams; a sparse file with $islands islands"
+                named_streams = $observedStreams; sparse_islands_requested = $islands; sparse_allocation = $observedIslands }
         }
         $made = New-Object System.Collections.Generic.List[string]
         # Files around every boundary that matters: resident, one cluster of
@@ -857,19 +1087,39 @@ try {
         $made.Add('attributes and old times')
         $made -join '; '
     }
-    Say "content: $filled"
+    if ($Content -eq 'many') {
+        $verdict.source.named_streams = $filled.named_streams
+        $verdict.source.sparse_islands_requested = $filled.sparse_islands_requested
+        $verdict.source.sparse_allocation = $filled.sparse_allocation
+        Say "content: $($filled.description)"
+    } else { Say "content: $filled" }
 
     $wanted = @($Features | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
     if ($Content -eq 'lived-in') { $wanted = @(@('copy', 'objectids', 'security', 'ea', 'links', 'longpath', 'deep', 'bigdir', 'usn') + $wanted | Select-Object -Unique) }
+    $manyFiles = 'manyfiles' -in $wanted -or 'manyfiles-wide' -in $wanted
+    $measureResources = $manyFiles -or $Content -eq 'many' -or 'bigfile' -in $wanted -or 'large-sparse' -in $wanted -or 'full' -in $wanted -or [bool]$ExpectMajorityPayload
+    if ($manyFiles) {
+        $verdict.source.requested_fixture_files = $FileCount
+        $verdict.source.fixture_layout = if ('manyfiles-wide' -notin $wanted) { 'grouped' }
+            elseif ('manyfiles' -notin $wanted) { 'wide' }
+            else { 'mixed' }
+    }
+    if ($measureResources) {
+        . "$PSScriptRoot/ScaleHostStorage.ps1"
+        $fixtureBacking = Get-ScaleHostStorageInputs $VmId $records
+        $verdict.fixture_host_storage = [ordered]@{
+            before = Get-ScaleHostStorageSample $guestRoot $fixtureBacking.backing_files $fixtureBacking.volumes
+        }
+    }
     # (lfs2 and ntfs30 are made on the disk just before the run, below.)
     $guestFeatures = @($wanted | Where-Object { $_ -notin $rawFeatures })
     if ($guestFeatures) {
         try {
             # (As a script block: the guest's execution policy does not run files.)
-            $featureJson = Invoke-Command -Session $session -ArgumentList $guestRoot, $guestFeatures, $DirectoryEntries, $BigFileGB, $FileCount -ScriptBlock {
-                param($root, $features, $entries, $bigGB, $files)
+            $featureJson = Invoke-Command -Session $session -ArgumentList $guestRoot, $guestFeatures, $DirectoryEntries, $BigFileGB, $FileCount, ([bool]$BigFileCompressed) -ScriptBlock {
+                param($root, $features, $entries, $bigGB, $files, $bigCompressed)
                 $block = [scriptblock]::Create((Get-Content -LiteralPath "$root\features.ps1" -Raw))
-                & $block -Root 'V:\' -Features $features -DirectoryEntries $entries -BigFileGB $bigGB -FileCount $files -CloudProvider "$root\lab-cloud-provider.exe" -ProjfsProvider "$root\lab-projfs-provider.exe"
+                & $block -Root 'V:\' -Features $features -DirectoryEntries $entries -BigFileGB $bigGB -BigFileCompressed:$bigCompressed -FileCount $files -CloudProvider "$root\lab-cloud-provider.exe" -ProjfsProvider "$root\lab-projfs-provider.exe"
             }
         } catch {
             # ProjFS's own outcome: the feature step names it so (Add-VolumeFeatures).
@@ -880,6 +1130,18 @@ try {
         if ($wanted -contains 'bigdir') { $verdict.source.directory_entries = $DirectoryEntries }
         Set-Content -LiteralPath (Join-Path $records 'features.json') -Value ($featureJson | Select-Object -Last 1) -Encoding UTF8
         Say "features: $($guestFeatures -join ', ')"
+    }
+    if ($measureResources) {
+        $verdict.fixture_host_storage.after = Get-ScaleHostStorageSample $guestRoot $fixtureBacking.backing_files $fixtureBacking.volumes
+    }
+    if ($ExpectFragmentedNearFull) {
+        $features = $verdict.source['features']
+        $full = if ($features -and $features.PSObject.Properties['full']) { $features.full }
+        if (!$full -or $null -eq $full.free_bytes -or $full.free_bytes -gt 96MB -or
+            !$full.fragmented_file -or $full.fragmented_file.noncontiguous_boundaries -lt 1) {
+            $verdict.outcome = 'near-full-fragmentation-unproven'
+            throw 'The source fixture needs at most 96 MiB free and a verified fragmented file before conversion'
+        }
     }
     if ($IntegrityRecords) { $integrityBeforeVolumes = Get-IntegrityVolumePaths $session }
     if ($NativeRefsControl) {
@@ -932,9 +1194,14 @@ try {
     }
     if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
     Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
-    # What Windows reports of each planted WOF file before the run (attributes, streams, wof_algorithm), apart.
-    $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 | Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
-    if ($wofListed.Count) { [IO.File]::WriteAllLines((Join-Path $records 'wof-listed-before.jsonl'), [string[]]$wofListed, [Text.UTF8Encoding]::new($false)); Say "WOF files as listed before: $($wofListed.Count), in wof-listed-before.jsonl" }
+    $sourceListingSummary = $listed.text
+    # Keep the independent WOF observations apart from the converter's ledger.
+    if ('wof' -in $Features) {
+        $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 |
+            Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
+        [IO.File]::WriteAllLines((Join-Path $records 'wof-listed-before.jsonl'), [string[]]$wofListed, [Text.UTF8Encoding]::new($false))
+        Say "WOF files as listed before: $($wofListed.Count), in wof-listed-before.jsonl"
+    }
     # The volumes beside the source, as they are before the run and after.
     # (Their listings are kept in the attempt's first folder: a recovery works in one of its own.)
     $siblingRoot = $guestRoot
@@ -1201,14 +1468,25 @@ public static class SiblingRaw {
     # What the converter took, at its largest over the attempt: sampled each
     # time the wait below looks whether it has ended.
     $usage = @{ peak_working_set = 0L; private_bytes = 0L; working_bytes = 0L; samples = 0 }
-    $measureScaling = 'manyfiles' -in $wanted
     function Wait-Worker([string]$Root, [string]$HoldAt, [string]$StopInPhase) {
         $deadline = (Get-Date).AddMinutes($TimeoutMinutes); $held = $false; $stopped = $false; $poweredOff = $false; $backSeconds = $null
+        if ($measureResources) {
+            $backing = Get-ScaleHostStorageInputs $VmId $records
+        }
         # With -PowerOffDuringPreparation the converter is not ended in the
         # phase: the VM is turned off under it.
         $turnOff = [bool]($StopInPhase -and $PowerOffDuringPreparation)
         do {
             if (-not $StopInPhase -or $stopped) { Start-Sleep -Seconds 2 }
+            if ($measureResources) {
+                $hostSample = Get-ScaleHostStorageSample $Root $backing.backing_files $backing.volumes | ConvertTo-Json -Depth 4 -Compress
+                try {
+                    [IO.File]::AppendAllText($hostStorageSamples, $hostSample + [Environment]::NewLine)
+                } catch {
+                    $script:KeepVolume = $true
+                    throw "Recording host storage for $Root in $hostStorageSamples failed: $($_.Exception.GetBaseException().Message)"
+                }
+            }
             if ($script:cloudStopOnDownloads) {
                 # The converter's line once its downloads before the freeze
                 # are done: the provider is closed then, as a user closes it.
@@ -1219,8 +1497,8 @@ public static class SiblingRaw {
                     } else { $false } }
                 if ($closed) { Say 'the converter''s downloads are done; the lab provider is stopped, so that the volume can be taken offline'; $script:cloudStopOnDownloads = $null }
             }
-            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureScaling -ScriptBlock {
-                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureScaling)
+            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources, $ReleaseTakenMemoryAfterSeconds -ScriptBlock {
+                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources, $releaseSeconds)
                 $ended = (Test-Path "$root\native-terminal.json") -or (Test-Path "$root\worker-error.txt")
                 $atHold = $false; $inPhase = $false; $shown = ''; $taken = $null
                 if ($takeMB -gt 0 -and -not $ended -and -not (Test-Path "$root\memory-taken.txt") -and (Test-Path "$root\stdout.log") -and
@@ -1232,6 +1510,13 @@ public static class SiblingRaw {
                     $hog = "`$held = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt $takeMB; `$i += 64) { `$b = New-Object byte[] (64MB); for (`$j = 0; `$j -lt `$b.Length; `$j += 4096) { `$b[`$j] = 1 }; [void]`$held.Add(`$b) }; " +
                         "Set-Content -LiteralPath '$root\memory-held.txt' -Value (Get-Date -Format o); `$until = (Get-Date).AddHours(2); " +
                         "while ((Get-Date) -lt `$until -and -not (Test-Path '$root\native-terminal.json') -and -not (Test-Path '$root\worker-error.txt')) { Start-Sleep -Seconds 2; for (`$k = 0; `$k -lt `$held.Count; `$k++) { `$held[`$k][0] = 2 } }"
+                    if ($releaseSeconds -gt 0) {
+                        $observedWorker = @(Get-Process -Name ntfs2refs -ErrorAction Stop | Where-Object Path -EQ (Join-Path $root 'ntfs2refs.exe'))
+                        if ($observedWorker.Count -ne 1) { throw 'Could not bind the memory-return observation to one converter' }
+                        $hog = $hog.Replace('AddHours(2)', "AddSeconds($releaseSeconds)")
+                        $hog = "`$worker = Get-Process -Id $($observedWorker[0].Id) -ErrorAction Stop; `$null = `$worker.Handle; " + $hog
+                        $hog += "; `$held.Clear(); `$b = `$null; [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect(); if ((Get-Date) -ge `$until -and !`$worker.HasExited) { Set-Content -LiteralPath '$root\memory-returned.txt' -Value ([datetime]::UtcNow.ToString('o')) }"
+                    }
                     $process = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', $hog
                     Set-Content -LiteralPath "$root\memory-taken.txt" -Value "$($process.Id)"
                     $taken = [pscustomobject]@{ mib = $takeMB; at = $takeAt; free_before_bytes = $free; process = $process.Id }
@@ -1264,8 +1549,9 @@ public static class SiblingRaw {
                 # the working files come and go, between the look and the reading.
                 $sample = { param($take) try { [long](& $take) } catch { 0L } }
                 $running = @(Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue)
-                $workingBytes = & $sample { (Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }) -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
-                $sampleLines = if ($measureScaling -and $running.Count) {
+                $workingRoot = if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }
+                $workingBytes = & $sample { (Get-ChildItem -LiteralPath $workingRoot -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+                $sampleLines = if ($measureResources -and $running.Count) {
                     $exe = Join-Path $root 'ntfs2refs.exe'
                     $processes = Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction SilentlyContinue |
                         Where-Object { $_.ExecutablePath -ieq $exe -and $null -ne $_.CreationDate }
@@ -1273,6 +1559,9 @@ public static class SiblingRaw {
                         $memory = Get-CimInstance Win32_PerfRawData_PerfOS_Memory -ErrorAction SilentlyContinue
                         $committedBytes = if ($memory) { $memory.CommittedBytes }
                         $commitLimitBytes = if ($memory) { $memory.CommitLimit }
+                        $workDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($workingRoot))
+                        $workVolumeFree = try { $workDrive.TotalFreeSpace } catch { $null }
+                        $workVolumeCapacity = try { $workDrive.TotalSize } catch { $null }
                         $utc = [DateTime]::UtcNow.ToString('o')
                         foreach ($process in $processes) {
                             [ordered]@{ sampled_utc = $utc; executable = $exe; process_id = $process.ProcessId
@@ -1280,13 +1569,25 @@ public static class SiblingRaw {
                                 handles = $process.HandleCount; working_set_bytes = $process.WorkingSetSize
                                 private_bytes = $process.PrivatePageCount; process_read_bytes = $process.ReadTransferCount
                                 process_write_bytes = $process.WriteTransferCount
+                                # Running totals, as the converter's own counters
+                                # read them: what a stretch of the run asked of Windows.
+                                page_faults = $process.PageFaults
+                                read_operations = $process.ReadOperationCount
+                                write_operations = $process.WriteOperationCount
+                                other_operations = $process.OtherOperationCount
                                 guest_committed_bytes = $committedBytes
                                 guest_commit_limit_bytes = $commitLimitBytes
+                                guest_work_volume_free_bytes = $workVolumeFree
+                                guest_work_volume_capacity_bytes = $workVolumeCapacity
                                 working_storage_bytes = $workingBytes } | ConvertTo-Json -Compress
                         }
                     }
                 }
-                [pscustomobject]@{ ended = $ended; at_hold = $atHold; in_phase = $inPhase; shown = $shown; taken = $taken
+                $returned = ''
+                if ($releaseSeconds -gt 0 -and !$ended -and $running.Count -and (Test-Path -LiteralPath "$root\memory-returned.txt")) {
+                    $returned = [IO.File]::ReadAllText("$root\memory-returned.txt").Trim()
+                }
+                [pscustomobject]@{ ended = $ended; at_hold = $atHold; in_phase = $inPhase; shown = $shown; taken = $taken; returned = $returned
                     resource_jsonl = $sampleLines -join [Environment]::NewLine
                     free_memory_bytes = & $sample { (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1KB }
                     peak_working_set = & $sample { ($running | Measure-Object PeakWorkingSet64 -Maximum).Maximum }
@@ -1305,6 +1606,12 @@ public static class SiblingRaw {
             if ($state.taken) {
                 $verdict.memory_taken = $state.taken
                 Say ("the converter reported the phase '{0}': another process takes {1} MiB of memory ({2:N0} MiB were free)" -f $state.taken.at, $state.taken.mib, ($state.taken.free_before_bytes / 1MB))
+            }
+            if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $verdict.Contains('memory_taken') -and
+                ![string]::IsNullOrWhiteSpace([string]$state.returned) -and !$verdict.Contains('memory_returned_utc')) {
+                $verdict.memory_returned_utc = ([datetimeoffset]::Parse([string]$state.returned)).UtcDateTime.ToString('o')
+                $verdict.free_after_memory_return_bytes = $state.free_memory_bytes
+                Say "the memory helper released its allocation while the converter was running"
             }
             if ($TakeMemoryMB -gt 0 -and $verdict.Contains('memory_taken') -and $state.free_memory_bytes -gt 0 -and
                 (-not $verdict.Contains('least_free_memory_bytes') -or $state.free_memory_bytes -lt $verdict.least_free_memory_bytes)) { $verdict.least_free_memory_bytes = $state.free_memory_bytes }
@@ -1415,6 +1722,7 @@ public static class SiblingRaw {
         }
         if ($fresh.exit -ne 0) { throw "listing the volume with its fresh file failed (exit $($fresh.exit)): $($fresh.text)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records -Force
+        $sourceListingSummary = $fresh.text
         $verdict.source.fresh_file = 'V:\a file made a moment before the check.txt'
         Say "a file was created on the volume a moment before the check; listing with it: $($fresh.text)"
     }
@@ -1444,6 +1752,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         if (-not $holding.held -or $holding.named) { $verdict.outcome = 'deleted-file-not-held'; throw "no program holds a deleted file open on the volume (held: $($holding.held), still under its name: $($holding.named))" }
         if ($holding.exit -ne 0) { throw "listing the volume failed (exit $($holding.exit)): $($holding.text)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records -Force
+        $sourceListingSummary = $holding.text
         Say "a program holds a file open that it has deleted; listing without it: $($holding.text)"
     }
     # The checksum of the list of objects to make plain files, as the check prints it.
@@ -1455,8 +1764,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         if ($TargetClusterBytes) { $checkArguments += @('--target-cluster-bytes', "$TargetClusterBytes") }
         if ($DropShortNames) { $checkArguments += @('--short-names', 'drop') }
         if ($RefuseShortNames) { $checkArguments += @('--short-names', 'refuse') }
-        $checked = Invoke-Command -Session $session -ArgumentList $guestRoot, $checkArguments, ([bool]$WriteLoad) -ScriptBlock {
-            param($root, $arguments, $load)
+        $checkArguments += @(Get-MemoryLimitArguments $ConverterArgs)
+        $checked = Invoke-Command -Session $session -ArgumentList $guestRoot, $checkArguments, ([bool]$WriteLoad), $working -ScriptBlock {
+            param($root, $arguments, $load, $working)
             $writer = $null
             if ($load) {
                 $writer = Start-Job -ScriptBlock {
@@ -1475,7 +1785,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
             if ($writer) { Stop-Job $writer; Remove-Job $writer -Force; Remove-Item 'V:\load-*.bin' -Force -ErrorAction SilentlyContinue }
             [IO.File]::WriteAllLines("$root\check.txt", [string[]]$text, [Text.UTF8Encoding]::new($false))
-            $left = @(Get-ChildItem $(if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }) -Directory -Filter 'check-*' -ErrorAction SilentlyContinue).Count
+            $left = @(Get-ChildItem -LiteralPath $working -Directory -Filter 'check-*' -ErrorAction Stop).Count
             $partition = Get-Partition -DriveLetter V; $disk = Get-Disk -Number $partition.DiskNumber
             [pscustomobject]@{ exit = $exit; seconds = $seconds; text = $text; left = $left
                 bytes = $partition.Size; offline = [bool]$disk.IsOffline; read_only = [bool]$disk.IsReadOnly; filesystem = (Get-Volume -DriveLetter V).FileSystem }
@@ -1775,6 +2085,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         }
         if ($onDisk.listed_exit -ne 0) { throw "listing the volume again after lfs2 or ntfs30 failed (exit $($onDisk.listed_exit)): $($onDisk.listed)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records -Force
+        $sourceListingSummary = $onDisk.listed
         Say "listing again, of the volume as the run gets it: $($onDisk.listed)"
         if ($ntfs12Any) {
             # Windows mounted it: in what version, and with which header forms.
@@ -1846,10 +2157,23 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     $arguments += $ConverterArgs
     $verdict.converter_arguments = $arguments
     $task = "N2R-DataLab-$Name"
-    if ($measureScaling) {
+    if ($measureResources) {
+        $conversionExecutable = [IO.Path]::Combine($guestRoot, 'ntfs2refs.exe')
+        $summary = ConvertFrom-Json -InputObject $sourceListingSummary -ErrorAction Stop
+        $integerFields = @($summary.objects, $summary.bytes, $summary.unreadable)
+        if (@($integerFields | Where-Object { ($_ -isnot [int] -and $_ -isnot [long]) -or $_ -lt 0 }).Count -or
+            ($manyFiles -and $summary.objects -lt $FileCount) -or $summary.unreadable -gt $summary.objects) {
+            throw "The source listing for $Name has invalid counts: $sourceListingSummary"
+        }
+        $verdict.source.listing_before = [ordered]@{
+            objects = $summary.objects; logical_bytes = $summary.bytes
+            unreadable_objects = $summary.unreadable; capture_seconds = $summary.seconds
+        }
         $verdict.resource_samples = 'worker-resources.jsonl'
         $resourceSamples = Join-Path $records $verdict.resource_samples
         [IO.File]::WriteAllText($resourceSamples, '', [Text.UTF8Encoding]::new($false))
+        $verdict.host_storage_samples = 'host-storage.jsonl'
+        $hostStorageSamples = Join-Path $records $verdict.host_storage_samples
     }
     # Without -AcceptPlain, a run with objects to make plain (the check printed
     # their list) is asked about them and declines: it has to stop there.
@@ -1972,7 +2296,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             # in. A disk the preparation left offline stays so: bringing it
             # back is the cancellation's work. One that is online has to be
             # at its letter again.
-            $again = Invoke-Command -Session $session -ArgumentList "C:\n2r\datalab\$Name", "S:\datalab\$Name.$container", $verdict.source.observed.partition_offset, $(if ($WorkingMbr) { "S:\datalab\$Name-work.vhdx" } else { '' }) -ScriptBlock {
+            $again = Invoke-Command -Session $session -ArgumentList $attemptGuestRoot, "S:\datalab\$Name.$container", $verdict.source.observed.partition_offset, $(if ($WorkingMbr) { "S:\datalab\$Name-work.vhdx" } else { '' }) -ScriptBlock {
                 param($root, $file, $offset, $work)
                 # (S: is a disk of the VM's own and comes back by itself, a little after the guest answers.)
                 $deadline = (Get-Date).AddSeconds(180)
@@ -2101,24 +2425,26 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     throw 'The scratch parent lacks the test grant to Everyone'
                 }
                 if (-not (Get-Acl -LiteralPath $run).AreAccessRulesProtected) { throw 'Conversion directory allows inheritance from the scratch parent' }
-                $copies = @(Get-ChildItem -LiteralPath (Join-Path $run 'plain-copies') -File -Filter '*.plain')
-                if (!$copies.Count) { throw 'The interrupted EFS conversion retained no plaintext copies' }
-                $paths = @($run, (Join-Path $run 'shadow.vhdx')) + @($copies.FullName)
+                $copyDirectory = Join-Path $run 'plain-copies'
+                $copies = @(Get-ChildItem -LiteralPath $copyDirectory -File -Filter '*.plain')
+                $copyBytes = [long](($copies | Measure-Object Length -Sum).Sum)
+                if (!$copies.Count -or $copyBytes -le 0) { throw 'The interrupted EFS conversion retained no plaintext copies' }
+                $paths = @($run, $copyDirectory, (Join-Path $run 'shadow.vhdx')) + @($copies.FullName)
                 foreach ($path in $paths) {
                     $rules = (Get-Acl -LiteralPath $path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
                     if (!$rules.Count -or ($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $allowed })) {
                         throw "Unrestricted working artifact $path"
                     }
                 }
-                @{ protected = $true; copies = $copies.Count; shadow_checked = $true }
+                @{ protected = $true; permissive_parent_verified = $true; copies = $copies.Count; copy_bytes = $copyBytes
+                    copy_directory_checked = $true; shadow_checked = $true }
             }
         }
-        if ($measureScaling) {
+        if ($RecoveryMemoryLimitMiB) {
+            $recover += "--memory-limit=$RecoveryMemoryLimitMiB"
+        } elseif ($measureResources) {
             # Keep the two measurements under the same requested ceiling.
-            $limit = @($arguments | Where-Object { $_ -like '--memory-limit=*' })
-            $at = [array]::IndexOf([string[]]$arguments, '--memory-limit')
-            if ($at -ge 0) { $limit = @('--memory-limit', $arguments[$at + 1]) }
-            $recover += $limit
+            $recover += @(Get-MemoryLimitArguments $arguments)
         }
         if ($RecoverMode -eq 'rollback') { $recover += '--rollback' }
         if ($Unattended) { $recover += '--yes' }
@@ -2141,15 +2467,24 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $faultRoot = "$guestRoot\fact-fault"
             $facts = Invoke-Command -Session $session -ArgumentList $recover[1], $guestRoot, $faultRoot -ScriptBlock {
                 param($conversion, $root, $faultRoot)
+                $ErrorActionPreference = 'Stop'
                 $path = Join-Path $conversion 'recovery-transformations.json'
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Expected publication-pinned transformation facts' }
                 $null = New-Item -ItemType Directory -Path $faultRoot
                 foreach ($file in 'ntfs2refs.exe', 'worker.ps1') { Copy-Item -LiteralPath (Join-Path $root $file) -Destination $faultRoot }
+                $workerSha = (Get-FileHash -LiteralPath (Join-Path $faultRoot 'ntfs2refs.exe')).Hash.ToLowerInvariant()
                 $backup = Join-Path $faultRoot 'original-facts.json'
                 Copy-Item -LiteralPath $path -Destination $backup
                 $original = (Get-FileHash -LiteralPath $path).Hash
-                [IO.File]::WriteAllText($path, '{')
-                [pscustomobject]@{ path = $path; backup = $backup; original_sha256 = $original; damaged_sha256 = (Get-FileHash -LiteralPath $path).Hash }
+                if ((Get-FileHash -LiteralPath $backup).Hash -cne $original) { throw 'Transformation facts backup differs from the original' }
+                try {
+                    [IO.File]::WriteAllText($path, '{')
+                    [pscustomobject]@{ path = $path; backup = $backup; original_sha256 = $original; damaged_sha256 = (Get-FileHash -LiteralPath $path).Hash
+                        worker_sha256 = $workerSha }
+                } catch {
+                    [IO.File]::WriteAllBytes($path, [IO.File]::ReadAllBytes($backup))
+                    throw
+                }
             }
             try {
                 Start-Worker $faultRoot $recover $task
@@ -2161,29 +2496,35 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 if ($terminal.native_exit -eq 0 -or -not (Select-String -LiteralPath (Join-Path $records 'fact-fault-stderr.log') -SimpleMatch 'reopening authenticated recovery transformation facts' -Quiet)) {
                     throw 'Forward recovery did not refuse the damaged transformation artifact as expected'
                 }
-                $verdict.transformation_facts_fault = @{ original_sha256 = $facts.original_sha256; damaged_sha256 = $facts.damaged_sha256; refused = $true }
             } finally {
-                Invoke-Command -Session $session -ArgumentList $facts -ScriptBlock {
+                $restored = Invoke-Command -Session $session -ArgumentList $facts -ScriptBlock {
                     param($facts)
                     # Truncate the existing file in place to keep its pinned identity.
                     [IO.File]::WriteAllBytes($facts.path, [IO.File]::ReadAllBytes($facts.backup))
-                    if ((Get-FileHash -LiteralPath $facts.path).Hash -cne $facts.original_sha256) { throw 'Restored transformation facts differ' }
+                    $actual = (Get-FileHash -LiteralPath $facts.path).Hash
+                    if ($actual -cne $facts.original_sha256) { throw 'Restored transformation facts differ' }
+                    $actual
                 }
             }
+            $verdict.transformation_facts_fault = @{ original_sha256 = $facts.original_sha256; damaged_sha256 = $facts.damaged_sha256
+                restored_sha256 = $restored; worker_sha256 = $facts.worker_sha256; native_exit = $terminal.native_exit; refused = $true }
         }
         $damagedReport = $null
         if ($CorruptPlainReportOnRecovery) {
-            $damagedReport = Invoke-Command -Session $session -ArgumentList $recover[1] -ScriptBlock {
-                param($conversion)
+            $damagedReport = Invoke-Command -Session $session -ArgumentList $recover[1], $guestRoot -ScriptBlock {
+                param($conversion, $workerRoot)
                 $report = Join-Path (Split-Path -Parent $conversion) 'plain-conversions.json'
                 $backup = "$report.lab-original"
                 if (-not (Test-Path -LiteralPath $report -PathType Leaf) -or (Test-Path -LiteralPath $backup)) {
                     throw 'Expected the interrupted fixture to have one original transformation report'
                 }
                 $before = (Get-FileHash -LiteralPath $report).Hash
+                $workerSha = (Get-FileHash -LiteralPath (Join-Path $workerRoot 'ntfs2refs.exe')).Hash.ToLowerInvariant()
                 Copy-Item -LiteralPath $report -Destination $backup
                 Set-Content -LiteralPath $report -Value '{' -Encoding ASCII
-                [pscustomobject]@{ path = $report; backup = $backup; original_sha256 = $before; damaged_sha256 = (Get-FileHash -LiteralPath $report).Hash }
+                [pscustomobject]@{ path = $report; backup = $backup; original_sha256 = $before
+                    damaged_sha256 = (Get-FileHash -LiteralPath $report).Hash
+                    worker_sha256 = $workerSha }
             }
             $verdict.plain_report_fault = $damagedReport
         }
@@ -2377,8 +2718,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $ended = (Wait-Worker $guestRoot '' '').ended
         $reviewStopped = $true
     }
-    $run = Invoke-Command -Session $session -ArgumentList $guestRoot, $task, $unlock -ScriptBlock {
-        param($root, $task, $unlock)
+    $run = Invoke-Command -Session $session -ArgumentList $guestRoot, $task, $unlock, $measureResources -ScriptBlock {
+        param($root, $task, $unlock, $measureResources)
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
         try { & ([scriptblock]::Create($unlock)) } catch { }
         $terminal = if (Test-Path "$root\native-terminal.json") { Get-Content "$root\native-terminal.json" -Raw | ConvertFrom-Json } else { $null }
@@ -2386,17 +2727,53 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $partition = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
         $disk = if ($partition) { Get-Disk -Number $partition.DiskNumber } else { $null }
         $refs = if ($volume -and $volume.FileSystem -eq 'ReFS') { & fsutil.exe fsinfo refsinfo V: 2>&1 | Out-String } else { '' }
+        $observedFormat = if ($measureResources -and $volume -and $volume.FileSystem -eq 'ReFS') {
+            $policy = & fsutil.exe devdrv query V: 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) {
+                if ($policy -match '(?m)^The volume is formatted as a developer volume\b') { 'dev-drive' }
+                elseif ($policy -match '(?m)^This is not a developer volume\.\s*$') { 'standard' }
+            }
+        }
         [pscustomobject]@{ exit = if ($terminal) { [int]$terminal.native_exit } else { $null }; seconds = if ($terminal) { [Math]::Round([double]$terminal.wall_seconds, 1) } else { $null }
             worker_error = if (Test-Path "$root\worker-error.txt") { Get-Content "$root\worker-error.txt" -Raw } else { $null }
             filesystem = if ($volume) { $volume.FileSystem } else { $null }; label = if ($volume) { $volume.FileSystemLabel } else { $null }
             health = if ($volume) { "$($volume.HealthStatus)" } else { $null }; mounted = [bool]$partition
             offline = if ($disk) { $disk.IsOffline } else { $null }; read_only = if ($disk) { $disk.IsReadOnly } else { $null }; refsinfo = $refs
-            partition_bytes = if ($partition) { $partition.Size } else { $null } }
+            partition_bytes = if ($partition) { $partition.Size } else { $null }; observed_format = $observedFormat }
     }
     foreach ($leaf in 'stdout.log', 'stderr.log') {
         try { Copy-Item -FromSession $session -LiteralPath "$guestRoot\$leaf" -Destination $records } catch { Say "could not collect ${leaf}: $($_.Exception.Message)" }
     }
     $stderr = Join-Path $records 'stderr.log'
+    if ($measureResources) {
+        $recoveryExecutable = if ($verdict.Contains('recovery_arguments')) { [IO.Path]::Combine($guestRoot, 'ntfs2refs.exe') }
+        $traceHash = (Get-FileHash -LiteralPath $resourceSamples -Algorithm SHA256).Hash.ToLowerInvariant()
+        $observed = Read-ScaleWorkerSamples $resourceSamples $conversionExecutable $recoveryExecutable
+        if ((Get-FileHash -LiteralPath $resourceSamples -Algorithm SHA256).Hash -ine $traceHash) {
+            throw "The worker resource trace changed while summarizing $Name"
+        }
+        $conversionSamples = @($observed['conversion'] | Where-Object { $_ })
+        $recoverySamples = @($observed['recovery'] | Where-Object { $_ })
+        $distinctRecovery = $conversionSamples.Count -eq 1 -and $recoverySamples.Count -eq 1 -and
+            ($conversionSamples[0].process_id -ne $recoverySamples[0].process_id -or
+                $conversionSamples[0].started_utc -ne $recoverySamples[0].started_utc)
+        $verdict.sampled_workers = @{ trace_sha256 = $traceHash; conversion = $conversionSamples; recovery = $recoverySamples
+            separate_recovery_observed = if ($recoveryExecutable) { $distinctRecovery } }
+        $originalOutput = if ($verdict.Contains('interrupted_at')) { 'interrupted-stdout.log' } else { 'stdout.log' }
+        $originalLog = Join-Path $records $originalOutput
+        if (Test-Path -LiteralPath $originalLog -PathType Leaf) {
+            $printedConversion = Select-String -LiteralPath $originalLog -Pattern '^To recover: ntfs2refs --recover "(.+)" --recovery-sha256 [0-9a-f]{64}$' | Select-Object -Last 1
+            if ($printedConversion) {
+                try {
+                    $verdict.payload_supply = Invoke-Command -Session $session -ScriptBlock $readPayloadSupply `
+                        -ArgumentList $working, $printedConversion.Matches[0].Groups[1].Value -ErrorAction Stop
+                } catch {
+                    $verdict.payload_supply_error = $_.Exception.Message
+                    Say "Could not read routed payload measurements: $($verdict.payload_supply_error)"
+                }
+            }
+        }
+    }
     if ($verdict.Contains('recovery_arguments') -and (Test-Path -LiteralPath $stderr)) {
         $recoveryResources = [ordered]@{}
         Add-WorkerLedgerEvidence $recoveryResources (Get-Content -LiteralPath $stderr -Encoding UTF8)
@@ -2419,6 +2796,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     $verdict.volume_after = [ordered]@{ filesystem = $run.filesystem; label = $run.label; health = $run.health; mounted = $run.mounted; disk_offline = $run.offline; disk_read_only = $run.read_only
         partition_bytes = $run.partition_bytes
         refs_version = & $refsField 'REFS Volume Version'; refs_bytes_per_cluster = & $refsField 'Bytes Per Cluster'; refs_bytes_per_sector = & $refsField 'Bytes Per Sector' }
+    if ($measureResources) { $verdict.volume_after.observed_format = $run.observed_format }
     Say "converter exit $($run.exit) after $($run.seconds) s; V: is $($run.filesystem) '$($run.label)' $($run.health)$(if ($run.filesystem -eq 'ReFS') { ", ReFS $($verdict.volume_after.refs_version), $($verdict.volume_after.refs_bytes_per_cluster)-byte clusters" })"
     if ($errorLine) { Say $errorLine }
 
@@ -2435,15 +2813,28 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         # said it before it was stopped.)
         $marksLeft = [bool](@($stdout, (Join-Path $records 'interrupted-stdout.log')) | Where-Object { Test-Path -LiteralPath $_ } |
             Where-Object { Select-String -LiteralPath $_ -SimpleMatch -Pattern 'The converter does not set the mark on the new volume' -Quiet } | Select-Object -First 1)
-        $compared = Invoke-Command -Session $session -ArgumentList $guestRoot, (-not $converted), $shortNamesDropped, $marksLeft, $working -ScriptBlock {
-            param($root, $exact, $dropped, $marksLeft, $working)
+        $publication = if ($CorruptPlainReportOnRecovery) { $verdict.recovery_arguments[1] }
+        $compared = Invoke-Command -Session $session -ArgumentList $guestRoot, (-not $converted), $shortNamesDropped, $marksLeft, $working, $publication -ScriptBlock {
+            param($root, $exact, $dropped, $marksLeft, $working, $publication)
             $listed = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\manifest-after.jsonl" 2>&1
-            if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ stage = 'capture-after'; exit = $LASTEXITCODE; differences = $null; listed = ($listed -join ' '); summary = '' } }
+            if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ stage = 'capture-after'; exit = $LASTEXITCODE; differences = $null; baseline = $null; listed = ($listed -join ' '); summary = '' } }
             # The run's record of what it made plain files, if it made any:
             # those objects are held by the content verdict, apart.
-            $ledger = if ($exact) { $null } else {
-                Get-ChildItem -LiteralPath $working -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
-                    ForEach-Object { Join-Path $_.FullName 'plain-conversions.json' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1 }
+            if ($publication) {
+                $publication = [IO.Path]::GetFullPath($publication)
+                $runFolder = Split-Path -Parent $publication
+                if ((Split-Path -Leaf $publication) -cne 'conversion' -or
+                    (Split-Path -Parent $runFolder) -ine [IO.Path]::GetFullPath($working).TrimEnd('\')) {
+                    throw 'Recovery publication is outside the conversion runs of the fixture'
+                }
+                $runFolders = @($runFolder)
+            } else {
+                $runFolders = @(Get-ChildItem -LiteralPath $working -Directory -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | ForEach-Object FullName)
+            }
+            $ledger = if (-not $exact) {
+                $runFolders | ForEach-Object { Join-Path $_ 'plain-conversions.json' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            }
             if ($ledger) { Copy-Item -LiteralPath $ledger -Destination "$root\plain-conversions.json" -Force }
             # A run that downloaded cloud placeholders before the freeze
             # changed the volume then, and listed it itself afterwards
@@ -2451,8 +2842,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             # held to, and a rolled-back one too (the downloads are not undone);
             # the harness's own, from before the downloads, is kept.
             $before = "$root\manifest-before.jsonl"
-            $run = Get-ChildItem -LiteralPath $working -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
-                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'plain-prefreeze-after.json') } | Select-Object -First 1 -ExpandProperty FullName
+            $run = $runFolders | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'plain-prefreeze-after.json') } | Select-Object -First 1
             if ($run -and (Test-Path -LiteralPath "$run\plain-prefreeze-after.json") -and (Test-Path -LiteralPath "$run\listing-before.jsonl")) {
                 Copy-Item -LiteralPath "$run\listing-before.jsonl" -Destination "$root\manifest-before-downloaded.jsonl" -Force
                 $before = "$root\manifest-before-downloaded.jsonl"
@@ -2478,13 +2868,23 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $shortBefore = @(Select-String -LiteralPath "$root\manifest-before.jsonl" -Pattern '"short_name":"' -SimpleMatch).Count
             $shortAfter = @(Select-String -LiteralPath "$root\manifest-after.jsonl" -Pattern '"short_name":"' -SimpleMatch).Count
             [pscustomobject]@{ stage = 'compare'; exit = $exit; differences = $differences; kinds = $kinds; listed = ($listed -join ' '); summary = ($summary -join ' ')
+                baseline = (Split-Path -Leaf $before)
                 short_before = $shortBefore; short_after = $shortAfter; short_dropped = $(if ($report -and $report.PSObject.Properties['short_names_dropped']) { [int]$report.short_names_dropped } else { 0 })
                 marks_before = @(Select-String -LiteralPath "$root\manifest-before.jsonl" -Pattern '"case_sensitive":true' -SimpleMatch).Count
                 marks_after = @(Select-String -LiteralPath "$root\manifest-after.jsonl" -Pattern '"case_sensitive":true' -SimpleMatch).Count
                 marks_left = $(if ($report -and $report.PSObject.Properties['case_marks_not_carried']) { [int]$report.case_marks_not_carried } else { 0 })
                 plain_ledger = [bool]$ledger; plain = $plain; plain_rows = $plainRows }
         }
-        foreach ($leaf in 'manifest-after.jsonl', 'manifest-report.json', 'plain-conversions.json') { try { Copy-Item -FromSession $session -LiteralPath "$guestRoot\$leaf" -Destination $records -ErrorAction Stop } catch { } }
+        foreach ($leaf in 'manifest-after.jsonl', 'manifest-report.json', 'plain-conversions.json') {
+            try { Copy-Item -FromSession $session -LiteralPath "$guestRoot\$leaf" -Destination $records -ErrorAction Stop }
+            catch {
+                if ($compared.stage -eq 'compare' -and ($CorruptPlainReportOnRecovery -or $compared.baseline -ceq 'manifest-before-downloaded.jsonl') -and
+                    $leaf -in 'manifest-after.jsonl', 'manifest-report.json') { throw }
+            }
+        }
+        if ($compared.baseline -ceq 'manifest-before-downloaded.jsonl') {
+            Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before-downloaded.jsonl" -Destination $records -ErrorAction Stop
+        }
         # Exit 0 with nothing counted is identical; exit 2 with a count is a
         # real difference; anything else is the listing tool failing.
         $listing = if ($compared.stage -eq 'compare' -and $compared.exit -eq 0 -and $compared.differences -eq 0) { 'identical' }
@@ -2542,7 +2942,37 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
             if ($listing -eq 'identical' -and ($failures -ne 0 -or -not $verdict.plain.ledger_is_what_was_planted -or $unrecorded.Count)) { $listing = 'differs' }
         }
-        $verdict.manifest = [ordered]@{ result = $listing; exact = (-not $converted); stage = $compared.stage; exit = $compared.exit; differences = $compared.differences; listed = $compared.listed; summary = $compared.summary }
+        if ($listing -eq 'identical' -and 'dedup' -in $Features) {
+            $seed = @($verdict.source.features.dedup.seed_content)
+            if ($seed.Count -ne 4) { throw 'Deduplication fixture did not report all four optimized seed files' }
+            $seedAfter = @(Invoke-Command -Session $session -ArgumentList (,$seed) -ErrorAction Stop -ScriptBlock {
+                param($seed)
+                foreach ($file in $seed) {
+                    if ($file.path -cnotmatch '^\\feature-dedup\\dedup-[1-4]\.bin$') {
+                        throw "Unexpected deduplication seed path $($file.path)"
+                    }
+                    $actual = Get-FileHash -LiteralPath ('V:' + $file.path) -ErrorAction Stop
+                    [pscustomobject]@{ path = $file.path; sha256 = $actual.Hash.ToLowerInvariant() }
+                }
+            })
+            $verdict.dedup_content = @{ optimized_source = $seed; returned_volume = $seedAfter }
+            foreach ($file in $seed) {
+                $actual = @($seedAfter | Where-Object path -CEQ $file.path)
+                if ($actual.Count -ne 1 -or $actual[0].sha256 -cne $file.sha256) {
+                    $listing = 'differs'
+                    Say "Independent data hash of $($file.path) differs after conversion or recovery"
+                }
+            }
+        }
+        if ($listing -eq 'identical' -and 'wof' -in $Features) {
+            $wofReturned = @(Get-Content -LiteralPath (Join-Path $records 'manifest-after.jsonl') -Encoding UTF8 |
+                Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
+            $verdict.wof_content = @{
+                source = @($wofListed | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256)
+                returned_volume = @($wofReturned | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256)
+            }
+        }
+        $verdict.manifest = [ordered]@{ result = $listing; exact = (-not $converted); baseline = $compared.baseline; stage = $compared.stage; exit = $compared.exit; differences = $compared.differences; listed = $compared.listed; summary = $compared.summary }
         Say "listing after the run: $($compared.listed)"
         Say "before/after comparison$(if (-not $converted) { ', exact' }): $listing ($($compared.stage) exit $($compared.exit)): $($compared.summary)"
     }
@@ -2598,11 +3028,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         if ($left) { Say "the cancellation said: $left" }
         elseif ($verdict.outcome -in 'preparation-cancelled', 'preparation-cancelled-after-power-off', 'restart-refused-then-cancelled') { $verdict.outcome = "$($verdict.outcome)-without-naming-what-is-left" }
     }
-    if ($Review -and ($InterruptAt -or $reviewStopped)) {
-        # What the recovery recorded of itself (result.json in the folder it
-        # named). The rollback of a review run holds the restored NTFS volume
-        # to the fingerprint of the source taken before the conversion, and
-        # has to say that it did.
+    $reviewRecovery = $Review -and ($InterruptAt -or $reviewStopped)
+    if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -eq 'rolled-back')) {
+        # Keep the recovery's own result as well as the independent listing.
+        # A review rollback must report the frozen-source fingerprint check.
         $recordsLine = & $said '^Recovery completed\. Records: (.+)$'
         $result = $null
         if ($recordsLine) {
@@ -2613,10 +3042,13 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             } catch { $result = $null; Say "the recovery's record could not be read: $($_.Exception.Message)" }
         }
         $parsed = try { "$result" | ConvertFrom-Json } catch { $null }
-        $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified']) { [bool]$parsed.source_fingerprint_verified } else { $null }
+        $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified'] -and
+            $parsed.source_fingerprint_verified -is [bool]) { $parsed.source_fingerprint_verified } else { $null }
         $verdict.recovery_result = [ordered]@{ records = "$recordsLine"; direction = $(if ($parsed -and $parsed.PSObject.Properties['direction']) { "$($parsed.direction)" } else { $null }); source_fingerprint_verified = $verified }
         Say "the recovery's own record: direction $($verdict.recovery_result.direction); source fingerprint verified: $(if ($null -eq $verified) { 'not said' } else { $verified })"
-        if ($verdict.outcome -eq 'rolled-back' -and $verified -ne $true) { $verdict.outcome = 'rolled-back-without-the-fingerprint-check' }
+        if ($reviewRecovery -and $verdict.outcome -eq 'rolled-back' -and $verified -ne $true) {
+            $verdict.outcome = 'rolled-back-without-the-fingerprint-check'
+        }
     }
     $lengthBefore = $verdict.source.observed.partition_bytes; $lengthAfter = $verdict.volume_after.partition_bytes
     if ($lengthBefore -and $lengthAfter -and $lengthAfter -ne $lengthBefore) {
@@ -2696,6 +3128,15 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         Say "check and run: $(if ($null -eq $verdict.check.agrees) { 'the check was inconclusive' } elseif ($verdict.check.agrees) { 'agree' } else { 'DISAGREE' })$(if ($null -ne $verdict.check.named_the_same_refusal) { "; the same refusal: $($verdict.check.named_the_same_refusal)" })"
         if ($verdict.check.agrees -eq $false) { $verdict.outcome = "$($verdict.outcome)-but-check-disagreed" }
         elseif ($verdict.check.named_the_same_refusal -eq $false) { $verdict.outcome = "$($verdict.outcome)-but-check-named-another-refusal" }
+        if ($verdict.outcome -ceq 'converted' -and !$InterruptAt -and !$Review) {
+            $timeLines = @($verdict.check.takes | Where-Object { $_ -match '^\s*Time:' })
+            if ($timeLines.Count -eq 1 -and $timeLines[0] -match '^\s*Time:\s+(?:roughly|planning estimate) (\d+) (s|min) to (\d+) (s|min)\b') {
+                $low = [int64]$Matches[1] * $(if ($Matches[2] -eq 'min') { 60 } else { 1 })
+                $high = [int64]$Matches[3] * $(if ($Matches[4] -eq 'min') { 60 } else { 1 })
+                $verdict.time_estimate = [ordered]@{ displayed_low_seconds = $low; displayed_high_seconds = $high
+                    conversion_seconds = $run.seconds; estimate_text = $timeLines[0].Trim() }
+            }
+        }
     }
     if ($CompareListing) {
         $own = & $said '^(The volume (?:lists as it did before the conversion|does NOT list as it did before the conversion).*)$'
@@ -2707,6 +3148,15 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     }
     if ($verdict.target.requested) { Say "target: the run asked for '$($verdict.target.requested)'; Windows reports '$($verdict.target.windows_reports)'" }
     if ($ExpectTarget -and $verdict.outcome -eq 'converted' -and "$($verdict.target.windows_reports)" -notmatch $ExpectTarget) { $verdict.outcome = 'converted-but-target-differs' }
+    if ($ExpectMajorityPayload) {
+        $measuredPayloadPath = Get-MajorityPayloadPath $verdict['payload_supply']
+        $matched = $measuredPayloadPath -ceq $ExpectMajorityPayload
+        $verdict.payload_path = @{ expected = $ExpectMajorityPayload; observed = $measuredPayloadPath; matches = $matched }
+        if (!$matched -and $verdict.outcome -in 'converted', 'resumed', 'rolled-back') {
+            Say "Expected a $ExpectMajorityPayload payload majority; verified supply reports $measuredPayloadPath"
+            $verdict.outcome = "$($verdict.outcome)-but-payload-path-unproven"
+        }
+    }
     if ($VssProvider -eq 'answering') {
         # The provider is passed over, and the check and the run each say so by its name.
         $named = '^Note: A shadow-copy \(VSS\) provider .*' + [regex]::Escape("`"$($verdict.vss_provider.name)`"") + '.*full backup'
@@ -2722,8 +3172,14 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     if ($Acceptance -and $verdict.outcome -in 'converted', 'resumed') {
         # The listing shows what was carried over; this shows that the result
         # is a volume one can go on working with.
+        $conversionOutcome = $verdict.outcome
+        $verdict.outcome = "$conversionOutcome-but-use-failed"
         $use = Invoke-UseTest $guestRoot
-        if (-not $use.passed) { $verdict.outcome = "$($verdict.outcome)-but-use-failed" }
+        if ($use.passed) { $verdict.outcome = $conversionOutcome }
+    }
+    if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $verdict.outcome -in 'converted','resumed','rolled-back' -and
+        (!$verdict.Contains('memory_taken') -or !$verdict.Contains('memory_returned_utc'))) {
+        $verdict.outcome = "$($verdict.outcome)-without-memory-transition"
     }
 } catch {
     $verdict.error = "$($_.Exception.Message)"
@@ -2732,12 +3188,17 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     if ($worker) { Remove-PSSession $worker -ErrorAction SilentlyContinue }
     if ($originalScratchDacl) {
         try {
-            Invoke-Command -Session $session -ArgumentList $working, $originalScratchDacl -ScriptBlock {
+            Invoke-Command -Session $session -ArgumentList $working, $originalScratchDacl -ErrorAction Stop -ScriptBlock {
                 param($path, $sddl)
+                $ErrorActionPreference = 'Stop'
                 $acl = Get-Acl -LiteralPath $path
                 $acl.SetSecurityDescriptorSddlForm($sddl, 'Access')
                 Set-Acl -LiteralPath $path -AclObject $acl
+                if ((Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access') -cne $sddl) {
+                    throw 'The EFS fixture scratch DACL differs from the original'
+                }
             }
+            $verdict.scratch_dacl_restored = $true
         } catch {
             $verdict.scratch_dacl_restore_error = "$_"
         }
@@ -2761,20 +3222,39 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             if ($crashes.Count) {
                 $verdict.guest_dumps_saved = Save-IntegrityGuestDumps -Session $session -Started $integrityStarted -Output $integrityStorage
             }
-            $evidence = Save-IntegrityEvents -Session $session -Started $integrityStarted -Name $Name -Output $integrityStorage -Acceptance $verdict['acceptance'] -BeforeVolumes $integrityBeforeVolumes
+            $mounted = Get-IntegrityMountedVolume $session
+            $detach = $null
+            if ($verdict.outcome -in 'converted', 'control-passed' -and !$KeepVolume) {
+                try {
+                    if (!$mounted.partition -or !$integrityBeforeVolumes -or $mounted.partition.Guid -ne $integrityBeforeVolumes.partition) {
+                        throw 'The mounted fixture partition differs from the original'
+                    }
+                    $detach = Invoke-IntegrityFixtureDetach -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber
+                    $integrityDetached = $detach.verified_detached -eq $true
+                } catch {
+                    $verdict.integrity_detach_error = "$_"
+                    $verdict.outcome = 'integrity-detach-incomplete'
+                    $KeepVolume = $true
+                }
+            }
+            $evidence = Save-IntegrityEvents -Session $session -Started $integrityStarted -GuestRoot $guestRoot -Output $integrityStorage -Acceptance $verdict['acceptance'] -BeforeVolumes $integrityBeforeVolumes -Mounted $mounted -Detach $detach
             $verdict.integrity = $evidence
             if ($evidence.serious_count -and !$crashes.Count) { $verdict.outcome = 'integrity-event' }
             if (!$evidence.event_scope.completed -and $verdict.outcome -in 'converted', 'control-passed') { $verdict.outcome = 'integrity-observation-incomplete' }
+            if ($verdict.outcome -in 'converted', 'control-passed' -and !$KeepVolume) {
+                $detachFailures = @(Get-IntegrityDetachFailures $evidence.event_scope $evidence.events)
+                if ($detachFailures.Count) {
+                    $verdict.integrity_detach_failures = $detachFailures
+                    $verdict.outcome = 'integrity-detach-event'
+                }
+            }
             if ($verdict.outcome -notin 'converted', 'control-passed') {
-                Save-IntegrityFailure -Session $session -Name $Name -Output $integrityStorage
-            } else {
-                $snapshot = Join-Path $integrityStorage 'before.vhdx'
-                if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot -Force }
+                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage
             }
         } catch {
             $verdict.integrity_error = "$_"
             $verdict.outcome = 'integrity-capture-failed'
-            # Leave the live inputs attached for collection when a copy fails.
+            # Keep the backing files when observation or evidence copying fails.
             $KeepVolume = $true
         }
     }
@@ -2782,7 +3262,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         if ($SiblingState) {
             # What -SiblingState set up outside the disk (a shadow copy goes
             # with it), noted in the attempt's first folder.
-            Invoke-Command -Session $session -ArgumentList "C:\n2r\datalab\$Name" -ErrorAction Stop -ScriptBlock {
+            Invoke-Command -Session $session -ArgumentList $attemptGuestRoot -ErrorAction Stop -ScriptBlock {
                 param($root)
                 if (Test-Path -LiteralPath "$root\sibling-holder.txt") {
                     Stop-Process -Id ([int](Get-Content -LiteralPath "$root\sibling-holder.txt" -Raw)) -Force -ErrorAction SilentlyContinue
@@ -2825,7 +3305,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             # The lab provider: stopped, and its sync roots unregistered.
             # (The provider was copied to the attempt's own folder; a recovery
             # stages its converter in a folder below it.)
-            $stopped = Invoke-Command -Session $session -ArgumentList "C:\n2r\datalab\$Name", $cloudFeatures -ScriptBlock {
+            $stopped = Invoke-Command -Session $session -ArgumentList $attemptGuestRoot, $cloudFeatures -ScriptBlock {
                 param($root, $features)
                 foreach ($feature in $features) {
                     Set-Content -LiteralPath "C:\n2r-cloud-backing\$feature.stop" -Value 'stop' -ErrorAction SilentlyContinue
@@ -2848,22 +3328,39 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             Say "projfs provider: $($stopped -join '; ')"
         }
         if (-not $KeepVolume) {
-            Invoke-Command -Session $session -ArgumentList $guestRoot, $Name -ErrorAction Stop -ScriptBlock {
-                param($root, $name)
+            Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $privateScratch, $integrityDetached -ErrorAction Stop -ScriptBlock {
+                param($root, $name, $privateScratch, $integrityDetached)
                 foreach ($file in "S:\datalab\$name.vhdx", "S:\datalab\$name.vhd") {
                     if (Test-Path -LiteralPath $file) {
+                        if ($integrityDetached -and $file -ieq "S:\datalab\$name.vhdx") {
+                            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                            if (Test-Path -LiteralPath $file) { throw "Detached fixture backing file remains at $file" }
+                            continue
+                        }
                         Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$file`"`r`ndetach vdisk") -Encoding ASCII
                         $null = & diskpart.exe /s "$root\detach.txt" 2>&1
                         Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
                     }
                 }
                 # The run's working files: a shadow as large as the volume.
-                Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }) -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $runs = if ($privateScratch) {
+                    $directory = Get-Item -LiteralPath $privateScratch -ErrorAction Stop
+                    $base = Get-Item -LiteralPath 'S:\datalab\runs' -ErrorAction Stop
+                    if ($directory.Parent.FullName -ine $base.FullName -or $directory.Name -notmatch '^efs-acl-[0-9a-f]{32}$' -or
+                        (($directory.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint) -or
+                        @(Get-ChildItem -LiteralPath $directory.FullName -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop).Count) {
+                        throw 'Unexpected private scratch cleanup directory'
+                    }
+                    $directory
+                } else {
+                    Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }) -Directory -ErrorAction SilentlyContinue
+                }
+                $runs | ForEach-Object {
                     Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter '*.vhdx' -ErrorAction SilentlyContinue | ForEach-Object {
                         Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$($_.FullName)`"`r`ndetach vdisk") -Encoding ASCII
                         $null = & diskpart.exe /s "$root\detach.txt" 2>&1
                     }
-                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction $(if ($privateScratch) { 'Stop' } else { 'SilentlyContinue' })
                 }
                 # The MBR working disk of -WorkingMbr, after what it held.
                 $work = "S:\datalab\$name-work.vhdx"
@@ -2884,7 +3381,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         # NtfsDisableLfsDowngrade as it was before the attempt, as the attempt noted it.
         if (-not $verdict.Contains('lfs2')) { $verdict.lfs2 = [ordered]@{} }
         try {
-            $restored = Invoke-Command -Session $session -ArgumentList "C:\n2r\datalab\$Name" -ErrorAction Stop -ScriptBlock {
+            $restored = Invoke-Command -Session $session -ArgumentList $attemptGuestRoot -ErrorAction Stop -ScriptBlock {
                 param($root)
                 $note = "$root\lfs-downgrade-was.txt"
                 if (-not (Test-Path -LiteralPath $note)) { return 'nothing of this attempt to put back' }
@@ -2899,6 +3396,15 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             Say "lfs2: NtfsDisableLfsDowngrade $restored"
             if ($lfs2Restarted) { Restart-ControlOs 'for NTFS to start again with NtfsDisableLfsDowngrade as it was' }
         } catch { $verdict.lfs2.restored = "FAILED: $($_.Exception.Message)"; Say "lfs2: NtfsDisableLfsDowngrade could not be put back: $($_.Exception.Message)" }
+    }
+    if ($IntegrityRecords -and $verdict['cleanup_ok'] -eq $true -and $verdict.outcome -in 'converted', 'control-passed') {
+        try {
+            $snapshot = Join-Path $integrityStorage 'before.vhdx'
+            if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot -Force -ErrorAction Stop }
+        } catch {
+            $verdict.cleanup_ok = $false
+            Say "cleanup failed: $($_.Exception.Message)"
+        }
     }
     Remove-PSSession $session -ErrorAction SilentlyContinue
     Save-Verdict

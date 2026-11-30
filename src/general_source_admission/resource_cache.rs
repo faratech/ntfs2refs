@@ -288,7 +288,7 @@ impl SourceCacheOriginPins {
                     == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
                 && self.policy == VerificationPolicy::ExtentIdentityV1
                 && self.policy == policy
-                && self.resource_admission.schema_version == 2
+                && self.resource_admission.windows_native_allocation()
                 && self.resource_admission.budget == budget,
             "exact cache requires same offline-Windows extent policy and original wire bounds"
         );

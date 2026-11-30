@@ -134,6 +134,31 @@ fn synchronous(file: &File) -> Result<(), Error> {
 /// An explicit terminal response is required after nonempty enumeration. Returned
 /// names are byte-preserved; Set's ordering/uniqueness is ASCII case-insensitive.
 pub fn capture(file: &File) -> Result<Set, Error> {
+    capture_identified(file, None)
+}
+
+/// [`capture`] where the caller has just read `file`'s FILE_ID_INFO (all 24
+/// bytes, as Windows returned them) with only queries since: that answer is
+/// the identity before the enumeration, not asked for again. The identity
+/// after it is still asked for.
+pub(crate) fn capture_identified(file: &File, identity: Option<&[u8]>) -> Result<Set, Error> {
+    let identity = identity.filter(|identity| identity.len() == 24);
+    with_storage(|storage| capture_into(file, storage, Some(identity)))
+}
+
+/// [`capture`] through a handle its caller opened itself without
+/// FILE_FLAG_OVERLAPPED, on a volume held READ_ONLY (the frozen source), in a
+/// run that observes each thing once: the enumeration alone. The handle is
+/// not asked for its mode, nor for its identity before and after the
+/// enumeration: a handle names one object for as long as it is open, and
+/// nothing can change that object's extended attributes. As
+/// [`crate::reparse_native::capture_held_readonly`] reads a reparse point.
+pub(crate) fn capture_held_readonly(file: &File) -> Result<Set, Error> {
+    with_storage(|storage| capture_into(file, storage, None))
+}
+
+/// This thread's response buffer, of the bounded profile's size.
+fn with_storage(capture: impl FnOnce(&mut [u64]) -> Result<Set, Error>) -> Result<Set, Error> {
     // Every object is asked for its extended attributes, in several stages.
     // The response buffer is the same size every time; keep one per thread
     // instead of allocating and zeroing a new one for every object.
@@ -143,15 +168,30 @@ pub fn capture(file: &File) -> Result<Set, Error> {
     STORAGE.with(|cell| match cell.try_borrow_mut() {
         Ok(mut storage) => {
             storage.resize(extended_attributes::MAX_EA_BYTES / 8, 0);
-            capture_into(file, &mut storage)
+            capture(&mut storage)
         }
-        Err(_) => capture_into(file, &mut vec![0u64; extended_attributes::MAX_EA_BYTES / 8]),
+        Err(_) => capture(&mut vec![0u64; extended_attributes::MAX_EA_BYTES / 8]),
     })
 }
 
-fn capture_into(file: &File, storage: &mut [u64]) -> Result<Set, Error> {
-    synchronous(file)?;
-    let before = identity(file)?;
+/// `bracket`: `None` makes neither the mode check nor the identity bracket
+/// ([`capture_held_readonly`]); `Some(known)` makes both, with `known` as the
+/// identity before the enumeration where the caller has it.
+fn capture_into(
+    file: &File,
+    storage: &mut [u64],
+    bracket: Option<Option<&[u8]>>,
+) -> Result<Set, Error> {
+    let before = match bracket {
+        None => None,
+        Some(known) => {
+            synchronous(file)?;
+            Some(match known {
+                Some(identity) => hex::encode(identity),
+                None => identity(file)?,
+            })
+        }
+    };
     let mut entries = Vec::new();
     let mut names = BTreeSet::new();
     let mut native_total = 0usize;
@@ -246,7 +286,9 @@ fn capture_into(file: &File, storage: &mut [u64]) -> Result<Set, Error> {
         ));
     }
     let set = Set::new(entries).map_err(|error| invalid("native EA set", error.to_string()))?;
-    if identity(file)? != before {
+    if let Some(before) = before
+        && identity(file)? != before
+    {
         return Err(invalid(
             "EA identity",
             "held identity changed during enumeration",

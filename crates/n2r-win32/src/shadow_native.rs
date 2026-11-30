@@ -2,11 +2,14 @@
 //! source disk, manufactures ReFS bytes or grants conversion authority.
 pub mod cache_refresh;
 mod domain_memory;
+mod expected_namespace;
 mod hard_links;
 pub mod input_domain;
 mod known_content_memory;
+mod namespace_sorted;
 pub mod report_memory;
 mod rows;
+mod spill_sort;
 pub mod windows_aliases;
 pub use known_content_memory::verify_known_contents_in_accounted_report;
 pub(crate) use known_content_memory::verify_known_contents_in_accounted_report_with_lease;
@@ -18,7 +21,9 @@ pub use hard_links::Observation as HardLinkObservation;
 pub use streams::{Report as NamedStreamReport, StreamKey};
 mod evacuation;
 pub(super) mod initialized_regions;
+pub mod open_cost_probe;
 pub mod private_tree;
+pub(crate) mod relative_open;
 pub mod sparse_carrier_probe;
 mod unwritten;
 mod unwritten_regions;
@@ -242,7 +247,10 @@ fn gather_batch<O, L>(
                 objects.push(object);
                 leases.push(lease);
             }
-            Err(_) if !objects.is_empty() => break,
+            Err(_) if !objects.is_empty() => {
+                crate::perf::add_call(crate::perf::Point::BatchCut);
+                break;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -278,7 +286,10 @@ fn gather_ahead<O, L>(
                 objects.push(object);
                 leases.push(lease);
             }
-            Err(_) => break,
+            Err(_) => {
+                crate::perf::add_call(crate::perf::Point::BatchCut);
+                break;
+            }
         }
     }
     (objects, leases)
@@ -339,7 +350,10 @@ fn each_at_once_bounded<T: Sync, U: Send>(
         for item in items {
             match workspace(item).and_then(|bytes| payer.reserve_spare(bytes).ok()) {
                 Some(lease) => paid.push(lease),
-                None => break,
+                None => {
+                    crate::perf::add_call(crate::perf::Point::BatchCut);
+                    break;
+                }
             }
         }
         let wanted = std::thread::available_parallelism()
@@ -423,6 +437,7 @@ fn close_at_once<I: Iterator<Item = File> + Send>(
     std::thread::scope(|scope| {
         let mut started = 0usize;
         for _ in 0..helpers.len() {
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
             let spawned = std::thread::Builder::new()
                 .stack_size(CLOSING_THREAD_BYTES as usize)
                 .spawn_scoped(scope, || {
@@ -613,6 +628,7 @@ fn observe_in_parallel<T: Sync, U: Send>(
                         *slot = Some(result);
                     }
                 }
+                relative_open::release_thread();
             });
         }
     });
@@ -854,7 +870,7 @@ struct ObservedBatch {
 }
 /// One object's row in a walk, with the identity and digest of each residual
 /// tail read inline.
-type WalkedRow = (ObjectReport, Vec<([u8; 16], String)>);
+type WalkedRow = (ObjectReport, Vec<([u8; 16], String)>, Option<File>);
 /// The query reservation of a row in a walk, and the peak it was paid for.
 type RowLease = (Option<Box<dyn report_memory::ReportMemoryLease>>, u64);
 
@@ -911,8 +927,9 @@ fn take_walked_batch(
     pending: &mut u64,
     memory_accountant: Option<&dyn report_memory::ReportMemoryAccountant>,
     in_blocks: bool,
+    directory_capture: &mut Option<directory_pages::Capture>,
 ) -> io::Result<()> {
-    for (((mut row, residual_results), res_expected), (lease, peak)) in batch
+    for (((mut row, residual_results, directory), res_expected), (lease, peak)) in batch
         .rows
         .into_iter()
         .zip(batch.residuals)
@@ -939,6 +956,26 @@ fn take_walked_batch(
                     .ok_or_else(|| invalid("paged residual byte count overflow"))?;
                 inline.taken += 1;
             }
+        }
+        if let Some(directory) = directory {
+            let capture = directory_capture
+                .as_mut()
+                .ok_or_else(|| invalid("wide directory capture lacks working storage"))?;
+            let payer = memory_accountant
+                .ok_or_else(|| invalid("wide directory capture lacks resource accounting"))?;
+            row.namespace_span = Some(
+                capture
+                    .record(payer, result.len(), &row, &directory)
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "listing wide shadow directory {:?}: {error}",
+                                row.components
+                            ),
+                        )
+                    })?,
+            );
         }
         match (memory_accountant, lease) {
             (Some(payer), Some(lease)) if in_blocks => {
@@ -1014,7 +1051,7 @@ pub struct CandidateReport {
     pub legacy_page_proof: crate::bitmap_paging::Proof,
     pub metadata_page_proof: crate::bitmap_paging::Proof,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct ObjectReport {
     pub components: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1023,8 +1060,8 @@ pub struct ObjectReport {
     pub named_streams: Vec<NamedStreamReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparse: Option<sparse_stream::Observation>,
-    pub before: Snapshot,
-    pub after: Snapshot,
+    pub before: Arc<Snapshot>,
+    pub after: Arc<Snapshot>,
     pub logical_sha256: Option<String>,
     /// Explicit complete-map encoding when page proof is present; empty for
     /// the separately checked resident/empty cases.
@@ -1040,8 +1077,13 @@ pub struct ObjectReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_validity_pages: Option<InitializedRegionPages>,
     pub integrity: Vec<u8>,
+    /// Inline entries. Use `Rows::visit_directory` for a resource-backed report.
     pub namespace: Vec<namespace_layout::Entry>,
-    pub source_candidate: Option<CandidateReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    namespace_span: Option<directory_pages::Span>,
+    /// Legacy placement evidence. The native layout walk has none, so its
+    /// row slots need only a pointer for this field.
+    pub source_candidate: Option<Box<CandidateReport>>,
     pub streams: Vec<u8>,
 }
 #[derive(Debug, Serialize)]
@@ -2405,6 +2447,150 @@ pub fn validate_existing_windows_aliases_content_domain_with_memory(
     )
 }
 
+enum NamespaceChild {
+    Source(usize),
+    Alias(usize),
+}
+
+struct ExpectedNamespaceChild {
+    tagged_index: usize,
+    attributes: u32,
+}
+
+impl ExpectedNamespaceChild {
+    const ALIAS: usize = 1;
+    const OBSERVED: usize = 2;
+    const TAG_COUNT: usize = 4;
+
+    fn new(child: NamespaceChild, attributes: u32) -> io::Result<Self> {
+        let (index, tag) = match child {
+            NamespaceChild::Source(index) => (index, 0),
+            NamespaceChild::Alias(index) => (index, Self::ALIAS),
+        };
+        // The origin and observation bits use the same word as the index.
+        // Row and alias ordinals already refer to domains of larger entries.
+        let tagged_index = index
+            .checked_mul(Self::TAG_COUNT)
+            .map(|index| index | tag)
+            .ok_or_else(|| invalid("namespace child index exceeds address space"))?;
+        Ok(Self {
+            tagged_index,
+            attributes,
+        })
+    }
+
+    fn child(&self) -> NamespaceChild {
+        let index = self.tagged_index / Self::TAG_COUNT;
+        if self.tagged_index & Self::ALIAS != 0 {
+            NamespaceChild::Alias(index)
+        } else {
+            NamespaceChild::Source(index)
+        }
+    }
+
+    fn observe(
+        &mut self,
+        actual_attributes: u32,
+        identity_matches: bool,
+        child_components: impl FnOnce() -> io::Result<Vec<String>>,
+    ) -> io::Result<()> {
+        let duplicate = self.tagged_index & Self::OBSERVED != 0;
+        // Windows lists a file with no attributes as NORMAL (0x80).
+        let attributes_match = actual_attributes == self.attributes
+            || (self.attributes == 0 && actual_attributes == 0x80);
+        if duplicate || !attributes_match || !identity_matches {
+            let context = serde_json::json!({
+                "path": child_components()?,
+                "duplicate": duplicate,
+                "actual_attributes": actual_attributes,
+                "expected_attributes": self.attributes,
+                "identity_matches": identity_matches,
+            });
+            return Err(invalid(&format!(
+                "existing shadow namespace identity differs: {context}"
+            )));
+        }
+        self.tagged_index |= Self::OBSERVED;
+        Ok(())
+    }
+}
+
+/// A separate identity pass keeps the checker's temporary array out of the
+/// namespace index's lifetime. The rows already retain the native IDs.
+fn validate_native_file_ids(
+    objects: &Rows,
+    aliases: Option<&windows_aliases::VerifiedWindowsAliases>,
+    indexer_file_id: Option<&[u8; 16]>,
+    memory: Option<&dyn report_memory::ReportMemoryAccountant>,
+) -> io::Result<()> {
+    let count = objects
+        .len()
+        .checked_add(aliases.map_or(0, |aliases| aliases.entries.len()))
+        .ok_or_else(|| invalid("native identity count overflow"))?;
+    let bytes = count
+        .checked_mul(mem::size_of::<[u8; 16]>())
+        .ok_or_else(|| invalid("native identity workspace overflow"))?;
+    // The array where the ledger has room for it now; where it has not and
+    // the payer offers working storage, the identities are put in order
+    // there instead (`namespace_sorted::check_file_ids`), which holds a
+    // batch and a page window a run whatever the number of objects. A payer
+    // with no storage pays for the array as memory it cannot do without.
+    let _memory = match memory {
+        None => None,
+        Some(payer) => {
+            let bytes = (bytes as u64)
+                .checked_add(payer.lease_heap_bytes())
+                .ok_or_else(|| invalid("native identity adapter RAM overflow"))?;
+            match payer.reserve_if_room(bytes) {
+                Ok(lease) => Some(lease),
+                Err(_) => match payer.spill_source() {
+                    Some(source) => {
+                        return namespace_sorted::check_file_ids(
+                            spill_sort::SpillSort::new(payer, source)?,
+                            objects,
+                            aliases,
+                            indexer_file_id,
+                        );
+                    }
+                    None => Some(payer.reserve(bytes)?),
+                },
+            }
+        }
+    };
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count).map_err(io::Error::other)?;
+    for index in 0..objects.len() {
+        let identity = objects.identity(index)?;
+        ids.push(identity[8..].try_into().expect("16-byte file ID"));
+    }
+    if let Some(aliases) = aliases {
+        for alias in &aliases.entries {
+            ids.push(
+                alias.file_id_info[8..]
+                    .try_into()
+                    .expect("16-byte alias file ID"),
+            );
+        }
+    }
+    check_distinct_native_file_ids(&mut ids, indexer_file_id)
+}
+
+fn check_distinct_native_file_ids(
+    ids: &mut [[u8; 16]],
+    indexer_file_id: Option<&[u8; 16]>,
+) -> io::Result<()> {
+    ids.sort_unstable();
+    if ids.first() == Some(&[0; 16]) || ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid("zero or duplicate existing shadow identity"));
+    }
+    if indexer_file_id.is_some_and(|id| ids.binary_search(id).is_ok()) {
+        return Err(invalid(
+            "post-mount indexer cache aliases an admitted source object",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_existing_content_domain_with_memory_and_windows_aliases(
     report: &Report,
     input: &impl InputDomain,
@@ -2417,65 +2603,80 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
     aliases: Option<&windows_aliases::VerifiedWindowsAliases>,
     allow_layout_only_security: bool,
 ) -> io::Result<()> {
-    use std::collections::{BTreeMap, BTreeSet};
     if report.objects.len() != input.len() {
         return Err(invalid("existing shadow object coverage differs"));
     }
-    let _alias_memory = if let Some(aliases) = aliases {
+    if let Some(aliases) = aliases {
         aliases.require_input(input)?;
         if !aliases.is_empty() && memory.is_none() {
             return Err(invalid(
                 "derived alias validation requires its actual resource memory payer",
             ));
         }
+    }
+    validate_native_file_ids(
+        &report.objects,
+        aliases,
+        report
+            .post_mount_indexer_cache
+            .as_ref()
+            .map(|cache| &cache.file_id),
+        memory,
+    )?;
+    let _alias_memory = if let Some(aliases) = aliases {
         aliases.reserve_validation_memory(memory)?
     } else {
         None
     };
-    enum NamespaceChild {
-        Source(usize),
-        Alias(usize),
-    }
-    impl NamespaceChild {
-        // Keep the pre-paid (usize,u32) BTree value size. Both indices come
-        // from real Vec-backed domains, whose elements occupy multiple bytes.
-        fn encode(self) -> io::Result<usize> {
-            let (index, tag) = match self {
-                Self::Source(i) => (i, 0),
-                Self::Alias(i) => (i, 1),
-            };
-            index
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(tag))
-                .ok_or_else(|| invalid("namespace child index exceeds address space"))
+    let (mut namespace_capacity, validation_bytes) = domain_memory::validation_plan(input)?;
+    if let Some(aliases) = aliases {
+        // The existing alias validation lease also covers their packed names
+        // and entries. Source rows pay only for their share of the arrays.
+        for alias in &aliases.entries {
+            let name = alias
+                .components
+                .last()
+                .ok_or_else(|| invalid("Windows alias path is empty"))?;
+            namespace_capacity.include(name)?;
         }
-        fn decode(value: usize) -> Self {
-            if value & 1 == 0 {
-                Self::Source(value / 2)
-            } else {
-                Self::Alias(value / 2)
+    }
+    // The packed namespace is held in memory where the ledger has room for
+    // it now; where it has not and the payer offers working storage, the
+    // same names are put in order there and checked as they come back
+    // (`namespace_sorted::check_namespace`), which holds a batch and a page
+    // window a run whatever the number of objects. (In memory, the index of
+    // the walks of two million files took 695 MiB.) A payer with no storage
+    // pays for the index as memory it cannot do without, as before.
+    let mut sorted = None;
+    let _index_memory = match memory {
+        None => None,
+        Some(payer) => {
+            let bytes = validation_bytes
+                .checked_add(payer.lease_heap_bytes())
+                .ok_or_else(|| invalid("validation adapter RAM overflow"))?;
+            match payer.reserve_if_room(bytes) {
+                Ok(lease) => Some(lease),
+                Err(_) => match payer.spill_source() {
+                    Some(source) => {
+                        sorted = Some(spill_sort::SpillSort::new(payer, source)?);
+                        None
+                    }
+                    None => Some(payer.reserve(bytes)?),
+                },
             }
         }
-    }
-    let _index_memory = memory
-        .map(|payer| {
-            payer.reserve(
-                domain_memory::validation_bytes(report, input)?
-                    .checked_add(payer.lease_heap_bytes())
-                    .ok_or_else(|| invalid("validation adapter RAM overflow"))?,
-            )
-        })
-        .transpose()?;
-    // A path twice is refused where it is entered under its parent's
-    // expected children; the root has no parent, and is counted. (A map
-    // from every object's path to its identity did both, and held every
-    // path of the volume for it: with what was charged for it, 538 MiB of
-    // the full Windows volume's walks.)
+    };
+    // The packed namespace rejects duplicate paths under their parent. The
+    // root has no parent and is still counted separately.
     let mut roots = 0usize;
-    let mut unique = BTreeSet::new();
     let mut directories = Vec::new();
-    let mut expected_children: BTreeMap<Vec<String>, BTreeMap<Vec<u16>, (usize, u32)>> =
-        BTreeMap::new();
+    let mut expected_children = if sorted.is_none() {
+        Some(expected_namespace::ExpectedNamespace::new(
+            namespace_capacity,
+        )?)
+    } else {
+        None
+    };
     // Set when only the root's later times differ; cleared by the entry that
     // explains them.
     let mut root_times_refusal = None;
@@ -2600,32 +2801,48 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
             }
             root_times_refusal = Some(refusal);
         }
-        let id = query_bytes(&o.before, 18, 24)?[8..24].to_vec();
-        if id == [0; 16]
-            || !unique.insert(id)
-            || (i.components.is_empty() && {
-                roots += 1;
-                roots > 1
-            })
-        {
-            return Err(invalid("duplicate existing shadow identity"));
+        if i.components.is_empty() {
+            roots += 1;
+            if roots > 1 {
+                return Err(invalid("duplicate existing shadow root"));
+            }
         }
         if i.directory {
-            directories.push((index, i.components.to_vec(), i.reparse.is_some()));
+            match &mut sorted {
+                Some(sort) => {
+                    if i.reparse.is_none() {
+                        namespace_sorted::push_directory(sort, report, index, i.components, o)?;
+                    }
+                }
+                None => directories.push((index, i.components.to_vec(), i.reparse.is_some())),
+            }
         }
         let attributes = i.attributes | if has_sparse(i) { 0x200 } else { 0 };
-        for path in hard_links::paths(i).filter(|path| !path.is_empty()) {
-            let children = expected_children
-                .entry(path[..path.len() - 1].to_vec())
-                .or_default();
-            if children
-                .insert(
-                    path.last().unwrap().encode_utf16().collect(),
-                    (NamespaceChild::Source(index).encode()?, attributes),
-                )
-                .is_some()
-            {
-                return Err(invalid("duplicate expected namespace name"));
+        for (link, path) in hard_links::paths(i).enumerate() {
+            if let Some((name, parent)) = path.split_last() {
+                match (&mut sorted, &mut expected_children) {
+                    (Some(sort), _) => namespace_sorted::push_expected(
+                        sort,
+                        parent,
+                        name,
+                        namespace_sorted::Expected {
+                            alias: false,
+                            index,
+                            link,
+                            attributes,
+                            // The child's identity as its row has it.
+                            id: query_bytes(&o.before, 18, 24)?[8..24]
+                                .try_into()
+                                .map_err(|_| invalid("native file identity length differs"))?,
+                        },
+                    )?,
+                    (None, Some(expected_children)) => expected_children.insert(
+                        parent,
+                        name,
+                        ExpectedNamespaceChild::new(NamespaceChild::Source(index), attributes)?,
+                    )?,
+                    (None, None) => return Err(invalid("expected namespace absent")),
+                }
             }
         }
         let standard = query_bytes(&o.before, 1, 24)?;
@@ -2720,8 +2937,6 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                 || (alias.attributes & 16 != 0) != alias.directory
                 || alias.attributes & 0x400 == 0
                 || alias.file_id_info[..8] != root_identity[..8]
-                || alias.file_id_info[8..] == [0; 16]
-                || !unique.insert(alias.file_id_info[8..].to_vec())
             {
                 return Err(invalid(
                     "Windows alias parent, identity, type or source mapping differs",
@@ -2744,50 +2959,69 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     "Windows alias point does not name a canonical sibling",
                 ));
             }
-            let children = expected_children
-                .entry(parent.components.to_vec())
-                .or_default();
-            if children
-                .insert(
-                    alias
-                        .components
-                        .last()
-                        .expect("nonempty alias path")
-                        .encode_utf16()
-                        .collect(),
-                    (NamespaceChild::Alias(ordinal).encode()?, alias.attributes),
-                )
-                .is_some()
-            {
-                return Err(invalid(
-                    "Windows alias collides with an expected namespace name",
-                ));
+            let name = alias.components.last().expect("nonempty alias path");
+            match (&mut sorted, &mut expected_children) {
+                (Some(sort), _) => namespace_sorted::push_expected(
+                    sort,
+                    parent.components,
+                    name,
+                    namespace_sorted::Expected {
+                        alias: true,
+                        index: ordinal,
+                        link: 0,
+                        attributes: alias.attributes,
+                        id: alias.file_id_info[8..]
+                            .try_into()
+                            .map_err(|_| invalid("Windows alias identity length differs"))?,
+                    },
+                )?,
+                (None, Some(expected_children)) => expected_children.insert(
+                    parent.components,
+                    name,
+                    ExpectedNamespaceChild::new(NamespaceChild::Alias(ordinal), alias.attributes)?,
+                )?,
+                (None, None) => return Err(invalid("expected namespace absent")),
             }
         }
     }
-    if let Some(cache) = &report.post_mount_indexer_cache {
-        if unique.contains(cache.file_id.as_slice()) {
-            return Err(invalid(
-                "post-mount indexer cache aliases an admitted source object",
-            ));
-        }
+    if let Some(sort) = sorted {
+        namespace_sorted::check_namespace(
+            sort,
+            &namespace_sorted::Context {
+                report,
+                input,
+                aliases,
+                before_restore,
+                verify_contents,
+                allow_post_mount_svi,
+                accounted: memory.is_some(),
+            },
+            &mut root_times_refusal,
+        )?;
+        // The root's times moved and no new "System Volume Information"
+        // explains it.
+        return root_times_refusal.map_or(Ok(()), Err);
     }
+    let mut expected_children =
+        expected_children.ok_or_else(|| invalid("expected namespace absent"))?;
+    expected_children.finish()?;
+    let svi_name: Vec<u16> = "System Volume Information".encode_utf16().collect();
+    let indexer_name: Vec<u16> = "IndexerVolumeGuid".encode_utf16().collect();
     for (index, path, reparse) in directories {
         if reparse {
             continue;
         }
         let components = path.as_slice();
-        let empty = BTreeMap::new();
-        let expected = expected_children.get(components).unwrap_or(&empty);
-        let mut seen = BTreeSet::new();
+        let mut expected = expected_children.children(components);
+        let mut matched = 0;
         let mut cache_seen = false;
-        report.objects.with(index, |o| {
-        for entry in &o.namespace {
+        let is_svi = components == ["System Volume Information"];
+        report.objects.visit_directory(index, |entry| {
             if entry.name_utf16 == [46] || entry.name_utf16 == [46, 46] {
-                continue;
+                return Ok(());
             }
-            if components == ["System Volume Information"]
-                && entry.name_utf16 == "IndexerVolumeGuid".encode_utf16().collect::<Vec<_>>()
+            if is_svi
+                && entry.name_utf16 == indexer_name
                 && report
                     .post_mount_indexer_cache
                     .as_ref()
@@ -2801,51 +3035,38 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     ));
                 }
                 cache_seen = true;
-                continue;
+                return Ok(());
             }
             if components.is_empty()
                 && allow_post_mount_svi
-                && !expected.contains_key(&entry.name_utf16)
-                && entry.name_utf16
-                    == "System Volume Information"
-                        .encode_utf16()
-                        .collect::<Vec<_>>()
+                && entry.name_utf16 == svi_name
+                && !expected.contains_key(entry.name_utf16.as_slice())
                 && entry.attributes & 16 != 0
                 && entry.attributes & 0x400 == 0
             {
                 root_times_refusal = None;
-                continue;
+                return Ok(());
             }
-            let &(child_origin, expected_attributes) = expected
-                .get(&entry.name_utf16)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected existing shadow directory entry: {:?} in \\{} (attributes 0x{:x}; alias overlay {}; before_restore={before_restore} verify_contents={verify_contents} allow_post_mount_svi={allow_post_mount_svi} accounted={})", String::from_utf16_lossy(&entry.name_utf16), components.join("\\"), entry.attributes, aliases.map_or_else(|| "absent".to_owned(), |a| format!("{} entries", a.entries.len())), memory.is_some())))?;
+            let child = expected
+                .get_mut(entry.name_utf16.as_slice())
+                .ok_or_else(|| {
+                    namespace_sorted::unexpected_entry(
+                        &entry.name_utf16,
+                        components,
+                        entry.attributes,
+                        aliases,
+                        before_restore,
+                        verify_contents,
+                        allow_post_mount_svi,
+                        memory.is_some(),
+                    )
+                })?;
             // The entry is held to the child it names. The child's path is
             // read only to say what differs: a directory's children lie
             // anywhere among the rows, and reading each one's row to look
             // its identity up by path read a block of rows back for every
             // entry once the rows were in working storage.
-            let mut admit = |child_components: &dyn Fn() -> io::Result<Vec<String>>,
-                             identity_matches: bool| {
-                let duplicate = !seen.insert(entry.name_utf16.clone());
-                // A file with no attributes is listed by Windows as NORMAL
-                // (0x80); the NTFS value it was created from is zero.
-                let attributes_match = entry.attributes == expected_attributes
-                    || (expected_attributes == 0 && entry.attributes == 0x80);
-                if duplicate || !attributes_match || !identity_matches {
-                    let context = serde_json::json!({
-                        "path": child_components()?,
-                        "duplicate": duplicate,
-                        "actual_attributes": entry.attributes,
-                        "expected_attributes": expected_attributes,
-                        "identity_matches": identity_matches,
-                    });
-                    return Err(invalid(&format!(
-                        "existing shadow namespace identity differs: {context}"
-                    )));
-                }
-                Ok(())
-            };
-            match NamespaceChild::decode(child_origin) {
+            match child.child() {
                 NamespaceChild::Source(child_index) => {
                     if child_index >= report.objects.len() {
                         return Err(invalid("source namespace child index differs"));
@@ -2853,35 +3074,34 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     // The child's identity as its row has it: what the map
                     // of identities holds under the child's path.
                     let identity = report.objects.identity(child_index)?;
-                    admit(
-                        &|| {
-                            report
-                                .objects
-                                .with(child_index, |child| Ok(child.components.clone()))
-                        },
-                        identity[8..] == entry.file_id[..],
-                    )?;
+                    child.observe(entry.attributes, identity[8..] == entry.file_id[..], || {
+                        report
+                            .objects
+                            .with(child_index, |child| Ok(child.components.clone()))
+                    })?;
                 }
                 NamespaceChild::Alias(alias_index) => {
                     let alias = aliases
                         .and_then(|a| a.entries.get(alias_index))
                         .ok_or_else(|| invalid("derived namespace child index differs"))?;
-                    admit(
-                        &|| Ok(alias.components.clone()),
+                    child.observe(
+                        entry.attributes,
                         alias.file_id_info[8..] == entry.file_id,
+                        || Ok(alias.components.clone()),
                     )?;
                 }
             }
-        }
-        Ok(())
+            matched += 1;
+            Ok(())
         })?;
-        if seen.len() != expected.len() {
-            return Err(invalid("missing existing shadow directory entry"));
+        if matched != expected.len() {
+            return Err(namespace_sorted::missing_entry(
+                components,
+                matched,
+                expected.len(),
+            ));
         }
-        if components == ["System Volume Information"]
-            && report.post_mount_indexer_cache.is_some()
-            && !cache_seen
-        {
+        if is_svi && report.post_mount_indexer_cache.is_some() && !cache_seen {
             return Err(invalid("post-mount indexer cache missing from directory"));
         }
     }
@@ -2925,6 +3145,7 @@ fn ctl(file: &File, code: u32, input: &[u8], size: usize) -> io::Result<Vec<u8>>
     if size > 2 * 1024 * 1024 || input.len() > 64 {
         return Err(invalid("shadow control bound"));
     }
+    crate::perf::add_call(crate::perf::Point::Controls);
     crate::query_scratch::with(size, |response| {
         let mut used = 0;
         // SAFETY: borrowed handle, initialized separate buffers, synchronous call.
@@ -2958,6 +3179,7 @@ fn info_read<T>(
     size: usize,
     read: impl FnOnce(&[u8]) -> io::Result<T>,
 ) -> io::Result<T> {
+    crate::perf::add_call(crate::perf::Point::Queries);
     crate::query_scratch::with(size, |response| {
         // SAFETY: aligned initialized storage of the exact class-specific size.
         check(unsafe {
@@ -2979,6 +3201,7 @@ fn stream_info_read<T>(file: &File, read: impl FnOnce(&[u8]) -> io::Result<T>) -
     let mut size = stream_layout::MAX_STREAM_BUFFER;
     let mut read = Some(read);
     loop {
+        crate::perf::add_call(crate::perf::Point::Queries);
         let result = crate::query_scratch::with(size, |response| {
             // SAFETY: aligned initialized storage of the stated size.
             check(unsafe {
@@ -3012,6 +3235,7 @@ fn suppress_access(file: &File) -> io::Result<()> {
         dwLowDateTime: u32::MAX,
         dwHighDateTime: u32::MAX,
     };
+    crate::perf::add_call(crate::perf::Point::Sets);
     // SAFETY: documented per-handle suppression, no stored timestamp supplied.
     check(unsafe { SetFileTime(file.as_raw_handle(), ptr::null(), &no_update, ptr::null()) })
 }
@@ -3027,6 +3251,24 @@ fn suppress_access(file: &File) -> io::Result<()> {
 /// private directory, while SYSTEM, the only account the lab ran as, was
 /// never refused.
 pub(crate) const METADATA_WRITE_ACCESS: u32 = 0x011e_01bf;
+
+/// [`METADATA_WRITE_ACCESS`] without FILE_READ_DATA, FILE_WRITE_DATA,
+/// FILE_APPEND_DATA and FILE_EXECUTE (0x27): the rights of a file object's
+/// metadata handle in a fresh metadata completion of a run that checks and
+/// verifies once (`object_handles::narrows_file_handles`). Every call that
+/// completion makes through such a handle takes these: queries of its
+/// information, streams and mapping (any access), its security
+/// (READ_CONTROL, WRITE_DAC, WRITE_OWNER, ACCESS_SYSTEM_SECURITY, which
+/// BackupWrite of a security stream uses as well), its extended attributes
+/// (FILE_READ_EA, FILE_WRITE_EA), its basic information and the timestamp
+/// suppression (FILE_WRITE_ATTRIBUTES), a hard link made to it
+/// (FileLinkInformation asks no right of the file). A reparse point is set
+/// through a handle opened again with the data-write rights
+/// (`WindowedHandles::held_writable`), and a file is flushed only in a run
+/// that does not check once. Holding no data rights, such a handle is
+/// outside Windows' sharing check, which considers only read, execute,
+/// write, append and delete access.
+pub(crate) const METADATA_FILE_ACCESS: u32 = METADATA_WRITE_ACCESS & !0x27;
 
 /// FILE_FLAG_BACKUP_SEMANTICS on a file that is created in, or opened from, a
 /// private directory. Without it Windows decides by the directory's own
@@ -3058,6 +3300,7 @@ pub(crate) fn create_fresh(
     if path.last() != Some(&0) {
         return Err(invalid("private object path is not NUL-terminated"));
     }
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: NUL-terminated path, live descriptor, no sharing, no template.
     let handle = unsafe {
         CreateFileW(
@@ -3163,6 +3406,7 @@ fn create_directory_held(
     };
     let mut handle = ptr::null_mut();
     let mut status_block = windows_sys::Win32::System::IO::IO_STATUS_BLOCK::default();
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: the name, its counted string and the attributes are live for
     // the synchronous call; the descriptor is the caller's validated one or
     // null; the handle is written only on success.
@@ -3198,7 +3442,100 @@ fn create_directory_held(
     Ok(Some(file))
 }
 
+/// An existing object named by one `component` of the directory `parent`
+/// is open, opened relative to the parent's handle (`RootDirectory`), with
+/// `access`, shared for reading and writing, and with the `CreateFile`
+/// `flags` the walk uses (FILE_FLAG_BACKUP_SEMANTICS and
+/// FILE_FLAG_OPEN_REPARSE_POINT are the ones honoured): what
+/// [`open_protected_unchecked`] opens by the full path, without Windows
+/// resolving every ancestor of the object again. As `CreateFileW` does, the
+/// handle is synchronous and asks for SYNCHRONIZE and FILE_READ_ATTRIBUTES
+/// besides `access`, and is opened case-insensitively.
+///
+/// A component that is empty or holds a separator or a stream's colon is
+/// refused: it is opened by its full path instead.
+pub(crate) fn open_child(
+    parent: &File,
+    component: &str,
+    access: u32,
+    flags: u32,
+) -> io::Result<File> {
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const FILE_OPEN: u32 = 1;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // FILE_SYNCHRONOUS_IO_NONALERT; with backup semantics
+    // FILE_OPEN_FOR_BACKUP_INTENT, otherwise FILE_NON_DIRECTORY_FILE, as
+    // `CreateFileW` maps them; FILE_OPEN_REPARSE_POINT.
+    let mut options = 0x20;
+    if flags & FILE_FLAG_BACKUP_SEMANTICS != 0 {
+        options |= 0x4000;
+    } else {
+        options |= 0x40;
+    }
+    if flags & FILE_FLAG_OPEN_REPARSE_POINT != 0 {
+        options |= 0x0020_0000;
+    }
+    if component.is_empty() || component.contains(['\\', '/', ':']) {
+        return Err(invalid("a relative open names one plain component"));
+    }
+    let name: Vec<u16> = component.encode_utf16().collect();
+    let bytes = name
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .ok_or_else(|| invalid("a relative open's component exceeds a native name"))?;
+    let object_name = windows_sys::Win32::Foundation::UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = ObjectAttributes {
+        length: mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent.as_raw_handle(),
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = windows_sys::Win32::System::IO::IO_STATUS_BLOCK::default();
+    crate::perf::add_call(crate::perf::Point::Opens);
+    // SAFETY: the name, its counted string and the attributes are live for
+    // the synchronous call; the parent's handle is borrowed for it; the
+    // handle is written only on success.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            3,
+            FILE_OPEN,
+            options,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: a pure status translation.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(invalid("a relative open returned no handle"));
+    }
+    // SAFETY: unique ownership of the handle just returned.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 fn open(path: &str, directory: bool, write: bool) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     let f = File::options()
         // Metadata handles need WRITE_DAC/WRITE_OWNER, never DELETE. Retaining
         // the root handle must not prevent its later finalization/observation.
@@ -3230,6 +3567,7 @@ fn open_protected(path: &str, directory: bool, access: u32) -> io::Result<File> 
 /// check itself from the basic information it reads through the handle
 /// ([`validate_open_type_from`]).
 fn open_protected_unchecked(path: &str, access: u32) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     File::options()
         .access_mode(access)
         .share_mode(3)
@@ -3275,6 +3613,13 @@ fn validate_open_type_from(f: &File, snapshot: &Snapshot, directory: bool) -> io
         Err(_) => validate_open_type(f, directory),
     }
 }
+/// Whether this process observes each thing of a volume held read-only once:
+/// a run that verifies once, or the recovery of one
+/// ([`crate::verify_policy::repeats_once_as_verified`]), which walks the
+/// same volume as the conversion does and leaves out what it leaves out.
+fn observes_frozen_once() -> bool {
+    crate::verify_policy::verifies_once() || crate::verify_policy::repeats_once_as_verified()
+}
 fn validate_bound_type(file: &File, item: &Input<'_>) -> io::Result<()> {
     let Some(expected) = item.reparse else {
         return validate_open_type(file, item.directory);
@@ -3291,6 +3636,47 @@ fn validate_bound_type(file: &File, item: &Input<'_>) -> io::Result<()> {
         return Err(invalid("bound reparse object type/tag/data differs"));
     }
     Ok(())
+}
+/// The digest of a stream's residual tail, `length` bytes at `offset`, with
+/// its end proved: `length + 1` bytes are asked for into a thread-local
+/// scratch buffer, and getting exactly `length` proves EOF without a second
+/// `ReadFile` per tail or a heap allocation per file.
+fn read_residual_sha(file: &mut File, offset: u64, length: usize) -> io::Result<String> {
+    thread_local! {
+        static RESIDUAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RESIDUAL_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let want = length + 1;
+        if scratch.len() < want {
+            scratch.resize(want, 0);
+        }
+        let mut got = 0usize;
+        // Positional reads: the offset travels with each call, and the read
+        // that returns nothing at the end is kept.
+        while got < want {
+            let n = std::os::windows::fs::FileExt::seek_read(
+                &*file,
+                &mut scratch[got..want],
+                offset + got as u64,
+            )?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got < length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "paged residual truncated before expected length",
+            ));
+        }
+        if got > length {
+            return Err(invalid("paged residual expected EOF absent"));
+        }
+        Ok(hex::encode(Sha256::digest(&scratch[..length])))
+    })
 }
 fn open_input(path: &str, item: &Input<'_>, protected: bool) -> io::Result<File> {
     open_input_with(path, item, protected, PROTECTED_READ_ACCESS)
@@ -3314,6 +3700,7 @@ fn open_input_with(
             open(path, item.directory, false)
         };
     }
+    crate::perf::add_call(crate::perf::Point::Opens);
     let file = File::options()
         .access_mode(if protected {
             protected_access
@@ -3332,60 +3719,74 @@ fn open_input_with(
 fn enumerate(file: &File) -> io::Result<Vec<namespace_layout::Entry>> {
     enumerate_with_resource_budget(file, None)
 }
+mod directory_pages;
+
+fn directory_queries(
+    file: &File,
+    maximum_calls: usize,
+) -> impl Iterator<Item = io::Result<crate::attestation::Query>> + '_ {
+    let mut done = false;
+    (0..maximum_calls).map_while(move |i| {
+        if done {
+            return None;
+        }
+        Some((|| {
+            let class = if i == 0 {
+                namespace_layout::RESTART
+            } else {
+                namespace_layout::CONTINUE
+            };
+            let result = info_read(file, class, namespace_layout::CAPACITY, |page| {
+                let (_, used) = namespace_layout::parse(page)?;
+                Ok(page[..used].to_vec())
+            });
+            let (bytes, native_error) = match result {
+                Ok(bytes) => (bytes, None),
+                Err(e) => (Vec::new(), Some(e.raw_os_error().ok_or(e)?)),
+            };
+            done = native_error.is_some()
+                && !(i == 0 && native_error == Some(namespace_layout::FIRST_EMPTY));
+            Ok(crate::attestation::Query {
+                class,
+                bytes,
+                native_error,
+            })
+        })())
+    })
+}
 fn enumerate_with_resource_budget(
     file: &File,
     budget: Option<usize>,
 ) -> io::Result<Vec<namespace_layout::Entry>> {
-    let mut calls = vec![];
     let maximum_calls = budget.map_or(namespace_layout::MAX_CALLS, |n| {
         n / std::mem::size_of::<crate::attestation::Query>()
     });
-    let mut charged = 0usize;
-    for i in 0..maximum_calls {
-        let class = if i == 0 {
-            namespace_layout::RESTART
-        } else {
-            namespace_layout::CONTINUE
-        };
-        // A refused parse carries no OS error code, so it leaves through the
-        // `?` below exactly as it did when the page was parsed out here.
-        let result = info_read(file, class, namespace_layout::CAPACITY, |page| {
-            let (_, used) = namespace_layout::parse(page)?;
-            Ok(page[..used].to_vec())
-        });
-        let q = match result {
-            Ok(bytes) => crate::attestation::Query {
-                class,
-                bytes,
-                native_error: None,
-            },
-            Err(e) => crate::attestation::Query {
-                class,
-                bytes: vec![],
-                native_error: Some(e.raw_os_error().ok_or(e)?),
-            },
-        };
-        let terminal = q.native_error.is_some();
-        let confirm_empty = i == 0 && q.native_error == Some(namespace_layout::FIRST_EMPTY);
-        charged = charged
-            .checked_add(std::mem::size_of::<crate::attestation::Query>())
-            .and_then(|n| n.checked_add(q.bytes.len()))
-            .ok_or_else(|| invalid("directory evidence accounting overflow"))?;
-        if budget.is_some_and(|maximum| charged > maximum) {
-            return Err(invalid(
-                "complete directory evidence exceeds paid workspace",
-            ));
-        }
-        calls.push(q);
-        if terminal && !confirm_empty {
-            return if let Some(bytes) = budget {
-                namespace_layout::decode_pass_with_resource_budget(&calls, bytes)
-            } else {
-                namespace_layout::decode_pass(&calls)
+    namespace_layout::decode_live_pass(directory_queries(file, maximum_calls), budget)
+}
+
+/// Keep the complete listing only if it fits the inline window. A cutoff
+/// requests a fresh RESTART pass on the same handle, taken in row order.
+fn enumerate_inline(file: &File) -> io::Result<Option<Vec<namespace_layout::Entry>>> {
+    let mut entries = Vec::new();
+    let mut remaining = directory_pages::INLINE_BYTES;
+    let mut wide = false;
+    let result =
+        namespace_layout::visit_admitted_queries(directory_queries(file, usize::MAX), |entry| {
+            let bytes =
+                2 * mem::size_of::<namespace_layout::Entry>() + 2 * entry.name_utf16.capacity();
+            let Some(bytes_left) = remaining.checked_sub(bytes) else {
+                wide = true;
+                return Err(io::ErrorKind::Interrupted.into());
             };
-        }
+            remaining = bytes_left;
+            entries.push(entry);
+            Ok(())
+        });
+    if wide {
+        return Ok(None);
     }
-    Err(invalid("shadow namespace enumeration budget"))
+    result?;
+    Ok(Some(entries))
 }
 
 fn formatter_cache_name(name: &str) -> bool {
@@ -3426,22 +3827,24 @@ fn observe_post_mount_indexer_cache_domain(
         return Ok(None);
     };
     objects.with(parent_index, |parent_observation| {
-        let names: Vec<_> = parent_observation
-            .namespace
-            .iter()
-            .filter(|e| e.name_utf16 == name.encode_utf16().collect::<Vec<_>>())
-            .collect();
-        if names.is_empty() {
+        let candidate: Vec<_> = name.encode_utf16().collect();
+        let mut found = None;
+        objects.visit_directory_row(parent_index, parent_observation, |entry| {
+            if entry.name_utf16 == candidate {
+                if found.is_some() || entry.attributes & !0x2027 != 0 {
+                    return Err(invalid(
+                        "post-mount indexer cache namespace or attributes differ",
+                    ));
+                }
+                found = Some(entry.clone());
+            }
+            Ok(())
+        })?;
+        let Some(entry) = found else {
             return Ok(None);
-        }
-        if names.len() != 1 || names[0].attributes & !0x2027 != 0 {
-            return Err(invalid(
-                "post-mount indexer cache namespace or attributes differ",
-            ));
-        }
-        let entry = names[0];
+        };
         let parent = open(&format!("{root}{system}"), true, false)?;
-        if repeat_snapshot(&parent, &parent_observation.after) != parent_observation.after {
+        if repeat_snapshot(&parent, &parent_observation.after) != *parent_observation.after {
             return Err(invalid(
                 "system directory changed before post-mount cache observation",
             ));
@@ -3497,7 +3900,7 @@ fn observe_post_mount_indexer_cache_domain(
         }
         let after = snapshot(&file);
         if before != after
-            || repeat_snapshot(&parent, &parent_observation.after) != parent_observation.after
+            || repeat_snapshot(&parent, &parent_observation.after) != *parent_observation.after
         {
             return Err(invalid(
                 "post-mount indexer cache or parent changed during observation",
@@ -3670,6 +4073,7 @@ fn existing_system_entries_domain(
     // handles exclude other writers/deleters; Windows updates its own allocator.
     for (file, id, bytes) in target_only {
         let delete: u8 = 1; // FILE_DISPOSITION_INFO::DeleteFile
+        crate::perf::add_call(crate::perf::Point::Sets);
         // SAFETY: a live DELETE-authorized file handle and a one-byte Windows
         // BOOLEAN, with FileDispositionInfo (4). No raw filesystem edits.
         check(unsafe {
@@ -3799,6 +4203,19 @@ fn create_returning_file_inner(
     crate::verify_policy::flush_working_file(&f)?;
     Ok(Some(f))
 }
+/// A private directory made, and its metadata handle: what [`create`] and
+/// then `open(path, true, true)` make. In a run that verifies once, a
+/// directory without a case mark to settle is made and opened by one call
+/// ([`create_directory_held`]), as a short-name link's directory is; a
+/// thorough run, a marked directory and a path not in the extended-length
+/// form are made and then opened again, as before.
+fn create_directory_with_handle(path: &str, i: &Input<'_>, index: usize) -> io::Result<File> {
+    let once = crate::verify_policy::verifies_once();
+    match create_returning_file_inner(path, i, index, None, false, once)? {
+        Some(directory) => Ok(directory),
+        None => open(path, true, true),
+    }
+}
 fn create(
     path: &str,
     i: &Input<'_>,
@@ -3838,6 +4255,7 @@ fn basic_with_reparse_check(file: &File, i: &Input<'_>, check_reparse: bool) -> 
     if b[4] == 0 {
         b[4] = 0x80;
     }
+    crate::perf::add_call(crate::perf::Point::Sets);
     // SAFETY: FILE_BASIC_INFO layout, aligned initialized forty-byte buffer.
     check(unsafe { SetFileInformationByHandle(file.as_raw_handle(), 0, b.as_ptr().cast(), 40) })?;
     if let Some(expected) = sparse_before {
@@ -4212,7 +4630,7 @@ pub(crate) fn observe_general_layout_residuals_readonly_domain(
         native.objects.with(expected.object_index, |object| {
             let path = streams::path(&root, &object.components, &expected.stream_name_utf16)?;
             let (before_stream, after_stream) = if expected.stream_name_utf16.is_empty() {
-                (&object.before, &object.after)
+                (object.before.as_ref(), object.after.as_ref())
             } else {
                 let stream = object
                     .named_streams
@@ -4741,7 +5159,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
         {
             let object = residual.row.row();
             let (before_stream, after_stream) = if name.is_empty() {
-                (&object.before, &object.after)
+                (object.before.as_ref(), object.after.as_ref())
             } else {
                 let stream = object
                     .named_streams
@@ -4751,7 +5169,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
                 (&stream.before, &stream.after)
             };
             let path = streams::path(&root, &object.components, name)?;
-            let mut file = open_protected_readonly(&path, false)?;
+            let file = open_protected_readonly(&path, false)?;
             let id: [u8; 16] = query_bytes(before_stream, 18, 24)?[8..24]
                 .try_into()
                 .map_err(|_| invalid("paged residual file identity length differs"))?;
@@ -4766,15 +5184,23 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
                     "paged residual identity/metadata changed before read",
                 ));
             }
-            file.seek(SeekFrom::Start(expected.logical_offset))?;
-            // A residual is shorter than one target cluster.
+            // A residual is shorter than one target cluster. Positional
+            // reads: the offset travels with each call; the end-of-file
+            // read after the residual is kept.
             let mut buffer = vec![0u8; expected.length as usize];
-            file.read_exact(&mut buffer)?;
+            crate::metadata_pages::read_exact_at(&file, expected.logical_offset, &mut buffer)?;
             let mut eof_probe = [0u8; 1];
-            if file.read(&mut eof_probe)? != 0 {
+            if std::os::windows::fs::FileExt::seek_read(
+                &file,
+                &mut eof_probe,
+                expected.logical_offset.saturating_add(expected.length),
+            )? != 0
+            {
                 return Err(invalid("paged residual expected EOF absent"));
             }
-            let sha = hex::encode(Sha256::digest(&buffer));
+            // Windows' SHA-256 (CNG): the same digest, several times as
+            // fast on a processor without SHA instructions.
+            let sha = hex::encode(crate::sha256_native::digest(&buffer)?);
             if sha != expected.sha256
                 || (!crate::verify_policy::verifies_once()
                     && repeat_snapshot(&file, after_stream) != *after_stream)
@@ -5407,13 +5833,13 @@ pub fn verify_general_converted_known_contents_domain(
             let path = streams::path(&root, item.components, &[])?;
             let mut file = open_input(&path, item, false)?;
             let actual = rows.with(index, |object| {
-                if metadata_snapshot(&file, item) != object.before {
+                if metadata_snapshot(&file, item) != *object.before {
                     return Err(invalid(
                         "recovery known-content file identity or metadata changed",
                     ));
                 }
                 let actual = hash_exact_stream(&mut file, item.logical_length())?;
-                if actual != expected || metadata_snapshot(&file, item) != object.after {
+                if actual != expected || metadata_snapshot(&file, item) != *object.after {
                     return Err(invalid("recovery known-content bytes or metadata differ"));
                 }
                 Ok(actual)
@@ -5825,6 +6251,12 @@ fn run_role_content_domain_accounted(
         (Some(payer), None) => payer.spill_source(),
         _ => None,
     };
+    let mut directory_capture = rows_spill
+        .is_some()
+        .then(|| memory_accountant.and_then(|payer| payer.spill_source()))
+        .flatten()
+        .map(directory_pages::Capture::new);
+    let can_page_directories = directory_capture.is_some();
     let mut retained_memory = memory_accountant
         .map(|payer| {
             report_memory::Retained::new(
@@ -6772,9 +7204,12 @@ fn run_role_content_domain_accounted(
     } else {
         None
     };
+    // The parent directories this thread opens objects relative to are
+    // closed when the walk ends (a helper's when its batch ends).
+    let relative_parents = relative_open::Scope::new();
     let observe_object = |i: &Input<'_>,
                           residuals: &[LayoutResidualExpectation]|
-     -> io::Result<(ObjectReport, Vec<([u8; 16], String)>)> {
+     -> io::Result<WalkedRow> {
         let path = format!("{}{}", root, i.components.join("\\"));
         let has_unnamed_residual = residuals.iter().any(|r| r.stream_name_utf16.is_empty());
         // The handle reads data in four cases: a directory is listed, a
@@ -6783,15 +7218,18 @@ fn run_role_content_domain_accounted(
         // walk reads the file's `< target_cluster` residual tail inline.
         let reads_data =
             i.directory || verify_file_contents || i.sparse.is_some() || has_unnamed_residual;
-        // On a volume held read-only, in a run that verifies once, an object
+        // On a volume held read-only, in a run that verifies once (or the
+        // recovery of one), an object
         // without a reparse point is held to its type (its attributes) from
         // the basic information its metadata snapshot reads just after, not
         // from a query of its own as it is opened: the same attributes of the
         // same handle, asked for once.
         let type_from_snapshot =
-            readonly_object_access && i.reparse.is_none() && crate::verify_policy::verifies_once();
+            readonly_object_access && i.reparse.is_none() && observes_frozen_once();
         let mut h = if type_from_snapshot {
-            open_protected_unchecked(
+            relative_open::open_protected_at(
+                &root,
+                i.components,
                 &path,
                 if reads_data {
                     PROTECTED_READ_ACCESS
@@ -6804,7 +7242,7 @@ fn run_role_content_domain_accounted(
         } else {
             open_input_metadata(&path, i, readonly_object_access)?
         };
-        let before = capture_metadata(&h, i);
+        let mut before = capture_metadata(&h, i);
         if type_from_snapshot {
             validate_open_type_from(&h, &before, i.directory)?;
         }
@@ -6813,6 +7251,7 @@ fn run_role_content_domain_accounted(
         let mut retrieval_page_proof = None;
         let mut cached_validity_pages = None;
         let mut storage_validity_pages = None;
+        let mut wide_directory = false;
         let (logical_sha256, retrieval, cached_validity, storage_validity, integrity, namespace) =
             if i.directory {
                 (
@@ -6828,17 +7267,19 @@ fn run_role_content_domain_accounted(
                         // admitted row size, not by the fixed 4,096 entries of
                         // the unaccounted path: WinSxS alone has several times
                         // that, before its short-name links are counted.
-                        enumerate_with_resource_budget(&h, initialized_region_bytes).map_err(
-                            |error| {
-                                io::Error::new(
-                                    error.kind(),
-                                    format!(
-                                        "listing directory \\{}: {error}",
-                                        i.components.join("\\")
-                                    ),
-                                )
-                            },
-                        )?
+                        let listing = if can_page_directories {
+                            enumerate_inline(&h)
+                        } else {
+                            enumerate_with_resource_budget(&h, initialized_region_bytes).map(Some)
+                        };
+                        let listing = listing.map_err(|error| {
+                            io::Error::new(
+                                error.kind(),
+                                format!("listing directory \\{}: {error}", i.components.join("\\")),
+                            )
+                        })?;
+                        wide_directory = listing.is_none();
+                        listing.unwrap_or_default()
                     },
                 )
             } else {
@@ -6986,15 +7427,12 @@ fn run_role_content_domain_accounted(
                     vec![],
                 )
             };
-        let after = if readonly_object_access && crate::verify_policy::verifies_once() {
-            before.clone()
-        } else {
+        if !(readonly_object_access && observes_frozen_once()) {
             let after = capture_metadata(&h, i);
             if before != after {
                 return Err(invalid("shadow metadata changed during observation"));
             }
-            after
-        };
+        }
         let streams = if i.directory && i.named_streams.is_empty() {
             vec![]
         } else if i.directory {
@@ -7026,7 +7464,9 @@ fn run_role_content_domain_accounted(
             }
             b
         };
-        let named_streams = streams::observe(
+        // Each named stream's residual tail is read through the handle the
+        // stream is observed through, between its snapshots.
+        let (named_streams, mut named_tails) = streams::observe_with_tails(
             &root,
             i,
             &before,
@@ -7034,45 +7474,9 @@ fn run_role_content_domain_accounted(
             verify_file_contents,
             clusters,
             initialized_region_bytes,
+            residuals,
         )?;
         let mut residual_results = Vec::with_capacity(residuals.len());
-        // Read `expected.length + 1` bytes into a thread-local scratch buffer
-        // in one `ReadFile` call: getting exactly `expected.length` bytes
-        // simultaneously proves EOF without a second `ReadFile` syscall or
-        // per-file heap allocation.
-        let read_residual_sha =
-            |file: &mut File, offset: u64, length: usize| -> io::Result<String> {
-                thread_local! {
-                    static RESIDUAL_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                        const { std::cell::RefCell::new(Vec::new()) };
-                }
-                file.seek(SeekFrom::Start(offset))?;
-                RESIDUAL_SCRATCH.with(|cell| {
-                    let mut scratch = cell.borrow_mut();
-                    let want = length + 1;
-                    if scratch.len() < want {
-                        scratch.resize(want, 0);
-                    }
-                    let mut got = 0usize;
-                    while got < want {
-                        let n = file.read(&mut scratch[got..want])?;
-                        if n == 0 {
-                            break;
-                        }
-                        got += n;
-                    }
-                    if got < length {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "paged residual truncated before expected length",
-                        ));
-                    }
-                    if got > length {
-                        return Err(invalid("paged residual expected EOF absent"));
-                    }
-                    Ok(hex::encode(Sha256::digest(&scratch[..length])))
-                })
-            };
         for expected in residuals {
             if expected.stream_name_utf16.is_empty() {
                 let id: [u8; 16] = query_bytes(&before, 18, 24)?[8..24]
@@ -7092,35 +7496,37 @@ fn run_role_content_domain_accounted(
                 let id: [u8; 16] = query_bytes(&stream.before, 18, 24)?[8..24]
                     .try_into()
                     .map_err(|_| invalid("paged residual file identity length differs"))?;
-                let stream_path = streams::path(&root, i.components, &expected.stream_name_utf16)?;
-                let mut file = open_protected_readonly(&stream_path, false)?;
-                if info(&file, 18, 24)? != query_bytes(&stream.before, 18, 24)? {
-                    return Err(invalid(
-                        "paged residual identity/metadata changed before read",
-                    ));
-                }
-                let sha = read_residual_sha(
-                    &mut file,
-                    expected.logical_offset,
-                    expected.length as usize,
-                )?;
+                // The tails come in the expectations' order for each stream.
+                let at = named_tails
+                    .iter()
+                    .position(|(name, _)| *name == expected.stream_name_utf16)
+                    .ok_or_else(|| invalid("paged residual named stream absent"))?;
+                let (_, sha) = named_tails.remove(at);
                 if sha != expected.sha256 {
                     return Err(invalid("paged residual content/metadata differs"));
                 }
                 residual_results.push((id, sha));
             }
         }
+        let sparse = i
+            .sparse
+            .map(|s| sparse_stream::observe(&h, s, i.logical_length()))
+            .transpose()?;
+        let additional_names = hard_links::observe(&root, i, &before, readonly_object_access)?;
+        if memory_accountant.is_some() {
+            report_memory::compact_snapshot(&mut before);
+        }
+        // Both report fields carry the same verified bytes. Keep one copy
+        // in memory after the stability check and serialize both fields.
+        let before = Arc::new(before);
         Ok((
             ObjectReport {
                 components: i.components.to_vec(),
                 named_streams,
-                sparse: i
-                    .sparse
-                    .map(|s| sparse_stream::observe(&h, s, i.logical_length()))
-                    .transpose()?,
-                additional_names: hard_links::observe(&root, i, &before, readonly_object_access)?,
-                before,
-                after,
+                sparse,
+                additional_names,
+                before: Arc::clone(&before),
+                after: before,
                 logical_sha256,
                 retrieval,
                 retrieval_page_proof,
@@ -7131,6 +7537,7 @@ fn run_role_content_domain_accounted(
                 storage_validity_pages,
                 integrity,
                 namespace,
+                namespace_span: None,
                 streams,
                 source_candidate: i
                     .source_offset
@@ -7145,7 +7552,7 @@ fn run_role_content_domain_accounted(
                         let (legacy_view, metadata_view) = candidate_views
                             .as_ref()
                             .ok_or_else(|| invalid("candidate bitmap views missing"))?;
-                        Ok(CandidateReport {
+                        Ok(Box::new(CandidateReport {
                             legacy: legacy_view.candidate(offset, candidate_bytes)?,
                             metadata_inclusive: metadata_view.candidate(offset, candidate_bytes)?,
                             legacy_page_proof: bitmaps
@@ -7158,22 +7565,23 @@ fn run_role_content_domain_accounted(
                                 .ok_or_else(|| invalid("candidate metadata bitmap missing"))?
                                 .1
                                 .proof(),
-                        })
+                        }))
                     })
                     .transpose()?,
             },
             residual_results,
+            wide_directory.then_some(h),
         ))
     };
     // Many of the checks above return a bare reason. Whatever fails for one
     // object is reported with that object's path.
     let observe = |i: &Input<'_>| -> io::Result<ObjectReport> {
         observe_object(i, &[])
-            .map(|(row, _)| row)
+            .map(|(row, _, _)| row)
             .map_err(|error| at_walk_object(i, error))
     };
     let observe_with_residuals =
-        |(i, residuals): &(Input<'_>, &[LayoutResidualExpectation])| -> io::Result<(ObjectReport, Vec<([u8; 16], String)>)> {
+        |(i, residuals): &(Input<'_>, &[LayoutResidualExpectation])| -> io::Result<WalkedRow> {
             observe_object(i, residuals).map_err(|error| at_walk_object(i, error))
         };
     let objects = if let Some(legacy) = legacy_input {
@@ -7209,12 +7617,20 @@ fn run_role_content_domain_accounted(
         // failure reported (a batch's own, after the batches before it are
         // taken) are as before.
         const BATCH: usize = PARALLEL_BATCH;
+        // One batching pass for the whole walk. The largest row workspace
+        // is not known without decoding every object, so the walk declares
+        // the floor and raises the figure with every row it pays for: the
+        // largest item workspace it has met, kept for all its batches.
+        let walk_pass = memory_accountant.map_or_else(report_memory::BatchingPass::none, |payer| {
+            payer.begin_batching_pass(0)
+        });
         let pay = |start: usize, item: &Input<'_>, first: bool| {
             let peak = if memory_accountant.is_some() {
-                report_memory::row_peak(item, sd_limit.unwrap_or(0))?
+                report_memory::row_peak(item, sd_limit.unwrap_or(0), can_page_directories)?
             } else {
                 0
             };
+            walk_pass.raise(peak);
             memory_accountant
                 .map(|payer| {
                     if first {
@@ -7282,6 +7698,7 @@ fn run_role_content_domain_accounted(
                                 &mut pending_residuals,
                                 memory_accountant,
                                 in_blocks,
+                                &mut directory_capture,
                             )
                         });
                         let ahead = (taken.is_ok() && ahead_wanted && after < input.len())
@@ -7332,6 +7749,7 @@ fn run_role_content_domain_accounted(
                             &mut pending_residuals,
                             memory_accountant,
                             in_blocks,
+                            &mut directory_capture,
                         )?;
                         next = after;
                         break;
@@ -7340,8 +7758,12 @@ fn run_role_content_domain_accounted(
             }
         }
         result.finish(memory_accountant)?;
+        if let Some(capture) = directory_capture {
+            result.set_directory_pages(capture.finish()?);
+        }
         result
     };
+    drop(relative_parents);
     let post_mount_indexer_cache =
         if converted && resource_profile.is_some_and(|p| p.is_streaming()) {
             observe_post_mount_indexer_cache_domain(&root, input, &objects)?
@@ -7389,6 +7811,114 @@ fn run_role_content_domain_accounted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_namespace_borrows_exact_parent_and_child_names() {
+        use expected_namespace::{ExpectedNamespace, NamespaceCapacity};
+        let first_parent = [String::from("parent"), String::from("first")];
+        let second_parent = [String::from("parent"), String::from("second")];
+        let name = "Ä名🙂";
+        let mut capacity = NamespaceCapacity::default();
+        capacity.include(name).unwrap();
+        capacity.include(name).unwrap();
+        let mut namespace = ExpectedNamespace::new(capacity).unwrap();
+        let canonical = ExpectedNamespaceChild::new(NamespaceChild::Source(2), 0x20).unwrap();
+        let alias = ExpectedNamespaceChild::new(NamespaceChild::Alias(3), 0x400).unwrap();
+        namespace.insert(&second_parent, name, alias).unwrap();
+        namespace.insert(&first_parent, name, canonical).unwrap();
+        namespace.finish().unwrap();
+        let units: Vec<_> = name.encode_utf16().collect();
+        let other_units: Vec<_> = "ä名🙂".encode_utf16().collect();
+        let mut children = namespace.children(&first_parent);
+        assert!(matches!(
+            children.get_mut(&units).unwrap().child(),
+            NamespaceChild::Source(2)
+        ));
+        assert!(!children.contains_key(&other_units));
+        let mut children = namespace.children(&second_parent);
+        assert!(matches!(
+            children.get_mut(&units).unwrap().child(),
+            NamespaceChild::Alias(3)
+        ));
+        assert_eq!(namespace.children(&["absent".to_owned()]).len(), 0);
+    }
+
+    #[test]
+    fn packed_namespace_rejects_duplicate_paths_and_enforces_its_reservation() {
+        use expected_namespace::{ExpectedNamespace, NamespaceCapacity};
+        let parent = ["parent".to_owned()];
+        let mut capacity = NamespaceCapacity::default();
+        for name in ["file", "another", "file"] {
+            capacity.include(name).unwrap();
+        }
+        for (duplicate, error) in [
+            (
+                NamespaceChild::Source(4),
+                "duplicate expected namespace name",
+            ),
+            (NamespaceChild::Alias(4), "Windows alias collides"),
+        ] {
+            let mut namespace = ExpectedNamespace::new(capacity).unwrap();
+            for (name, child) in [
+                ("file", NamespaceChild::Source(2)),
+                ("another", NamespaceChild::Source(3)),
+                ("file", duplicate),
+            ] {
+                namespace
+                    .insert(
+                        &parent,
+                        name,
+                        ExpectedNamespaceChild::new(child, 0x20).unwrap(),
+                    )
+                    .unwrap();
+            }
+            assert!(namespace.finish().unwrap_err().to_string().contains(error));
+            assert!(
+                namespace
+                    .insert(
+                        &parent,
+                        "extra",
+                        ExpectedNamespaceChild::new(NamespaceChild::Source(5), 0x20).unwrap()
+                    )
+                    .is_err()
+            );
+        }
+        let mut namespace = ExpectedNamespace::new(capacity).unwrap();
+        assert!(namespace.finish().is_err());
+    }
+
+    #[test]
+    fn native_file_ids_reject_zero_duplicates_and_indexer_overlap() {
+        let canonical = [1; 16];
+        let alias = [2; 16];
+        let indexer = [3; 16];
+        check_distinct_native_file_ids(&mut [alias, canonical], Some(&indexer)).unwrap();
+        assert!(check_distinct_native_file_ids(&mut [canonical, [0; 16]], None).is_err());
+        assert!(check_distinct_native_file_ids(&mut [canonical, alias, canonical], None).is_err());
+        for id in [canonical, alias] {
+            assert!(check_distinct_native_file_ids(&mut [alias, canonical], Some(&id)).is_err());
+        }
+    }
+
+    #[test]
+    fn expected_namespace_children_mark_only_successful_observations() {
+        let path = || Ok(vec!["wide".to_owned(), "child".to_owned()]);
+        let mut source = ExpectedNamespaceChild::new(NamespaceChild::Source(23), 0).unwrap();
+        let error = source.observe(0x80, false, path).unwrap_err();
+        assert!(error.to_string().contains("\"identity_matches\":false"));
+        let error = source.observe(0x20, true, path).unwrap_err();
+        assert!(error.to_string().contains("\"actual_attributes\":32"));
+        source.observe(0x80, true, path).unwrap();
+        assert!(matches!(source.child(), NamespaceChild::Source(23)));
+        let error = source.observe(0, true, path).unwrap_err();
+        assert!(error.to_string().contains("\"duplicate\":true"));
+
+        let mut alias = ExpectedNamespaceChild::new(NamespaceChild::Alias(23), 0x410).unwrap();
+        alias.observe(0x410, true, path).unwrap();
+        assert!(matches!(alias.child(), NamespaceChild::Alias(23)));
+        assert!(alias.observe(0x410, true, path).is_err());
+        assert!(ExpectedNamespaceChild::new(NamespaceChild::Source(usize::MAX), 0).is_err());
+    }
 
     /// A payer that grants what it is asked for and counts what is held.
     struct Granting(std::sync::Arc<std::sync::atomic::AtomicU64>);
@@ -8071,6 +8601,7 @@ mod tests {
             METADATA_WRITE_ACCESS,
             METADATA_WRITE_ACCESS | DELETE,
             METADATA_WRITE_ACCESS & !0x6,
+            METADATA_FILE_ACCESS,
             PROTECTED_READ_ACCESS,
             PROTECTED_READ_ACCESS | 0x10100,
             0x0102_0189,
@@ -8082,6 +8613,11 @@ mod tests {
         // them, and metadata handles never ask for DELETE.
         assert_eq!(METADATA_WRITE_ACCESS | 0x40, 0x011e_01ff);
         assert_eq!(METADATA_WRITE_ACCESS & DELETE, 0);
+        // A file object's metadata handle in a fast completion holds no
+        // data right (read, write, append, execute) and so takes no part
+        // in Windows' sharing check.
+        assert_eq!(METADATA_FILE_ACCESS, 0x011e_0198);
+        assert_eq!(METADATA_FILE_ACCESS & (0x1 | 0x2 | 0x4 | 0x20 | DELETE), 0);
     }
 
     #[test]

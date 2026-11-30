@@ -54,6 +54,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn open(path: &str) -> io::Result<File> {
+    crate::perf::add_call(crate::perf::Point::Opens);
     File::options()
         .read(true)
         .share_mode(7)
@@ -61,6 +62,7 @@ fn open(path: &str) -> io::Result<File> {
         .open(path)
 }
 pub(crate) fn control(file: &File, code: u32, capacity: usize) -> io::Result<Vec<u8>> {
+    crate::perf::add_call(crate::perf::Point::Controls);
     crate::query_scratch::with(capacity, |response| {
         let mut used = 0;
         // SAFETY: live borrowed handle and writable output of the declared
@@ -143,6 +145,7 @@ fn query(file: &File, class: i32, count: usize) -> Query {
     // FileStandardInfo, FileIdInfo, etc.
     let mut aligned = [0u64; 5];
     let ok = if count <= std::mem::size_of_val(&aligned) {
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: exact class-specific 8-byte-aligned fixed buffer, synchronous query, live handle.
         unsafe {
             GetFileInformationByHandleEx(
@@ -173,6 +176,7 @@ fn security(file: &File) -> (Vec<u8>, Option<i32>) {
 }
 fn security_with_limit(file: &File, maximum: usize) -> (Vec<u8>, Option<i32>) {
     let mut sd = ptr::null_mut();
+    crate::perf::add_call(crate::perf::Point::Queries);
     // SAFETY: borrowed file handle; all optional component pointers are null.
     // The returned descriptor is owned by LocalFree, including error paths.
     let error = unsafe {
@@ -231,6 +235,7 @@ pub(crate) fn snapshot(file: &File) -> Snapshot {
     held.resize(MAX_SECURITY_BYTES / 8, 0);
     let storage = &mut held;
     let mut used = 0;
+    crate::perf::add_call(crate::perf::Point::Queries);
     // SAFETY: live handle, aligned caller-owned descriptor output; synchronous
     // query with an explicit 64 KiB bound and returned required byte count.
     let ok = unsafe {
@@ -277,7 +282,10 @@ pub(crate) fn snapshot(file: &File) -> Snapshot {
 /// was opened with OPEN_REPARSE_POINT, so this never resolves a link target.
 pub(crate) fn snapshot_with_ea(file: &File) -> Snapshot {
     let mut observation = snapshot(file);
-    match crate::extended_attributes_native::capture(file) {
+    match crate::extended_attributes_native::capture_identified(
+        file,
+        snapshot_identity(&observation.queries),
+    ) {
         Ok(set) => observation.extended_attributes = Some(set),
         Err(error) => observation.extended_attributes_error = Some(error.to_string()),
     }
@@ -313,6 +321,44 @@ pub(crate) fn target_directory_case(directory: &File) -> Query {
 
 fn source_snapshot(file: &File, require_case: bool) -> Snapshot {
     let mut snapshot = snapshot_with_ea(file);
+    if require_case {
+        snapshot.directory_case_sensitivity = source_directory_case(file, &snapshot.queries);
+    }
+    snapshot
+}
+
+/// [`source_snapshot`] or, with a row bound, [`source_snapshot_paged`] of an
+/// object of the frozen source, through a handle the observation opened
+/// itself without FILE_FLAG_OVERLAPPED on a volume held READ_ONLY, in a run
+/// that verifies once: the same queries, except that the extended attributes
+/// are enumerated by themselves
+/// ([`crate::extended_attributes_native::capture_held_readonly`]), without
+/// the handle's mode or an identity before and after, as its reparse point
+/// is read where it is asked for alone. They are asked for after the reparse
+/// point rather than before it; nothing else differs.
+fn source_snapshot_held_readonly(
+    file: &File,
+    require_case: bool,
+    maximum: Option<usize>,
+) -> Snapshot {
+    let mut snapshot = match maximum {
+        Some(maximum) => source_snapshot_paged_scoped(file, false, maximum, false, true),
+        None => {
+            let mut snapshot = snapshot(file);
+            snapshot.reparse = Some(match crate::reparse_native::capture(file) {
+                Ok(point) => ReparseObservation { point, error: None },
+                Err(error) => ReparseObservation {
+                    point: None,
+                    error: Some(error.to_string()),
+                },
+            });
+            snapshot
+        }
+    };
+    match crate::extended_attributes_native::capture_held_readonly(file) {
+        Ok(set) => snapshot.extended_attributes = Some(set),
+        Err(error) => snapshot.extended_attributes_error = Some(error.to_string()),
+    }
     if require_case {
         snapshot.directory_case_sensitivity = source_directory_case(file, &snapshot.queries);
     }
@@ -371,7 +417,10 @@ pub(crate) fn source_snapshot_paged_scoped(
         directory_case_sensitivity: None,
     };
     if extended_attributes {
-        match crate::extended_attributes_native::capture(file) {
+        match crate::extended_attributes_native::capture_identified(
+            file,
+            snapshot_identity(&snapshot.queries),
+        ) {
             Ok(set) => snapshot.extended_attributes = Some(set),
             Err(error) => snapshot.extended_attributes_error = Some(error.to_string()),
         }
@@ -396,6 +445,19 @@ pub(crate) fn source_snapshot_paged_scoped(
         snapshot.directory_case_sensitivity = source_directory_case(file, &snapshot.queries);
     }
     snapshot
+}
+
+/// The FILE_ID_INFO a snapshot's queries read (`queries[2]`), where it was
+/// answered in full: the extended attributes asked for just after, through
+/// the same handle with only queries between, take it as their identity
+/// before the enumeration instead of asking for it again.
+fn snapshot_identity(queries: &[Query]) -> Option<&[u8]> {
+    queries
+        .get(2)
+        .filter(|query| {
+            query.class == 18 && query.native_error.is_none() && query.bytes.len() == 24
+        })
+        .map(|query| query.bytes.as_slice())
 }
 
 /// Layout-only metadata snapshot (skips both `BackupRead` and
@@ -424,7 +486,10 @@ pub(crate) fn source_snapshot_paged_layout_only(
         directory_case_sensitivity: None,
     };
     if extended_attributes {
-        match crate::extended_attributes_native::capture(file) {
+        match crate::extended_attributes_native::capture_identified(
+            file,
+            snapshot_identity(&snapshot.queries),
+        ) {
             Ok(set) => snapshot.extended_attributes = Some(set),
             Err(error) => snapshot.extended_attributes_error = Some(error.to_string()),
         }
@@ -501,6 +566,7 @@ fn kernel_security_paged(file: &File, maximum: usize) -> SecurityQuery {
             held.resize(initial_words, 0);
         }
         let mut required = 0u32;
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: live handle and 8-byte-aligned output buffer of `initial_bytes`.
         let ok = unsafe {
             GetKernelObjectSecurity(
@@ -541,6 +607,7 @@ fn kernel_security_paged(file: &File, maximum: usize) -> SecurityQuery {
         storage.try_reserve_exact(words).map_err(io::Error::other)?;
         storage.resize(words, 0);
         let mut used = 0;
+        crate::perf::add_call(crate::perf::Point::Queries);
         // SAFETY: live handle and aligned initialized output of required bytes.
         let ok = unsafe {
             GetKernelObjectSecurity(
@@ -594,6 +661,7 @@ fn case_only_fallback(volume: &File, descriptor: &FILE_ID_DESCRIPTOR) -> Directo
         before: None,
         after: None,
     };
+    crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: same requested NTFS file reference, READ_ATTRIBUTES only; no
     // payload, security or write access, and no reparse-point following.
     let handle = unsafe { OpenFileById(raw(volume), descriptor, 0x80, 7, ptr::null(), 0x02200000) };
@@ -784,7 +852,7 @@ pub(crate) fn collect_file_metadata_paged_domain_with_memory(
         single_content_pass,
         Some(&mut sink),
     )?;
-    let receipt = sink.finish(&header)?;
+    let receipt = sink.finish_accounted(&header, &memory)?;
     drop(header);
     if for_comparison {
         crate::observation_pages::PagedNativeObservation::open_with_memory_for_comparison(
@@ -871,19 +939,31 @@ struct SourceObjects<'a> {
     /// row says that its content read was skipped. One Windows does not say
     /// that of is read as before.
     skip_plain_reads: bool,
+    /// The source volume's root, opened when the first object is observed
+    /// and held for the rest of the observation: each named stream opened and
+    /// closed it to find the volume's device. `None` inside where it could
+    /// not be opened: each named stream then opens it, as before, and reports
+    /// what fails.
+    volume_root: std::sync::OnceLock<Option<crate::file_storage::HeldVolumeRoot>>,
 }
 impl SourceObjects<'_> {
-    /// The stream evidence an object may hold, taken after objects that
-    /// hold `stream_bytes` between them.
+    fn volume_root(&self) -> Option<&crate::file_storage::HeldVolumeRoot> {
+        self.volume_root
+            .get_or_init(|| crate::file_storage::HeldVolumeRoot::open(&self.request.volume).ok())
+            .as_ref()
+    }
+    /// Paged rows release their buffers after each write. Only a report
+    /// that retains all its rows has to subtract their held memory here.
     fn row_stream_budget(&self, stream_bytes: usize) -> usize {
-        self.limits
-            .stream_evidence_bytes
-            .saturating_sub(stream_bytes)
-            .min(self.paged_security_limit.unwrap_or(usize::MAX))
+        self.paged_security_limit.unwrap_or_else(|| {
+            self.limits
+                .stream_evidence_bytes
+                .saturating_sub(stream_bytes)
+        })
     }
     /// One object as Windows shows it, with `row_stream_budget` bytes of
     /// stream evidence and its content read against `read_budget`. Nothing
-    /// is counted against the run's totals here ([`account_source_object`]
+    /// is counted against the run's totals here ([`account_held_source_object`]
     /// does that), so the same object observed on any thread is the same.
     /// `plain` names the object's plain streams, whose contents are not read
     /// where the run skips plain reads.
@@ -917,6 +997,7 @@ impl SourceObjects<'_> {
                 FileId: identity.reference() as i64,
             },
         };
+        crate::perf::add_call(crate::perf::Point::Opens);
         // SAFETY: descriptor is initialized, valid volume hint remains open.
         // READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_READ_EA | ACCESS_SYSTEM_SECURITY;
         // BACKUP_SEMANTICS | OPEN_REPARSE_POINT avoids following reparse targets.
@@ -948,13 +1029,40 @@ impl SourceObjects<'_> {
         }
         // SAFETY: transfer the newly acquired unique file-handle ownership.
         let file = unsafe { File::from_raw_handle(handle) };
+        // The handle was opened here without FILE_FLAG_OVERLAPPED, on the
+        // frozen source, which `route` holds to a read-only disk: in a run
+        // that verifies once its extended attributes are enumerated alone.
+        let held_readonly = crate::verify_policy::verifies_once();
         let snapshot = |file: &File| match self.paged_security_limit {
+            _ if held_readonly => source_snapshot_held_readonly(
+                file,
+                request.requires_directory_case_sensitivity(),
+                self.paged_security_limit,
+            ),
             Some(maximum) => {
                 source_snapshot_paged(file, request.requires_directory_case_sensitivity(), maximum)
             }
             None => source_snapshot(file, request.requires_directory_case_sensitivity()),
         };
         obs.before = Some(snapshot(&file));
+        // The identity the snapshot read, through this handle with only
+        // queries since (where they enumerated the extended attributes, the
+        // identity after that enumeration was held to it): the default
+        // stream's identity before its observation is that answer, not asked
+        // again. Only queries follow it (the reparse point, the case mark,
+        // the stream list).
+        let known_identity = obs
+            .before
+            .as_ref()
+            .filter(|before| {
+                before.extended_attributes.is_some()
+                    && before
+                        .reparse
+                        .as_ref()
+                        .is_none_or(|reparse| reparse.error.is_none())
+            })
+            .and_then(|before| before.queries.get(2))
+            .filter(|query| query.class == 18);
         let (capture, hashes) = crate::stream_native::capture(
             &file,
             request,
@@ -964,6 +1072,8 @@ impl SourceObjects<'_> {
             row_stream_budget,
             self.extent_context,
             plain,
+            known_identity,
+            self.volume_root(),
         );
         obs.streams_before = Some(capture);
         logical.before = hashes;
@@ -986,6 +1096,8 @@ impl SourceObjects<'_> {
                     .saturating_sub(hash_retained_bytes(&logical.before)),
                 self.extent_context,
                 plain,
+                None,
+                self.volume_root(),
             );
             obs.streams_after = Some(capture);
             logical.after = hashes;
@@ -1002,9 +1114,8 @@ impl SourceObjects<'_> {
     }
 }
 
-/// Counts what one observed object holds against the run's totals, in the
-/// objects' order, and refuses the object that exceeds one.
-fn account_source_object(
+/// Counts allocations retained by the in-memory report.
+fn account_held_source_object(
     obs: &Observation,
     logical: &LogicalFile,
     limits: &ResourceLimits,
@@ -1052,6 +1163,24 @@ fn account_source_object(
         .saturating_add(hash_retained_bytes(&logical.before) + hash_retained_bytes(&logical.after));
     if *stream_bytes > limits.stream_evidence_bytes {
         return Err(invalid("native stream evidence budget exhausted"));
+    }
+    Ok(())
+}
+
+fn check_paged_evidence(audit: &ResourceAudit, limits: &ResourceLimits) -> io::Result<()> {
+    for (what, used, maximum) in [
+        ("descriptor", audit.security_bytes, limits.security_bytes),
+        (
+            "stream",
+            audit.stream_evidence_bytes,
+            limits.stream_evidence_bytes,
+        ),
+    ] {
+        if used > maximum as u64 {
+            return Err(invalid(&format!(
+                "native {what} evidence budget exhausted ({used} bytes, limit {maximum})"
+            )));
+        }
     }
     Ok(())
 }
@@ -1277,6 +1406,7 @@ pub(crate) fn collect_file_metadata_with_routes(
         paged_security_limit,
         limits,
         skip_plain_reads,
+        volume_root: std::sync::OnceLock::new(),
     };
     // Objects ahead of the one being taken are observed on helper threads
     // where the collection's memory is accounted (each helper's workspace and
@@ -1320,17 +1450,8 @@ pub(crate) fn collect_file_metadata_with_routes(
             } else {
                 (selectors.row(index)?, Vec::new())
             };
-            // What the object may hold if it is taken after what the objects
-            // taken so far hold: right for every object of the batch while
-            // the row limit, not the run's total, is what bounds it.
             let row_stream_budget = objects.row_stream_budget(taken.stream_bytes);
-            // Where the run's total bounds it instead, every object taken
-            // changes it, and an object observed ahead would be observed
-            // again: it waits for its turn.
-            let ahead = row_payer.filter(|_| {
-                !taken.helper_workspaces.is_empty()
-                    && Some(row_stream_budget) == paged_security_limit
-            });
+            let ahead = row_payer.filter(|_| !taken.helper_workspaces.is_empty());
             let mut paid = None;
             if let (Some(payer), Cow::Owned(owned)) = (ahead, &row) {
                 let plain_bytes = plain.iter().fold(
@@ -1401,13 +1522,6 @@ pub(crate) fn collect_file_metadata_with_routes(
                         (obs, logical, None)
                     }
                 };
-                account_source_object(
-                    &obs,
-                    &logical,
-                    &limits,
-                    &mut taken.stream_bytes,
-                    &mut taken.security_bytes,
-                )?;
                 taken.skipped.add_object(&logical.before)?;
                 let is_plain_file = obs.open_error.is_none()
                     && obs.before.as_ref().is_some_and(|before| {
@@ -1422,8 +1536,19 @@ pub(crate) fn collect_file_metadata_with_routes(
                     taken.needs_namespace_open[index / 64] |= 1u64 << (index % 64);
                 }
                 if let Some(sink) = taken.sink.as_deref_mut() {
+                    // The writer bounds encoded pages and records the same
+                    // payload bytes that reopen will audit. This row's heap
+                    // capacities go away when this call returns.
                     sink.file(&selected.row, &obs, &logical)?;
+                    check_paged_evidence(sink.resources(), &limits)?;
                 } else {
+                    account_held_source_object(
+                        &obs,
+                        &logical,
+                        &limits,
+                        &mut taken.stream_bytes,
+                        &mut taken.security_bytes,
+                    )?;
                     taken.files.push(obs);
                     taken.logical_files.push(logical);
                 }
@@ -1468,11 +1593,18 @@ pub(crate) fn collect_file_metadata_with_routes(
         return Err(invalid("native bitmap page evidence budget exhausted"));
     }
     stream_bytes = stream_bytes.saturating_add(base_after.bytes.capacity());
-    if stream_bytes > limits.stream_evidence_bytes {
+    if sink.is_none() && stream_bytes > limits.stream_evidence_bytes {
         return Err(invalid("native allocation evidence budget exhausted"));
     }
     let namespace = if let Some(sink) = sink.as_deref_mut() {
-        let row_limit = usize::try_from(sink.maximum_row_bytes()).map_err(io::Error::other)?;
+        let row_limit = sink
+            .maximum_row_bytes()
+            .min(if sink.supports_paged_namespace() {
+                crate::observation_pages::memory::WINDOW_ROW_BYTES
+            } else {
+                u64::MAX
+            });
+        let row_limit = usize::try_from(row_limit).map_err(io::Error::other)?;
         // The helpers that observed the objects list the directories
         // ahead the same way, where their workspaces are still held.
         crate::namespace_native::collect_rows_domain_with_helpers(
@@ -1484,7 +1616,18 @@ pub(crate) fn collect_file_metadata_with_routes(
             row_payer,
             helper_workspaces,
             crate::verify_policy::checks_once().then_some(needs_namespace_open.as_slice()),
-            |row| sink.namespace(&row),
+            |row, used, remaining| {
+                if sink.supports_paged_namespace()
+                    && crate::namespace_native::needs_paged_directory(&row)
+                {
+                    let identity = row.identity.clone();
+                    drop(row);
+                    sink.paged_namespace(&volume, identity, remaining)
+                } else {
+                    sink.namespace(&row)?;
+                    Ok(used)
+                }
+            },
         )?;
         NamespaceData { files: Vec::new() }
     } else {
@@ -1544,19 +1687,8 @@ pub(crate) fn collect_file_metadata_with_routes(
     if let Some(profile) = request.resource_profile {
         let mut resources = report.measured_resources(profile)?;
         if let Some(sink) = sink.as_deref() {
-            let rows = sink.resources();
-            resources.security_bytes = resources
-                .security_bytes
-                .checked_add(rows.security_bytes)
-                .ok_or_else(|| invalid("native security accounting overflow"))?;
-            resources.stream_evidence_bytes = resources
-                .stream_evidence_bytes
-                .checked_add(rows.stream_evidence_bytes)
-                .ok_or_else(|| invalid("native stream accounting overflow"))?;
-            resources.namespace_evidence_bytes = resources
-                .namespace_evidence_bytes
-                .checked_add(rows.namespace_evidence_bytes)
-                .ok_or_else(|| invalid("native namespace accounting overflow"))?;
+            resources.merge(sink.resources().clone())?;
+            check_paged_evidence(&resources, &limits)?;
         }
         report.resources = Some(resources);
     }
@@ -1668,6 +1800,81 @@ mod source_record_tests {
             "source observation of MFT record 4711 (sequence 3): native descriptor budget exhausted"
         );
     }
+
+    #[test]
+    fn paged_collection_budgets_evidence_without_retaining_row_allocations() -> io::Result<()> {
+        use crate::observation_pages::{NativeObservationBudget, NativePageWriter};
+
+        let temporary = tempfile::tempdir()?;
+        let profile = ResourceProfile::ExperimentalStreamingTreeV2;
+        let limits = ResourceLimits {
+            stream_evidence_bytes: 96,
+            ..profile.limits()
+        };
+        let budget = NativeObservationBudget {
+            pages: crate::metadata_pages::PageBudget {
+                max_page_bytes: 4096,
+                max_records_per_page: 8,
+                max_records: 32,
+                max_pages: 32,
+                max_file_bytes: 128 << 10,
+            },
+            max_row_bytes: 4096,
+            max_total_row_bytes: 64 << 10,
+            max_index_bytes: 1024,
+        };
+        let mut writer =
+            NativePageWriter::new(&temporary.path().join("native.pages"), budget, profile)?;
+        for record_number in 42..=44 {
+            let identity = FileIdentity {
+                record_number,
+                sequence_number: 1,
+            };
+            let mut bytes = Vec::with_capacity(4096);
+            bytes.resize(24, 0);
+            let capture = StreamCapture {
+                enumeration: Query {
+                    class: 22,
+                    bytes,
+                    native_error: None,
+                },
+                parse_error: None,
+                streams: Vec::new(),
+            };
+            let observation = Observation {
+                identity: identity.clone(),
+                open_error: None,
+                before: None,
+                after: None,
+                streams_after: Some(capture.clone()),
+                streams_before: Some(capture),
+                case_only_fallback: None,
+            };
+            let request = NativeRequestRow {
+                identity: identity.clone(),
+                extent_identity_streams: Vec::new(),
+            };
+            let logical = LogicalFile {
+                identity,
+                before: Vec::new(),
+                after: Vec::new(),
+            };
+            assert!(
+                account_held_source_object(&observation, &logical, &limits, &mut 0, &mut 0)
+                    .is_err()
+            );
+            writer.file(&request, &observation, &logical)?;
+            assert_eq!(
+                writer.resources().stream_evidence_bytes,
+                48 * (record_number - 41)
+            );
+            assert_eq!(
+                check_paged_evidence(writer.resources(), &limits).is_ok(),
+                record_number < 44
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1778,6 +1985,7 @@ mod helper_observation_tests {
             paged_security_limit: Some(1 << 20),
             limits: request.limits(),
             skip_plain_reads: false,
+            volume_root: std::sync::OnceLock::new(),
         };
         let unbounded = || {
             crate::logical_hash::Budget::with_limits(u64::MAX, i64::MAX as u64, u64::MAX).unwrap()

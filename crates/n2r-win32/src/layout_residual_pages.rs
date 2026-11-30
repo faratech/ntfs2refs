@@ -174,6 +174,10 @@ pub struct PagedLayoutResidualResults {
     header: Header,
     sha256: String,
     payload_bytes_read: u64,
+    // The row [`Self::find`] found last, or the last row before what it did
+    // not find, with that row's key: the callers ask in ascending order, and
+    // the next row asked for is then a few rows on.
+    finger: RefCell<Option<(u64, usize, Vec<u16>)>>,
 }
 impl std::fmt::Debug for PagedLayoutResidualResults {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -266,6 +270,7 @@ impl PagedLayoutResidualResults {
             header,
             sha256: sha256.into(),
             payload_bytes_read: bytes,
+            finger: RefCell::new(None),
         })
     }
     pub fn len(&self) -> u64 {
@@ -315,16 +320,77 @@ impl PagedLayoutResidualResults {
         object_index: usize,
         name: &[u16],
     ) -> io::Result<Option<LayoutResidualResult>> {
-        let (mut low, mut high) = (0, self.len());
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let target = (object_index, name);
+        let len = self.len();
+        let (mut low, mut high) = (0, len);
+        // The greatest row seen below the target, for the finger.
+        let mut below: Option<(u64, LayoutResidualResult)> = None;
+        let finger = self
+            .finger
+            .borrow()
+            .as_ref()
+            .filter(|(at, ..)| *at < len)
+            .map(|(at, index, stream)| (*at, (*index, stream.as_slice()).cmp(&target)));
+        // From the finger, when its row is not past the target: forward in
+        // steps of 1, 2, 4, ... until a row is past it, then halve the
+        // bracket. Otherwise (and on the first call) the whole range.
+        match finger {
+            Some((at, Equal)) => {
+                let row = self.get(at)?;
+                if key(&row.expectation) == target {
+                    return Ok(Some(row));
+                }
+            }
+            Some((at, Less)) => {
+                low = at + 1;
+                let mut step = 1u64;
+                while let Some(probe) = at.checked_add(step).filter(|probe| *probe < len) {
+                    let row = self.get(probe)?;
+                    match key(&row.expectation).cmp(&target) {
+                        Less => {
+                            low = probe + 1;
+                            below = Some((probe, row));
+                            step = step.saturating_mul(2);
+                        }
+                        Greater => {
+                            high = probe;
+                            break;
+                        }
+                        Equal => {
+                            self.set_finger(probe, &row);
+                            return Ok(Some(row));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         while low < high {
             let mid = low + (high - low) / 2;
             let row = self.get(mid)?;
-            match key(&row.expectation).cmp(&(object_index, name)) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Ok(Some(row)),
+            match key(&row.expectation).cmp(&target) {
+                Less => {
+                    low = mid + 1;
+                    below = Some((mid, row));
+                }
+                Greater => high = mid,
+                Equal => {
+                    self.set_finger(mid, &row);
+                    return Ok(Some(row));
+                }
             }
         }
+        if let Some((at, row)) = below {
+            self.set_finger(at, &row);
+        }
         Ok(None)
+    }
+    fn set_finger(&self, at: u64, row: &LayoutResidualResult) {
+        *self.finger.borrow_mut() = Some((
+            at,
+            row.expectation.object_index,
+            row.expectation.stream_name_utf16.clone(),
+        ));
     }
 }

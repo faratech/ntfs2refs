@@ -69,17 +69,20 @@ pub(super) struct Estimate {
     /// what is free now.
     pub memory_needed_bytes: u64,
     pub memory_free_bytes: u64,
+    pub physical_available_bytes: Option<u64>,
+    pub commit_available_bytes: Option<u64>,
     /// Free working storage a conversion needs at least, and what is free.
     pub working_needed_bytes: u64,
     pub working_free_bytes: u64,
 }
 
 impl Estimate {
-    /// The time a conversion takes, as a range in seconds. From the lab's
-    /// data volumes and its Windows volume, on virtual disks: about 25 s of
-    /// fixed work, 5 ms for each file and directory and 45 s for each GiB
-    /// of data, which overstated every measured run by a fifth to a third;
-    /// the range is 0.6 to 1.2 times that figure.
+    pub(super) fn projected_handles(&self) -> std::io::Result<u64> {
+        SourceResourceAdmission::handles_for(self.files, self.directories, self.streams)
+    }
+    /// Planning range in seconds from the original virtual-disk measurements.
+    /// The model uses object counts and logical bytes. Verification mode,
+    /// memory pressure and storage throughput can shift the observed duration.
     pub fn seconds(&self) -> (u64, u64) {
         let objects = self.files.saturating_add(self.directories);
         let model = 25_000u64
@@ -133,12 +136,12 @@ pub(super) enum Outcome {
     /// It was not: it changed while it was read, each time. Nothing is
     /// known, and nothing is refused.
     Changing { last: String },
+    /// The local allocation failed while reading the source.
+    ScratchLimited { reason: String },
 }
 
-/// The working storage a run needs at least: the 4 GiB it refuses to start
-/// below, and room for what is copied twice over, once in the working
-/// volume it is written to first and once as what it replaces on the
-/// source, kept for the way back.
+/// Planning estimate for metadata and two copies of the replaced data.
+/// Exact space is checked against the actual staging and recovery files.
 fn working_needed(copied_bytes: u64) -> u64 {
     (4u64 << 30).saturating_add(copied_bytes.saturating_mul(2))
 }
@@ -286,6 +289,8 @@ pub(super) fn examine(
     parent: &Path,
     run_id: &str,
 ) -> Result<Outcome> {
+    // Printed as a phase of its own, before the conversion's clock starts.
+    let _timed = n2r_win32::perf::prephase("check-inspection");
     let mut failures: Vec<Failure> = Vec::new();
     for reading in 1..=READINGS {
         // What the inspection decided is read again at once, to see it
@@ -309,9 +314,9 @@ pub(super) fn examine(
                 );
             }
         }
-        match result? {
-            Ok(report) => return Ok(Outcome::Read(report)),
-            Err(failure) => {
+        match result {
+            Ok(Ok(report)) => return Ok(Outcome::Read(report)),
+            Ok(Err(failure)) => {
                 if repeats(&failures, &failure) {
                     return Ok(Outcome::Read(Report {
                         refusals: vec![failure.text],
@@ -320,6 +325,12 @@ pub(super) fn examine(
                 }
                 failures.push(failure);
             }
+            Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => {
+                return Ok(Outcome::ScratchLimited {
+                    reason: format!("{error:#}"),
+                });
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(Outcome::Changing {
@@ -378,19 +389,27 @@ fn read_in(
             .saturating_sub(super::resource::reserve(available.scratch_available_bytes)),
     );
     let resources = super::resource::budget(available, scratch, 0)?;
-    let arena = ArtifactArena::new(directory, resources, &[source.binding.clone()])?;
+    let arena = ArtifactArena::new_with_reserve(
+        directory,
+        resources,
+        &[source.binding.clone()],
+        super::resource::reserve(available.scratch_available_bytes),
+        n2r_win32::resource_native::memory_limit(),
+    )?;
     ensure!(
         arena
             .volume_guid_path()?
             .eq_ignore_ascii_case(&journal.disk.volume_path()?),
         "the check's working directory is not on the working volume"
     );
-    Ok(
-        read(source, resources, available, directory, &arena).map_err(|error| Failure {
+    match read(source, resources, available, directory, &arena) {
+        Ok(report) => Ok(Ok(report)),
+        Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => Err(error),
+        Err(error) => Ok(Err(Failure {
             decided: error.chain().any(n2r_win32::refusal::is_refusal),
             text: format!("{error:#}"),
-        }),
-    )
+        })),
+    }
 }
 
 fn read(
@@ -453,7 +472,8 @@ fn read(
     let group = arena.reserve_group(ArtifactGroup::Source, budget.scratch_bytes)?;
     let scratch = SourceScratch::new_in_arena(budget, group)?;
     let mut reader = GeneralPartitionReader::open(binding.clone(), &mut events)?;
-    let raw = PagedInspection::inspect_preparation_with_scratch(
+    // The MFT scan's next reads are read ahead on read lanes of the disk.
+    let raw = PagedInspection::inspect_preparation_with_lanes(
         &mut reader,
         binding.identity.partition_bytes,
         resources,
@@ -622,6 +642,10 @@ fn read(
         object_ids: object_ids.as_ref().map_or(0, |ids| ids.len()),
         memory_needed_bytes: memory_needed(raw.file_count(), files, directories, streams),
         memory_free_bytes: available.available_physical_bytes,
+        physical_available_bytes: n2r_win32::resource_native::physical_memory_now()
+            .ok()
+            .map(|(free, _)| free),
+        commit_available_bytes: n2r_win32::resource_native::committable_bytes().ok(),
         working_needed_bytes: working_needed(logical_bytes),
         working_free_bytes: available.scratch_available_bytes,
     };
@@ -640,9 +664,9 @@ fn read(
         .ok()
         .context("the inspection's checksum is not 32 bytes")?;
     // A run that fits itself to the machine is sized by this volume from
-    // here on: its budget, and the admission below, are no smaller than
-    // what the volume wants.
-    let resources = if n2r_win32::resource_native::memory_fits_the_machine() {
+    // here on: the conversion's admission uses the new budget. The
+    // existing observation was read under the original resource owner.
+    let conversion_resources = if n2r_win32::resource_native::memory_fits_the_machine() {
         n2r_win32::resource_native::want_memory(crate::run_memory::ledger_needed(
             raw.file_count(),
             files,
@@ -653,21 +677,34 @@ fn read(
     } else {
         resources
     };
-    match SourceResourceAdmission::new(
+    // As the run admits it (`PagedObservationRequest`): on what it holds.
+    let admission = SourceResourceAdmission::new_held(
         sha,
         header.mft_record_count,
         raw.file_count(),
         files,
         directories,
         streams,
-        resources,
-    ) {
-        Err(_) => report.refusals.push(format!(
-            "the volume has {files} file(s), {directories} directories and {streams} data stream(s): a conversion needs about {} MiB of free memory for them, and {} MiB are free. Close other programs, or convert on a machine with more memory",
-            estimate.memory_needed_bytes >> 20,
-            estimate.memory_free_bytes >> 20
-        )),
+        super::resource::fund_observed_handles(
+            conversion_resources,
+            Some(estimate.projected_handles()?),
+        ),
+        false,
+    );
+    match admission {
+        Err(error) => {
+            report.refusals.push(format!(
+                "the volume has {files} file(s), {directories} directories and {streams} data stream(s): resource admission refused: {error}"
+            ));
+        }
         Ok(admission) => {
+            if estimate.memory_needed_bytes > estimate.memory_free_bytes {
+                report.notes.push(crate::run_memory::memory_estimate_note(
+                    estimate.memory_needed_bytes,
+                    estimate.memory_free_bytes,
+                    n2r_win32::resource_native::memory_fits_the_machine(),
+                ));
+            }
             let mut refused = ntfs_admission::RefusedObjects::default();
             let mut plain = Vec::new();
             let mut wof = Vec::new();
@@ -703,17 +740,20 @@ fn read(
                         &raw,
                         &file,
                         admission,
+                        resources,
                         object_ids.as_deref(),
                     )?;
                     if !issues.is_empty() {
-                        refused.note(file.record_number, paths.first().map(Vec::as_slice), &issues);
+                        refused.note(
+                            file.record_number,
+                            paths.first().map(Vec::as_slice),
+                            &issues,
+                        );
                         continue;
                     }
                     not_carried += 1;
-                    not_carried_bytes = file
-                        .streams
-                        .iter()
-                        .fold(not_carried_bytes, |sum, stream| {
+                    not_carried_bytes =
+                        file.streams.iter().fold(not_carried_bytes, |sum, stream| {
                             sum.saturating_add(stream.logical_size)
                         });
                     not_carried_allocated = not_carried_allocated
@@ -739,6 +779,7 @@ fn read(
                     &raw,
                     &file,
                     admission,
+                    resources,
                     object_ids.as_deref(),
                 )?;
                 // Counted for the whole volume above, with one example.
@@ -757,8 +798,7 @@ fn read(
                     {
                         efs_files.push(crate::plain_projection::listing_path(&path));
                     }
-                    if let Ok(Some(placeholder)) = crate::plain_projection::placeholder_of(&file)
-                    {
+                    if let Ok(Some(placeholder)) = crate::plain_projection::placeholder_of(&file) {
                         cloud.push((crate::plain_projection::listing_path(&path), placeholder));
                     }
                     plain.push(crate::plain_projection::entry(
@@ -789,12 +829,14 @@ fn read(
             // Files API says; it downloads nothing to say it.
             report.cloud = crate::drive_plain_prefreeze::find(&root, &cloud);
             crate::drive_plain_prefreeze::apply_downloads(&mut plain, &report.cloud);
-            report.notes.extend(crate::drive_plain_prefreeze::summary(&report.cloud));
+            report
+                .notes
+                .extend(crate::drive_plain_prefreeze::summary(&report.cloud));
             report
                 .refusals
                 .extend(crate::drive_plain_prefreeze::check_refusals(&report.cloud)?);
-            report.plain = crate::plain_projection::PlainList::new(plain)
-                .map_err(anyhow::Error::msg)?;
+            report.plain =
+                crate::plain_projection::PlainList::new(plain).map_err(anyhow::Error::msg)?;
             // Each EFS file is opened for its data as this account, which
             // proves it holds the key, without reading a byte. One it cannot
             // open is refused by name; its ciphertext is never read as plain.
@@ -917,20 +959,6 @@ fn read(
             estimate.object_ids
         ));
     }
-    if estimate.memory_needed_bytes > estimate.memory_free_bytes
-        && !report
-            .refusals
-            .iter()
-            .any(|text| text.contains("free memory"))
-    {
-        match crate::run_memory::short_of_memory(
-            estimate.memory_needed_bytes,
-            estimate.memory_free_bytes,
-        ) {
-            crate::run_memory::Short::GoesOn(note) => report.notes.push(note),
-            crate::run_memory::Short::Refused(refusal) => report.refusals.push(refusal),
-        }
-    }
     report.estimate = Some(estimate);
     laps.end("the volume's conditions");
     report.laps = laps.done;
@@ -980,17 +1008,29 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             }
         ),
         format!(
-            "Working storage: at least {} (4 GiB and what is copied, twice); {} are free there.",
+            "Working storage: planning estimate {} (4 GiB for metadata plus copied data twice); {} are free there.",
             mib(estimate.working_needed_bytes),
             mib(estimate.working_free_bytes)
         ),
         format!(
-            "Memory: at least {} free; {} are free now.",
+            "Memory: planning estimate {} free; {} counted for this run.",
             mib(estimate.memory_needed_bytes),
             mib(estimate.memory_free_bytes)
         ),
         format!(
-            "Time: roughly {} to {}, from the lab's runs on virtual disks; a slower disk takes longer.",
+            "Windows reports {} of available physical RAM and {} of available commit. The base reserve on the selected working volume is {}. Capture measures the durable journal requirement before apply.",
+            estimate
+                .physical_available_bytes
+                .map(mib)
+                .unwrap_or_else(|| "an unknown amount".into()),
+            estimate
+                .commit_available_bytes
+                .map(mib)
+                .unwrap_or_else(|| "an unknown amount".into()),
+            mib(super::resource::reserve(estimate.working_free_bytes))
+        ),
+        format!(
+            "Time: planning estimate {} to {} for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.",
             minutes(low),
             minutes(high)
         ),
@@ -1001,6 +1041,9 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
 pub(super) fn lines(outcome: &Outcome, target_cluster_bytes: u64) -> Vec<String> {
     let mut text = Vec::new();
     match outcome {
+        Outcome::ScratchLimited { reason } => {
+            text.push(format!("The check ran out of working storage. {reason}"));
+        }
         Outcome::Changing { last } => {
             text.push(format!(
                 "The volume changed while it was read, {READINGS} times running over {} s, so nothing can be said of it and nothing is refused. Run the check again when the volume is at rest; if nothing writes to it, `chkdsk <drive>:` (which only reads) says whether its structures are damaged. The last reading stopped at: {last}",
@@ -1064,13 +1107,15 @@ mod tests {
             object_ids: 0,
             memory_needed_bytes: memory_needed(files + directories + 30, files, directories, files),
             memory_free_bytes: 8 << 30,
+            physical_available_bytes: Some(8 << 30),
+            commit_available_bytes: Some(12 << 30),
             working_needed_bytes: working_needed(0),
             working_free_bytes: 100 << 30,
         }
     }
 
     #[test]
-    fn the_time_range_holds_the_runs_the_lab_measured() {
+    fn the_time_range_holds_the_original_calibration_samples() {
         // (files and directories, bytes of data, seconds the conversion took)
         for (objects, bytes, measured) in [
             (23_137u64, 452_086_345u64, 133u64), // lived-in, to 4 KiB clusters
@@ -1090,38 +1135,24 @@ mod tests {
 
     #[test]
     fn memory_and_working_storage_grow_with_the_volume() {
-        // What the lab ran: a volume of 500,000 small files converted with
-        // 13.7 GiB free and one of 100,000 with 6 GiB, each holding less
-        // than the estimate allows it. The estimate is 384 MiB of free
-        // memory and about 15 KiB a file: 7.5 GiB for the first, 1.8 GiB
-        // for the second, and two million files still take a large machine.
+        // Per-object state is in working storage behind a window: the
+        // estimate is the fixed part and a few hundred bytes an object, so
+        // that two million files are asked about what a 2 GiB machine has
+        // free.
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let half_million = gib(memory_needed(500_511, 500_003, 508, 500_003));
-        assert!((7.4..7.7).contains(&half_million), "{half_million}");
         let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003));
-        assert!(
-            (1.75..1.85).contains(&hundred_thousand),
-            "{hundred_thousand}"
-        );
         let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000));
-        assert!((28.0..32.0).contains(&two_million), "{two_million}");
-        // The ledger is the larger need: handles and indexes alone are 8.7 GiB there.
-        assert!(two_million > gib(6_100_008 * 1024 * 3 / 2));
-        // What the ledger was seen to hold fits the estimate: 6,194 MiB of
-        // a ledger of 9,136 for the 500,000 files (with a cache of 730 MiB
-        // that is given up now), 1,911 MiB of 4,045 for the 100,000.
-        // And what a run of 100,000 files held to 850 MiB could not do
-        // without, 737 MiB, is under the limit the estimate asks.
-        let ledger = |free: f64| free * 1024.0 * 2.0 / 3.0;
-        assert!(ledger(half_million) > 4669.0, "{half_million}");
+        assert!(hundred_thousand < half_million && half_million < two_million);
         assert!(
-            ledger(hundred_thousand) > 737.0 * 1.25,
+            (0.38..0.6).contains(&hundred_thousand),
             "{hundred_thousand}"
         );
+        assert!(two_million < 1.5, "{two_million}");
         // A volume of a hundred files: what a run holds whatever it converts.
         let small = memory_needed(130, 100, 10, 100);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");
-        // A run never starts with less than 4 GiB, and keeps what it copies twice.
+        // Use the planning allowance for metadata and two copies of relocated data.
         assert_eq!(working_needed(0), 4 << 30);
         assert_eq!(working_needed(10 << 30), 24 << 30);
     }
@@ -1301,7 +1332,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Working storage: at least 4096 MiB"),
+            text.contains("Working storage: planning estimate 4096 MiB"),
             "{text}"
         );
 

@@ -33,6 +33,16 @@ pub trait ReportMemoryAccountant: Send + Sync {
     fn reserve_spare(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
         self.reserve(bytes)
     }
+    /// Memory for doing in memory what the caller can also do in working
+    /// storage, more slowly: granted only where the ledger has room for it
+    /// now. No cache is given up for it and nothing the run holds goes to
+    /// working storage to make room; a refusal says to take the way that
+    /// needs less. By default it is [`Self::reserve`] (a payer with no
+    /// ledger to ask has room for what it grants).
+    #[track_caller]
+    fn reserve_if_room(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+        self.reserve(bytes)
+    }
     /// Whether the run has memory to spare: what it cannot do without is
     /// under half of what it may hold. A caller that can keep something in
     /// working storage instead of memory does so when this says no, before
@@ -40,6 +50,17 @@ pub trait ReportMemoryAccountant: Send + Sync {
     /// says yes.
     fn has_memory_to_spare(&self) -> bool {
         true
+    }
+    /// Opens a batching pass of the payer's ledger: a pass that works
+    /// through its objects in batches paid with [`Self::reserve_spare`]
+    /// and cannot do without at most `largest_required` bytes in one
+    /// reservation. While it is open the pass's spare requests leave room
+    /// for that and for the largest reservation needed inside it, and not
+    /// for what other passes needed. It stays open while the returned
+    /// guard lives: begin it above the pass's loop, not per batch. A payer
+    /// with no shared ledger opens nothing.
+    fn begin_batching_pass(&self, _largest_required: u64) -> BatchingPass {
+        BatchingPass::none()
     }
     /// Where the caller may make files in the run's working storage for
     /// what has no room in memory, accounted for like the run's other
@@ -51,6 +72,32 @@ pub trait ReportMemoryAccountant: Send + Sync {
     }
     /// Actual adapter allocation, excluding the Box pointer stored by the SDK.
     fn lease_heap_bytes(&self) -> u64;
+}
+/// What keeps a payer's batching pass open
+/// ([`ReportMemoryAccountant::begin_batching_pass`]).
+pub trait BatchingPassGuard: Send + Sync {
+    /// The pass will need up to `bytes` in one reservation.
+    fn raise(&self, bytes: u64);
+}
+/// A batching pass, open until this is dropped; or none.
+#[must_use = "the pass ends when its guard is dropped"]
+pub struct BatchingPass(Option<Box<dyn BatchingPassGuard>>);
+impl BatchingPass {
+    /// No pass: the payer's ordinary rule applies.
+    pub fn none() -> Self {
+        Self(None)
+    }
+    pub fn new(guard: Box<dyn BatchingPassGuard>) -> Self {
+        Self(Some(guard))
+    }
+    /// The pass will need up to `bytes` in one reservation (a workspace it
+    /// pays as spare memory, and as needed memory for a batch's first
+    /// object): its figure is raised to that at once.
+    pub fn raise(&self, bytes: u64) {
+        if let Some(guard) = &self.0 {
+            guard.raise(bytes);
+        }
+    }
 }
 /// Working storage a payer offers ([`ReportMemoryAccountant::spill_source`]).
 pub trait SpillSource: Send + Sync {
@@ -68,6 +115,11 @@ pub trait SpillFile: Send + Sync {
     fn page_budget(&self) -> crate::metadata_pages::PageBudget;
     /// Before `bytes` more are written to the file.
     fn extend(&mut self, bytes: u64) -> io::Result<()>;
+    /// Return the unused part of the last growth estimate. A payer may keep
+    /// its already-reserved allocation for subsequent writes.
+    fn refund_unwritten(&mut self, _bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
     /// The file is complete and closed for writing; `sha256` is what its
     /// writer returned. The payer keeps the file for as long as its other
     /// working files.
@@ -223,20 +275,21 @@ fn bitmap_proof(p: &crate::bitmap_paging::Proof) -> io::Result<u64> {
     }
     Ok(n)
 }
+pub(super) fn compact_snapshot(snapshot: &mut Snapshot) {
+    for query in &mut snapshot.queries {
+        query.bytes.shrink_to_fit();
+    }
+    snapshot.queries.shrink_to_fit();
+    snapshot.security.shrink_to_fit();
+    if let Some(kernel) = &mut snapshot.kernel_security {
+        kernel.bytes.shrink_to_fit();
+    }
+}
+
 /// Release spare query storage after validation, retaining every returned byte
 /// and namespace/stream entry. The original row query lease remains alive
 /// during reallocations; retain() measures the capacities actually left.
 pub(super) fn compact_row(row: &mut ObjectReport) {
-    fn snapshot(snapshot: &mut Snapshot) {
-        for query in &mut snapshot.queries {
-            query.bytes.shrink_to_fit();
-        }
-        snapshot.queries.shrink_to_fit();
-        snapshot.security.shrink_to_fit();
-        if let Some(kernel) = &mut snapshot.kernel_security {
-            kernel.bytes.shrink_to_fit();
-        }
-    }
     fn sparse(sparse: &mut sparse_stream::Observation) {
         for query in sparse
             .cached_regions
@@ -250,8 +303,6 @@ pub(super) fn compact_row(row: &mut ObjectReport) {
         sparse.storage_regions.shrink_to_fit();
         sparse.actual_allocated.shrink_to_fit();
     }
-    snapshot(&mut row.before);
-    snapshot(&mut row.after);
     for bytes in [
         &mut row.retrieval,
         &mut row.cached_validity,
@@ -271,8 +322,8 @@ pub(super) fn compact_row(row: &mut ObjectReport) {
         pages.compact();
     }
     for stream in &mut row.named_streams {
-        snapshot(&mut stream.before);
-        snapshot(&mut stream.after);
+        compact_snapshot(&mut stream.before);
+        compact_snapshot(&mut stream.after);
         for bytes in [
             &mut stream.retrieval,
             &mut stream.cached_validity,
@@ -300,12 +351,26 @@ pub(super) fn compact_row(row: &mut ObjectReport) {
     row.named_streams.shrink_to_fit();
     row.namespace.shrink_to_fit();
 }
+pub(super) const SNAPSHOT_OWNER_BYTES: u64 =
+    (mem::size_of::<Snapshot>() + 2 * mem::size_of::<usize>()) as u64;
+
+/// Keep the serialized size bound independent of how the snapshots are
+/// shared in memory. Both fields are still written to the spill file.
+pub(super) fn spill_row_bytes(r: &ObjectReport) -> io::Result<u64> {
+    let bytes = row_bytes(r)?;
+    if std::sync::Arc::ptr_eq(&r.before, &r.after) {
+        add(bytes - SNAPSHOT_OWNER_BYTES, snapshot_bytes(&r.after)?)
+    } else {
+        Ok(bytes - 2 * SNAPSHOT_OWNER_BYTES)
+    }
+}
+
 pub(super) fn row_bytes(r: &ObjectReport) -> io::Result<u64> {
     let mut n = strings(&r.components)?;
-    n = add(
-        n,
-        add(snapshot_bytes(&r.before)?, snapshot_bytes(&r.after)?)?,
-    )?;
+    n = add(n, add(SNAPSHOT_OWNER_BYTES, snapshot_bytes(&r.before)?)?)?;
+    if !std::sync::Arc::ptr_eq(&r.before, &r.after) {
+        n = add(n, add(SNAPSHOT_OWNER_BYTES, snapshot_bytes(&r.after)?)?)?;
+    }
     n = add(n, option_string(&r.logical_sha256))?;
     for b in [
         &r.retrieval,
@@ -381,6 +446,7 @@ pub(super) fn row_bytes(r: &ObjectReport) -> io::Result<u64> {
         n = add(n, sparse_bytes(s)?)?;
     }
     if let Some(c) = &r.source_candidate {
+        n = add(n, mem::size_of::<CandidateReport>() as u64)?;
         n = add(
             n,
             add(
@@ -475,7 +541,7 @@ fn sparse_peak(s: Option<&crate::sparse_layout::SparseLayout>) -> io::Result<u64
 /// One currently collected row only, not object_count multiplied by a row
 /// maximum. Covers the existing bounded raw retrieval/namespace APIs and
 /// their simultaneous decode buffers; all arithmetic is checked before I/O.
-pub(super) fn row_peak(i: &Input<'_>, maximum: u64) -> io::Result<u64> {
+pub(super) fn row_peak(i: &Input<'_>, maximum: u64, page_directories: bool) -> io::Result<u64> {
     // Each stream's mapping is charged by what a stream of its length can
     // need. Charging every stream the largest mapping there is refused a
     // file with a few hundred small named streams for want of memory.
@@ -490,7 +556,16 @@ pub(super) fn row_peak(i: &Input<'_>, maximum: u64) -> io::Result<u64> {
         )
     };
     let namespace = if i.directory && i.reparse.is_none() {
-        mul(namespace_layout::MAX_EVIDENCE as u64, 12)?
+        if page_directories {
+            // The growing inline listing, an active native reply, and the
+            // parsing buffers used to decode or write one reply at a time.
+            add(
+                super::directory_pages::INLINE_BYTES as u64,
+                namespace_layout::LIVE_WORKSPACE_BYTES,
+            )?
+        } else {
+            mul(namespace_layout::MAX_EVIDENCE as u64, 12)?
+        }
     } else {
         0
     };

@@ -954,6 +954,7 @@ mod windows {
                     letter,
                     carve,
                     windows_space.total_free_bytes,
+                    in_use,
                 )?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 println!(

@@ -803,14 +803,17 @@ try {
         $working = $privateScratch
         $originalScratchDacl = Invoke-Command -Session $session -ArgumentList $working -ScriptBlock {
             param($path)
-            $ErrorActionPreference = 'Stop'
-            $null = New-Item -ItemType Directory -Path $path
-            $acl = Get-Acl -LiteralPath $path
+            # -ErrorAction on each, not $ErrorActionPreference: a script
+            # block run in a session sets the session's preference, and
+            # under Stop the converter's first line on stderr (the
+            # disclaimer) ends every later step that runs it (#349).
+            $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
             $original = $acl.GetSecurityDescriptorSddlForm('Access')
             $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
                 $everyone, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-            Set-Acl -LiteralPath $path -AclObject $acl
+            Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop
             $original
         }
     }

@@ -163,20 +163,23 @@ fn by_hand(shadow: &Path) -> String {
 /// Looks for the working volumes that runs which ended before recording
 /// anything to recover from left attached, and detaches or names each, with
 /// its run's folder. It never fails the command it runs in: what it cannot
-/// do it says.
-pub(super) fn settle(how: Settle) {
+/// do it says. Whether it detached any: a detached disk leaves Windows'
+/// list of disks a moment after the detach, and an inventory taken in
+/// between finds a disk it cannot open.
+pub(super) fn settle(how: Settle) -> bool {
+    let mut detached = false;
     let attached = match managed_shadow::attached_image_paths() {
         Ok(attached) => attached,
         // An unelevated `--list` may not be allowed to ask: a note at every
         // such listing would tell nothing new.
         Err(error) if how == Settle::Name && error.kind() == io::ErrorKind::PermissionDenied => {
-            return;
+            return false;
         }
         Err(error) => {
             eprintln!(
                 "Note: Windows did not list its attached virtual disks ({error}), so working volumes that ended runs may have left attached were not looked for."
             );
-            return;
+            return false;
         }
     };
     for image in attached {
@@ -188,11 +191,14 @@ pub(super) fn settle(how: Settle) {
         match (classify(&run), how) {
             (Folder::NotARun | Folder::Recorded | Folder::Running, _) => {}
             (Folder::Ended, Settle::Detach) => match managed_shadow::detach_left_behind(&shadow) {
-                Ok(true) => eprintln!(
-                    "Detached {}, the working volume of a run that ended before it recorded anything to recover from. Nothing in {} is needed any more; the folder can be deleted.",
-                    shadow.display(),
-                    run.display()
-                ),
+                Ok(true) => {
+                    detached = true;
+                    eprintln!(
+                        "Detached {}, the working volume of a run that ended before it recorded anything to recover from. Nothing in {} is needed any more; the folder can be deleted.",
+                        shadow.display(),
+                        run.display()
+                    )
+                }
                 Ok(false) => {}
                 Err(error) => eprintln!(
                     "Note: a run that ended before it recorded anything to recover from left its working volume {} attached, and it could not be detached ({error}). Detach it by hand, {}; then {} can be deleted.",
@@ -215,4 +221,5 @@ pub(super) fn settle(how: Settle) {
             ),
         }
     }
+    detached
 }

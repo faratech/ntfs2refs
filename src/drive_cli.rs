@@ -1221,14 +1221,24 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // otherwise. Before the inventory, which then lists what is left. An
         // unelevated run is refused below, and looks for none.
         let elevated = n2r_win32::run_environment::is_elevated().unwrap_or(false);
-        if args.list || (args.drive.is_some() && elevated) {
-            super::left_behind::settle(if elevated && !args.check {
+        let detached = (args.list || (args.drive.is_some() && elevated))
+            && super::left_behind::settle(if elevated && !args.check {
                 super::left_behind::Settle::Detach
             } else {
                 super::left_behind::Settle::Name
             });
-        }
         let mut inventory = drive_inventory::inventory_drives_readonly()?;
+        // A disk this run has just detached leaves Windows' list of disks a
+        // moment after the detach; an inventory taken in between cannot open
+        // it and is incomplete (exit 4; soak seeds 752635016, 787455008). It
+        // is taken again until it is complete, for up to 15 s.
+        if detached && !inventory.enumeration_complete {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !inventory.enumeration_complete && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                inventory = drive_inventory::inventory_drives_readonly()?;
+            }
+        }
         if args.list {
             // Windows reports a BitLocker volume as NTFS. What it is shows in
             // its first sector, which only an elevated process may read.

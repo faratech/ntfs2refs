@@ -668,9 +668,16 @@ pub fn read_taken(key: &PlainCopyKey, offset: u64, output: &mut [u8]) -> io::Res
 /// [`PlainCopyStore::reverify`] of the held copies, at the gate before the
 /// first write to the source. How many there are.
 pub fn reverify_taken() -> io::Result<usize> {
-    match &*lifecycle() {
+    match &mut *lifecycle() {
         Lifecycle::Taken(store) => {
             store.reverify()?;
+            // The last read that reserves memory: the store lets go of the
+            // preparation's ledger here. It is kept to the end of the run
+            // (it is deleted after finalization), and its accountant holds
+            // the ledger, whose state holds the journal open, which the
+            // finalizer reopens exclusively (os error 32, #348).
+            store.memory = None;
+            store._pins_memory = None;
             Ok(store.copies.len())
         }
         Lifecycle::Armed { .. } => Err(invalid(

@@ -602,6 +602,18 @@ pub(crate) fn virtualize_attributes(disk_number: u32, offset: u64, reply: &mut [
     }
 }
 
+/// The attributes of the source of an active same-disk run at `offset` of
+/// disk `disk_number`, for an observation that would read them from the
+/// disk; none for any other volume. Where it answers, the volume's own
+/// IOCTL_DISK_IS_WRITABLE stands for the disk's: the partition's read-only
+/// attribute makes the volume answer "write protected" (19) as a read-only
+/// disk does, and the disk itself stays writable for the working partition.
+pub(crate) fn source_attributes(disk_number: u32, offset: u64) -> Option<io::Result<u64>> {
+    active()
+        .filter(|e| e.disk_number == disk_number && e.source_offset == offset)
+        .map(|exclusion| exclusion.read())
+}
+
 /// Whether working storage on `journal` stands apart from the data disk of
 /// `data`, as every route requires of its journal and run records: on
 /// another disk, or, in an active same-disk run whose source `data` is, on

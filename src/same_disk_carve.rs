@@ -59,22 +59,24 @@ pub(crate) fn carve_bytes(working: u64) -> u64 {
 /// querymax`), in bytes.
 pub(crate) fn shrinkable(letter: char) -> Result<u64> {
     let text = diskpart(&format!("select volume {letter}\r\nshrink querymax\r\n"))?;
-    // "The maximum number of reclaimable bytes is:   38 GB (39712 MB)"
-    let line = text
-        .lines()
-        .find(|line| line.contains("reclaimable"))
-        .with_context(|| {
-            format!(
-                "diskpart did not say how far {letter}: shrinks: {}",
-                text.trim()
-            )
-        })?;
+    reclaimable(&text).with_context(|| {
+        format!(
+            "diskpart did not say how far {letter}: shrinks: {}",
+            text.trim()
+        )
+    })
+}
+
+/// The bytes in diskpart's "The maximum number of reclaimable bytes is:
+/// 38 GB (39712 MB)".
+fn reclaimable(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.contains("reclaimable"))?;
     let megabytes: u64 = line
         .rsplit_once('(')
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .and_then(|number| number.parse().ok())
-        .with_context(|| format!("diskpart's answer could not be read: {line}"))?;
-    Ok(megabytes << 20)
+        .and_then(|(_, rest)| rest.split_whitespace().next())?
+        .parse()
+        .ok()?;
+    Some(megabytes << 20)
 }
 
 fn diskpart(script: &str) -> Result<String> {
@@ -346,4 +348,22 @@ pub(crate) fn require_room(letter: char, carve: u64, free: u64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn diskpart_says_how_far_a_volume_shrinks() {
+        let text = "Volume 2 is the selected volume.
+
+The maximum number of reclaimable bytes is:   38 GB (39712 MB)
+";
+        assert_eq!(super::reclaimable(text), Some(39712 << 20));
+        assert_eq!(super::reclaimable("There is no volume selected."), None);
+    }
+
+    #[test]
+    fn a_carve_holds_the_working_storage_and_the_boot_partition() {
+        assert_eq!(super::carve_bytes(30 << 30), (30 << 30) + (1 << 30));
+    }
 }

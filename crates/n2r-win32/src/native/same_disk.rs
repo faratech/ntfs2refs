@@ -427,3 +427,49 @@ pub fn apart(
                 && exclusion.working_bytes == journal.identity.partition_bytes
         }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exclusion() -> SameDiskExclusion {
+        SameDiskExclusion {
+            disk_number: 0,
+            source_volume: r"\\?\Volume{11111111-2222-3333-4444-555555555555}".into(),
+            source_offset: 316 << 20,
+            source_bytes: 27 << 30,
+            working_offset: (316 << 20) + (27 << 30),
+            working_bytes: 33 << 30,
+            boot_partitions: vec![((316 << 20) + (60 << 30), 1 << 30)],
+            record: PathBuf::from("record.json"),
+        }
+    }
+
+    #[test]
+    fn the_run_partitions_lie_beside_the_source() {
+        assert!(exclusion().validate().is_ok());
+        let mut overlapping = exclusion();
+        overlapping.working_offset -= 4096;
+        assert!(overlapping.validate().is_err());
+        let mut boot_inside = exclusion();
+        boot_inside.boot_partitions = vec![(1 << 30, 1 << 20)];
+        assert!(boot_inside.validate().is_err());
+        let mut by_letter = exclusion();
+        by_letter.source_volume = "C:".into();
+        assert!(by_letter.validate().is_err());
+    }
+
+    #[test]
+    fn the_record_keeps_the_attributes_of_its_own_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ours = exclusion();
+        ours.record = directory.path().join("same-disk-exclusion.json");
+        ours.write(OFFLINE | READ_ONLY).unwrap();
+        assert_eq!(ours.read().unwrap(), OFFLINE | READ_ONLY);
+        ours.write(OFFLINE).unwrap();
+        assert_eq!(ours.read().unwrap(), OFFLINE);
+        let mut other = ours.clone();
+        other.source_bytes += 4096;
+        assert!(other.read().is_err());
+    }
+}

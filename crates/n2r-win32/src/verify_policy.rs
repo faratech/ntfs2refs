@@ -100,7 +100,8 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 ///   opens, resolved again for every object: the object is opened by its
 ///   last component relative to its parent directory, which the thread
 ///   holds open (`shadow_native::relative_open`), and the walk opens and
-///   observes that parent as an object of its own;
+///   observes that parent as an object of its own; only where
+///   `N2R_RELATIVE_OPENS=1` asks for it, since it measured slower;
 /// - the complete mapping of a shadow file whose prefix a batch proves
 ///   ready, captured once for the comparison with its placed pieces and
 ///   again for the proof on a duplicate of the same handle: the first

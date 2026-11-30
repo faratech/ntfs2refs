@@ -51,7 +51,7 @@ impl Mover {
             return None;
         }
         let helpers =
-            super::super::parallel::helpers_for("N2R_PARALLEL_MOVES", "N2R_MOVE_THREADS")?;
+            super::super::parallel::helpers_for("N2R_PARALLEL_MOVES", "N2R_MOVE_THREADS", false)?;
         let path = tree.pair.shadow.volume_path().ok()?;
         let mut volumes = Vec::new();
         while volumes.len() < helpers {

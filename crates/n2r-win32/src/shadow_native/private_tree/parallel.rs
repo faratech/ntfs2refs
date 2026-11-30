@@ -28,10 +28,10 @@ use super::super::input_domain::{InputDomain, ObjectInput};
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Whether the switch `name` is on: on unless it is set to `0`, `off`,
-/// `false` or `no`.
-fn switched_on(name: &str) -> bool {
-    std::env::var(name).map_or(true, |value| {
+/// Whether the switch `name` is on: set to `0`, `off`, `false` or `no` it
+/// is off, set to anything else on, and unset it is `default`.
+fn switched(name: &str, default: bool) -> bool {
+    std::env::var(name).map_or(default, |value| {
         !matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "off" | "false" | "no"
@@ -50,14 +50,14 @@ fn thread_count(name: &str) -> usize {
 
 /// The helpers a parallel path may have, from its switch and its count,
 /// or `None` where it is off (switched off, or fewer than two threads).
-pub(super) fn helpers_for(switch: &str, count: &str) -> Option<usize> {
+pub(super) fn helpers_for(switch: &str, count: &str, default: bool) -> Option<usize> {
     let threads = thread_count(count);
-    (switched_on(switch) && threads >= 2).then_some(threads)
+    (switched(switch, default) && threads >= 2).then_some(threads)
 }
 
 /// The allocation pass's helpers (`N2R_PARALLEL_CREATE`, `N2R_CREATE_THREADS`).
 pub(super) fn create_helpers() -> Option<usize> {
-    helpers_for("N2R_PARALLEL_CREATE", "N2R_CREATE_THREADS")
+    helpers_for("N2R_PARALLEL_CREATE", "N2R_CREATE_THREADS", true)
 }
 
 /// How many objects one look ahead covers at most, and how many it makes

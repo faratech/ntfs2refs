@@ -123,7 +123,9 @@ pub(crate) fn enabled() -> bool {
             crate::verify_policy::verifies_once()
                 || crate::verify_policy::repeats_once_as_verified()
         }
-        None => crate::verify_policy::verifies_once(),
+        // Off unless asked for: three full runs of the Windows volume were
+        // 5 s slower in each walk of the converted volume with it on.
+        None => false,
     }
 }
 

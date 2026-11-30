@@ -551,6 +551,10 @@ pub(crate) fn normalize_layout(disk_number: u32, layout_bytes: &mut [u8]) {
     }
     let mut at = 48;
     while at + 144 <= layout_bytes.len() {
+        // RewritePartition: Windows answers it set for a partition whose
+        // attributes changed since the disk was last read, a report of the
+        // change rather than of the layout.
+        layout_bytes[at + 28] = 0;
         if layout::u64_at(layout_bytes, at + 8).ok() == Some(exclusion.source_offset)
             && layout::u64_at(layout_bytes, at + 16).ok() == Some(exclusion.source_bytes)
         {
@@ -563,10 +567,14 @@ pub(crate) fn normalize_layout(disk_number: u32, layout_bytes: &mut [u8]) {
     }
 }
 
-/// The disk attributes reply (IOCTL_DISK_GET_DISK_ATTRIBUTES, 16 bytes) of
-/// the disk of an active same-disk run: its source's, from the record.
-pub(crate) fn virtualize_attributes(disk_number: u32, reply: &mut [u8]) {
-    if let Some(exclusion) = active().filter(|e| e.disk_number == disk_number) {
+/// The disk attributes reply (IOCTL_DISK_GET_DISK_ATTRIBUTES, 16 bytes) for
+/// the source volume of an active same-disk run, at `offset` on its disk:
+/// its attributes, from the record. The working partition on the same disk
+/// keeps the disk's own.
+pub(crate) fn virtualize_attributes(disk_number: u32, offset: u64, reply: &mut [u8]) {
+    if let Some(exclusion) =
+        active().filter(|e| e.disk_number == disk_number && e.source_offset == offset)
+    {
         if let (Ok(attributes), true) = (exclusion.read(), reply.len() == 16) {
             reply[8..16].copy_from_slice(&attributes.to_le_bytes());
         }

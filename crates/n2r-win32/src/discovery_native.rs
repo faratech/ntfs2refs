@@ -81,6 +81,7 @@ fn control(file: &File, code: u32, input: &[u8], capacity: usize) -> io::Result<
 fn observe(volume: &File, disk: &File) -> io::Result<StorageEvidence> {
     let mut property = [0u8; 12];
     property[0] = 6;
+    let volume_extents = control(volume, 0x0056_0000, &[], 32)?;
     let device = control(disk, 0x002d_1080, &[], 12)?;
     let mut gpt_layout = control(disk, 0x0007_0050, &[], MAX_REPLY)?;
     let mut disk_attributes = control(disk, 0x0007_00f0, &[], 16)?;
@@ -90,10 +91,16 @@ fn observe(volume: &File, disk: &File) -> io::Result<StorageEvidence> {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     {
         crate::same_disk::normalize_layout(number, &mut gpt_layout);
-        crate::same_disk::virtualize_attributes(number, &mut disk_attributes);
+        // VOLUME_DISK_EXTENTS: the one extent's offset on the disk.
+        if let Some(offset) = volume_extents
+            .get(16..24)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        {
+            crate::same_disk::virtualize_attributes(number, offset, &mut disk_attributes);
+        }
     }
     Ok(StorageEvidence {
-        volume_extents: control(volume, 0x0056_0000, &[], 32)?,
+        volume_extents,
         device,
         disk_length: control(disk, 0x0007_405c, &[], 8)?,
         alignment: control(disk, 0x002d_1400, &property, 28)?,

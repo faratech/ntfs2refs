@@ -168,8 +168,18 @@ impl GeneralDiskState {
             ("partition layout", &self.gpt_layout, &before.gpt_layout),
         ] {
             if now != was {
+                // Where, and from what to what: the first differing bytes.
+                let first = now.iter().zip(was.iter()).position(|(a, b)| a != b);
+                let at = first.map_or(String::new(), |at| {
+                    let end = (at + 8).min(now.len()).min(was.len());
+                    format!(
+                        ", first at byte {at}: {} were {}",
+                        hex::encode(&now[at..end]),
+                        hex::encode(&was[at..end])
+                    )
+                });
                 parts.push(format!(
-                    "{name} changed ({} bytes, were {})",
+                    "{name} changed ({} bytes, were {}{at})",
                     now.len(),
                     was.len()
                 ));

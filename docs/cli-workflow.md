@@ -968,6 +968,7 @@ differences it accepts.
 | `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
 | `--target-cluster-bytes 4096\|65536` | ReFS cluster size |
 | `--target-format dev-drive\|standard` | How Windows formats the new file system; standard is the default on Windows Server, dev-drive elsewhere |
+| `--progress auto\|bar\|json\|none` | How progress is shown: at a console a bar with the time left, redrawn in place (a range at first, one figure once the run's pace is known); where the output is redirected one JSON row every two seconds, as before. `auto`, the default, chooses between the two. Under the bar the run's timing lines are left out; `N2R_TIMING=1` prints them |
 | `--defender-exclusion add\|skip` | Excludes this program's process from Microsoft Defender scanning until the run ends, or not; without it a run at a terminal asks. See "Microsoft Defender" |
 | `--short-names refuse\|drop` | What to do with a data volume's 8.3 short names: convert without them and keep a list (the default; said before the question), or refuse the volume |
 | `--accept-plain <sha256>` | With `--yes`: agrees to the list of objects converted to plain files, by its SHA-256 as `--check` prints it |

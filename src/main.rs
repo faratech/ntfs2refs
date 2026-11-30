@@ -403,6 +403,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
+            n2r_win32::console::finish();
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }

@@ -8,6 +8,15 @@
 //! their times overlap and do not sum to the phase time.
 //!
 //! The table only observes. It never changes what the converter does.
+/// A line of the run's timing on stderr, unless a progress bar holds the
+/// console ([`crate::console::prints_timing`]).
+macro_rules! timing_line {
+    ($($arg:tt)*) => {
+        if crate::console::prints_timing() {
+            eprintln!($($arg)*);
+        }
+    };
+}
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -479,7 +488,7 @@ fn page_loads_line(name: &str) -> Option<String> {
 
 /// Prints the lines of a phase that ended with the counters at `now`.
 fn print_phase(previous: &Current, now: &[Row; COUNT]) {
-    eprintln!(
+    timing_line!(
         "{}",
         line(
             &previous.name,
@@ -489,10 +498,10 @@ fn print_phase(previous: &Current, now: &[Row; COUNT]) {
         )
     );
     if let Some(threads) = threads_line(&previous.name, &previous.at_start, now) {
-        eprintln!("{threads}");
+        timing_line!("{threads}");
     }
     if let Some(loads) = page_loads_line(&previous.name) {
-        eprintln!("{loads}");
+        timing_line!("{loads}");
     }
 }
 
@@ -600,8 +609,8 @@ fn finish_steps(phase: &str, ops: Ops) {
     for (name, seconds, _) in &done {
         text.push_str(&format!(" | {name} {seconds:.1}s"));
     }
-    eprintln!("{text}");
-    eprintln!("{}", ops_steps_line(phase, &done));
+    timing_line!("{text}");
+    timing_line!("{}", ops_steps_line(phase, &done));
     // What the steps could not do without, for those that held a sixteenth
     // of the ledger or more, each with its three largest reservations:
     // where a volume's memory goes, step by step, and not only at the one
@@ -634,7 +643,7 @@ fn finish_steps(phase: &str, ops: Ops) {
         }
     }
     if !text.is_empty() {
-        eprintln!("memory-steps: {phase}{text}");
+        timing_line!("memory-steps: {phase}{text}");
     }
 }
 
@@ -692,6 +701,7 @@ pub fn end_prephase() {
 
 /// Starts a named phase and prints what the previous one cost.
 pub fn phase(name: &str) {
+    crate::console::phase(name);
     end_prephase();
     crate::stack_sampler::note_phase(name);
     let ops = sample_os();
@@ -826,7 +836,7 @@ pub fn interim_memory() {
         .lock()
         .map(|holders| format!("{} MiB: {}", holders.0 >> 20, holders.1))
         .unwrap_or_default();
-    eprintln!(
+    timing_line!(
         "memory-so-far: reservations peaked at {} MiB with {} MiB set aside at the start; needed at most {} MiB; in this step {}; {} caches given up",
         peak >> 20,
         LEDGER_LIMIT.load(Relaxed) >> 20,
@@ -834,7 +844,7 @@ pub fn interim_memory() {
         step,
         crate::evict::times_given_up()
     );
-    eprintln!(
+    timing_line!(
         "memory-now: reservations hold {} MiB, of which {} MiB are needed",
         LEDGER_NOW.0.load(Relaxed) >> 20,
         LEDGER_NOW.1.load(Relaxed) >> 20
@@ -913,7 +923,7 @@ pub fn finish() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     if let Some(started) = started {
-        eprintln!(
+        timing_line!(
             "{}",
             line(
                 "TOTAL",
@@ -924,7 +934,7 @@ pub fn finish() {
         );
         let peak = LEDGER_PEAK.load(Relaxed);
         if peak != 0 {
-            eprintln!(
+            timing_line!(
                 "{}",
                 memory_line(
                     LEDGER_LIMIT.load(Relaxed),
@@ -936,7 +946,7 @@ pub fn finish() {
             );
             let beyond = BEYOND_BUDGET.load(Relaxed);
             if beyond != 0 {
-                eprintln!(
+                timing_line!(
                     "memory-beyond: the run went on with {} MiB beyond what it set aside, which Windows could still give from the page file",
                     beyond >> 20
                 );
@@ -944,7 +954,7 @@ pub fn finish() {
             if let Ok(holders) = LEDGER_HOLDERS.lock()
                 && !holders.1.is_empty()
             {
-                eprintln!(
+                timing_line!(
                     "memory-held: with {} MiB needed, the largest reservations were {}",
                     holders.0 >> 20,
                     holders.1
@@ -952,13 +962,13 @@ pub fn finish() {
             }
             let given_up = crate::evict::times_given_up();
             if given_up != 0 {
-                eprintln!(
+                timing_line!(
                     "memory-caches: memory was short, and the run gave up {given_up} of the caches it holds only to go faster, those used longest ago first"
                 );
             }
             let last_resort = crate::evict::times_last_resort();
             if last_resort != 0 {
-                eprintln!(
+                timing_line!(
                     "memory-last-resort: {last_resort} times a reservation the run needed found no room until rows it held went to working storage"
                 );
             }

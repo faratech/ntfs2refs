@@ -2,6 +2,41 @@
 //!
 //! The experimental ReFS writer is deliberately unavailable until native-driver
 //! validation establishes a complete format profile and commit protocol.
+// What the converter prints clears a progress bar first and lets it be drawn
+// again after (`n2r_win32::console`); without a bar it prints as std does.
+// Defined before the modules, so that theirs are these.
+macro_rules! println {
+    () => {
+        n2r_win32::console::around(false, || ::std::println!())
+    };
+    ($($arg:tt)*) => {{
+        // Formatted first: the arguments may use `?`.
+        let text = ::std::format!($($arg)*);
+        n2r_win32::console::around(false, || ::std::println!("{text}"))
+    }};
+}
+macro_rules! eprintln {
+    () => {
+        n2r_win32::console::around(false, || ::std::eprintln!())
+    };
+    ($($arg:tt)*) => {{
+        // Formatted first: the arguments may use `?`.
+        let text = ::std::format!($($arg)*);
+        n2r_win32::console::around(false, || ::std::eprintln!("{text}"))
+    }};
+}
+// A prompt: the bar stays off until the next whole line.
+macro_rules! print {
+    () => {
+        n2r_win32::console::around(true, || ::std::print!())
+    };
+    ($($arg:tt)*) => {{
+        // Formatted first: the arguments may use `?`.
+        let text = ::std::format!($($arg)*);
+        n2r_win32::console::around(true, || ::std::print!("{text}"))
+    }};
+}
+
 #[cfg(windows)]
 pub(crate) mod artifact_arena;
 pub mod block_io;

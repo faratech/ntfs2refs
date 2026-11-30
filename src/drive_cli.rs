@@ -25,6 +25,19 @@ mod resource;
 #[path = "drive_staging.rs"]
 mod staging;
 
+/// The value of `--progress`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressMode {
+    /// A bar where the output is a console, JSON rows where it is not.
+    Auto,
+    /// A bar with the time left, redrawn in place.
+    Bar,
+    /// One JSON row every two seconds, as scripts read it.
+    Json,
+    /// No progress.
+    None,
+}
+
 /// The value of `--verify`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyMode {
@@ -189,6 +202,11 @@ pub struct DriveArgs {
     /// native verification. Older journals retain their recorded policy.
     #[arg(long, requires = "drive", value_enum, value_name = "MODE")]
     pub verify: Option<VerifyMode>,
+    /// How progress is shown: a bar with the time left where the output is
+    /// a console, one JSON row every two seconds where it is redirected
+    /// (auto, the default); or bar, json or none.
+    #[arg(long, value_enum, value_name = "auto|bar|json|none")]
+    pub progress: Option<ProgressMode>,
     /// The earlier spelling of --verify thorough, kept for scripts.
     #[arg(long, hide = true, requires = "drive")]
     pub verify_full_content: bool,
@@ -530,6 +548,12 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             n2r_win32::stack_sampler::start(output.clone());
         }
         crate::panic_report::install();
+        n2r_win32::console::set_mode(match args.progress.unwrap_or(ProgressMode::Auto) {
+            ProgressMode::Auto => None,
+            ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
+            ProgressMode::Json => Some(n2r_win32::console::Mode::Json),
+            ProgressMode::None => Some(n2r_win32::console::Mode::None),
+        });
         // Says once if Windows' drive optimization runs during a conversion (#132).
         if args.drive.is_some() || args.recover.is_some() {
             n2r_win32::maintenance_watch::start();
@@ -539,6 +563,7 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let result = windows::run(args);
+                n2r_win32::console::finish();
                 n2r_win32::perf::finish();
                 result
             })

@@ -597,8 +597,10 @@ try {
                     }
                     @{
                         target_format = $format
-                        refs_version = if ($refs -match 'REFS Volume Version\s*:\s*(\d+\.\d+)') { $Matches[1] }
-                        sector_bytes = if ($refs -match '(?m)^\s*Bytes Per Sector\s*:\s*(\d+)\b') { [uint32]$Matches[1] }
+                        # $( ): the guest's Windows PowerShell 5.1 takes no
+                        # bare `if` as a hashtable value.
+                        refs_version = $(if ($refs -match 'REFS Volume Version\s*:\s*(\d+\.\d+)') { $Matches[1] })
+                        sector_bytes = $(if ($refs -match '(?m)^\s*Bytes Per Sector\s*:\s*(\d+)\b') { [uint32]$Matches[1] })
                     }
                 }
                 # Whether this Windows has the run's virtual disks attached

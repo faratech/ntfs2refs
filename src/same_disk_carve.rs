@@ -50,10 +50,11 @@ fn home(os_root: &str) -> PathBuf {
 }
 
 /// The working storage a run of the Windows volume with `in_use` bytes in
-/// use is given on its own disk: what is in use and 2 GiB. (Being measured:
-/// the lab's volume, 23.0 GiB in use, is converted with 25 GiB.)
+/// use is given on its own disk: what is in use, an eighth more and 2 GiB.
+/// The lab's volume (23.0 GiB in use) ran short with 26 GiB by 6.5 MB, in
+/// its capture.
 pub(crate) fn working_bytes(in_use: u64) -> u64 {
-    in_use.saturating_add(2 << 30)
+    in_use.saturating_add(in_use / 8).saturating_add(2 << 30)
 }
 
 /// What has to stay free on the Windows volume once it is shrunk: the new

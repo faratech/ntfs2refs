@@ -127,6 +127,42 @@ fn compact_expected_digest(
     Ok(digest)
 }
 
+/// The semantic digest that [`PagedExpectedTree::create_with_resources`]
+/// records for `tree` under `admission`: of its compact rows where the
+/// admission uses them (#352: a re-derived projection compared by its
+/// pretty JSON never matched those), of its pretty JSON otherwise.
+pub(crate) fn semantic_sha256_for(
+    tree: &impl ExpectedObjectDomain,
+    admission: n2r_win32::tree_resources::SourceResourceAdmission,
+) -> Result<String> {
+    if !admission.uses_compact_expected_digest() {
+        return crate::general_qualification::pretty_json_sha256(tree);
+    }
+    struct Digesting<'a>(&'a mut Sha256);
+    impl Write for Digesting<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut digest = compact_expected_digest(
+        tree.profile(),
+        tree.logical_bytes(),
+        tree.internal_replacement_pending(),
+        u64::try_from(tree.object_count())?,
+    )?;
+    for ordinal in 0..tree.object_count() {
+        // As `CompactObjects::write_chunks` hashes it: the object's compact
+        // JSON, then a zero.
+        serde_json::to_writer(Digesting(&mut digest), &*tree.object(ordinal)?)?;
+        digest.update([0]);
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ExpectedTreePageCounts {
     pub objects: u64,
@@ -3901,6 +3937,11 @@ mod created_tests {
         assert!(pretty.len() as u64 > admission.semantic_byte_budget());
         let receipt = PagedExpectedTree::create_with_resources(&tree, &path, admission).unwrap();
         assert!(receipt.bytes <= admission.expected_pages.max_file_bytes);
+        // What a re-derived projection is compared by (#352).
+        assert_eq!(
+            semantic_sha256_for(&tree, admission).unwrap(),
+            receipt.semantic_sha256
+        );
         let opened = PagedExpectedTree::open_with_resources(
             &path,
             &receipt.file_sha256,

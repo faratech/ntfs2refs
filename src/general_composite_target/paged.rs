@@ -1674,7 +1674,7 @@ fn observe_and_select_scoped(
         let source_projection =
             context.derive_projection(admission, &projection_dir, &projection_scratch)?;
         ensure!(
-            crate::general_qualification::pretty_json_sha256(&source_projection)?
+            crate::shadow_tree::pages::semantic_sha256_for(&source_projection, admission)?
                 == expected.semantic_sha256(),
             "held expected pages differ from the actual source/native projection"
         );

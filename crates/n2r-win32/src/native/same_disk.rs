@@ -40,6 +40,32 @@ const GPT_READ_ONLY: u64 = 0x1000_0000_0000_0000;
 /// read-only (2): the attribute goes when it closes.
 static HELD_READ_ONLY: std::sync::Mutex<Option<File>> = std::sync::Mutex::new(None);
 
+/// The handle that holds the source's volume locked while it is offline
+/// (1, 3). A dismounted volume that something opens is mounted again, and
+/// NTFS writes its log as it mounts (the lab found the source's $LogFile
+/// changed between its inspection and its collection); while the lock is
+/// held, an open is refused ("The device is not ready") and nothing mounts.
+/// It goes when the source comes online, or with this process.
+static HELD_LOCK: std::sync::Mutex<Option<File>> = std::sync::Mutex::new(None);
+
+/// Keeps `volume`, which holds the source's volume locked and dismounted,
+/// for as long as the source is offline: the isolation hands over its own
+/// lock instead of closing it. Answers it back where no same-disk run is
+/// active, for the caller to close.
+pub(crate) fn hold_lock(volume: File) -> Option<File> {
+    if active().is_none() {
+        return Some(volume);
+    }
+    *HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(volume);
+    None
+}
+
+/// Lets go of the lock this process holds on the source, if any: before
+/// another process (the converter, its recovery) takes it.
+pub fn release_lock() {
+    drop(HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()).take());
+}
+
 /// The source and the working partition, on one disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,6 +255,7 @@ impl SameDiskExclusion {
             0,
             events,
         )?;
+        *HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(volume);
         Ok(())
     }
 
@@ -316,9 +343,10 @@ fn install(exclusion: SameDiskExclusion) -> io::Result<()> {
         .map_err(|_| invalid("another same-disk exclusion is already active"))
 }
 
-/// Where the source was left offline (a run cut off), dismounts it again:
-/// the disk has just come online with the working partition, and nothing
-/// may mount a source that may be half written. Answers its attributes.
+/// Where the source was left offline (a run cut off), dismounts it again
+/// and holds it locked: the disk has just come online with the working
+/// partition, and nothing may mount a source that may be half written.
+/// Answers its attributes.
 pub fn settle() -> io::Result<u64> {
     let exclusion = active().ok_or_else(|| invalid("no same-disk exclusion is active"))?;
     let attributes = exclusion.read()?;
@@ -401,9 +429,19 @@ pub(super) fn set_attributes_of(
         }
         release_read_only();
         if value & OFFLINE != 0 {
-            exclusion.dismount(false, events)?;
+            // Already held (offline before, and offline again): kept.
+            if HELD_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            {
+                exclusion.dismount(false, events)?;
+            }
         } else if value & READ_ONLY != 0 {
+            release_lock();
             exclusion.hold_read_only(events)?;
+        } else {
+            release_lock();
         }
         exclusion.write(value)
     })())

@@ -569,12 +569,14 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             return crate::same_disk_carve::give_back();
         }
         if let Some(record) = &args.same_disk_record {
-            n2r_win32::same_disk::resume(record).with_context(|| {
-                format!(
-                    "taking up the source's exclusion recorded in {}",
-                    record.display()
-                )
-            })?;
+            n2r_win32::same_disk::resume(record)
+                .and_then(|_| n2r_win32::same_disk::settle())
+                .with_context(|| {
+                    format!(
+                        "taking up the source's exclusion recorded in {}",
+                        record.display()
+                    )
+                })?;
         }
         n2r_win32::console::set_mode(match args.progress.unwrap_or(ProgressMode::Auto) {
             ProgressMode::Auto => None,

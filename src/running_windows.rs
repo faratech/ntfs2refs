@@ -1341,6 +1341,8 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         n2r_win32::same_disk::resume(&record)
             .and_then(|_| n2r_win32::same_disk::settle())
             .context("taking up the exclusion of the Windows volume on its own disk")?;
+        // Dismounted; the recovery takes the lock in its own process.
+        n2r_win32::same_disk::release_lock();
     }
     let windows = if pending {
         // A recovery takes the Windows disk as it found it: offline.

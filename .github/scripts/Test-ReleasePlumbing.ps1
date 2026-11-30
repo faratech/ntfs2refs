@@ -19,7 +19,7 @@ function Assert-WorkflowReferences([string]$Yaml, [string]$Name) {
 
 function Assert-ReleaseDependencies([string]$Yaml) {
     $requiredDependencies = [ordered]@{
-        package = 'build', 'native', 'soak', 'lab'
+        package = 'build', 'native', 'soak'
         'verify-package' = 'build', 'package'
         publish = 'build', 'verify-package'
     }
@@ -50,7 +50,7 @@ $release = Get-Content -LiteralPath (Join-Path $root '.github/workflows/release.
 Assert-ReleaseDependencies $release
 Assert-Fails { Assert-WorkflowReferences 'uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1' 'bad-pin' } '40-hex action pin'
 Assert-Fails { Assert-WorkflowReferences 'uses: ./.github/workflows/not-present.yml' 'missing-workflow' } 'Missing or invalid local workflow'
-Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, native, soak, lab]', '[build, native, soak]')) } 'package must depend on lab'
+Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, native, soak]', '[build, native]')) } 'package must depend on soak'
 Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, verify-package]', '[build, package]')) } 'publish must depend on verify-package'
 Assert-Fails { Assert-ReleaseDependencies ($release.Replace('if: inputs.publish', 'if: always()')) } 'explicit publication input'
 

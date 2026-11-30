@@ -5,7 +5,10 @@ param(
     [Parameter(Mandatory)][string]$Tag,
     [Parameter(Mandatory)][string]$Commit,
     [Parameter(Mandatory)][string]$Request,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    # Qualify on the native and seeded soak evidence alone: the private
+    # Hyper-V lab was not run (owner, 2026-11-30). The record says so.
+    [switch]$WithoutLab
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\NativeRegressionCases.ps1"
@@ -88,6 +91,19 @@ $soak = @(foreach ($profile in 'convert', 'many', 'resume', 'rollback', 'cancel'
         $row
     }
 })
+if ($WithoutLab) {
+    $record = @{ schema = 1; candidate = $identity; deterministic = $native; soak = $soak; hyper_v = @(); recovery = @(); profiles = @() }
+    $null = New-Item -ItemType Directory -Path $Output
+    $record | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath (Join-Path $Output 'QUALIFICATION.json') -Encoding utf8
+    @(
+        '## Native qualification', '',
+        "Candidate ``$Tag`` from ``$Commit`` passed $($native.Count) deterministic native cases and $($soak.Count) seeded soak rounds on hosted runners.", '',
+        'The three executable hashes and the per-case results are in `QUALIFICATION.json`.', '',
+        'The private Hyper-V lab qualification (installed Windows volumes, restarts, platform and recovery matrices) was not run for this release.', '',
+        'Physical disks and actual storage-power loss are unqualified.'
+    ) | Set-Content -LiteralPath (Join-Path $Output 'QUALIFICATION.md') -Encoding utf8
+    return
+}
 $lab = Read-Json (Join-Path $Evidence 'release-lab/lab.json')
 if ($lab.failure) { throw "Private Hyper-V qualification failed: $($lab.failure)" }
 if ($lab.identity.schema -ne $identity.schema -or $lab.identity.tag -cne $Tag -or $lab.identity.commit -cne $Commit -or $lab.identity.request -cne $Request) {

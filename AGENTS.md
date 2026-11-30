@@ -199,7 +199,9 @@ mode (owner, 2026-11-18, when the repository became public; `.github/CI.md`).
 nightly soak (`soak.yml`) converts virtual disks on the runners; a failed
 round is a bug, filed with its seed. Dispatch `release.yml` from main for a
 version tag after CI passes. Publication requires qualification of the signed
-candidate, including the private Hyper-V lab (`.github/CI.md`).
+candidate by the native regressions and the seeded soak; the private Hyper-V
+lab qualification is no longer a release step (owner, 2026-11-30), and the
+release's QUALIFICATION.md says it was not run.
 
 Open, in the order of the owner's plan (#148), which is where to stop or
 reorder the work:

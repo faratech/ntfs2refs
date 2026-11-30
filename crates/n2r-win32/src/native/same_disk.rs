@@ -39,6 +39,9 @@ const RECORD_KIND: &str = "same-disk-source-exclusion-v1";
 const PARTITION_INFO: u32 = 0x0007_0048;
 /// GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY.
 const GPT_READ_ONLY: u64 = 0x1000_0000_0000_0000;
+/// Where a GPT partition's attributes are in PARTITION_INFORMATION_EX (and
+/// in each entry of DRIVE_LAYOUT_INFORMATION_EX).
+const GPT_ATTRIBUTES: usize = 64;
 
 /// The handle that holds the source's volume locked while it is offline
 /// (1, 3). A dismounted volume that something opens is mounted again, and
@@ -311,19 +314,9 @@ impl SameDiskExclusion {
                 "the source's partition is not the GPT partition recorded",
             ));
         }
-        let attributes = layout::u64_at(&info, 32 + 64)?;
-        let wanted = if read_only {
-            attributes | GPT_READ_ONLY
-        } else {
-            attributes & !GPT_READ_ONLY
-        };
-        if wanted == attributes {
+        let Some(input) = read_only_setter(&info, read_only)? else {
             return Ok(());
-        }
-        let mut input = [0u8; 120];
-        input[..4].copy_from_slice(&1u32.to_le_bytes());
-        input[8..120].copy_from_slice(&info[32..144]);
-        input[8 + 64..8 + 72].copy_from_slice(&wanted.to_le_bytes());
+        };
         control_set_gpt_partition(partition, "same-disk-source-read-only", &input, events)?;
         Ok(())
     }
@@ -342,6 +335,34 @@ impl SameDiskExclusion {
             );
         }
     }
+}
+
+/// The SET_PARTITION_INFORMATION_EX that gives a GPT partition, as
+/// PARTITION_INFORMATION_EX `info` has it, the read-only attribute or takes
+/// it away, with everything else as it was; none where it has that already.
+fn read_only_setter(info: &[u8], read_only: bool) -> io::Result<Option<[u8; 120]>> {
+    if info.len() != 144 || layout::u32_at(info, 0)? != 1 {
+        return Err(invalid("not a GPT partition's information"));
+    }
+    // The GPT part from byte 32: its type (16 bytes), its ID (16), and then
+    // its attributes, at byte 64.
+    let attributes = layout::u64_at(info, GPT_ATTRIBUTES)?;
+    let wanted = if read_only {
+        attributes | GPT_READ_ONLY
+    } else {
+        attributes & !GPT_READ_ONLY
+    };
+    if wanted == attributes {
+        return Ok(None);
+    }
+    // SET_PARTITION_INFORMATION_EX: the style, then the same GPT part from
+    // byte 8.
+    let mut input = [0u8; 120];
+    input[..4].copy_from_slice(&1u32.to_le_bytes());
+    input[8..120].copy_from_slice(&info[32..144]);
+    let at = 8 + GPT_ATTRIBUTES - 32;
+    input[at..at + 8].copy_from_slice(&wanted.to_le_bytes());
+    Ok(Some(input))
 }
 
 /// Takes the source's lock once the caller that holds it now has let it go,
@@ -636,6 +657,35 @@ mod tests {
         let mut by_letter = exclusion();
         by_letter.source_volume = "C:".into();
         assert!(by_letter.validate().is_err());
+    }
+
+    #[test]
+    fn the_read_only_setter_changes_the_attributes_and_nothing_else() {
+        // PARTITION_INFORMATION_EX of a GPT partition: style 1, offset,
+        // length, number, then type, ID, attributes (0), name.
+        let mut info = vec![0u8; 144];
+        info[0] = 1;
+        info[8..16].copy_from_slice(&(316u64 << 20).to_le_bytes());
+        info[16..24].copy_from_slice(&(27u64 << 30).to_le_bytes());
+        info[24] = 3;
+        info[32..48].copy_from_slice(&[0xa2; 16]);
+        info[48..64].copy_from_slice(&[0x5c; 16]);
+        for (i, unit) in "Basic data partition".encode_utf16().enumerate() {
+            info[72 + 2 * i..74 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        let input = read_only_setter(&info, true).unwrap().unwrap();
+        // Type and ID as they were, the attributes the read-only bit only
+        // (the lab's eighth run wrote it into the name), the name as it was.
+        assert_eq!(input[..4], 1u32.to_le_bytes());
+        assert_eq!(input[8..40], info[32..64]);
+        assert_eq!(input[40..48], GPT_READ_ONLY.to_le_bytes());
+        assert_eq!(input[48..120], info[72..144]);
+        let mut set = info.clone();
+        set[64..72].copy_from_slice(&GPT_READ_ONLY.to_le_bytes());
+        assert!(read_only_setter(&set, true).unwrap().is_none());
+        let cleared = read_only_setter(&set, false).unwrap().unwrap();
+        assert_eq!(cleared[40..48], [0; 8]);
+        assert_eq!(cleared[48..120], info[72..144]);
     }
 
     #[test]

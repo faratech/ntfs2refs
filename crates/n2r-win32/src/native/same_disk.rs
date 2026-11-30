@@ -191,7 +191,13 @@ impl SameDiskExclusion {
     fn dismount(&self, patient: bool, events: &mut Vec<NativeEvent>) -> io::Result<()> {
         let volume = match device_file(&self.source_volume, true, false) {
             Ok(volume) => volume,
-            Err(error) if matches!(error.raw_os_error(), Some(5) | Some(32)) => return Ok(()),
+            // Locked by this process's own isolation, which dismounted it: an open
+            // is refused ("The device is not ready" where the lock holds it).
+            Err(error)
+                if !patient && matches!(error.raw_os_error(), Some(5) | Some(21) | Some(32)) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
         let mut attempts = 0;

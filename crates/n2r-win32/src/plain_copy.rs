@@ -675,9 +675,10 @@ pub fn reverify_taken() -> io::Result<usize> {
             // preparation's ledger here. It is kept to the end of the run
             // (it is deleted after finalization), and its accountant holds
             // the ledger, whose state holds the journal open, which the
-            // finalizer reopens exclusively (os error 32, #348).
+            // finalizer reopens exclusively (os error 32, #348). The pins'
+            // lease stays: they are still held, and a lease holds its
+            // ledger only weakly.
             store.memory = None;
-            store._pins_memory = None;
             Ok(store.copies.len())
         }
         Lifecycle::Armed { .. } => Err(invalid(

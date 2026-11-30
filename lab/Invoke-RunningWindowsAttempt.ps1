@@ -76,7 +76,11 @@ param(
     # When the attempt ends, however it ends: shut the VM down and give it
     # back the disks and the installation media this attempt detached, each
     # in the place it had.
-    [switch]$Reattach
+    [switch]$Reattach,
+    # Laboratory spikes: run this script in the VM's own Windows (as the lab
+    # account, elevated) in place of the converter, keep what it prints in
+    # guest-script.txt, and end there (outcome guest-script).
+    [string]$GuestScript
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -434,6 +438,13 @@ try {
         if ($before.working_disk.first_seen) { Say "the working volume was not under a letter when Windows came up ($($before.working_disk.first_seen)); after $($before.working_disk.seconds) s: $(if (@($before.working_disk.changed).Count) { @($before.working_disk.changed) -join '; ' } else { 'nothing changed by the harness' })" }
         if ($before.filesystem -ne 'NTFS') { throw "C: is $($before.filesystem), not NTFS" }
         if ($before.scratch -notmatch '^[A-Z]:$') { throw "the running Windows has no volume labelled N2R_SCRATCH under a letter after $($before.working_disk.seconds) s: $($before.working_disk.last_seen)" }
+        if ($GuestScript) {
+            $printed = Invoke-Command -Session $session -FilePath $GuestScript 2>&1 | Out-String -Width 400
+            [IO.File]::WriteAllText((Join-Path $records 'guest-script.txt'), $printed, [Text.UTF8Encoding]::new($false))
+            $verdict.outcome = 'guest-script'
+            Say "guest script $(Split-Path -Leaf $GuestScript) ran; what it printed is in guest-script.txt"
+            return
+        }
         # What earlier attempts left on the working volume: their run folders
         # and the folders their recoveries and cancellations wrote beside
         # them. A virtual disk under one that Windows still has attached is

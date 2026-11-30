@@ -448,23 +448,22 @@ pub struct ArenaRamLease {
     site: RamSite,
 }
 
-/// The ledger a lease is counted in. What the run cannot do without holds
-/// its ledger. A cache, or anything held only to go faster, holds it weakly:
-/// such a lease can be kept anywhere (a thread's pool of idle buffers, a
-/// store held across phases), and holding the ledger would keep it, and the
-/// working files its state holds open (the journal among them), alive after
-/// its phase. Where the ledger is gone, returning the lease has nothing to
-/// return to.
-enum LeaseArena {
-    Held(ArtifactArena),
-    Weak(std::sync::Weak<Inner>),
-}
+/// The ledger a lease is counted in, held weakly. A lease can be kept
+/// anywhere: a thread's pool of idle buffers, or a store held to the end of
+/// the run (the plain copies of decrypted EFS files are, in a process-wide
+/// static, until they are deleted after finalization). Holding the ledger
+/// would keep it alive, and the working files its state holds open with it:
+/// the journal among them, which the finalizer reopens exclusively (os error
+/// 32 on every EFS conversion, and on the fixtures once idle buffers were
+/// pooled). A lease only returns what it holds to its ledger; where the
+/// ledger is gone, there is nothing to return it to.
+struct LeaseArena(std::sync::Weak<Inner>);
 impl LeaseArena {
+    fn of(arena: &ArtifactArena) -> Self {
+        Self(Arc::downgrade(&arena.0))
+    }
     fn inner(&self) -> Option<Arc<Inner>> {
-        match self {
-            Self::Held(arena) => Some(Arc::clone(&arena.0)),
-            Self::Weak(inner) => inner.upgrade(),
-        }
+        self.0.upgrade()
     }
 }
 
@@ -2267,7 +2266,7 @@ impl ArtifactArena {
         *state.ram_by_site.entry(site).or_default() += bytes;
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: LeaseArena::Held(self.clone()),
+            arena: LeaseArena::of(self),
             bytes,
             optional: false,
             cache: false,
@@ -2427,7 +2426,7 @@ impl ArtifactArena {
         *state.ram_by_site.entry(site).or_default() += bytes;
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: LeaseArena::Held(self.clone()),
+            arena: LeaseArena::of(self),
             bytes,
             optional: false,
             cache: false,
@@ -2728,7 +2727,7 @@ impl ArtifactArena {
         state.cache_sites.insert(site);
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: LeaseArena::Weak(Arc::downgrade(&self.0)),
+            arena: LeaseArena::of(self),
             bytes,
             optional: true,
             cache: true,
@@ -2773,7 +2772,7 @@ impl ArtifactArena {
         state.cache_sites.insert(site);
         note_ledger(&state, self.0.budget.ram_bytes);
         Ok(ArenaRamLease {
-            arena: LeaseArena::Weak(Arc::downgrade(&self.0)),
+            arena: LeaseArena::of(self),
             bytes,
             optional: true,
             cache: false,

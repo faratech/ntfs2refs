@@ -28,7 +28,7 @@
 //! that could open the source: [`activate`] refuses elsewhere.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{fs, os::windows::fs::OpenOptionsExt, path::PathBuf, sync::OnceLock};
+use std::{fs, path::PathBuf, sync::OnceLock};
 
 const RECORD_KIND: &str = "same-disk-source-exclusion-v1";
 /// IOCTL_VOLUME_SET_GPT_ATTRIBUTES.
@@ -159,14 +159,21 @@ impl SameDiskExclusion {
             std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&record)?)?;
             file.sync_all()?;
         }
-        fs::rename(&next, &self.record)?;
-        // The rename itself, through the directory's own flush.
-        if let Some(parent) = self.record.parent() {
-            let directory = OpenOptions::new()
-                .read(true)
-                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
-                .open(parent)?;
-            directory.sync_all()?;
+        // MoveFileEx with write-through returns once the rename is on disk
+        // (a directory's own flush needs write access Windows does not give
+        // a directory handle: "Access is denied" in the environment).
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |path: &std::path::Path| -> Vec<u16> {
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        };
+        let (from, to) = (wide(&next), wide(&self.record));
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH.
+        // SAFETY: two terminated paths that outlive the call.
+        let moved = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8)
+        };
+        if moved == 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }

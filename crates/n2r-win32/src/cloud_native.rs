@@ -220,21 +220,39 @@ pub fn describe_error(code: i32) -> String {
 #[cfg(windows)]
 mod native {
     use super::*;
+    use std::ffi::c_void;
     use std::{
         fs::{File, OpenOptions},
         io,
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
         path::Path,
     };
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::CloudFilters::{
-        CF_FILE_RANGE, CF_HYDRATE_FLAG_NONE, CF_PLACEHOLDER_INFO_BASIC,
-        CF_PLACEHOLDER_RANGE_INFO_ONDISK, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
-        CfGetPlaceholderInfo, CfGetPlaceholderRangeInfo, CfGetPlaceholderStateFromAttributeTag,
-        CfGetSyncRootInfoByHandle, CfHydratePlaceholder,
+        CF_FILE_RANGE, CF_HYDRATE_FLAG_NONE, CF_HYDRATE_FLAGS, CF_PLACEHOLDER_INFO_BASIC,
+        CF_PLACEHOLDER_INFO_CLASS, CF_PLACEHOLDER_RANGE_INFO_CLASS,
+        CF_PLACEHOLDER_RANGE_INFO_ONDISK, CF_PLACEHOLDER_STATE, CF_SYNC_ROOT_INFO_CLASS,
+        CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
     };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    use windows_sys::core::HRESULT;
+
+    /// HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND).
+    const NOT_THERE: HRESULT = 0x8007_007Eu32 as i32;
+
+    // Not in the recovery environment (#351): loaded when first called.
+    crate::system_dll::optional_imports! {
+        "cldapi.dll";
+        fn CfGetPlaceholderInfo(filehandle: HANDLE, infoclass: CF_PLACEHOLDER_INFO_CLASS, infobuffer: *mut c_void, infobufferlength: u32, returnedlength: *mut u32) -> HRESULT, missing NOT_THERE;
+        fn CfGetPlaceholderRangeInfo(filehandle: HANDLE, infoclass: CF_PLACEHOLDER_RANGE_INFO_CLASS, startingoffset: i64, length: i64, infobuffer: *mut c_void, infobufferlength: u32, returnedlength: *mut u32) -> HRESULT, missing NOT_THERE;
+        // CF_PLACEHOLDER_STATE_INVALID.
+        fn CfGetPlaceholderStateFromAttributeTag(fileattributes: u32, reparsetag: u32) -> CF_PLACEHOLDER_STATE, missing 0xFFFF_FFFF;
+        fn CfGetSyncRootInfoByHandle(filehandle: HANDLE, infoclass: CF_SYNC_ROOT_INFO_CLASS, infobuffer: *mut c_void, infobufferlength: u32, returnedlength: *mut u32) -> HRESULT, missing NOT_THERE;
+        fn CfHydratePlaceholder(filehandle: HANDLE, startingoffset: i64, length: i64, hydrateflags: CF_HYDRATE_FLAGS, overlapped: *mut OVERLAPPED) -> HRESULT, missing NOT_THERE;
+    }
 
     /// FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
     /// FILE_FLAG_OPEN_NO_RECALL: the placeholder itself, recalling nothing.
@@ -306,6 +324,7 @@ mod native {
 
     /// The ranges of `path` that are on the volume. Never downloads.
     pub fn on_disk_ranges(path: &Path) -> io::Result<Vec<FileRange>> {
+        available()?;
         let file = open_query(path)?;
         on_disk_ranges_of(&file)
     }
@@ -369,6 +388,7 @@ mod native {
     /// What the Cloud Files API reports of the placeholder at `path`.
     /// Downloads nothing, and lists nothing that is not listed yet.
     pub fn report(path: &Path) -> io::Result<PlaceholderReport> {
+        available()?;
         let file = open_query(path)?;
         let (attributes, tag) = attribute_tag(&file)?;
         let pin = pin_state(&file);
@@ -384,6 +404,7 @@ mod native {
     /// Downloads every byte of the placeholder file at `path` that is not
     /// on the volume, from its provider, which has to be running.
     pub fn hydrate(path: &Path) -> io::Result<()> {
+        available()?;
         let file = OpenOptions::new()
             .access_mode(HYDRATE_ACCESS)
             .share_mode(7)
@@ -407,6 +428,7 @@ mod native {
 
     /// The sync root `path` is under: its provider and whether it runs.
     pub fn sync_root(path: &Path) -> io::Result<SyncRoot> {
+        available()?;
         let file = open_query(path)?;
         // CF_SYNC_ROOT_STANDARD_INFO, with up to 4 KiB of sync root identity.
         let mut buffer = vec![0u64; std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>() / 8 + 520];

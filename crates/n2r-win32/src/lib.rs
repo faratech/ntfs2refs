@@ -75,6 +75,7 @@ pub mod projfs_lab_provider;
 #[cfg(windows)]
 pub(crate) mod query_scratch;
 pub mod stack_sampler;
+pub mod system_dll;
 #[cfg(windows)]
 pub use native::recovery_boot;
 #[cfg(windows)]

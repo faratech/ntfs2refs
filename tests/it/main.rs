@@ -54,4 +54,5 @@ mod refs_write_set;
 mod rollback_completion_faults;
 mod shadow_tree;
 mod source_volume_label;
+mod startup_imports;
 mod volume_manifest_cli;

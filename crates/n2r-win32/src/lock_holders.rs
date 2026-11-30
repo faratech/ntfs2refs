@@ -81,10 +81,23 @@ pub fn describe(holders: &[Holder], providers: &[(String, String)]) -> String {
 mod native {
     use super::*;
     use std::{io, os::windows::ffi::OsStrExt};
+    use windows_sys::Win32::Foundation::WIN32_ERROR;
     use windows_sys::Win32::System::RestartManager::{
-        CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
-        RmStartSession,
+        CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
     };
+    use windows_sys::core::{PCWSTR, PWSTR};
+
+    /// ERROR_MOD_NOT_FOUND.
+    const NOT_THERE: WIN32_ERROR = 126;
+
+    // Not in the recovery environment (#351): loaded when first called.
+    crate::system_dll::optional_imports! {
+        "rstrtmgr.dll";
+        fn RmEndSession(dwsessionhandle: u32) -> WIN32_ERROR, missing NOT_THERE;
+        fn RmGetList(dwsessionhandle: u32, pnprocinfoneeded: *mut u32, pnprocinfo: *mut u32, rgaffectedapps: *mut RM_PROCESS_INFO, lpdwrebootreasons: *mut u32) -> WIN32_ERROR, missing NOT_THERE;
+        fn RmRegisterResources(dwsessionhandle: u32, nfiles: u32, rgsfilenames: *const PCWSTR, napplications: u32, rgapplications: *const RM_UNIQUE_PROCESS, nservices: u32, rgsservicenames: *const PCWSTR) -> WIN32_ERROR, missing NOT_THERE;
+        fn RmStartSession(psessionhandle: *mut u32, dwsessionflags: u32, strsessionkey: PWSTR) -> WIN32_ERROR, missing NOT_THERE;
+    }
 
     /// The processes that hold any of `paths` open, as the Restart Manager
     /// answers. (A folder's handle is not always among what it reports.)

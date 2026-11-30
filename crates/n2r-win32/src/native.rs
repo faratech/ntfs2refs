@@ -1183,7 +1183,8 @@ pub(crate) fn snapshot(
     property[0] = 6;
     let alignment = control(file, "storage-alignment", ALIGNMENT, &property, 28, events)?;
     layout::validate_alignment(&alignment)?;
-    let layout_bytes = control(file, "gpt-layout", LAYOUT, &[], 65536, events)?;
+    let mut layout_bytes = control(file, "gpt-layout", LAYOUT, &[], 65536, events)?;
+    same_disk::normalize_layout(binding.disk_number, &mut layout_bytes);
     layout::validate_layout(&layout_bytes, binding)?;
     let disk_attributes = attributes(file, events)?;
     Ok(PartitionSnapshot {
@@ -1249,7 +1250,8 @@ fn general_disk_state_held_geometry(
         events,
     )?;
     binding.validate_alignment(&alignment)?;
-    let gpt_layout = control(&disk, "general-gpt-layout", LAYOUT, &[], 65536, events)?;
+    let mut gpt_layout = control(&disk, "general-gpt-layout", LAYOUT, &[], 65536, events)?;
+    same_disk::normalize_layout(binding.disk_number, &mut gpt_layout);
     binding.validate_layout(&gpt_layout)?;
     let disk_attributes = attributes(&disk, events)?;
     Ok(GeneralDiskState {

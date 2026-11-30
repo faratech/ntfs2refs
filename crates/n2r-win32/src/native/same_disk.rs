@@ -9,15 +9,19 @@
 //! is excluded then, and its exclusion stands in for the disk's attributes,
 //! on that disk only:
 //!
-//! - offline (1, 3): the source's volume is locked and dismounted. Nothing
-//!   mounts it again unless something opens it; a volume that something did
-//!   mount refuses raw writes (the lab found "Access is denied"), so a mount
-//!   is never written over.
-//! - read-only (2, 3): no raw write; online and read-only (2) mounts its
-//!   file system read-only, which the verification of a converted volume
-//!   reads through. The volume is made read-only for as long as this process
-//!   holds it so (IOCTL_VOLUME_SET_GPT_ATTRIBUTES with RevertOnClose), not in
-//!   the GPT, whose bytes the run compares throughout.
+//! - offline (1, 3): the source's volume is locked and dismounted, and this
+//!   process holds the lock: an open is refused ("The device is not ready")
+//!   and nothing mounts it. A volume that something did mount refuses raw
+//!   writes (the lab found "Access is denied"), so a mount is never written
+//!   over.
+//! - read-only (2, 3): the source partition's GPT read-only attribute. Its
+//!   file system then mounts read-only (2), which the run's observations and
+//!   the verification of a converted volume read through, and refuses every
+//!   write. The attribute is on disk, as the disk's own read-only attribute
+//!   is, and survives a restart; the run's comparisons of the partition table
+//!   read past it (`normalize_layout`), as they read past the disk's
+//!   attributes. (IOCTL_VOLUME_SET_GPT_ATTRIBUTES with RevertOnClose was not
+//!   reverted when its handle closed: the lab left a source read-only.)
 //!
 //! The attributes are kept in a record on the working partition, written
 //! through to disk before a transition is reported, as Windows persists a
@@ -31,25 +35,23 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, sync::OnceLock};
 
 const RECORD_KIND: &str = "same-disk-source-exclusion-v1";
-/// IOCTL_VOLUME_SET_GPT_ATTRIBUTES.
-const VOLUME_SET_GPT_ATTRIBUTES: u32 = 0x0056_0034;
+/// IOCTL_DISK_GET_PARTITION_INFO_EX.
+const PARTITION_INFO: u32 = 0x0007_0048;
 /// GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY.
 const GPT_READ_ONLY: u64 = 0x1000_0000_0000_0000;
-
-/// The handle that holds the source read-only while it is online and
-/// read-only (2): the attribute goes when it closes.
-static HELD_READ_ONLY: std::sync::Mutex<Option<File>> = std::sync::Mutex::new(None);
 
 /// The handle that holds the source's volume locked while it is offline
 /// (1, 3). A dismounted volume that something opens is mounted again, and
 /// NTFS writes its log as it mounts (the lab found the source's $LogFile
-/// changed between its inspection and its collection); while the lock is
-/// held, an open is refused ("The device is not ready") and nothing mounts.
-/// It goes when the source comes online, or with this process.
+/// changed between its inspection and its collection). It goes when the
+/// source comes online, or with this process.
 static HELD_LOCK: std::sync::Mutex<Option<File>> = std::sync::Mutex::new(None);
+/// Moves on whenever the lock is let go: a lock taken up later for an
+/// earlier state is not kept.
+static LOCK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Keeps `volume`, which holds the source's volume locked and dismounted,
-/// for as long as the source is offline: the isolation hands over its own
+/// for as long as the source is offline: an isolation hands over its own
 /// lock instead of closing it. Answers it back where no same-disk run is
 /// active, for the caller to close.
 pub(crate) fn hold_lock(volume: File) -> Option<File> {
@@ -63,7 +65,15 @@ pub(crate) fn hold_lock(volume: File) -> Option<File> {
 /// Lets go of the lock this process holds on the source, if any: before
 /// another process (the converter, its recovery) takes it.
 pub fn release_lock() {
+    LOCK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     drop(HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()).take());
+}
+
+fn holding_lock() -> bool {
+    HELD_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
 }
 
 /// The source and the working partition, on one disk.
@@ -73,6 +83,8 @@ pub struct SameDiskExclusion {
     pub disk_number: u32,
     /// `\\?\Volume{...}` of the source.
     pub source_volume: String,
+    /// The source's partition number on its disk.
+    pub source_partition: u32,
     pub source_offset: u64,
     pub source_bytes: u64,
     pub working_offset: u64,
@@ -208,21 +220,18 @@ impl SameDiskExclusion {
         Ok(())
     }
 
-    /// Locks and dismounts the source's volume, and lets the lock go.
-    /// Where this process already holds the lock (the isolation that called
-    /// for the transition), its own handle has dismounted the volume.
-    /// `patient` waits up to 20 s for others' handles to close; otherwise
-    /// a lock already held (by this process's own isolation, which has
-    /// dismounted the volume through it) is taken as that.
-    fn dismount(&self, patient: bool, events: &mut Vec<NativeEvent>) -> io::Result<()> {
+    /// Locks and dismounts the source's volume and keeps the lock. Answers
+    /// whether it did: where this process's own caller holds the lock
+    /// already (an isolation that dismounted the volume through it), an open
+    /// is refused, and `patient` false takes that as the lock it is. A
+    /// patient one waits up to 20 s for others' handles to close.
+    fn dismount(&self, patient: bool, events: &mut Vec<NativeEvent>) -> io::Result<bool> {
         let volume = match device_file(&self.source_volume, true, false) {
             Ok(volume) => volume,
-            // Locked by this process's own isolation, which dismounted it: an open
-            // is refused ("The device is not ready" where the lock holds it).
             Err(error)
                 if !patient && matches!(error.raw_os_error(), Some(5) | Some(21) | Some(32)) =>
             {
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => return Err(error),
         };
@@ -231,7 +240,7 @@ impl SameDiskExclusion {
             match control(&volume, "same-disk-lock-source", LOCK, &[], 0, events) {
                 Ok(_) => break,
                 Err(error) if !patient && matches!(error.raw_os_error(), Some(5) | Some(32)) => {
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(error)
                     if attempts < 40 && matches!(error.raw_os_error(), Some(5) | Some(32)) =>
@@ -256,46 +265,110 @@ impl SameDiskExclusion {
             events,
         )?;
         *HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(volume);
+        Ok(true)
+    }
+
+    /// The source's partition device, which takes partition requests while
+    /// its volume is locked.
+    fn partition_device(&self) -> String {
+        format!(
+            "\\\\?\\GLOBALROOT\\Device\\Harddisk{}\\Partition{}",
+            self.disk_number, self.source_partition
+        )
+    }
+
+    /// Sets or clears the source partition's GPT read-only attribute.
+    fn set_read_only(&self, read_only: bool, events: &mut Vec<NativeEvent>) -> io::Result<()> {
+        let partition = device_file(&self.partition_device(), true, false)?;
+        let info = control(
+            &partition,
+            "same-disk-source-partition",
+            PARTITION_INFO,
+            &[],
+            144,
+            events,
+        )?;
+        if info.len() != 144
+            || layout::u32_at(&info, 0)? != 1
+            || layout::u64_at(&info, 8)? != self.source_offset
+            || layout::u64_at(&info, 16)? != self.source_bytes
+        {
+            return Err(invalid(
+                "the source's partition is not the GPT partition recorded",
+            ));
+        }
+        let attributes = layout::u64_at(&info, 32 + 64)?;
+        let wanted = if read_only {
+            attributes | GPT_READ_ONLY
+        } else {
+            attributes & !GPT_READ_ONLY
+        };
+        if wanted == attributes {
+            return Ok(());
+        }
+        let mut input = [0u8; 120];
+        input[..4].copy_from_slice(&1u32.to_le_bytes());
+        input[8..120].copy_from_slice(&info[32..144]);
+        input[8 + 64..8 + 72].copy_from_slice(&wanted.to_le_bytes());
+        control_set_gpt_partition(&partition, "same-disk-source-read-only", &input, events)?;
         Ok(())
     }
 
-    /// The source's volume read-only while this process holds it so; its
-    /// file system mounts again, read-only, on the next open.
-    fn hold_read_only(&self, events: &mut Vec<NativeEvent>) -> io::Result<()> {
-        let volume = device_file(&self.source_volume, true, false)?;
-        let mut input = [0u8; 16];
-        input[..8].copy_from_slice(&GPT_READ_ONLY.to_le_bytes());
-        input[8] = 1; // RevertOnClose
-        control(
-            &volume,
-            "same-disk-source-read-only",
-            VOLUME_SET_GPT_ATTRIBUTES,
-            &input,
-            0,
-            events,
-        )?;
-        let _ = control(
-            &volume,
-            "same-disk-remount-source",
-            DISMOUNT,
-            &[],
-            0,
-            events,
-        );
-        *HELD_READ_ONLY.lock().unwrap_or_else(|p| p.into_inner()) = Some(volume);
-        Ok(())
+    /// Dismounts the source's file system where one is mounted, so that the
+    /// next open mounts it under the partition's attribute as it is now.
+    fn remount(&self, events: &mut Vec<NativeEvent>) {
+        if let Ok(volume) = device_file(&self.source_volume, false, false) {
+            let _ = control(
+                &volume,
+                "same-disk-remount-source",
+                DISMOUNT,
+                &[],
+                0,
+                events,
+            );
+        }
     }
 }
 
-/// Lets go of the read-only hold, if any: the volume is writable again for
-/// whoever mounts it next.
-fn release_read_only() {
-    drop(
-        HELD_READ_ONLY
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take(),
-    );
+/// Takes the source's lock once the caller that holds it now has let it go,
+/// within a minute: the source is read-only by then, so the open that takes
+/// it mounts its file system read-only, and nothing is written.
+fn lock_when_free(exclusion: &'static SameDiskExclusion) {
+    let generation = LOCK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let _ = std::thread::Builder::new()
+        .name("n2r-same-disk-lock".into())
+        .spawn(move || {
+            for _ in 0..6000 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if LOCK_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation
+                    || holding_lock()
+                {
+                    return;
+                }
+                let mut events = Vec::new();
+                let Ok(volume) = device_file(&exclusion.source_volume, true, false) else {
+                    continue;
+                };
+                if control(&volume, "same-disk-lock-source", LOCK, &[], 0, &mut events).is_err() {
+                    continue;
+                }
+                let _ = control(
+                    &volume,
+                    "same-disk-dismount-source",
+                    DISMOUNT,
+                    &[],
+                    0,
+                    &mut events,
+                );
+                let mut held = HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                if LOCK_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation
+                    && held.is_none()
+                {
+                    *held = Some(volume);
+                }
+                return;
+            }
+        });
 }
 
 /// Starts the same-disk exclusion for this process. Only in a recovery
@@ -427,24 +500,61 @@ pub(super) fn set_attributes_of(
                 "the disk of a same-disk run has to stay online and writable; it has attributes {real:#x}"
             )));
         }
-        release_read_only();
+        let read_only = value & READ_ONLY != 0;
         if value & OFFLINE != 0 {
-            // Already held (offline before, and offline again): kept.
-            if HELD_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_none()
-            {
-                exclusion.dismount(false, events)?;
+            // Read-only first where it is to be: a lock taken up later then
+            // mounts nothing writable.
+            if read_only {
+                exclusion.set_read_only(true, events)?;
             }
-        } else if value & READ_ONLY != 0 {
-            release_lock();
-            exclusion.hold_read_only(events)?;
+            if !holding_lock() && !exclusion.dismount(false, events)? {
+                lock_when_free(exclusion);
+            }
+            if !read_only {
+                exclusion.set_read_only(false, events)?;
+            }
         } else {
             release_lock();
+            exclusion.set_read_only(read_only, events)?;
+            exclusion.remount(events);
         }
         exclusion.write(value)
     })())
+}
+
+/// A partition table read from the disk of an active same-disk run, with the
+/// source's GPT read-only attribute taken out: it is the source's exclusion
+/// state (as a disk's attributes are), not its layout, which the run
+/// compares byte for byte throughout. Only that bit of that partition.
+pub(crate) fn normalize_layout(disk_number: u32, layout_bytes: &mut [u8]) {
+    let Some(exclusion) = active().filter(|e| e.disk_number == disk_number) else {
+        return;
+    };
+    if layout_bytes.len() < 48 || layout::u32_at(layout_bytes, 0).ok() != Some(1) {
+        return;
+    }
+    let mut at = 48;
+    while at + 144 <= layout_bytes.len() {
+        if layout::u64_at(layout_bytes, at + 8).ok() == Some(exclusion.source_offset)
+            && layout::u64_at(layout_bytes, at + 16).ok() == Some(exclusion.source_bytes)
+        {
+            if let Ok(attributes) = layout::u64_at(layout_bytes, at + 64) {
+                layout_bytes[at + 64..at + 72]
+                    .copy_from_slice(&(attributes & !GPT_READ_ONLY).to_le_bytes());
+            }
+        }
+        at += 144;
+    }
+}
+
+/// The disk attributes reply (IOCTL_DISK_GET_DISK_ATTRIBUTES, 16 bytes) of
+/// the disk of an active same-disk run: its source's, from the record.
+pub(crate) fn virtualize_attributes(disk_number: u32, reply: &mut [u8]) {
+    if let Some(exclusion) = active().filter(|e| e.disk_number == disk_number) {
+        if let (Ok(attributes), true) = (exclusion.read(), reply.len() == 16) {
+            reply[8..16].copy_from_slice(&attributes.to_le_bytes());
+        }
+    }
 }
 
 /// Whether working storage on `journal` stands apart from the data disk of
@@ -480,6 +590,7 @@ mod tests {
         SameDiskExclusion {
             disk_number: 0,
             source_volume: r"\\?\Volume{11111111-2222-3333-4444-555555555555}".into(),
+            source_partition: 3,
             source_offset: 316 << 20,
             source_bytes: 27 << 30,
             working_offset: (316 << 20) + (27 << 30),

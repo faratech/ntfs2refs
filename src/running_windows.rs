@@ -1197,6 +1197,14 @@ fn activate_same_disk(
     n2r_win32::same_disk::activate(n2r_win32::same_disk::SameDiskExclusion {
         disk_number: s.disk_number,
         source_volume: source.volume_guid_path.trim_end_matches('\\').to_owned(),
+        source_partition: inventory
+            .disks
+            .iter()
+            .filter(|disk| disk.disk_number == s.disk_number)
+            .flat_map(|disk| disk.partitions.iter())
+            .find(|part| part.offset_bytes == Some(s.offset_bytes))
+            .map(|part| part.partition_number)
+            .context("the Windows volume's partition is not listed")?,
         source_offset: s.offset_bytes,
         source_bytes: s.length_bytes,
         working_offset: w.offset_bytes,

@@ -81,13 +81,24 @@ fn control(file: &File, code: u32, input: &[u8], capacity: usize) -> io::Result<
 fn observe(volume: &File, disk: &File) -> io::Result<StorageEvidence> {
     let mut property = [0u8; 12];
     property[0] = 6;
+    let device = control(disk, 0x002d_1080, &[], 12)?;
+    let mut gpt_layout = control(disk, 0x0007_0050, &[], MAX_REPLY)?;
+    let mut disk_attributes = control(disk, 0x0007_00f0, &[], 16)?;
+    // The disk of a same-disk run: its source's exclusion, as the run keeps it.
+    if let Some(number) = device
+        .get(4..8)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    {
+        crate::same_disk::normalize_layout(number, &mut gpt_layout);
+        crate::same_disk::virtualize_attributes(number, &mut disk_attributes);
+    }
     Ok(StorageEvidence {
         volume_extents: control(volume, 0x0056_0000, &[], 32)?,
-        device: control(disk, 0x002d_1080, &[], 12)?,
+        device,
         disk_length: control(disk, 0x0007_405c, &[], 8)?,
         alignment: control(disk, 0x002d_1400, &property, 28)?,
-        gpt_layout: control(disk, 0x0007_0050, &[], MAX_REPLY)?,
-        disk_attributes: control(disk, 0x0007_00f0, &[], 16)?,
+        gpt_layout,
+        disk_attributes,
     })
 }
 

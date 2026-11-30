@@ -49,6 +49,22 @@ fn home(os_root: &str) -> PathBuf {
     PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\same-disk"))
 }
 
+/// The working storage a run of the Windows volume with `in_use` bytes in
+/// use is given on its own disk: what is in use and 2 GiB. (Being measured:
+/// the lab's volume, 23.0 GiB in use, is converted with 25 GiB.)
+pub(crate) fn working_bytes(in_use: u64) -> u64 {
+    in_use.saturating_add(2 << 30)
+}
+
+/// What has to stay free on the Windows volume once it is shrunk: the new
+/// file system's own metadata and the room its placement moves data
+/// through. The lab's volume (23.0 GiB in use) stopped with 4.7 GiB free
+/// ("no independently free scratch span"): a third of what is in use, and
+/// at least 8 GiB.
+pub(crate) fn keep_free(in_use: u64) -> u64 {
+    (in_use / 3).max(8 << 30)
+}
+
 /// How much the Windows volume would be shrunk for a run with `working`
 /// bytes of working storage: that, the boot partition, and nothing more.
 pub(crate) fn carve_bytes(working: u64) -> u64 {
@@ -336,15 +352,17 @@ fn walk(directory: &Path) -> Result<Vec<PathBuf>> {
 /// Refuses a carve that would leave the Windows volume without room: what
 /// the shrink can reach has to cover the carve, and the volume keeps at
 /// least 4 GiB free for the new file system's own metadata.
-pub(crate) fn require_room(letter: char, carve: u64, free: u64) -> Result<()> {
+pub(crate) fn require_room(letter: char, carve: u64, free: u64, in_use: u64) -> Result<()> {
     let reach = shrinkable(letter)?;
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    if reach < carve || free.saturating_sub(carve) < 4 << 30 {
+    let stay = keep_free(in_use);
+    if reach < carve || free.saturating_sub(carve) < stay {
         bail!(
-            "there is no --scratch-directory, and {letter}: cannot make room for the run on its own disk: it needs {:.1} GiB of working storage, {letter}: can shrink by {:.1} GiB and has {:.1} GiB free (4 GiB of that has to stay). Free space on {letter}: (a page file, a hibernation file or shadow copies can keep it from shrinking), or give a volume of another disk with --scratch-directory. Nothing was changed.",
+            "there is no --scratch-directory, and {letter}: cannot make room for the run on its own disk: it needs {:.1} GiB of working storage, {letter}: can shrink by {:.1} GiB and has {:.1} GiB free ({:.1} GiB of that has to stay). Free space on {letter}: (a page file, a hibernation file or shadow copies can keep it from shrinking), or give a volume of another disk with --scratch-directory. Nothing was changed.",
             gib(carve),
             gib(reach),
-            gib(free)
+            gib(free),
+            gib(stay)
         );
     }
     Ok(())

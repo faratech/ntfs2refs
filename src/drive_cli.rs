@@ -948,7 +948,7 @@ mod windows {
         let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
             Some(scratch) => (scratch, inventory, args.boot_partition),
             None => {
-                let working = in_use.saturating_add(in_use / 3).saturating_add(2 << 30);
+                let working = crate::same_disk_carve::working_bytes(in_use);
                 let carve = crate::same_disk_carve::carve_bytes(working);
                 crate::same_disk_carve::require_room(
                     letter,
@@ -993,7 +993,7 @@ mod windows {
                 })
         });
         let wanted = if on_windows_disk {
-            in_use.saturating_add(in_use / 3).saturating_add(2 << 30)
+            crate::same_disk_carve::working_bytes(in_use)
         } else {
             twice.saturating_add((twice / 3).min(16 << 30))
         };

@@ -91,7 +91,7 @@ pub struct Request<'a> {
     pub memory_limit: Option<u64>,
 }
 
-fn tool(program: &str, args: &[&str]) -> Result<String> {
+pub(crate) fn tool(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program)
         .args(args)
         .output()

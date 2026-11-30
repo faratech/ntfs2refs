@@ -109,6 +109,11 @@ pub struct DriveArgs {
     /// of the source's exclusion there (`n2r_win32::native::same_disk`).
     #[arg(long, hide = true, value_name = "RECORD")]
     pub same_disk_record: Option<PathBuf>,
+    /// Run by the task a same-disk run schedules: once the run has ended,
+    /// keeps its records on the Windows volume, removes its working and boot
+    /// partitions and grows the Windows volume back over them.
+    #[arg(long, hide = true, conflicts_with_all = ["drive", "recover", "list"])]
+    pub give_back_working_storage: bool,
     /// How Windows formats the new file system: dev-drive or standard. The
     /// default is standard on Windows Server and dev-drive elsewhere.
     /// Standard works only where Windows itself formats ordinary ReFS
@@ -560,6 +565,9 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         }
         crate::panic_report::install();
         crate::explain::set(args.explain);
+        if args.give_back_working_storage {
+            return crate::same_disk_carve::give_back();
+        }
         if let Some(record) = &args.same_disk_record {
             n2r_win32::same_disk::resume(record).with_context(|| {
                 format!(
@@ -900,9 +908,6 @@ mod windows {
         );
         let policy = args.verification_policy()?;
         let thorough = policy.is_full_content();
-        let scratch = args.scratch_directory.as_deref().context(
-            "the running Windows converts through a restart, and the run needs --scratch-directory on a volume of another disk that stays connected until Windows is back. Nothing was changed.",
-        )?;
         let letter = selected
             .partition
             .mount_paths
@@ -932,6 +937,40 @@ mod windows {
         let in_use = windows_space
             .total_bytes_available_to_caller
             .saturating_sub(windows_space.total_free_bytes);
+        // No --scratch-directory: no second disk is needed. The run's working
+        // storage and boot partition are carved out of this volume's own free
+        // space, after a question of their own, and given back when Windows
+        // is back (`same_disk_carve`).
+        let carved_scratch;
+        let fresh_inventory;
+        let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
+            Some(scratch) => (scratch, inventory, args.boot_partition),
+            None => {
+                let working = in_use.saturating_add(in_use / 3).saturating_add(2 << 30);
+                let carve = crate::same_disk_carve::carve_bytes(working);
+                crate::same_disk_carve::require_room(
+                    letter,
+                    carve,
+                    windows_space.total_free_bytes,
+                )?;
+                let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                println!(
+                    "There is no --scratch-directory, so the run works on this disk: it shrinks {letter}: by {:.1} GiB and makes a working partition ({}) and a boot partition ({}) in that space. When Windows is back they are removed and {letter}: grows over the space again.",
+                    gib(carve),
+                    crate::same_disk_carve::WORKING_LABEL,
+                    crate::same_disk_carve::BOOT_LABEL
+                );
+                if !confirm(&format!("Shrink {letter}: for the run? [y/N]"))? {
+                    println!("Nothing was changed.");
+                    return Ok(0);
+                }
+                let os_root = format!("{letter}:\\");
+                let (directory, boot) = crate::same_disk_carve::carve(letter, working, &os_root)?;
+                carved_scratch = directory;
+                fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+                (carved_scratch.as_path(), &fresh_inventory, Some(boot))
+            }
+        };
         let scratch_text = scratch.to_string_lossy();
         let scratch_root = match scratch_text.as_bytes() {
             [l, b':', ..] if l.is_ascii_alphabetic() => format!("{}:\\", *l as char),
@@ -988,7 +1027,7 @@ mod windows {
                 })
             })
             .collect();
-        let boot = match (args.boot_partition, on_scratch_disk.as_slice()) {
+        let boot = match (boot_partition, on_scratch_disk.as_slice()) {
             (Some(boot), _) => boot,
             (None, [only]) => {
                 println!(

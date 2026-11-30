@@ -2864,6 +2864,9 @@ impl GeneralFrozenPartition {
             )?;
         }
         let buffer = AlignedBuffer::new()?;
+        if let Some(volume) = &volume {
+            same_disk::lend_lock(binding.disk_number, volume)?;
+        }
         set_attributes(&management, OFFLINE | READ_ONLY, events).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -3003,6 +3006,7 @@ impl GeneralFrozenPartition {
             0,
             events,
         )?;
+        same_disk::lend_lock(binding.disk_number, &volume)?;
         set_attributes(&management, OFFLINE | READ_ONLY, events)?;
         close_file(volume, "close-general-recovery-volume", events)?;
         let mut expected = before;

@@ -69,6 +69,19 @@ pub fn release_lock() {
     drop(HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()).take());
 }
 
+/// Before a caller that holds the source's volume locked (an isolation, a
+/// recovery's exclusion) takes it offline: this process keeps a handle of
+/// the same lock, which the transition sets the source's attributes
+/// through and which outlives the caller's own. Nothing where no same-disk
+/// run is active, or for another disk.
+pub(crate) fn lend_lock(disk_number: u32, volume: &File) -> io::Result<()> {
+    if active().is_some_and(|exclusion| exclusion.disk_number == disk_number) {
+        let shared = volume.try_clone()?;
+        *HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(shared);
+    }
+    Ok(())
+}
+
 fn holding_lock() -> bool {
     HELD_LOCK
         .lock()
@@ -268,20 +281,21 @@ impl SameDiskExclusion {
         Ok(true)
     }
 
-    /// The source's partition device, which takes partition requests while
-    /// its volume is locked.
-    fn partition_device(&self) -> String {
-        format!(
-            "\\\\?\\GLOBALROOT\\Device\\Harddisk{}\\Partition{}",
-            self.disk_number, self.source_partition
-        )
-    }
-
-    /// Sets or clears the source partition's GPT read-only attribute.
+    /// Sets or clears the source partition's GPT read-only attribute: through
+    /// the held lock's handle where there is one (other opens are refused
+    /// while the volume is locked), else through the volume.
     fn set_read_only(&self, read_only: bool, events: &mut Vec<NativeEvent>) -> io::Result<()> {
-        let partition = device_file(&self.partition_device(), true, false)?;
+        let held = HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let own;
+        let partition = match held.as_ref() {
+            Some(locked) => locked,
+            None => {
+                own = device_file(&self.source_volume, true, false)?;
+                &own
+            }
+        };
         let info = control(
-            &partition,
+            partition,
             "same-disk-source-partition",
             PARTITION_INFO,
             &[],
@@ -310,7 +324,7 @@ impl SameDiskExclusion {
         input[..4].copy_from_slice(&1u32.to_le_bytes());
         input[8..120].copy_from_slice(&info[32..144]);
         input[8 + 64..8 + 72].copy_from_slice(&wanted.to_le_bytes());
-        control_set_gpt_partition(&partition, "same-disk-source-read-only", &input, events)?;
+        control_set_gpt_partition(partition, "same-disk-source-read-only", &input, events)?;
         Ok(())
     }
 
@@ -514,8 +528,10 @@ pub(super) fn set_attributes_of(
                 exclusion.set_read_only(false, events)?;
             }
         } else {
-            release_lock();
+            // Through the lock while it is held: the volume is not opened,
+            // so not mounted, before its attribute is as it is to be.
             exclusion.set_read_only(read_only, events)?;
+            release_lock();
             exclusion.remount(events);
         }
         exclusion.write(value)

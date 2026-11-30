@@ -278,6 +278,10 @@ impl GeneralFrozenPartition {
                 0,
                 events,
             )?;
+            super::same_disk::lend_lock(
+                binding.disk_number,
+                volume.as_ref().expect("volume owner"),
+            )?;
             set_attributes(&management, OFFLINE | READ_ONLY, events)?;
             let frozen = general_disk_state(&management, &binding, events)?;
             if frozen.disk_attributes != OFFLINE | READ_ONLY || !same_layout(&frozen, &pre_lock) {

@@ -43,8 +43,12 @@ const SCAN_WINDOW: usize = 4 * BUFFER;
 const DESCRIPTOR_WINDOW: usize = 4 * 1024;
 /// The mean distance between two rows below which a pass over the
 /// descriptors alone reads through the payloads between them: a request
-/// costs more than reading this many bytes it has no use for.
-const DENSE_STRIDE: u64 = 64 * 1024;
+/// costs more than reading this many bytes it has no use for. It is a mean,
+/// and a journal of mostly small rows with a few large ones has a mean far
+/// above its typical row: at 64 KiB the full Windows volume's journal (27 KB
+/// a row) was read whole by each of its five descriptor passes, 5.3 GB
+/// apiece, 4 s slower over the run than a request for each descriptor.
+const DENSE_STRIDE: u64 = 4 * 1024;
 
 /// The window a pass over the descriptors alone reads the journal through,
 /// from the mean distance between its rows (its length over its rows). Where

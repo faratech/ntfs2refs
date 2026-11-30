@@ -748,9 +748,7 @@ pub(super) fn recover_preparation_in_workspace(
     let journal = routes.journal;
     for data in [&pair.source, &pair.shadow] {
         ensure!(
-            journal.disk.disk_number != data.disk_number
-                && n2r_win32::layout::guid_bytes(&journal.disk.identity.disk_guid)?
-                    != n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?,
+            n2r_win32::same_disk::apart(data, &journal.disk)?,
             "preparation recovery journal aliases a data disk"
         );
     }
@@ -1087,9 +1085,7 @@ pub(crate) fn recover(directory: &Path, sha: &str, rollback: bool) -> Result<u8>
     // journal device is independently disjoint from both data devices.
     for data in [&pair.source, &pair.shadow] {
         ensure!(
-            journal.disk.disk_number != data.disk_number
-                && n2r_win32::layout::guid_bytes(&journal.disk.identity.disk_guid)?
-                    != n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?,
+            n2r_win32::same_disk::apart(data, &journal.disk)?,
             "journal route aliases a source or shadow disk"
         );
     }

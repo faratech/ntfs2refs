@@ -869,10 +869,9 @@ impl BoundNativeCreationJournal {
         let journal_guid = n2r_win32::layout::guid_bytes(&journal_disk.identity.disk_guid)?;
         ensure!(
             source_binding.disk_number != shadow_binding.disk_number
-                && journal_disk.disk_number != source_binding.disk_number
+                && n2r_win32::same_disk::apart(&source_binding, journal_disk)?
                 && journal_disk.disk_number != shadow_binding.disk_number
                 && source_guid != shadow_guid
-                && journal_guid != source_guid
                 && journal_guid != shadow_guid,
             "native journal must be on a disk independent of frozen source and shadow"
         );

@@ -1373,10 +1373,7 @@ fn verify_paged_new_bytes<R: Read + Seek>(
     state: NewBytesState,
 ) -> io::Result<()> {
     pins.journal_binding.validate()?;
-    if source_binding.disk_number == pins.journal_binding.disk.disk_number
-        || crate::layout::guid_bytes(&source_binding.identity.disk_guid)?
-            == crate::layout::guid_bytes(&pins.journal_binding.disk.identity.disk_guid)?
-    {
+    if !crate::same_disk::apart(&source_binding, &pins.journal_binding.disk)? {
         return Err(state.say(
             "handoff journal must be on a different physical disk",
             "the journal of a stop before the handoff must be on a different physical disk",
@@ -1482,9 +1479,7 @@ fn verify_paged_abort_reaching<R: Read + Seek>(
 ) -> io::Result<()> {
     pins.journal_binding.validate()?;
     let facts = policy.facts()?;
-    if binding.disk_number == pins.journal_binding.disk.disk_number
-        || crate::layout::guid_bytes(&binding.identity.disk_guid)?
-            == crate::layout::guid_bytes(&pins.journal_binding.disk.identity.disk_guid)?
+    if !crate::same_disk::apart(&binding, &pins.journal_binding.disk)?
         || pins.journal_profile.version() != 3
         || !(1..=5).contains(&facts.format_version)
         || facts.image_length != source_length
@@ -2200,10 +2195,7 @@ impl GeneralFrozenPartition {
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<GeneralExclusiveRecoveryTarget> {
         pins.journal_binding.validate()?;
-        if self.binding.disk_number == pins.journal_binding.disk.disk_number
-            || crate::layout::guid_bytes(&self.binding.identity.disk_guid)?
-                == crate::layout::guid_bytes(&pins.journal_binding.disk.identity.disk_guid)?
-        {
+        if !crate::same_disk::apart(&self.binding, &pins.journal_binding.disk)? {
             return Err(invalid(
                 "protected recovery journal must be on a different physical disk",
             ));
@@ -2322,10 +2314,7 @@ impl GeneralFrozenPartition {
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<BorrowedPagedWriter<'a>> {
         pins.journal_binding.validate()?;
-        if self.binding.disk_number == pins.journal_binding.disk.disk_number
-            || crate::layout::guid_bytes(&self.binding.identity.disk_guid)?
-                == crate::layout::guid_bytes(&pins.journal_binding.disk.identity.disk_guid)?
-        {
+        if !crate::same_disk::apart(&self.binding, &pins.journal_binding.disk)? {
             return Err(invalid(
                 "fresh paged journal must be on a different physical disk",
             ));
@@ -2638,10 +2627,7 @@ impl GeneralExclusiveRecoveryTarget {
     ) -> io::Result<GeneralJournaledPartition> {
         pins.journal_binding.validate()?;
         let target = self.binding();
-        if target.disk_number == pins.journal_binding.disk.disk_number
-            || crate::layout::guid_bytes(&target.identity.disk_guid)?
-                == crate::layout::guid_bytes(&pins.journal_binding.disk.identity.disk_guid)?
-        {
+        if !crate::same_disk::apart(&target, &pins.journal_binding.disk)? {
             return Err(invalid(
                 "recovery journal must be on a different physical disk",
             ));
@@ -2773,10 +2759,7 @@ pub(super) fn authenticate_partition_paged_source(
     let binding = &source.binding().storage;
     // Initial foundation retains independent-disk J policy. C:-sibling journal
     // extent disjointness is a separate unimplemented source-scope change.
-    if binding.disk_number == pins.journal_binding.disk.disk_number
-        || crate::layout::guid_bytes(&binding.identity.disk_guid)?
-            == crate::layout::guid_bytes(&pins.journal_binding.disk.identity.disk_guid)?
-    {
+    if !crate::same_disk::apart(&binding, &pins.journal_binding.disk)? {
         return Err(invalid(
             "partition foundation journal must remain on an independent disk",
         ));

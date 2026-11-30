@@ -194,7 +194,12 @@ fn survey(
     let mut ranges = Vec::new();
     for row in native_layout[48..].chunks_exact(144) {
         if layout::u32_at(row, 24)? != 0 && layout::u64_at(row, 16)? != 0 && row[32..48] != msr {
-            ranges.push((layout::u64_at(row, 8)?, layout::u64_at(row, 16)?));
+            let range = (layout::u64_at(row, 8)?, layout::u64_at(row, 16)?);
+            // A same-disk run's own working and boot partitions stay
+            // mounted beside its source: they are not the source's siblings.
+            if !super::same_disk::run_partition(binding.disk_number, range.0, range.1) {
+                ranges.push(range);
+            }
         }
     }
     // An installed Windows has exactly its three filesystems. A shared data
@@ -243,6 +248,9 @@ fn survey(
         }
         let e = &volume.extents[0];
         let range = (e.offset_bytes, e.length_bytes);
+        if super::same_disk::run_partition(binding.disk_number, range.0, range.1) {
+            continue;
+        }
         if !ranges.contains(&range)
             || routes
                 .iter()
@@ -295,6 +303,11 @@ fn lock_volumes(
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<Vec<File>> {
     let (disk, routes) = survey(binding, native_layout, events)?;
+    // A same-disk run keeps the disk online: only its source is excluded,
+    // and the volumes beside it stay as they are.
+    if super::same_disk::is_same_disk(binding.disk_number) {
+        return Ok(Vec::new());
+    }
     let windows = binding.layout_profile == GeneralDiskLayoutProfile::OfflineWindows;
     let mut locks = Vec::new();
     for Route {

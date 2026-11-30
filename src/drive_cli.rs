@@ -104,6 +104,11 @@ pub struct DriveArgs {
     /// Admitted for the boot profiles `ntfs2refs capabilities` lists.
     #[arg(long, requires = "drive", conflicts_with = "offline_recovery_media")]
     pub windows_boot_volume: bool,
+    /// Set by the running-Windows route in its recovery environment, where
+    /// the working directory is on the Windows volume's own disk: the record
+    /// of the source's exclusion there (`n2r_win32::native::same_disk`).
+    #[arg(long, hide = true, value_name = "RECORD")]
+    pub same_disk_record: Option<PathBuf>,
     /// How Windows formats the new file system: dev-drive or standard. The
     /// default is standard on Windows Server and dev-drive elsewhere.
     /// Standard works only where Windows itself formats ordinary ReFS
@@ -555,6 +560,14 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         }
         crate::panic_report::install();
         crate::explain::set(args.explain);
+        if let Some(record) = &args.same_disk_record {
+            n2r_win32::same_disk::resume(record).with_context(|| {
+                format!(
+                    "taking up the source's exclusion recorded in {}",
+                    record.display()
+                )
+            })?;
+        }
         n2r_win32::console::set_mode(match args.progress.unwrap_or(ProgressMode::Auto) {
             ProgressMode::Auto => None,
             ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
@@ -927,7 +940,22 @@ mod windows {
         let scratch_space = n2r_win32::discovery::observe_volume_space(&scratch_root)
             .with_context(|| format!("the free space of {scratch_root} could not be read"))?;
         let twice = in_use.saturating_mul(2);
-        let wanted = twice.saturating_add((twice / 3).min(16 << 30));
+        // Working storage on the Windows disk itself: what the lab's
+        // Windows volume took (about 30 GB for 22.9 GB in use), plus 2 GiB.
+        // Elsewhere twice what is in use and a reserve, as below.
+        let on_windows_disk = inventory.disks.iter().any(|disk| {
+            disk.disk_number == selected.disk_number
+                && disk.partitions.iter().any(|part| {
+                    part.mount_paths
+                        .iter()
+                        .any(|path| path.eq_ignore_ascii_case(&scratch_root))
+                })
+        });
+        let wanted = if on_windows_disk {
+            in_use.saturating_add(in_use / 3).saturating_add(2 << 30)
+        } else {
+            twice.saturating_add((twice / 3).min(16 << 30))
+        };
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         ensure!(
             scratch_space.available_bytes_to_caller >= wanted,
@@ -1014,10 +1042,29 @@ mod windows {
         let windows_disk_id = identity_of(selected.disk_number).context(
             "the Windows disk has neither a GPT GUID nor an MBR signature. Nothing was changed.",
         )?;
+        // Working storage on the Windows disk itself (no second disk): the
+        // disk stays online in the environment and only the Windows volume
+        // is excluded; a boot partition there is one of the run's own.
+        let same_disk = scratch_disk == selected.disk_number;
         ensure!(
-            boot_disk != selected.disk_number,
+            boot_disk != selected.disk_number || same_disk,
             "--boot-partition {boot}: is on disk {boot_disk}, the Windows disk; it has to be on another disk, which can stay online while the Windows disk is offline. Nothing was changed."
         );
+        let same_disk = same_disk.then(|| {
+            let boot_partitions = inventory
+                .disks
+                .iter()
+                .filter(|disk| disk.disk_number == selected.disk_number)
+                .flat_map(|disk| disk.partitions.iter())
+                .filter(|part| {
+                    part.mount_paths
+                        .iter()
+                        .any(|path| path.eq_ignore_ascii_case(&root))
+                })
+                .filter_map(|part| Some((part.offset_bytes?, part.size_bytes?)))
+                .collect();
+            crate::running_windows::SameDisk { boot_partitions }
+        });
         let diagnose = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose);
         println!(
             "{letter}: is the Windows this machine runs. It is converted in its own Windows Recovery Environment: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
@@ -1048,6 +1095,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             boot_volume: boot,
             scratch_disk_id,
             windows_disk_id,
+            same_disk,
             windows_partition_offset: selected.partition.offset_bytes,
         })?;
         Ok(0)
@@ -1906,7 +1954,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
         )?;
         ensure!(
-            journal.binding.disk_number != source.binding.disk_number,
+            journal.binding.disk_number != source.binding.disk_number
+                || n2r_win32::same_disk::independent_working_partition(
+                    journal.binding.disk_number,
+                    journal.binding.identity.partition_offset,
+                    journal.binding.identity.partition_bytes,
+                ),
             "working storage must be independent of the source disk"
         );
         Ok((os_root, work_root, journal))

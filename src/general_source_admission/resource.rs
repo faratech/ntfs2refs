@@ -574,7 +574,7 @@ fn output_independent(binding: &GeneralDiskBinding, output: &Path) -> Result<()>
         },
     )?;
     ensure!(
-        journal.binding.disk_number != binding.disk_number,
+        n2r_win32::same_disk::apart(binding, &journal.binding)?,
         "source and working storage must be independent"
     );
     for ancestor in output
@@ -617,9 +617,7 @@ impl ArenaOutputBasis {
                 && actual.read_only
                 && actual.source_write_requests == 0
                 && actual.binding == self.volume
-                && actual.binding.disk_number != source.disk_number
-                && n2r_win32::layout::guid_bytes(&actual.binding.identity.disk_guid)?
-                    != n2r_win32::layout::guid_bytes(&source.identity.disk_guid)?
+                && n2r_win32::same_disk::apart(source, &actual.binding)?
                 && n2r_win32::layout::guid_bytes(&actual.binding.identity.partition_guid)?
                     != n2r_win32::layout::guid_bytes(&source.identity.partition_guid)?
                 && n2r_win32::layout::guid_bytes(&actual.binding.volume_guid)?

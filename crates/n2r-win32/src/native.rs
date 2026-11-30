@@ -28,6 +28,7 @@ use windows_sys::Win32::System::{IO::DeviceIoControl, SystemInformation::GetWind
 mod isolation_restore;
 mod paged_recovery;
 mod paged_write_policy;
+pub mod same_disk;
 mod source_cache;
 pub use source_cache::{
     NativeSourceObservationOrigin, SourceCacheContinuity, SourceCacheFingerprintDomain,
@@ -927,6 +928,11 @@ pub fn restore_writer_state_in_recovery_environment(disk_number: u32) -> io::Res
         .map_err(|e| io::Error::new(e.kind(), format!("opening disk {disk_number}: {e}")))?;
     let mut events = Vec::new();
     let before = attributes(&file, &mut events)?;
+    // A same-disk run keeps its source's attributes in its own record, which
+    // a restart does not change: the writer's state may already be there.
+    if before == OFFLINE && same_disk::active().is_some_and(|e| e.disk_number == disk_number) {
+        return Ok(());
+    }
     if before != OFFLINE | READ_ONLY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -958,7 +964,17 @@ pub fn bring_disk_online_for_admission(disk_number: u32) -> io::Result<u64> {
     attributes(&file, &mut events)
 }
 
+/// A disk's attributes: offline (1) and read-only (2). Of the disk of an
+/// active same-disk run, its source's (`same_disk`).
 fn attributes(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u64> {
+    if let Some(attributes) = same_disk::attributes_of(file, events) {
+        return attributes;
+    }
+    attributes_raw(file, events)
+}
+
+/// The disk's own attributes, as Windows answers.
+fn attributes_raw(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u64> {
     let bytes = control(file, "get-disk-attributes", GET_ATTRIBUTES, &[], 16, events)?;
     if bytes.len() != 16 || layout::u32_at(&bytes, 0)? != 16 {
         return Err(invalid("disk attributes response differs"));
@@ -1030,6 +1046,9 @@ pub(crate) fn set_attributes(
         RAW_WRITE_ACTIVATION_FORBIDDEN.load(std::sync::atomic::Ordering::SeqCst),
         DISK_STATE_CHANGES_FORBIDDEN.load(std::sync::atomic::Ordering::SeqCst),
     )?;
+    if let Some(done) = same_disk::set_attributes_of(file, value, events) {
+        return done;
+    }
     if value & OFFLINE == 0 {
         // A disk is about to come online: the volumes a disk had when it
         // last went offline have to be gone first.

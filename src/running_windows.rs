@@ -20,6 +20,9 @@ use std::{
 pub const STAGING_DIRECTORY: &str = "n2r-running";
 const SESSION_FILE: &str = "session.json";
 const RESULT_FILE: &str = "session-result.txt";
+/// The record of the source's exclusion where the working directory is on
+/// the Windows disk itself (`n2r_win32::same_disk`), beside the session.
+const SAME_DISK_RECORD: &str = "same-disk-exclusion.json";
 
 /// What the recovery environment needs to know, written before the restart.
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,6 +51,19 @@ pub struct Session {
     /// has none.)
     #[serde(default)]
     pub windows_partition_offset: Option<u64>,
+    /// Where the working directory is a partition of the Windows disk itself
+    /// (no second disk): the run's boot partitions on that disk, as (offset,
+    /// bytes). The disk then stays online and only the Windows volume is
+    /// excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_disk: Option<SameDisk>,
+}
+
+/// What a same-disk session knows of the run's own partitions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SameDisk {
+    pub boot_partitions: Vec<(u64, u64)>,
 }
 
 /// What the user asked for that the converter in the recovery environment is
@@ -64,6 +80,8 @@ pub struct Request<'a> {
     pub windows_disk_id: String,
     /// Where the Windows partition starts on its disk, in bytes.
     pub windows_partition_offset: Option<u64>,
+    /// The working directory is on the Windows disk itself.
+    pub same_disk: Option<SameDisk>,
     pub diagnose: bool,
     pub target_format: Option<&'a str>,
     /// `--verify thorough` in either spelling: the converter in the
@@ -429,6 +447,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             windows_disk_id: request.windows_disk_id.clone(),
             scratch_relative: prefix(&relative),
             windows_partition_offset: request.windows_partition_offset,
+            same_disk: request.same_disk.clone(),
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
@@ -673,6 +692,7 @@ fn run_converter(
         ])
         .arg(scratch.join("conversion"))
         .args(&session.converter_args)
+        .args(same_disk_args(directory, session))
         .stdout(Stdio::piped())
         .stderr(
             match fs::File::create(directory.join("converter-errors.txt")) {
@@ -823,6 +843,7 @@ fn recover_from(
             &command.sha256,
             "--yes",
         ]);
+        process.args(same_disk_args(directory, session));
         if let Some(mib) = limit {
             process.args(["--memory-limit", mib]);
         }
@@ -1128,6 +1149,64 @@ fn online_disk(identity: &str) -> Result<u32> {
     Ok(disk.disk_number)
 }
 
+/// The converter's and the recovery's option for a same-disk session.
+fn same_disk_args(directory: &Path, session: &Session) -> Vec<std::ffi::OsString> {
+    if session.same_disk.is_none() {
+        return Vec::new();
+    }
+    vec![
+        "--same-disk-record".into(),
+        directory.join(SAME_DISK_RECORD).into_os_string(),
+    ]
+}
+
+/// The exclusion of the Windows volume `letter` from the working volume of
+/// `scratch` on the same disk, recorded at `record`.
+fn activate_same_disk(
+    same_disk: &SameDisk,
+    letter: char,
+    scratch: &Path,
+    record: &Path,
+) -> Result<()> {
+    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+    let volume_at = |root: &str| {
+        inventory
+            .volumes
+            .iter()
+            .find(|volume| {
+                volume
+                    .mount_paths
+                    .iter()
+                    .any(|path| path.eq_ignore_ascii_case(root))
+            })
+            .filter(|volume| volume.extents.len() == 1)
+    };
+    let source = volume_at(&format!("{letter}:\\"))
+        .with_context(|| format!("the Windows volume {letter}: is not one simple volume"))?;
+    let scratch_text = scratch.to_string_lossy();
+    let scratch_root = scratch_text
+        .get(..3)
+        .with_context(|| format!("{} is not on a drive", scratch.display()))?;
+    let working = volume_at(scratch_root)
+        .with_context(|| format!("the working volume {scratch_root} is not one simple volume"))?;
+    let (s, w) = (&source.extents[0], &working.extents[0]);
+    ensure!(
+        s.disk_number == w.disk_number,
+        "the working volume is not on the Windows disk"
+    );
+    n2r_win32::same_disk::activate(n2r_win32::same_disk::SameDiskExclusion {
+        disk_number: s.disk_number,
+        source_volume: source.volume_guid_path.trim_end_matches('\\').to_owned(),
+        source_offset: s.offset_bytes,
+        source_bytes: s.length_bytes,
+        working_offset: w.offset_bytes,
+        working_bytes: w.length_bytes,
+        boot_partitions: same_disk.boot_partitions.clone(),
+        record: record.to_path_buf(),
+    })?;
+    Ok(())
+}
+
 /// The staging directory on the working volume, once its letter is there.
 fn find_staging(relative: &str) -> Result<PathBuf> {
     for _ in 0..30 {
@@ -1255,14 +1334,32 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
     let pending = directory.join(RECOVER_FILE).exists();
+    let record = directory.join(SAME_DISK_RECORD);
+    if session.same_disk.is_some() && pending {
+        // The Windows disk is the working disk, online already: its volume,
+        // half converted or not, is dismounted again before anything else.
+        n2r_win32::same_disk::resume(&record)
+            .and_then(|_| n2r_win32::same_disk::settle())
+            .context("taking up the exclusion of the Windows volume on its own disk")?;
+    }
     let windows = if pending {
         // A recovery takes the Windows disk as it found it: offline.
         windows
     } else {
-        online_disk(&session.windows_disk_id)
-            .context("bringing the Windows disk online for the conversion")?;
+        if session.same_disk.is_none() {
+            online_disk(&session.windows_disk_id)
+                .context("bringing the Windows disk online for the conversion")?;
+        }
         find_windows(&session.volume_serial)
     };
+    if let (Some(same_disk), Some(letter), false) = (&session.same_disk, windows, pending) {
+        // A conversion starts again from the volume as it is: an earlier
+        // start's record goes, as a disk the environment brings online
+        // starts again at 0.
+        let _ = fs::remove_file(&record);
+        activate_same_disk(same_disk, letter, scratch, &record)
+            .context("excluding the Windows volume on its own disk")?;
+    }
     let code = match (windows, pending) {
         (Some(letter), _) => run_or_recover(&directory, scratch, letter, &session, &mut note),
         // The letter is used only to convert, which a pending recovery

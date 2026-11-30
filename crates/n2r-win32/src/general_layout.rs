@@ -308,6 +308,8 @@ impl GeneralDiskBinding {
                     "target basic-data GPT partition differs",
                 )?;
                 target += 1;
+            } else if crate::same_disk::run_partition(self.disk_number, offset, size) {
+                // A same-disk run's own working or boot partition.
             } else {
                 require(
                     // An MSR has no independently mounted user filesystem.

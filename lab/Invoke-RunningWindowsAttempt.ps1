@@ -80,7 +80,12 @@ param(
     # Laboratory spikes: run this script in the VM's own Windows (as the lab
     # account, elevated) in place of the converter, keep what it prints in
     # guest-script.txt, and end there (outcome guest-script).
-    [string]$GuestScript
+    [string]$GuestScript,
+    # No second disk: the working volume (N2R_SCRATCH, W:) and the FAT32 boot
+    # partition (B:) are carved out of the Windows disk itself, C: shrunk by
+    # this many GB (the boot partition's 1 GB included); no working or boot
+    # disk is attached.
+    [int]$SameDiskGB
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -343,7 +348,8 @@ try {
     $drives = @(Get-VMHardDiskDrive -VM $vm)
     $disk0 = $drives | Where-Object { $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 0 }
     $scratch = $drives | Where-Object { $_.Path -like '*\scratch.vhdx' } | Select-Object -First 1
-    if (-not $scratch -and (Test-Path -LiteralPath $ScratchVhdx)) {
+    if ($SameDiskGB) { $scratch = $disk0 }
+    elseif (-not $scratch -and (Test-Path -LiteralPath $ScratchVhdx)) {
         Invoke-DriveChange { Add-VMHardDiskDrive -VM (Get-LabVm) -ControllerType SCSI -Path $ScratchVhdx -ErrorAction Stop }
         $scratch = Wait-AttachedDrive $ScratchVhdx
         $drives = @(Get-VMHardDiskDrive -VM $vm)
@@ -352,9 +358,9 @@ try {
     if (-not $scratch) { throw "the VM has no working disk (scratch.vhdx) attached, and $ScratchVhdx $(if (Test-Path -LiteralPath $ScratchVhdx) { 'did not show as attached after it was added' } else { 'does not exist' })" }
     # The boot partition's disk: a 1 GB VHDX beside the working disk, made once
     # and kept (FAT32 inside, made in the guest below).
-    $bootVhdx = Join-Path (Split-Path -Parent $scratch.Path) 'boot.vhdx'
-    if (-not (Test-Path -LiteralPath $bootVhdx)) { $null = New-VHD -Path $bootVhdx -SizeBytes 1GB -Dynamic }
-    if (-not ($drives | Where-Object Path -eq $bootVhdx)) {
+    $bootVhdx = if ($SameDiskGB) { '' } else { Join-Path (Split-Path -Parent $scratch.Path) 'boot.vhdx' }
+    if ($bootVhdx -and -not (Test-Path -LiteralPath $bootVhdx)) { $null = New-VHD -Path $bootVhdx -SizeBytes 1GB -Dynamic }
+    if ($bootVhdx -and -not ($drives | Where-Object Path -eq $bootVhdx)) {
         Invoke-DriveChange { Add-VMHardDiskDrive -VM (Get-LabVm) -ControllerType SCSI -Path $bootVhdx -ErrorAction Stop }
         if (-not (Wait-AttachedDrive $bootVhdx)) { throw "the boot partition's disk $bootVhdx did not show as attached after it was added" }
         $drives = @(Get-VMHardDiskDrive -VM $vm)
@@ -380,6 +386,20 @@ try {
     Start-VM -VM $vm
     $session = Wait-Guest 15
     if (-not $session) { throw 'the VM''s own Windows did not answer' }
+    if ($SameDiskGB) {
+        $carved = Invoke-Command -Session $session -ArgumentList $SameDiskGB -ScriptBlock {
+            param($gb)
+            $c = Get-Partition -DriveLetter C
+            $null = Resize-Partition -DriveLetter C -Size ($c.Size - [int64]$gb * 1GB)
+            $w = New-Partition -DiskNumber $c.DiskNumber -Size (([int64]$gb - 1) * 1GB) -DriveLetter W
+            $null = Format-Volume -Partition $w -FileSystem NTFS -NewFileSystemLabel N2R_SCRATCH -Confirm:$false
+            $b = New-Partition -DiskNumber $c.DiskNumber -UseMaximumSize -DriveLetter B
+            $null = Format-Volume -Partition $b -FileSystem FAT32 -NewFileSystemLabel N2R_BOOT -Confirm:$false
+            "C: {0:N1} GB ({1:N1} GB free); W: {2:N1} GB; B: {3:N2} GB" -f ((Get-Partition -DriveLetter C).Size / 1GB), ((Get-Volume -DriveLetter C).SizeRemaining / 1GB), ((Get-Partition -DriveLetter W).Size / 1GB), ((Get-Partition -DriveLetter B).Size / 1GB)
+        }
+        $verdict.same_disk = "$carved"
+        Say "no second disk: carved out of the Windows disk: $carved"
+    }
     $restartedAt = $null
     try {
         $before = Invoke-Command -Session $session -ArgumentList $scratchBytes -ScriptBlock {
@@ -469,7 +489,7 @@ try {
         Say "working volume $($before.scratch): $(@($swept.removed).Count) folder(s) of earlier attempts removed$(if (@($swept.kept).Count) { ", $(@($swept.kept).Count) could not be removed ($(@($swept.kept) -join '; '))" }); $($swept.free_gb) GB free"
         $runs = "$($before.scratch)\runs-$Name"
         # The boot partition: FAT32, letter B, on the 1 GB disk.
-        $bootLetter = Invoke-Command -Session $session -ScriptBlock {
+        $bootLetter = if ($SameDiskGB) { 'B' } else { Invoke-Command -Session $session -ScriptBlock {
             $disk = Get-Disk | Where-Object { $_.Size -eq 1GB } | Select-Object -First 1
             if (-not $disk) { throw 'no 1 GB boot disk in the guest' }
             if ($disk.PartitionStyle -eq 'RAW') { $null = Initialize-Disk -Number $disk.Number -PartitionStyle GPT }
@@ -477,8 +497,8 @@ try {
             if (-not $part) { $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize; $null = Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel N2R_BOOT -Confirm:$false }
             if (-not $part.DriveLetter -or $part.DriveLetter -eq [char]0) { $part | Set-Partition -NewDriveLetter B; $part = Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber }
             [string]$part.DriveLetter
-        }
-        Say "boot partition: $($bootLetter): (FAT32, 1 GB disk)"
+        } }
+        Say "boot partition: $($bootLetter): (FAT32, $(if ($SameDiskGB) { 'on the Windows disk' } else { '1 GB disk' }))"
         Invoke-Command -Session $session -ScriptBlock { $null = New-Item -ItemType Directory -Force -Path 'C:\n2r' }
         Copy-Item -ToSession $session -LiteralPath $Binary -Destination 'C:\n2r\ntfs2refs.exe'
         $arguments = @('--drive', 'C', '--scratch-directory', $runs, '--boot-partition', $bootLetter, '--yes', '--volume-serial', $before.serial) + $ConverterArgs

@@ -235,9 +235,7 @@ impl ResourcePreparationRequest {
         );
         for disk in [a, b] {
             ensure!(
-                disk.disk_number != self.journal.disk.disk_number
-                    && n2r_win32::layout::guid_bytes(&disk.identity.disk_guid)?
-                        != n2r_win32::layout::guid_bytes(&self.journal.disk.identity.disk_guid)?,
+                n2r_win32::same_disk::apart(disk, &self.journal.disk)?,
                 "resource journal must be independent of both data disks"
             );
         }

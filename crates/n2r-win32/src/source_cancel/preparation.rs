@@ -183,9 +183,7 @@ impl Intent {
         )?;
         for data in [&self.source, &self.shadow] {
             require(
-                data.disk_number != self.journal.disk.disk_number
-                    && crate::layout::guid_bytes(&data.identity.disk_guid)?
-                        != crate::layout::guid_bytes(&self.journal.disk.identity.disk_guid)?,
+                crate::same_disk::apart(data, &self.journal.disk)?,
                 "preparation metadata aliases a data disk",
             )?;
         }

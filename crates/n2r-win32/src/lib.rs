@@ -80,6 +80,7 @@ pub mod system_dll;
 pub use native::recovery_boot;
 #[cfg(windows)]
 pub use native::recovery_image;
+pub use native::same_disk;
 pub mod plain_copy;
 pub mod plain_ledger;
 pub mod reference_file;

@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "n2r-win32"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "blake3",
  "hex",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "ntfs2refs"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "clap",

@@ -3,6 +3,30 @@
 What changed for someone who runs the converter. The measurements behind each
 entry are in the pull request named beside it and in `docs/performance.md`.
 
+## 0.0.6
+
+- **Memory**: every phase of a run follows `--memory-limit`; open handles are
+  windowed, so two million files convert on a machine with 2 GiB. A run
+  short of working storage by its own growth says so at once instead of
+  waiting (#347).
+- **Progress**: at a console a run shows one line with its step, the time so
+  far and the time left (a range at first, one figure once its pace is
+  known), covering the whole run. Redirected output keeps the JSON rows.
+  `--progress auto|bar|json|none` chooses; auto is the default.
+- **Shorter start**: the explanations printed before the question appear only
+  with `--explain`; the volume, target, mode, verification and the way back
+  to NTFS are always printed.
+- **Defender**: `--defender-exclusion add|skip` excludes the converter's own
+  process from Microsoft Defender for the length of the run, with consent;
+  an exclusion that existed before is never removed.
+- **Fewer system calls**: queries per run fell by a fifth and seeks to none
+  on the full Windows volume; the run's wall time is unchanged within the
+  lab's spread (`docs/performance.md`).
+- **Fixed**: a conversion of a volume with EFS-encrypted (or deduplicated)
+  files stopped at finalization, unable to reopen its recovery journal,
+  leaving the volume offline until `--recover` (#348). Conversion scratch is
+  protected from inherited parent permissions.
+
 ## 0.0.5
 
 - Fixed journal preparation for `--minimize-scratch` when a record stores

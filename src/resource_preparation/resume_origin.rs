@@ -567,9 +567,7 @@ impl LegacyResumeOrigin {
         let working_volume = n2r_win32::layout::guid_bytes(&routes.journal.disk.volume_guid)?;
         for data in [&pair.source, &pair.shadow] {
             ensure!(
-                data.disk_number != routes.journal.disk.disk_number
-                    && n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?
-                        != n2r_win32::layout::guid_bytes(&routes.journal.disk.identity.disk_guid)?
+                n2r_win32::same_disk::apart(data, &routes.journal.disk)?
                     && n2r_win32::layout::guid_bytes(&data.volume_guid)? != working_volume,
                 "legacy working filesystem aliases source or shadow"
             );

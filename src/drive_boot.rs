@@ -169,7 +169,7 @@ pub(super) fn normalize_geometry(
     // Any working disk other than the source may hold these records; it need
     // not be the disk the maintenance Windows booted from.
     ensure!(
-        journal.binding.disk_number != before.binding.disk_number,
+        n2r_win32::same_disk::apart(&before.binding, &journal.binding)?,
         "resize recovery records must be on a disk other than the source: records on disk {}, source disk {}",
         journal.binding.disk_number,
         before.binding.disk_number

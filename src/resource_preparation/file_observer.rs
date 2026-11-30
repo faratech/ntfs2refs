@@ -159,9 +159,7 @@ impl FilePreparationObserver {
         journal.validate()?;
         for binding in [&pair.source, &pair.shadow] {
             ensure!(
-                binding.disk_number != journal.disk.disk_number
-                    && n2r_win32::layout::guid_bytes(&binding.identity.disk_guid)?
-                        != n2r_win32::layout::guid_bytes(&journal.disk.identity.disk_guid)?,
+                n2r_win32::same_disk::apart(binding, &journal.disk)?,
                 "event ledger must be independent of both data disks"
             );
         }

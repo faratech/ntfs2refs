@@ -170,7 +170,11 @@ impl SameDiskExclusion {
         // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH.
         // SAFETY: two terminated paths that outlive the call.
         let moved = unsafe {
-            windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8)
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                0x1 | 0x8,
+            )
         };
         if moved == 0 {
             return Err(io::Error::last_os_error());

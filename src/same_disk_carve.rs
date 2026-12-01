@@ -50,11 +50,14 @@ fn home(os_root: &str) -> PathBuf {
 }
 
 /// The working storage a run of the Windows volume with `in_use` bytes in
-/// use is given on its own disk: what is in use, an eighth more and 2 GiB.
-/// The lab's volume (23.0 GiB in use) ran short with 26 GiB by 6.5 MB, in
-/// its capture.
+/// use is given on its own disk: seven eighths of what is in use and 2 GiB.
+/// The lab's volume (23.0 GiB in use, 303,000 objects with their short-name
+/// links) used 18.0 to 19.1 GB of it at its peak in four conversions
+/// (nz20-builtin, nz26-reach, nz27-hold-valid, and nz28-carve22 with this
+/// size, which had 3.8 GB left at its least): the new file system's image
+/// (9.3 to 10.0 GB) and the run's other files (8.7 to 9.2 GB) together.
 pub(crate) fn working_bytes(in_use: u64) -> u64 {
-    in_use.saturating_add(in_use / 8).saturating_add(2 << 30)
+    (in_use - in_use / 8).saturating_add(2 << 30)
 }
 
 /// What has to stay free on the Windows volume once it is shrunk: the new
@@ -382,6 +385,12 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
 ";
         assert_eq!(super::reclaimable(text), Some(39712 << 20));
         assert_eq!(super::reclaimable("There is no volume selected."), None);
+    }
+
+    #[test]
+    fn the_working_storage_follows_what_is_in_use() {
+        assert_eq!(super::working_bytes(24 << 30), 23 << 30);
+        assert_eq!(super::working_bytes(0), 2 << 30);
     }
 
     #[test]

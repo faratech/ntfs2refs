@@ -123,8 +123,10 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
 /// files written to the volume first and this rule lowered for the trial:
 /// 9.9 GiB left free with 30.0 GiB in use passed (nz45-fill7-keep6), and
 /// 6.6 GiB with 32.0 GiB stopped seven minutes in, as 4.7 GiB with 23.0 GiB
-/// had ("no independently free scratch span", nz44-fill9-keep6); NTFS was
-/// restored each time.
+/// had ("no independently free scratch span", nz44-fill9-keep6). It is a
+/// share of what is in use, not an amount: 9.6 GiB with 35.0 GiB and
+/// 7.6 GiB with 37.0 GiB stopped the same way (nz62-fill12-keep,
+/// nz63-fill14-keep). NTFS was restored each time.
 pub(crate) fn keep_free(in_use: u64) -> u64 {
     (in_use / 3).max(8 << 30)
 }

@@ -880,13 +880,15 @@ mod windows {
         }
         println!("The run ends before its restart, so the partitions it made are given back.");
         let given_back = match crate::same_disk_carve::give_back() {
-            Ok(_) if !crate::same_disk_carve::is_carved() => return match result {
-                Ok(code) => {
-                    println!("Nothing else was changed.");
-                    Ok(code)
-                }
-                Err(error) => Err(error),
-            },
+            Ok(_) if !crate::same_disk_carve::is_carved() => {
+                return match result {
+                    Ok(code) => {
+                        println!("Nothing else was changed.");
+                        Ok(code)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
             Ok(_) => "they are kept for now (see above)".to_owned(),
             Err(error) => format!("they could not be given back now ({error:#})"),
         };
@@ -992,9 +994,9 @@ mod windows {
             Some(scratch) => (scratch, inventory, args.boot_partition),
             None => {
                 let working = crate::same_disk_carve::working_bytes(
-                in_use,
-                !thorough && !args.recheck_everything,
-            );
+                    in_use,
+                    !thorough && !args.recheck_everything,
+                );
                 let carve = crate::same_disk_carve::carve_bytes(working);
                 crate::same_disk_carve::require_room(
                     letter,
@@ -1041,10 +1043,7 @@ mod windows {
                 })
         });
         let wanted = if on_windows_disk {
-            crate::same_disk_carve::working_bytes(
-                in_use,
-                !thorough && !args.recheck_everything,
-            )
+            crate::same_disk_carve::working_bytes(in_use, !thorough && !args.recheck_everything)
         } else {
             twice.saturating_add((twice / 3).min(16 << 30))
         };
@@ -2646,7 +2645,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     .context("the working volume was already given up")?;
                 let retirement = owner.retire_after_capture();
                 if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
-                    eprintln!("The record of the working volume's removal could not be saved: {error:#}");
+                    eprintln!(
+                        "The record of the working volume's removal could not be saved: {error:#}"
+                    );
                 }
                 ensure!(
                     retirement.success(),
@@ -2926,10 +2927,18 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             if let Some(note) = crate::drive_plain_prefreeze::note(run) {
                 eprintln!("{note}");
             }
-            eprintln!(
-                "The working volume had been detached and removed when its capture ended. The folder {} can be deleted after collecting any logs you want to keep.",
-                run.display()
-            );
+            if shadow.try_exists().unwrap_or(true) {
+                eprintln!(
+                    "The working volume was given up when its capture ended, but its file {} is still there (shadow-retirement.json beside it says where its removal stopped). To detach it: {}; then the file can be deleted.",
+                    shadow.display(),
+                    detach_by_hand(&shadow)
+                );
+            } else {
+                eprintln!(
+                    "The working volume had been detached and removed when its capture ended. The folder {} can be deleted after collecting any logs you want to keep.",
+                    run.display()
+                );
+            }
             return error;
         };
         let retirement = staged.retire_unpublished();

@@ -213,7 +213,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
             let free = n2r_win32::resource_native::observe_available_resources(&folder)
                 .ok()?
                 .scratch_available_bytes;
-            let mut meter = meter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut meter = meter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // A released shadow has no image: the handle on its file is let
             // go of (the file's space comes back only then), and it counts
             // nothing from here on.
@@ -840,14 +842,13 @@ pub(super) fn recover_preparation_in_workspace(
         })
         .map(PathBuf::from)
         .context("the original preparation journal needs a mounted local drive letter")?;
-    let space = n2r_win32::resource_native::observe_available_resources(&root).with_context(
-        || {
+    let space =
+        n2r_win32::resource_native::observe_available_resources(&root).with_context(|| {
             format!(
                 "preparation cancellation: reading the free space of {}",
                 root.display()
             )
-        },
-    )?;
+        })?;
     let mut hash = Sha256::new();
     hash.update(
         SystemTime::now()

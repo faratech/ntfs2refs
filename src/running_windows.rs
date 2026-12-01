@@ -200,6 +200,12 @@ fn script(firmware_entry: &str) -> String {
 /// Writes a SAN policy into every control set of the mounted image's SYSTEM
 /// hive: 4 brings every disk up offline.
 fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
+    set_in_control_sets(mount, r"Services\partmgr\Parameters", "SanPolicy", policy)
+}
+
+/// Writes the DWORD `name` = `data` under `key` of every control set of the
+/// mounted image's SYSTEM hive.
+fn set_in_control_sets(mount: &Path, key: &str, name: &str, data: &str) -> Result<()> {
     let hive = mount.join(r"Windows\System32\config\SYSTEM");
     tool(
         "reg.exe",
@@ -216,13 +222,13 @@ fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
                 "reg.exe",
                 &[
                     "add",
-                    &format!(r"{set}\Services\partmgr\Parameters"),
+                    &format!(r"{set}\{key}"),
                     "/v",
-                    "SanPolicy",
+                    name,
                     "/t",
                     "REG_DWORD",
                     "/d",
-                    policy,
+                    data,
                     "/f",
                 ],
             )?;
@@ -235,6 +241,87 @@ fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
     set?;
     unloaded?;
     Ok(())
+}
+
+/// Laboratory spike: what the recovery environment's RAM-backed X: holds
+/// with its writable space set to `megabytes`. A file of real bytes is
+/// written to it; then a dynamic VHDX is made on it, attached, formatted
+/// ReFS and written through. Every step says what it found; nothing here
+/// decides anything, and everything it made is removed.
+fn ram_spike(megabytes: &str) -> Vec<String> {
+    let mut lines = vec![format!(
+        "ram-spike: the image's writable space was set to {megabytes} MB"
+    )];
+    let space = |at: &str| match n2r_win32::discovery::observe_volume_space("X:\\") {
+        Ok(space) => format!(
+            "ram-spike: {at}: X: has {:.2} GB in all, {:.2} GB free",
+            space.total_bytes_available_to_caller as f64 / 1e9,
+            space.total_free_bytes as f64 / 1e9
+        ),
+        Err(error) => format!("ram-spike: {at}: X: could not be measured: {error}"),
+    };
+    let write = |path: &str, megabytes: u64| -> std::io::Result<u64> {
+        let block: Vec<u8> = (0..64u32 << 20)
+            .map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut file = fs::File::create(path)?;
+        let mut written = 0;
+        for _ in 0..megabytes / 64 {
+            std::io::Write::write_all(&mut file, &block)?;
+            written += block.len() as u64;
+        }
+        file.sync_all()?;
+        Ok(written)
+    };
+    lines.push(space("at the start"));
+    let wanted = megabytes
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_sub(512)
+        .min(4096);
+    lines.push(match write(r"X:\n2r-spike.bin", wanted) {
+        Ok(bytes) => format!(
+            "ram-spike: wrote a file of {:.2} GB to X:",
+            bytes as f64 / 1e9
+        ),
+        Err(error) => format!("ram-spike: writing {wanted} MB to X: stopped: {error}"),
+    });
+    lines.push(space("with the file"));
+    let _ = fs::remove_file(r"X:\n2r-spike.bin");
+    lines.push(space("the file deleted"));
+    let script = std::env::temp_dir().join("n2r-ram-spike.txt");
+    let diskpart = |text: &str| -> String {
+        if let Err(error) = fs::write(&script, text) {
+            return format!("the script could not be written: {error}");
+        }
+        match tool("diskpart.exe", &["/s", &script.to_string_lossy()]) {
+            Ok(_) => "done".to_owned(),
+            Err(error) => format!("{error:#}").replace(['\r', '\n'], " "),
+        }
+    };
+    lines.push(format!(
+        "ram-spike: a dynamic VHDX of 8 GB on X:, attached, with a ReFS volume S: {}",
+        diskpart("create vdisk file=X:\\n2r-spike.vhdx maximum=8192 type=expandable\r\nselect vdisk file=X:\\n2r-spike.vhdx\r\nattach vdisk\r\nconvert gpt\r\ncreate partition primary\r\nformat fs=refs quick\r\nassign letter=S\r\n")
+    ));
+    lines.push(match write(r"S:\n2r-spike.bin", wanted.min(3072)) {
+        Ok(bytes) => format!(
+            "ram-spike: wrote a file of {:.2} GB through the VHDX",
+            bytes as f64 / 1e9
+        ),
+        Err(error) => format!("ram-spike: writing through the VHDX stopped: {error}"),
+    });
+    lines.push(match fs::metadata(r"X:\n2r-spike.vhdx") {
+        Ok(image) => format!("ram-spike: the VHDX is {:.2} GB", image.len() as f64 / 1e9),
+        Err(error) => format!("ram-spike: the VHDX could not be measured: {error}"),
+    });
+    lines.push(space("with the VHDX"));
+    lines.push(format!(
+        "ram-spike: detaching the VHDX: {}",
+        diskpart("select vdisk file=X:\\n2r-spike.vhdx\r\ndetach vdisk\r\n")
+    ));
+    let _ = fs::remove_file(r"X:\n2r-spike.vhdx");
+    lines.push(space("at the end"));
+    lines
 }
 
 /// The description of the firmware entry this program makes.
@@ -461,6 +548,13 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             fs::create_dir_all(mount.join("n2r"))?;
             fs::copy(std::env::current_exe()?, mount.join(r"n2r\ntfs2refs.exe"))?;
             fs::write(mount.join(r"n2r\session.json"), &session_json)?;
+            // Laboratory: how much the environment's RAM-backed X: holds
+            // when its writable space is raised from the documented 512 MB
+            // (`ram_spike`, in the environment).
+            if let Ok(megabytes) = std::env::var("N2R_LAB_RAM_SPIKE") {
+                set_in_control_sets(&mount, r"Services\FBWF", "WinPECacheThreshold", &megabytes)?;
+                fs::write(mount.join("n2r-ram-spike.flag"), &megabytes)?;
+            }
             // Laboratory: stop at a command prompt before any disk is looked at.
             if std::env::var_os("N2R_LAB_HOLD_IN_IMAGE").is_some() {
                 fs::write(mount.join("n2r-hold.flag"), "hold")?;
@@ -1332,6 +1426,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         report.push_str(&line);
         report.push('\n');
     };
+    if let Ok(megabytes) = fs::read_to_string(r"X:\n2r-ram-spike.flag") {
+        for line in ram_spike(megabytes.trim()) {
+            note(line);
+        }
+    }
     let windows: Option<char> = None;
     let scratch = directory
         .parent()

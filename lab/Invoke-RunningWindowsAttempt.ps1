@@ -101,7 +101,12 @@ param(
     [switch]$BuiltInCarve,
     # Fill C: with a file of this many GiB (C:\n2r-fill.bin, written, not
     # only allocated) before the run: a conversion with little free space.
-    [int]$FillGB
+    [int]$FillGB,
+    # Laboratory spike: raise the recovery environment's RAM-backed writable
+    # space to this many MB and measure what it holds (`ram_spike` in
+    # src/running_windows.rs); the conversion then runs as usual, and the
+    # findings are in session-result.txt.
+    [int]$RamSpikeMB
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -548,8 +553,9 @@ try {
         $verdict.converter_arguments = $arguments
         Say "running: ntfs2refs $($arguments -join ' ')"
         # ('none' is no hold point: the converter would refuse the name.)
-        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }) -ScriptBlock {
-            param($arguments, $san, $hold, $image, $holdAt)
+        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }), $RamSpikeMB -ScriptBlock {
+            param($arguments, $san, $hold, $image, $holdAt, $ramSpike)
+            if ($ramSpike) { $env:N2R_LAB_RAM_SPIKE = "$ramSpike" }
             if ($san) { $env:N2R_LAB_SAN_POLICY = $san }
             if ($holdAt) { $env:N2R_LAB_HOLD_AT = $holdAt }
             if ($hold -eq $true) { $env:N2R_LAB_HOLD_IN_IMAGE = '1' } else { Remove-Item Env:N2R_LAB_HOLD_IN_IMAGE -ErrorAction SilentlyContinue }

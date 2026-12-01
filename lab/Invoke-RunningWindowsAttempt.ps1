@@ -85,7 +85,20 @@ param(
     # partition (B:) are carved out of the Windows disk itself, C: shrunk by
     # this many GB (the boot partition's 1 GB included); no working or boot
     # disk is attached.
-    [int]$SameDiskGB
+    [int]$SameDiskGB,
+    # List C: (every object, with its content's digest) in the running
+    # Windows before the run and after it, with lab-volume-manifest.exe from
+    # the converter's folder, and keep the comparison (listing-report.json).
+    # Windows itself changes files between the two listings, so the outcome
+    # does not depend on it: the report is read by whoever asked.
+    [switch]$Listing,
+    # No second disk and nothing prepared: the converter is given neither a
+    # working directory nor a boot partition, so it shrinks C: and makes its
+    # own working and boot partitions, and gives them back when Windows has
+    # returned. The run's report is then looked for where the give-back keeps
+    # it (C:\ProgramData\ntfs2refs\runs), and the attempt says whether the
+    # partitions are gone and C: has its size again.
+    [switch]$BuiltInCarve
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -348,7 +361,7 @@ try {
     $drives = @(Get-VMHardDiskDrive -VM $vm)
     $disk0 = $drives | Where-Object { $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 0 }
     $scratch = $drives | Where-Object { $_.Path -like '*\scratch.vhdx' } | Select-Object -First 1
-    if ($SameDiskGB) { $scratch = $disk0 }
+    if ($SameDiskGB -or $BuiltInCarve) { $scratch = $disk0 }
     elseif (-not $scratch -and (Test-Path -LiteralPath $ScratchVhdx)) {
         Invoke-DriveChange { Add-VMHardDiskDrive -VM (Get-LabVm) -ControllerType SCSI -Path $ScratchVhdx -ErrorAction Stop }
         $scratch = Wait-AttachedDrive $ScratchVhdx
@@ -358,7 +371,7 @@ try {
     if (-not $scratch) { throw "the VM has no working disk (scratch.vhdx) attached, and $ScratchVhdx $(if (Test-Path -LiteralPath $ScratchVhdx) { 'did not show as attached after it was added' } else { 'does not exist' })" }
     # The boot partition's disk: a 1 GB VHDX beside the working disk, made once
     # and kept (FAT32 inside, made in the guest below).
-    $bootVhdx = if ($SameDiskGB) { '' } else { Join-Path (Split-Path -Parent $scratch.Path) 'boot.vhdx' }
+    $bootVhdx = if ($SameDiskGB -or $BuiltInCarve) { '' } else { Join-Path (Split-Path -Parent $scratch.Path) 'boot.vhdx' }
     if ($bootVhdx -and -not (Test-Path -LiteralPath $bootVhdx)) { $null = New-VHD -Path $bootVhdx -SizeBytes 1GB -Dynamic }
     if ($bootVhdx -and -not ($drives | Where-Object Path -eq $bootVhdx)) {
         Invoke-DriveChange { Add-VMHardDiskDrive -VM (Get-LabVm) -ControllerType SCSI -Path $bootVhdx -ErrorAction Stop }
@@ -402,7 +415,7 @@ try {
     }
     $restartedAt = $null
     try {
-        $before = Invoke-Command -Session $session -ArgumentList $scratchBytes -ScriptBlock {
+        $before = Invoke-Command -Session $session -ArgumentList $(if ($BuiltInCarve) { -1 } else { $scratchBytes }) -ScriptBlock {
             param($scratchBytes)
             $c = Get-Volume -DriveLetter C
             # The working volume: labelled N2R_SCRATCH, under a letter. Where
@@ -415,7 +428,7 @@ try {
             $windowsDisk = (Get-Partition -DriveLetter C).DiskNumber
             $first = ''; $state = ''; $changed = @(); $done = @{}
             $began = Get-Date; $deadline = $began.AddMinutes(2)
-            while ($true) {
+            while ($scratchBytes -ge 0) {
                 $scratch = Get-Volume | Where-Object { $_.FileSystemLabel -eq 'N2R_SCRATCH' -and "$($_.DriveLetter)" -match '^[A-Za-z]$' } | Select-Object -First 1
                 if ($scratch) { break }
                 $disks = @(Get-Disk | Where-Object { $_.Size -eq $scratchBytes -and $_.Number -ne $windowsDisk })
@@ -457,7 +470,9 @@ try {
         Say "running Windows: C: is $($before.filesystem), serial $($before.serial), build $($before.build); working disk $($before.scratch); RAM free $($before.free_gb) GB"
         if ($before.working_disk.first_seen) { Say "the working volume was not under a letter when Windows came up ($($before.working_disk.first_seen)); after $($before.working_disk.seconds) s: $(if (@($before.working_disk.changed).Count) { @($before.working_disk.changed) -join '; ' } else { 'nothing changed by the harness' })" }
         if ($before.filesystem -ne 'NTFS') { throw "C: is $($before.filesystem), not NTFS" }
-        if ($before.scratch -notmatch '^[A-Z]:$') { throw "the running Windows has no volume labelled N2R_SCRATCH under a letter after $($before.working_disk.seconds) s: $($before.working_disk.last_seen)" }
+        $cBefore = Invoke-Command -Session $session -ScriptBlock { (Get-Partition -DriveLetter C).Size }
+        if ($BuiltInCarve) { $before.scratch = 'C:\n2r'; $null = Invoke-Command -Session $session -ScriptBlock { New-Item -ItemType Directory -Force -Path 'C:\n2r' } }
+        elseif ($before.scratch -notmatch '^[A-Z]:$') { throw "the running Windows has no volume labelled N2R_SCRATCH under a letter after $($before.working_disk.seconds) s: $($before.working_disk.last_seen)" }
         if ($GuestScript) {
             $printed = Invoke-Command -Session $session -FilePath $GuestScript 2>&1 | Out-String -Width 400
             [IO.File]::WriteAllText((Join-Path $records 'guest-script.txt'), $printed, [Text.UTF8Encoding]::new($false))
@@ -472,6 +487,7 @@ try {
         $swept = Invoke-Command -Session $session -ArgumentList $before.scratch -ScriptBlock {
             param($scratch)
             $removed = @(); $kept = @()
+            if ($scratch.Length -ne 2) { return [pscustomobject]@{ removed = $removed; kept = $kept; free_gb = [Math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1) } }
             $old = @(Get-ChildItem -LiteralPath "$scratch\" -Directory -Force -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -like 'runs-*' -or $_.Name -like 'ntfs2refs-preparation-cancel-*' -or $_.Name -like 'ntfs2refs-recovery-*' })
             foreach ($directory in $old) {
@@ -489,7 +505,7 @@ try {
         Say "working volume $($before.scratch): $(@($swept.removed).Count) folder(s) of earlier attempts removed$(if (@($swept.kept).Count) { ", $(@($swept.kept).Count) could not be removed ($(@($swept.kept) -join '; '))" }); $($swept.free_gb) GB free"
         $runs = "$($before.scratch)\runs-$Name"
         # The boot partition: FAT32, letter B, on the 1 GB disk.
-        $bootLetter = if ($SameDiskGB) { 'B' } else { Invoke-Command -Session $session -ScriptBlock {
+        $bootLetter = if ($SameDiskGB) { 'B' } elseif ($BuiltInCarve) { '' } else { Invoke-Command -Session $session -ScriptBlock {
             $disk = Get-Disk | Where-Object { $_.Size -eq 1GB } | Select-Object -First 1
             if (-not $disk) { throw 'no 1 GB boot disk in the guest' }
             if ($disk.PartitionStyle -eq 'RAW') { $null = Initialize-Disk -Number $disk.Number -PartitionStyle GPT }
@@ -501,7 +517,17 @@ try {
         Say "boot partition: $($bootLetter): (FAT32, $(if ($SameDiskGB) { 'on the Windows disk' } else { '1 GB disk' }))"
         Invoke-Command -Session $session -ScriptBlock { $null = New-Item -ItemType Directory -Force -Path 'C:\n2r' }
         Copy-Item -ToSession $session -LiteralPath $Binary -Destination 'C:\n2r\ntfs2refs.exe'
+        if ($Listing) {
+            $manifestBinary = Join-Path (Split-Path -Parent $Binary) 'lab-volume-manifest.exe'
+            if (-not (Test-Path -LiteralPath $manifestBinary)) { throw "Listing tool not found beside the converter: $manifestBinary" }
+            Copy-Item -ToSession $session -LiteralPath $manifestBinary -Destination "$($before.scratch)\lab-volume-manifest.exe"
+            $listed = Invoke-Command -Session $session -ArgumentList "$($before.scratch)\lab-volume-manifest.exe", "$($before.scratch)\listing-before-$Name.jsonl" -ScriptBlock {
+                param($exe, $output) $text = & $exe capture --root 'C:\' --output $output 2>&1; "exit ${LASTEXITCODE}: $($text -join ' ')" }
+            $verdict.listing_before = $listed
+            Say "C: listed before the run: $listed"
+        }
         $arguments = @('--drive', 'C', '--scratch-directory', $runs, '--boot-partition', $bootLetter, '--yes', '--volume-serial', $before.serial) + $ConverterArgs
+        if ($BuiltInCarve) { $arguments = @('--drive', 'C', '--yes', '--volume-serial', $before.serial) + $ConverterArgs }
         if ($Diagnose) { $arguments += '--diagnose' }
         $verdict.converter_arguments = $arguments
         Say "running: ntfs2refs $($arguments -join ' ')"
@@ -591,6 +617,12 @@ try {
             # (The working volume may have another letter than before the restart.)
             $found = Invoke-Command -Session $back -ArgumentList $before.scratch, $Name -ScriptBlock {
                 param($scratch, $name)
+                if ($scratch.Length -ne 2) {
+                    # The converter's own partitions: the report is where the give-back kept it.
+                    $kept = Get-ChildItem -LiteralPath 'C:\ProgramData\ntfs2refs\runs' -Recurse -Filter 'session-result.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($kept) { return [pscustomobject]@{ staging = $kept.DirectoryName; report = [string](Get-Content -LiteralPath $kept.FullName -Raw) } }
+                    return
+                }
                 $volume = Get-Volume | Where-Object { $_.FileSystemLabel -eq 'N2R_SCRATCH' -and $_.DriveLetter } | Select-Object -First 1
                 $root = if ($volume) { "$($volume.DriveLetter):" } else { $scratch }
                 $staging = "$root\runs-$name\n2r-running"
@@ -687,6 +719,45 @@ try {
             } else {
                 $verdict.outcome = if ($after.filesystem -eq $expected -and $converterEnded -eq 0 -and $healthy) { 'PASSED' } elseif ($converterEnded -ne 0) { "CONVERTER-EXIT-$converterEnded" }
                     elseif ($after.filesystem -ne $expected) { "C-IS-$($after.filesystem)" } else { "C-IS-$($after.filesystem)-$($after.health)" }
+            }
+            if ($BuiltInCarve) {
+                # The give-back: the partitions gone and C: its size again, within three minutes.
+                $gave = Invoke-Command -Session $back -ArgumentList $cBefore -ScriptBlock {
+                    param($size)
+                    $deadline = (Get-Date).AddMinutes(3)
+                    do {
+                        $left = @(Get-Volume | Where-Object { $_.FileSystemLabel -in 'N2R_WORK', 'N2R_BOOT' })
+                        $now = (Get-Partition -DriveLetter C).Size
+                        if (-not $left -and $now -ge $size) { break }
+                        Start-Sleep -Seconds 10
+                    } while ((Get-Date) -lt $deadline)
+                    $log = 'C:\ProgramData\ntfs2refs\same-disk\give-back.log'
+                    [pscustomobject]@{ partitions_left = @($left | ForEach-Object { "$($_.FileSystemLabel)" }); c_bytes = $now; c_bytes_before = $size
+                        log = if (Test-Path -LiteralPath $log) { [string](Get-Content -LiteralPath $log -Raw) } else { '' } }
+                }
+                $verdict.give_back = $gave
+                $verdict.gave_back = (-not @($gave.partitions_left).Count) -and $gave.c_bytes -ge $gave.c_bytes_before
+                if ($verdict.outcome -eq 'PASSED' -and -not $verdict.gave_back) { $verdict.outcome = 'CONVERTED-BUT-NOT-GIVEN-BACK' }
+                Say ("give-back: {0}; C: {1:N2} GB (before the run {2:N2} GB); its log: {3}" -f $(if (@($gave.partitions_left).Count) { "STILL THERE: $(@($gave.partitions_left) -join ', ')" } else { 'the run''s partitions are gone' }),
+                    ($gave.c_bytes / 1GB), ($gave.c_bytes_before / 1GB), (("$($gave.log)" -replace '\s+', ' ').Trim()))
+            }
+            if ($Listing) {
+                try {
+                    $root = if ($BuiltInCarve) { 'C:\n2r' } else { $found.staging.Substring(0, 2) }
+                    $compared = Invoke-Command -Session $back -ArgumentList $root, $Name -ScriptBlock {
+                        param($root, $name)
+                        $exe = "$root\lab-volume-manifest.exe"
+                        $listed = & $exe capture --root 'C:\' --output "$root\listing-after-$name.jsonl" 2>&1
+                        $summary = & $exe compare --before "$root\listing-before-$name.jsonl" --after "$root\listing-after-$name.jsonl" --report "$root\listing-report-$name.json" 2>&1
+                        [pscustomobject]@{ listed = ($listed -join ' '); exit = $LASTEXITCODE; summary = ($summary -join ' ') }
+                    }
+                    $verdict.listing = [ordered]@{ after = $compared.listed; exit = $compared.exit; summary = $compared.summary }
+                    Say "C: listed after the run: $($compared.listed)"
+                    Say "before/after comparison (exit $($compared.exit)): $($compared.summary)"
+                    foreach ($leaf in "listing-report-$Name.json", "listing-before-$Name.jsonl", "listing-after-$Name.jsonl") {
+                        try { Copy-Item -FromSession $back -LiteralPath "$root\$leaf" -Destination $records -ErrorAction Stop } catch { Say "could not keep ${leaf}: $($_.Exception.Message)" }
+                    }
+                } catch { Say "the listing comparison failed: $($_.Exception.Message)" }
             }
         } finally { Remove-PSSession $back -ErrorAction SilentlyContinue }
         if ($Acceptance -and $after.filesystem -eq 'ReFS' -and $verdict.outcome -in 'PASSED', 'CUT-RECOVERED-TO-REFS') {

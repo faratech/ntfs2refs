@@ -792,7 +792,19 @@ impl VerifiedWindowsAliases {
             false,
             false,
         )?;
-        match ctl(&physical, 0x00070024, &[], 0) {
+        // The source of a same-disk run is write-protected as a volume,
+        // its disk stays writable (`same_disk::source_attributes`).
+        let same_disk = crate::same_disk::source_attributes(
+            binding.disk_number,
+            binding.identity.partition_offset,
+        )
+        .is_some();
+        match ctl(
+            if same_disk { volume } else { &physical },
+            0x00070024,
+            &[],
+            0,
+        ) {
             Err(error) if error.raw_os_error() == Some(19) => {}
             Err(error) => return Err(error),
             Ok(_) => {

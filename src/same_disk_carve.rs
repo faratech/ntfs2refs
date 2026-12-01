@@ -59,16 +59,19 @@ fn home(os_root: &str) -> PathBuf {
 /// and the run's other files (4.3 GB); 9.0 GB after it (nz33-release).
 ///
 /// A run that keeps the image to its end (`--verify thorough`,
-/// `--recheck-everything`) gets what is in use, an eighth more and 2 GiB.
-/// A thorough run keeps every old byte in its journal and has not been
-/// measured on its own disk; with a second disk this volume's thorough
-/// conversion held 27.7 GB at its peak. (Fast runs that kept the image used
-/// 18.0 to 19.1 GB: nz20-builtin, nz26-reach, nz27-hold-valid, nz28-carve22.)
+/// `--recheck-everything`) gets what a run is given on another disk: twice
+/// what is in use and a third of that (at most 16 GiB) more. A thorough
+/// run does not move files out of the new file system's zone first and
+/// keeps every old byte in its journal; on a partition of what is in use,
+/// an eighth more and 2 GiB (29 GB) it stopped in its capture with the
+/// image at 19.6 GB and its other files at 4.7 GB (lab nz41-thorough,
+/// #357). How much it needs on its own disk has not been measured.
 pub(crate) fn working_bytes(in_use: u64, releases_image: bool) -> u64 {
     if releases_image {
         (in_use - in_use / 8 * 3).saturating_add(2 << 30)
     } else {
-        in_use.saturating_add(in_use / 8).saturating_add(2 << 30)
+        let twice = in_use.saturating_mul(2);
+        twice.saturating_add((twice / 3).min(16 << 30))
     }
 }
 
@@ -412,7 +415,10 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
 
     #[test]
     fn the_working_storage_follows_what_is_in_use() {
-        assert_eq!(super::working_bytes(24 << 30, false), 29 << 30);
+        assert_eq!(
+            super::working_bytes(24 << 30, false),
+            (48 << 30) + (16 << 30)
+        );
         assert_eq!(super::working_bytes(24 << 30, true), 17 << 30);
         assert_eq!(super::working_bytes(0, true), 2 << 30);
     }

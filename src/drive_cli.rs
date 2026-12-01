@@ -871,6 +871,49 @@ mod windows {
         selected: &drive_inventory::PartitionSelection,
         mode: crate::execution_mode::ExecutionMode,
     ) -> Result<u8> {
+        // From the carve to the restart: a run that ends in between gives
+        // its partitions back at once (#354).
+        let mut carved = false;
+        let result = running_windows_prepared(args, inventory, selected, mode, &mut carved);
+        if !carved {
+            return result;
+        }
+        println!("The run ends before its restart, so the partitions it made are given back.");
+        let given_back = match crate::same_disk_carve::give_back() {
+            Ok(_) if !crate::same_disk_carve::is_carved() => return match result {
+                Ok(code) => {
+                    println!("Nothing else was changed.");
+                    Ok(code)
+                }
+                Err(error) => Err(error),
+            },
+            Ok(_) => "they are kept for now (see above)".to_owned(),
+            Err(error) => format!("they could not be given back now ({error:#})"),
+        };
+        let still = format!(
+            "The run's partitions are still on the disk: {given_back}. Windows gives them back at its next start; `ntfs2refs --give-back-working-storage` does it at once. Nothing else was changed."
+        );
+        match result {
+            Ok(code) => {
+                println!("{still}");
+                Ok(code)
+            }
+            Err(error) => Err(anyhow::anyhow!(
+                "{}",
+                format!("{error:#}").replace("Nothing was changed.", &still)
+            )),
+        }
+    }
+
+    /// `running_windows_route`, with `carved` set while the run's own
+    /// partitions are on the disk and the machine has not restarted.
+    fn running_windows_prepared(
+        args: &DriveArgs,
+        inventory: &drive_inventory::DriveInventory,
+        selected: &drive_inventory::PartitionSelection,
+        mode: crate::execution_mode::ExecutionMode,
+        carved: &mut bool,
+    ) -> Result<u8> {
         ensure!(
             !args.check,
             "--check reads a volume that stays online; the running Windows is checked in its recovery environment, with --diagnose. Nothing was changed."
@@ -969,6 +1012,7 @@ mod windows {
                 }
                 let os_root = format!("{letter}:\\");
                 let (directory, boot) = crate::same_disk_carve::carve(letter, working, &os_root)?;
+                *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
                 (carved_scratch.as_path(), &fresh_inventory, Some(boot))
@@ -983,7 +1027,7 @@ mod windows {
             .with_context(|| format!("the free space of {scratch_root} could not be read"))?;
         let twice = in_use.saturating_mul(2);
         // Working storage on the Windows disk itself: what the lab's
-        // Windows volume took (about 30 GB for 22.9 GB in use), plus 2 GiB.
+        // Windows volume took, with headroom (`same_disk_carve::working_bytes`).
         // Elsewhere twice what is in use and a reserve, as below.
         let on_windows_disk = inventory.disks.iter().any(|disk| {
             disk.disk_number == selected.disk_number
@@ -1125,7 +1169,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             "Restart now to convert this Windows? [y/N]"
         };
         if !confirm(prompt)? {
-            println!("Nothing was changed.");
+            if !*carved {
+                println!("Nothing was changed.");
+            }
             return Ok(0);
         }
         crate::running_windows::stage_and_restart(&crate::running_windows::Request {
@@ -1143,6 +1189,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             same_disk,
             windows_partition_offset: selected.partition.offset_bytes,
         })?;
+        *carved = false;
         Ok(0)
     }
     /// Administrator rights, asked before a disk is opened. Without them the

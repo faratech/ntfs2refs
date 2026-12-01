@@ -197,6 +197,17 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<(PathBu
     Ok((run_directory, boot_letter))
 }
 
+/// Whether a run's partitions are on this machine's Windows disk now.
+pub(crate) fn is_carved() -> bool {
+    n2r_win32::current_windows_directory()
+        .ok()
+        .and_then(|windows| {
+            let root = format!("{}\\", windows.to_string_lossy().get(..2)?);
+            Some(home(&root).join("carve.json").exists())
+        })
+        .unwrap_or(true)
+}
+
 /// Removes the partitions under these letters and grows `windows` over
 /// what they took.
 fn remove(letters: &[char], windows: char) -> Result<()> {

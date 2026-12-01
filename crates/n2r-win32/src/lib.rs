@@ -74,6 +74,7 @@ pub mod progress;
 pub mod projfs_lab_provider;
 #[cfg(windows)]
 pub(crate) mod query_scratch;
+pub mod shadow_blocks;
 pub mod stack_sampler;
 pub mod system_dll;
 #[cfg(windows)]

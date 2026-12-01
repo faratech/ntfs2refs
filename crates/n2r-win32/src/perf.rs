@@ -559,6 +559,8 @@ fn file_step_memory(
 /// backing file as allocated, the run folder's other files, and what is
 /// free on the working volume, in bytes.
 pub struct StorageSample {
+    /// The shadow disk's allocated bytes in each tenth of it, where it says.
+    pub shadow_tenths: Option<[u64; 10]>,
     pub shadow_allocated: u64,
     pub run_files: u64,
     pub volume_free: u64,
@@ -600,6 +602,16 @@ fn sample_storage(at: &str) {
         gb(sample.run_files),
         gb(sample.volume_free)
     );
+    if let Some(tenths) = sample.shadow_tenths {
+        let parts: Vec<String> = tenths
+            .iter()
+            .map(|bytes| format!("{:.2}", gb(*bytes)))
+            .collect();
+        timing_line!(
+            "shadow-blocks: {at} | GB allocated in each tenth of the disk: {}",
+            parts.join(" ")
+        );
+    }
 }
 
 /// Starts a named step inside the current phase; the previous step ends.

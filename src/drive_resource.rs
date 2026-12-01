@@ -206,12 +206,20 @@ pub(crate) fn convert_owned_with_provider_commitment(
     if let Some(meter) = &staging_meter {
         let meter = meter.try_clone()?;
         let folder = run.to_path_buf();
+        let (shadow_disk, shadow_bytes) =
+            (pair.shadow.disk_number, pair.shadow.identity.disk_bytes);
         n2r_win32::perf::set_storage_probe(Box::new(move || {
             let shadow = meter.observe().ok()?.backing_file;
             let free = n2r_win32::resource_native::observe_available_resources(&folder)
                 .ok()?
                 .scratch_available_bytes;
             Some(n2r_win32::perf::StorageSample {
+                shadow_tenths: n2r_win32::shadow_blocks::allocated_by_tenth(
+                    shadow_disk,
+                    shadow_bytes,
+                )
+                .ok()
+                .map(|(tenths, _)| tenths),
                 shadow_allocated: shadow.allocation_bytes,
                 run_files: crate::artifact_arena::folder_bytes(&folder)
                     .saturating_sub(shadow.file_bytes),

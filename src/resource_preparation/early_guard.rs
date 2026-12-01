@@ -229,6 +229,18 @@ pub(crate) fn cancel_preparation(
             .is_some_and(|n| n <= resources.ram_bytes),
         "preparation cancellation exceeds observed RAM budget"
     );
+    cancel_within(path, sha, maximum, events)
+}
+
+/// `cancel_preparation` where the machine has no budget a conversion could
+/// work in, which a cancellation does not need: it reads the preparation's
+/// record, of at most `maximum` bytes, and gives the volume back.
+pub(crate) fn cancel_within(
+    path: &Path,
+    sha: [u8; 32],
+    maximum: u64,
+    events: &mut Vec<NativeEvent>,
+) -> Result<serde_json::Value> {
     let mut native = PreparationGuard::open(path, sha, maximum, true).with_context(|| {
         format!(
             "preparation cancellation: opening the preparation's record {} and the volumes it names",

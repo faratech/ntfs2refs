@@ -869,36 +869,73 @@ pub(super) fn recover_preparation_in_workspace(
     let log = output.join("native-events.log");
     let log_ram = FilePreparationObserver::required_ram(&log)?;
     let keep = reserve(space.scratch_available_bytes);
-    let mut observer = FilePreparationObserver::create(
+    // The log is a record of the cancellation, not a condition of it. A run
+    // that stopped because its working volume was full is cancelled on that
+    // full volume (lab nz55-records-base: no room for the log, so the volume
+    // was not given back and the machine waited for a person).
+    let mut observer = match FilePreparationObserver::create(
         &log,
         &pair,
         &journal,
         aligned(space.scratch_available_bytes / 64),
         log_ram,
         keep,
-    )
-    .with_context(|| {
-        format!(
-            "preparation cancellation: creating its log {}",
-            log.display()
-        )
-    })?;
+    ) {
+        Ok(observer) => Some(observer),
+        Err(error) => {
+            eprintln!(
+                "The cancellation keeps no log of its own ({}: {error:#}); the volume is given back without one.",
+                log.display()
+            );
+            None
+        }
+    };
     let result = (|| -> Result<serde_json::Value> {
         let actual = n2r_win32::resource_native::observe_available_resources(&output)?;
-        let scratch = actual
-            .scratch_available_bytes
-            .checked_sub(keep)
-            .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
-            .context("preparation cancellation cannot preserve evidence and free-space reserves")?;
-        let resources = budget(actual, aligned(scratch / 2), observer.ram_bytes())?;
-        let mut events = Vec::new();
-        let cancelled = crate::resource_preparation::early_guard::cancel_preparation(
-            &intent,
-            checksum,
-            resources,
-            &mut events,
+        let scratch = match &observer {
+            Some(observer) => actual
+                .scratch_available_bytes
+                .checked_sub(keep)
+                .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
+                .context(
+                    "preparation cancellation cannot preserve evidence and free-space reserves",
+                )?,
+            // Nothing is written without the log.
+            None => actual.scratch_available_bytes.saturating_sub(keep),
+        };
+        let resources = budget(
+            actual,
+            aligned(scratch / 2),
+            observer
+                .as_ref()
+                .map_or(log_ram, |observer| observer.ram_bytes()),
         );
-        let recorded = observer.native_events("preparation-cancellation", &mut events);
+        let mut events = Vec::new();
+        // A full working volume leaves no budget a conversion could work in
+        // (lab nz60-full-partition); a cancellation writes nothing there.
+        let cancelled = match resources {
+            Ok(resources) => crate::resource_preparation::early_guard::cancel_preparation(
+                &intent,
+                checksum,
+                resources,
+                &mut events,
+            ),
+            Err(error) => {
+                eprintln!(
+                    "The cancellation works without a budget of working storage ({error:#})."
+                );
+                crate::resource_preparation::early_guard::cancel_within(
+                    &intent,
+                    checksum,
+                    1 << 20,
+                    &mut events,
+                )
+            }
+        };
+        let recorded = match observer.as_mut() {
+            Some(observer) => observer.native_events("preparation-cancellation", &mut events),
+            None => Ok(()),
+        };
         let cancelled = cancelled?;
         if let Err(error) = recorded {
             eprintln!(
@@ -907,13 +944,16 @@ pub(super) fn recover_preparation_in_workspace(
         }
         Ok(cancelled)
     })();
-    match observer.finish() {
-        Ok(evidence) => {
+    match observer.as_mut().map(FilePreparationObserver::finish) {
+        Some(Ok(evidence)) => {
             if let Err(error) = save(&output.join("native-events-summary.json"), &evidence) {
                 eprintln!("Could not save preparation cancellation evidence: {error}");
             }
         }
-        Err(error) => eprintln!("Could not close preparation cancellation evidence: {error}"),
+        Some(Err(error)) => {
+            eprintln!("Could not close preparation cancellation evidence: {error}")
+        }
+        None => {}
     }
     let cancelled = result?;
     if let Err(error) = save(&output.join("result.json"), &cancelled) {

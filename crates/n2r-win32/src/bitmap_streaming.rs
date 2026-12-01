@@ -204,6 +204,14 @@ impl Summary {
 /// The complete map is never retained, and these bounds grant no write access.
 pub fn source_limits(expected_clusters: u64) -> io::Result<Limits> {
     let max_pages = 131_072;
+    // A volume has at most one allocated range for every two clusters. A
+    // fixed 65,536 refused the verification of a converted Windows volume of
+    // 31.7 GiB with 23 GB in use (the lab's first conversion with no second
+    // disk); the collector grows its list with the ranges it finds, so the
+    // ceiling only bounds a volume that is all fragments.
+    let max_allocated_ranges = usize::try_from(expected_clusters.div_ceil(2))
+        .unwrap_or(usize::MAX)
+        .clamp(65_536, MOST_ALLOCATED_RANGES);
     let max_returned_bytes = expected_clusters
         .div_ceil(8)
         .checked_mul(2)
@@ -213,9 +221,14 @@ pub fn source_limits(expected_clusters: u64) -> io::Result<Limits> {
         max_bitmap_bytes: MAX_STREAM_BITMAP_BYTES,
         max_pages,
         max_returned_bytes,
-        max_allocated_ranges: 65_536,
+        max_allocated_ranges,
     })
 }
+
+/// The most allocated ranges a bitmap without a resource budget is read
+/// into: 16 Mi ranges of 16 bytes, 256 MiB, for a volume that is fragments
+/// throughout.
+const MOST_ALLOCATED_RANGES: usize = 16 << 20;
 /// No image-sized bitmap allocation is admitted here. Native pages remain
 /// fixed windows; only maximal allocation intervals occupy the explicit row
 /// budget. Strict byte progress bounds calls by the actual bitmap byte domain.
@@ -484,7 +497,10 @@ impl Collector {
             last.clusters += clusters;
         } else {
             if self.ranges.len() >= self.limits.max_allocated_ranges {
-                return Err(bad("streaming bitmap allocation-range budget exhausted"));
+                return Err(bad(&format!(
+                    "the volume bitmap has more than {} allocated ranges (at cluster {starting_lcn} of {}), its reading's budget",
+                    self.limits.max_allocated_ranges, self.expected
+                )));
             }
             if let Some(maximum) = self.range_capacity_limit {
                 if self.ranges.len() == self.ranges.capacity() {

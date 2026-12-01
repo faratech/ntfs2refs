@@ -47,7 +47,17 @@ pub(super) fn fund_observed_handles(budget: ResourceBudget, demand: Option<u64>)
     }
     budget
 }
+/// What a run leaves free on its working volume, of `bytes` free there: a
+/// quarter, up to 16 GiB, for the Windows and programs that share it. A
+/// same-disk run's working partition was made for the run alone, in a
+/// recovery environment where nothing else writes to it: a sixty-fourth, up
+/// to 512 MiB, for its file system's own metadata. (A quarter kept 7.2 GiB
+/// of the lab's 29 GiB working partition free, and its conversion ran short
+/// of working storage by 65 KB.)
 pub(super) fn reserve(bytes: u64) -> u64 {
+    if n2r_win32::same_disk::active().is_some() {
+        return (bytes / 64).min(512 * 1024 * 1024);
+    }
     (bytes / 4).min(16 * 1024 * 1024 * 1024)
 }
 

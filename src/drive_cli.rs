@@ -2587,7 +2587,16 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             &run,
             verification_policy,
-            if minimize_scratch {
+            // Working storage on the source's own disk is as little as the
+            // run can do with: the old contents of unused NTFS space are not
+            // kept in the journal (their 4 KiB hashes are), as with
+            // --minimize-scratch. A rollback restores every file and all
+            // metadata; what unused space held may change. Not with thorough
+            // verification, which keeps every old byte.
+            if minimize_scratch
+                || n2r_win32::same_disk::active().is_some()
+                    && !verification_policy.is_full_content()
+            {
                 crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
             } else {
                 crate::selected_capacity::SelectedCapacityPolicy::OldZeroActualBytesV1

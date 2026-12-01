@@ -126,7 +126,8 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
 /// had ("no independently free scratch span", nz44-fill9-keep6). It is a
 /// share of what is in use, not an amount: 9.6 GiB with 35.0 GiB and
 /// 7.6 GiB with 37.0 GiB stopped the same way (nz62-fill12-keep,
-/// nz63-fill14-keep). NTFS was restored each time.
+/// nz63-fill14-keep), and 8.6 GiB with 23.0 GiB passed (nz64-left8). NTFS
+/// was restored each time.
 pub(crate) fn keep_free(in_use: u64) -> u64 {
     (in_use / 3).max(8 << 30)
 }

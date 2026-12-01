@@ -1689,7 +1689,14 @@ where
                             );
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
                             // A shortage the run's own files explain is not waited for.
-                            p.require_available(&journal_root, space.available_bytes_to_caller.saturating_add(release_credit), arena.allocation_slack_bytes())
+                            // No more of it than the journal it stands
+                            // for: the next append and the floor are held
+                            // against what is free now.
+                            let credit = release_credit.min(
+                                p.projected_journal_bytes
+                                    .saturating_add(arena.allocation_slack_bytes()),
+                            );
+                            p.require_available(&journal_root, space.available_bytes_to_caller.saturating_add(credit), arena.allocation_slack_bytes())
                                 .map_err(|error| arena.reclassify_shortfall(error))?;
                             capture_progress.report(n2r_win32::progress::Update::new(
                                 n2r_win32::progress::Phase::TargetCapture,

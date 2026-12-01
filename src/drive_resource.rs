@@ -47,18 +47,10 @@ pub(super) fn fund_observed_handles(budget: ResourceBudget, demand: Option<u64>)
     }
     budget
 }
-/// What a run leaves free on its working volume, of `bytes` free there: a
-/// quarter, up to 16 GiB, for the Windows and programs that share it. A
-/// same-disk run's working partition was made for the run alone, in a
-/// recovery environment where nothing else writes to it: a sixty-fourth, up
-/// to 512 MiB, for its file system's own metadata. (A quarter kept 7.2 GiB
-/// of the lab's 29 GiB working partition free, and its conversion ran short
-/// of working storage by 65 KB.)
+/// What a run leaves free on its working volume, of `bytes` free there
+/// (`same_disk::working_floor`, which the shadow's floors follow too).
 pub(super) fn reserve(bytes: u64) -> u64 {
-    if n2r_win32::same_disk::active().is_some() {
-        return (bytes / 64).min(512 * 1024 * 1024);
-    }
-    (bytes / 4).min(16 * 1024 * 1024 * 1024)
+    n2r_win32::same_disk::working_floor(bytes)
 }
 
 /// Prove that the working volume can at least admit the journal format.
@@ -209,6 +201,24 @@ pub(crate) fn convert_owned_with_provider_commitment(
     } else {
         provider_commitment
     };
+    // Where the working storage goes, at every step boundary: the shadow's
+    // backing as allocated, the run's other files, and what is left free.
+    if let Some(meter) = &staging_meter {
+        let meter = meter.try_clone()?;
+        let folder = run.to_path_buf();
+        n2r_win32::perf::set_storage_probe(Box::new(move || {
+            let shadow = meter.observe().ok()?.backing_file;
+            let free = n2r_win32::resource_native::observe_available_resources(&folder)
+                .ok()?
+                .scratch_available_bytes;
+            Some(n2r_win32::perf::StorageSample {
+                shadow_allocated: shadow.allocation_bytes,
+                run_files: crate::artifact_arena::folder_bytes(&folder)
+                    .saturating_sub(shadow.file_bytes),
+                volume_free: free,
+            })
+        }));
+    }
     let provider_on_working_volume = backing_guard
         .as_ref()
         .map(|guard| guard.shares_volume_with(run))

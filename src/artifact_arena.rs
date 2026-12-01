@@ -104,7 +104,7 @@ impl std::error::Error for OwnScratchShortfall {}
 /// The bytes of every file under `folder`, at any depth: what a run folder
 /// holds, its shadow disk among them. Errors count as nothing; only asked
 /// when a reservation is already short.
-fn folder_bytes(folder: &Path) -> u64 {
+pub(crate) fn folder_bytes(folder: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(folder) else {
         return 0;
     };

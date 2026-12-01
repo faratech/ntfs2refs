@@ -1798,6 +1798,19 @@ where
         accounting["capture_index_allocation_basis"] =
             serde_json::json!("current retained readonly file metadata; telemetry only");
         events.observer.note(&accounting)?;
+        // What the journal holds, by class, beside the timing lines: where a
+        // conversion's working storage goes.
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        n2r_win32::perf::print_line(&format!(
+            "journal-classes: selected {:.2} GB | old zero {:.2} GB | source free {:.2} GB | new zero {:.2} GB | copy {:.2} GB | literal {:.2} GB | encoded journal {:.2} GB",
+            gb(journal.selected_bytes),
+            gb(journal.old_zero_bytes),
+            gb(journal.source_free_bytes),
+            gb(journal.new_zero_bytes),
+            gb(journal.copy_bytes),
+            gb(journal.literal_bytes),
+            gb(journal.journal_length)
+        ));
         events.phase("recovery-map-publication");
         let map_group = if prepared.recovery_maps_required(&expected)? {
             Some(arena.reserve_group(ArtifactGroup::Map, 0)?)

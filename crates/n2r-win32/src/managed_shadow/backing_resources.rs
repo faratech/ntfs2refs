@@ -79,8 +79,8 @@ fn require_disk(provider: &VirtualHandle, number: u32) -> io::Result<()> {
 
 impl BackingResourceGuard {
     /// Bind an actual held backing file to the currently attached native VHDX.
-    /// `minimum_free_bytes == 0` selects the existing quarter-free/16GiB policy
-    /// independently on this volume. No entire virtual disk is preallocated.
+    /// `minimum_free_bytes == 0` selects the working volume's floor
+    /// (`same_disk::working_floor`) independently on this volume. No entire virtual disk is preallocated.
     pub fn new(
         meter: StagingAllocationMeter,
         expected: &GeneralDiskBinding,
@@ -144,7 +144,7 @@ impl BackingResourceGuard {
         let root = volume_root(&before.backing_file.final_path)?;
         let available = crate::resource_native::observe_available_resources(Path::new(&root))?;
         let floor = if minimum_free_bytes == 0 {
-            (available.scratch_available_bytes / 4).min(16 << 30)
+            crate::same_disk::working_floor(available.scratch_available_bytes)
         } else {
             minimum_free_bytes
         };

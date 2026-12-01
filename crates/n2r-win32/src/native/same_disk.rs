@@ -464,6 +464,23 @@ pub fn settle() -> io::Result<u64> {
     Ok(attributes)
 }
 
+/// What a run leaves free on a working volume with `free` bytes free: a
+/// quarter, up to 16 GiB, for the Windows and the programs that share it.
+/// The working partition of a same-disk run was made for the run alone, in
+/// a recovery environment where nothing else writes to it: a sixty-fourth,
+/// up to 512 MiB, for its file system's own metadata. Every floor a run
+/// keeps on its working volume is this one: the run's own reserve, the
+/// shadow's creation and its backing's growth. (A quarter kept 7.5 GB of
+/// the lab's 29 GB working partition out of reach, and its same-disk
+/// conversions stopped short of working storage with 12.7 GB free.)
+pub fn working_floor(free: u64) -> u64 {
+    if active().is_some() {
+        (free / 64).min(512 << 20)
+    } else {
+        (free / 4).min(16 << 30)
+    }
+}
+
 /// The active same-disk exclusion, if any.
 pub fn active() -> Option<&'static SameDiskExclusion> {
     ACTIVE.get()

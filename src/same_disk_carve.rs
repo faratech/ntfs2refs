@@ -63,26 +63,55 @@ pub(crate) enum Working {
     Thorough,
 }
 
-/// The working storage a run of the Windows volume with `in_use` bytes in
-/// use is given on its own disk. Measured on the lab's volume (23.0 GiB in
-/// use, 303,000 objects with their short-name links):
+/// What a run's working partition is sized from: the Windows volume as it
+/// is before the run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Source {
+    /// Bytes in use.
+    pub in_use: u64,
+    /// The volume's bytes.
+    pub volume: u64,
+    /// The file records of its MFT, in use or not
+    /// (`ntfs_preparation::file_records`).
+    pub records: u64,
+}
+
+/// The working storage a run of the Windows volume is given on its own
+/// disk.
 ///
-/// - Image released: five eighths of what is in use and 2 GiB. The peak is
-///   the end of the capture, 14.4 GB: the image (10.1 GB) and the run's
-///   other files (4.3 GB); 9.0 GB after it (nz33-release).
-/// - Image kept: seven eighths and 2 GiB. 18.0 to 19.1 GB in four
-///   conversions (nz20-builtin, nz26-reach, nz27-hold-valid, nz28-carve22):
-///   the image (9.3 to 10.0 GB) and the other files (8.7 to 9.2 GB).
+/// What it holds follows the number of files, not the bytes in use. On the
+/// lab's volume (61.7 GiB, 148,000 file records) the peak of a run that
+/// gives its image up, the end of its capture, was 14.3 to 14.6 GB with 23,
+/// 28 and 30 GiB in use (nz40-final, nz42-fill5, nz45-fill7-keep6), and
+/// 18.0 and 18.1 GB with 100,000 files of 2 KiB more (248,000 records),
+/// under 8.3 and under long names (nz54-files100k-short,
+/// nz53-files100k-long): 36 KB a record, two thirds of it the new file
+/// system's image, and 9.2 GB that the records do not explain. A partition
+/// sized from the bytes in use was 0.2 GB short for those files
+/// (nz52-files100k-long).
+///
+/// - Image released: 44 KiB for every file record, a sixteenth of the
+///   volume, and 6 GiB. The last two stand for the 9.2 GB; how that part
+///   grows with the volume, or with the names of a volume's hard links, has
+///   not been measured on another volume.
+/// - Image kept: a quarter of what is in use more, for the journal beside
+///   the image: 18.0 to 19.1 GB in four conversions (nz20-builtin,
+///   nz26-reach, nz27-hold-valid, nz28-carve22).
 /// - Thorough: what a run is given on another disk, twice what is in use and
 ///   a third of that (at most 16 GiB) more. Not measured on its own disk: on
 ///   29 GB it stopped in its capture with the image at 19.6 GB and its
 ///   other files at 4.7 GB (nz41-thorough, #357).
-pub(crate) fn working_bytes(in_use: u64, working: Working) -> u64 {
+pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
+    let released = source
+        .records
+        .saturating_mul(44 << 10)
+        .saturating_add(source.volume / 16)
+        .saturating_add(6 << 30);
     match working {
-        Working::ImageReleased => (in_use - in_use / 8 * 3).saturating_add(2 << 30),
-        Working::ImageKept => (in_use - in_use / 8).saturating_add(2 << 30),
+        Working::ImageReleased => released,
+        Working::ImageKept => released.saturating_add(source.in_use / 4),
         Working::Thorough => {
-            let twice = in_use.saturating_mul(2);
+            let twice = source.in_use.saturating_mul(2);
             twice.saturating_add((twice / 3).min(16 << 30))
         }
     }
@@ -432,13 +461,24 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
     #[test]
     fn the_working_storage_follows_what_is_in_use() {
         use super::Working::*;
-        assert_eq!(super::working_bytes(24 << 30, ImageReleased), 17 << 30);
-        assert_eq!(super::working_bytes(24 << 30, ImageKept), 23 << 30);
+        let source = super::Source {
+            in_use: 24 << 30,
+            volume: 64 << 30,
+            records: 1 << 18,
+        };
+        // 262,144 records at 44 KiB are 11 GiB; a sixteenth of 64 GiB is 4.
+        assert_eq!(super::working_bytes(source, ImageReleased), 21 << 30);
+        assert_eq!(super::working_bytes(source, ImageKept), 27 << 30);
         assert_eq!(
-            super::working_bytes(24 << 30, Thorough),
+            super::working_bytes(source, Thorough),
             (48 << 30) + (16 << 30)
         );
-        assert_eq!(super::working_bytes(0, ImageReleased), 2 << 30);
+        // More data in the same files asks for no more.
+        let fuller = super::Source {
+            in_use: 48 << 30,
+            ..source
+        };
+        assert_eq!(super::working_bytes(fuller, ImageReleased), 21 << 30);
     }
 
     #[test]

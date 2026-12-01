@@ -991,6 +991,12 @@ mod windows {
         let in_use = windows_space
             .total_bytes_available_to_caller
             .saturating_sub(windows_space.total_free_bytes);
+        let carve_source = crate::same_disk_carve::Source {
+            in_use,
+            volume: windows_space.total_bytes_available_to_caller,
+            records: n2r_win32::ntfs_preparation::file_records(letter)
+                .with_context(|| format!("counting the file records of {letter}:"))?,
+        };
         // No --scratch-directory: no second disk is needed. The run's working
         // storage and boot partition are carved out of this volume's own free
         // space, after a question of their own, and given back when Windows
@@ -1000,7 +1006,7 @@ mod windows {
         let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
             Some(scratch) => (scratch, inventory, args.boot_partition),
             None => {
-                let working = crate::same_disk_carve::working_bytes(in_use, working_kind);
+                let working = crate::same_disk_carve::working_bytes(carve_source, working_kind);
                 let carve = crate::same_disk_carve::carve_bytes(working);
                 crate::same_disk_carve::require_room(
                     letter,
@@ -1010,7 +1016,8 @@ mod windows {
                 )?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 println!(
-                    "There is no --scratch-directory, so the run works on this disk: it shrinks {letter}: by {:.1} GiB and makes a working partition ({}) and a boot partition ({}) in that space. When Windows is back they are removed and {letter}: grows over the space again.",
+                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {letter}: by {:.1} GiB and makes a working partition ({}) and a boot partition ({}) in that space. When Windows is back they are removed and {letter}: grows over the space again.",
+                    carve_source.records,
                     gib(carve),
                     crate::same_disk_carve::WORKING_LABEL,
                     crate::same_disk_carve::BOOT_LABEL
@@ -1047,7 +1054,7 @@ mod windows {
                 })
         });
         let wanted = if on_windows_disk {
-            crate::same_disk_carve::working_bytes(in_use, working_kind)
+            crate::same_disk_carve::working_bytes(carve_source, working_kind)
         } else {
             twice.saturating_add((twice / 3).min(16 << 30))
         };

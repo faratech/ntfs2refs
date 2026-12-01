@@ -77,9 +77,12 @@ pub(crate) fn working_bytes(in_use: u64, releases_image: bool) -> u64 {
 
 /// What has to stay free on the Windows volume once it is shrunk: the new
 /// file system's own metadata and the room its placement moves data
-/// through. The lab's volume (23.0 GiB in use) stopped with 4.7 GiB free
-/// ("no independently free scratch span"): a third of what is in use, and
-/// at least 8 GiB.
+/// through. A third of what is in use, and at least 8 GiB. In the lab, with
+/// files written to the volume first and this rule lowered for the trial:
+/// 9.9 GiB left free with 30.0 GiB in use passed (nz45-fill7-keep6), and
+/// 6.6 GiB with 32.0 GiB stopped seven minutes in, as 4.7 GiB with 23.0 GiB
+/// had ("no independently free scratch span", nz44-fill9-keep6); NTFS was
+/// restored each time.
 pub(crate) fn keep_free(in_use: u64) -> u64 {
     (in_use / 3).max(8 << 30)
 }

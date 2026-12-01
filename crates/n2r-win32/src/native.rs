@@ -2177,6 +2177,8 @@ pub struct GeneralFrozenPartition {
     // The storage profile, asked of Windows once (three queries) and kept:
     // the disk is frozen and its passes ask for it many times.
     io_profile: std::sync::OnceLock<crate::io_profile::IoProfile>,
+    // Set by `release`: the device is given up, and nothing reads it again.
+    released: bool,
 }
 
 /// Read-only view of an activated, persistently offline journal target. Unlike
@@ -2688,6 +2690,7 @@ impl GeneralExclusiveRecoveryTarget {
                     freeze_observation: None,
                     allocation_capture: None,
                     io_profile: Default::default(),
+                    released: false,
                     file,
                     binding,
                     frozen_state,
@@ -2934,6 +2937,7 @@ impl GeneralFrozenPartition {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         })
     }
 
@@ -2965,6 +2969,7 @@ impl GeneralFrozenPartition {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         })
     }
 
@@ -3040,6 +3045,9 @@ impl GeneralFrozenPartition {
     }
 
     pub fn revalidate_route(&self, events: &mut Vec<NativeEvent>) -> io::Result<()> {
+        if self.released {
+            return Ok(());
+        }
         if general_disk_state(&self.file, &self.binding, events)? != self.frozen_state {
             return Err(invalid("general frozen route changed"));
         }
@@ -3054,7 +3062,37 @@ impl GeneralFrozenPartition {
         &self.binding
     }
 
+    /// Gives the device up for good: a frozen shadow whose capture has ended
+    /// and which nothing reads again (the journal's new bytes are in the
+    /// capture's own files). The state is observed a last time; from here on
+    /// `state` answers with it, the disk being no longer there to ask, and
+    /// every read is refused.
+    pub fn release(&mut self, events: &mut Vec<NativeEvent>) -> io::Result<()> {
+        self.state(events)?;
+        self.file = File::open("NUL")?;
+        self.ahead = ReadAhead::default();
+        self.released = true;
+        Ok(())
+    }
+
+    /// Whether `release` gave the device up.
+    pub fn is_released(&self) -> bool {
+        self.released
+    }
+
+    fn refuse_released(&self) -> io::Result<()> {
+        if self.released {
+            return Err(io::Error::other(
+                "the shadow was released when its capture ended; nothing may read it afterwards",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn state(&self, events: &mut Vec<NativeEvent>) -> io::Result<GeneralDiskState> {
+        if self.released {
+            return Ok(self.frozen_state.clone());
+        }
         let state = general_disk_state(&self.file, &self.binding, events)?;
         if state != self.frozen_state {
             return Err(invalid("general frozen route changed"));
@@ -4307,6 +4345,7 @@ impl GeneralJournaledPartition {
                 freeze_observation: None,
                 allocation_capture: None,
                 io_profile: Default::default(),
+                released: false,
                 file,
                 binding,
                 frozen_state,
@@ -4912,6 +4951,7 @@ impl Read for GeneralFrozenPartition {
                 return Ok(wanted);
             }
         }
+        self.refuse_released()?;
         let _timed = crate::perf::scope(crate::perf::Point::DeviceRead);
         let aligned = self.position / GRANULE * GRANULE;
         let prefix = (self.position - aligned) as usize;
@@ -5047,6 +5087,7 @@ impl GeneralFrozenPartition {
         count: usize,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<Vec<GeneralFrozenLane>> {
+        self.refuse_released()?;
         let path = format!("\\\\.\\PhysicalDrive{}", self.binding.disk_number);
         (0..count)
             .map(|_| {
@@ -5940,6 +5981,7 @@ mod tests {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         }
     }
 
@@ -6207,6 +6249,7 @@ mod tests {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
             file,
             binding,
             frozen_state: GeneralDiskState {
@@ -6246,6 +6289,7 @@ mod tests {
                 freeze_observation: None,
                 allocation_capture: None,
                 io_profile: Default::default(),
+                released: false,
                 file,
                 binding: GeneralDiskBinding {
                     layout_profile: Default::default(),

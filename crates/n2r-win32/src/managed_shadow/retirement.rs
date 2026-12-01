@@ -152,7 +152,19 @@ impl ManagedShadow {
     /// Legacy/failure paths must retain ordinary permanent-attachment Drop.
     /// This cannot access a source disk or retire any journal/evidence file.
     pub fn retire_after_successful_v4(self) -> ShadowRetirementReceipt {
-        let mut receipt = self.retirement_receipt("owned-shadow-post-v4-retirement");
+        self.retire_frozen("owned-shadow-post-v4-retirement")
+    }
+
+    /// Consume this shadow once its capture has ended and every reader of it
+    /// has let go: nothing reads it afterwards (the journal's new bytes are
+    /// in the capture's own files), and the storage it holds is wanted for
+    /// the journal. It is frozen, as after finalization.
+    pub fn retire_after_capture(self) -> ShadowRetirementReceipt {
+        self.retire_frozen("owned-shadow-post-capture-retirement")
+    }
+
+    fn retire_frozen(self, kind: &'static str) -> ShadowRetirementReceipt {
+        let mut receipt = self.retirement_receipt(kind);
         let result = self.retire_owned(&mut receipt);
         match result {
             Ok(()) => receipt.success = true,

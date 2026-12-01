@@ -2621,12 +2621,40 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         })();
         let (before, provider_commitment) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => return Err(retire_failed_preparation(staged, &run, error)),
+            Err(error) => return Err(retire_failed_preparation(Some(staged), &run, error)),
         };
+        let shadow_binding = staged.binding().clone();
+        let staging_meter = staged.staging_allocation_meter();
+        // The shadow's owner, here and with the preparation: a run on the
+        // source's own disk gives the image up when its capture has ended
+        // (`ResourcePreparationRequest::release_shadow`), and what is left of
+        // the owner afterwards is retired below as before.
+        let staged = std::rc::Rc::new(std::cell::RefCell::new(Some(staged)));
+        let release_shadow = n2r_win32::same_disk::active().is_some().then(|| {
+            let staged = staged.clone();
+            let run = run.clone();
+            Box::new(move || -> Result<()> {
+                let owner = staged
+                    .borrow_mut()
+                    .take()
+                    .context("the working volume was already given up")?;
+                let retirement = owner.retire_after_capture();
+                if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
+                    eprintln!("The record of the working volume's removal could not be saved: {error:#}");
+                }
+                ensure!(
+                    retirement.success(),
+                    "the working volume could not be removed after its capture: stopped at {}: {}",
+                    retirement.phase(),
+                    retirement.error().unwrap_or("cleanup incomplete")
+                );
+                Ok(())
+            }) as Box<dyn FnOnce() -> Result<()>>
+        });
         let result = super::resource::convert_owned_with_provider_commitment(
             n2r_win32::general_layout::GeneralSourceShadowBinding {
                 source: before.binding.clone(),
-                shadow: staged.binding().clone(),
+                shadow: shadow_binding,
             },
             n2r_win32::journal_file::GeneralJournalStorageBinding {
                 disk: journal.binding.clone(),
@@ -2653,16 +2681,21 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             provider_commitment,
             0,
-            staged.staging_allocation_meter(),
+            staging_meter,
             mode,
             observed_handles,
+            release_shadow,
         );
+        // `None`: the image was given up when the capture ended.
+        let staged = staged.borrow_mut().take();
         let output = run.join("conversion");
         match result {
             Ok(super::resource::ConversionOutcome::Diagnosed(outcome)) => {
                 // The shadow was built only to be examined; nothing was
                 // published from it, so it is detached and removed.
-                let retirement = staged.retire_unpublished();
+                let retirement = staged
+                    .context("a diagnosis keeps its working volume to its end")?
+                    .retire_unpublished();
                 remove_plain_copies(&run);
                 if !retirement.success() {
                     eprintln!(
@@ -2696,20 +2729,23 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 // This live Ok comes only after V4 HND/native finalization
                 // returned and all construction/raw owners were released.
                 // Its replay is self-contained.
-                let retirement = staged.retire_after_successful_v4();
+                // Retired already where the image was given up after capture.
+                if let Some(staged) = staged {
+                    let retirement = staged.retire_after_successful_v4();
+                    if !retirement.success() {
+                        eprintln!(
+                            "Conversion completed; temporary shadow cleanup stopped at {}: {}. Preserve any remaining staging files. Raw rollback remains closed.",
+                            retirement.phase(),
+                            retirement.error().unwrap_or("cleanup incomplete")
+                        );
+                    }
+                    if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
+                        eprintln!(
+                            "Conversion completed; its temporary-shadow cleanup receipt could not be saved: {error}"
+                        );
+                    }
+                }
                 remove_plain_copies(&run);
-                if !retirement.success() {
-                    eprintln!(
-                        "Conversion completed; temporary shadow cleanup stopped at {}: {}. Preserve any remaining staging files. Raw rollback remains closed.",
-                        retirement.phase(),
-                        retirement.error().unwrap_or("cleanup incomplete")
-                    );
-                }
-                if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
-                    eprintln!(
-                        "Conversion completed; its temporary-shadow cleanup receipt could not be saved: {error}"
-                    );
-                }
                 // The source's actual post-handoff policy is independent of the
                 // temporary shadow's trust. Observation/report errors cannot
                 // reopen raw replay or invalidate an already closed handoff.
@@ -2873,11 +2909,23 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     }
 
     fn retire_failed_preparation(
-        staged: super::staging::StageOwner,
+        staged: Option<super::staging::StageOwner>,
         run: &std::path::Path,
         error: anyhow::Error,
     ) -> anyhow::Error {
         let shadow = run.join("shadow.vhdx");
+        let Some(staged) = staged else {
+            // Given up when the capture ended; its removal is on record.
+            remove_plain_copies(run);
+            if let Some(note) = crate::drive_plain_prefreeze::note(run) {
+                eprintln!("{note}");
+            }
+            eprintln!(
+                "The working volume had been detached and removed when its capture ended. The folder {} can be deleted after collecting any logs you want to keep.",
+                run.display()
+            );
+            return error;
+        };
         let retirement = staged.retire_unpublished();
         remove_plain_copies(run);
         if let Some(note) = crate::drive_plain_prefreeze::note(run) {

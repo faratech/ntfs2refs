@@ -14,6 +14,9 @@ use std::{
 pub const POINTS: &[&str] = &[
     // The shadow is built and the preparation guard is live; no publication.
     "preparation-shadow-built",
+    // A run on the source's own disk has given its shadow up after the
+    // capture; no journal yet, no publication.
+    "preparation-shadow-released",
     // The apply marker is durable and the source is writable; nothing written.
     "apply-activated",
     // Half of the changed ranges are written, none of them flushed.

@@ -259,6 +259,7 @@ pub(super) fn resume_preparation_in_workspace(
         "new_remaining_work_allowance_bytes":new_work,"source_collection_requested":false,
         "shadow_creation_requested":false,"source_write_authority":false}))?;
     let request = ResourcePreparationRequest {
+        release_shadow: None,
         pair: origin.pair.clone(),
         journal: origin.journal.clone(),
         resources: parent.resources,

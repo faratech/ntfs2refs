@@ -1060,6 +1060,15 @@ plain").
     new contents. It is not read again immediately before it is written.
   - **Short names.** The short-name links of a converted Windows volume are
     probed once.
+  - **The new volume's image, on a run with no second disk.** Once what the
+    image holds has been captured, a run that works on the source's own disk
+    detaches and deletes it, so that the image and the journal are not on
+    the working partition together. The later re-checks that the image's
+    disk is still the frozen one are answered by the state it had at that
+    moment. Nothing reads the image again (a read is refused), and the
+    captured files, which hold everything that was read from it, stay hashed
+    and held as before. A run cut off between that moment and its
+    publication is cancelled, not resumed.
 
   The converted volume is verified in full after the changes are written, in
   both modes. A diagnosis (`--diagnose`) leaves nothing out: it stops before

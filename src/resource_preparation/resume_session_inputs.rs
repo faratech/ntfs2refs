@@ -105,6 +105,7 @@ impl SavedPreparationRequest {
             "unsupported resume-session source or marker profile"
         );
         let value = ResourcePreparationRequest {
+            release_shadow: None,
             pair: self.pair,
             journal: self.journal,
             resources: self.resources,

@@ -70,6 +70,14 @@ impl StageOwner {
         }
     }
 
+    /// Called when the capture of a frozen shadow has ended and its readers
+    /// have let go of it: its storage is wanted for the journal.
+    pub(crate) fn retire_after_capture(self) -> RetirementReceipt {
+        match self {
+            Self::Vhdx(owner) => RetirementReceipt::Vhdx(owner.retire_after_capture()),
+        }
+    }
+
     /// Called only after live V4 HND/native finalization has succeeded and its
     /// construction/raw owners are closed. Failure never grants replay rights.
     pub(crate) fn retire_after_successful_v4(self) -> RetirementReceipt {

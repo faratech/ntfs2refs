@@ -188,7 +188,15 @@ pub(crate) struct ResourcePreparationRequest {
     pub minimum_free_bytes: u64,
     pub marker_profile: Option<SelectedMarkerProfile>,
     pub marker_use: MarkerStorageUse,
+    /// Detaches and deletes the shadow's image, from the owner of its
+    /// attachment; called once, when the capture has ended (`--verify fast`
+    /// conversions that are not resumed). `None`: the image stays to the end.
+    pub release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
 }
+
+/// The record, in a run's `conversion` folder, that its shadow was given up
+/// after the capture: such a run cannot be resumed, only cancelled.
+pub(crate) const SHADOW_RELEASED_FILE: &str = "shadow-released.json";
 
 /// Immutable cached inputs describe facts. Fresh source continuity and native
 /// cold-shadow adoption below must issue this invocation's actual owners.
@@ -310,6 +318,8 @@ pub(crate) trait PreparationObserver {
     ) -> Option<std::sync::Arc<n2r_win32::managed_shadow::BackingResourceGuard>> {
         None
     }
+    /// The shadow is given up after its capture: let go of its backing.
+    fn shadow_released(&mut self) {}
     fn progress_reporter(&self) -> n2r_win32::progress::Reporter {
         n2r_win32::progress::Reporter::default()
     }
@@ -1688,6 +1698,41 @@ where
                 "capture-ready",
                 &proof.captured().summary(),
             )?;
+        }
+        // Nothing reads the shadow's content after its capture: the journal's
+        // new bytes come from the capture's files, the source and zero-fill.
+        // A `--verify fast` conversion gives the shadow up here, so that its
+        // image and the journal are not on the working volume together. The
+        // later re-checks of the shadow's device are answered by the state
+        // it had here (`GeneralFrozenPartition::release`), and a read of it
+        // is refused; what was read from it is in the capture's files, which
+        // stay hashed and held. A run cut off from here to its publication
+        // is cancelled, not resumed: the record says so, and is written
+        // before anything is given up.
+        if resume.is_none() && n2r_win32::verify_policy::verifies_once() {
+            if let Some(release) = request.release_shadow.take() {
+                events.phase("shadow-release");
+                let record = serde_json::to_vec_pretty(&serde_json::json!({
+                    "schema_version":1,"kind":"shadow-released-after-capture-v1",
+                    "shadow":request.pair.shadow,"capture":proof.captured().summary(),
+                    "resumable":false,"source_write_authority":false}))?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(output.join(SHADOW_RELEASED_FILE))
+                    .context("recording that the shadow is given up")?;
+                file.write_all(&record)?;
+                file.sync_all()?;
+                drop(file);
+                shadow
+                    .release(&mut events)
+                    .context("giving up the shadow's device after its capture")?;
+                events.observer.shadow_released();
+                n2r_win32::perf::note_shadow_released();
+                release().context("removing the shadow's image after its capture")?;
+                events.checkpoint()?;
+                n2r_win32::lab_hold::reached("preparation-shadow-released");
+            }
         }
         let capture_scratch =
             SourceScratch::new_auxiliary_in_arena(source_budget, capture_group.clone())?;

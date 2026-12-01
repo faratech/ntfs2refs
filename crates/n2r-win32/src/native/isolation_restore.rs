@@ -393,6 +393,7 @@ impl GeneralFrozenPartition {
             }),
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         })
     }
 }

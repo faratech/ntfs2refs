@@ -157,6 +157,7 @@ pub(crate) fn convert_owned(
         Ok(None),
         crate::execution_mode::ExecutionMode::Convert,
         None,
+        None,
     )
     .map(|_| ())
 }
@@ -174,6 +175,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     staging_meter: std::io::Result<Option<n2r_win32::managed_shadow::StagingAllocationMeter>>,
     mode: crate::execution_mode::ExecutionMode,
     observed_handles: Option<u64>,
+    release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
 ) -> Result<ConversionOutcome> {
     let first = n2r_win32::resource_native::observe_available_resources(run)?;
     let staging_meter = staging_meter.context("observe actual staging backing owner")?;
@@ -204,14 +206,29 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // Where the working storage goes, at every step boundary: the shadow's
     // backing as allocated, the run's other files, and what is left free.
     if let Some(meter) = &staging_meter {
-        let meter = meter.try_clone()?;
+        let meter = std::sync::Mutex::new(Some(meter.try_clone()?));
         let folder = run.to_path_buf();
         let shadow_bytes = pair.shadow.identity.disk_bytes;
         n2r_win32::perf::set_storage_probe(Box::new(move || {
-            let shadow = meter.observe().ok()?.backing_file;
             let free = n2r_win32::resource_native::observe_available_resources(&folder)
                 .ok()?
                 .scratch_available_bytes;
+            let mut meter = meter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A released shadow has no image: the handle on its file is let
+            // go of (the file's space comes back only then), and it counts
+            // nothing from here on.
+            if n2r_win32::perf::shadow_is_released() {
+                *meter = None;
+            }
+            let Some(meter) = meter.as_ref() else {
+                return Some(n2r_win32::perf::StorageSample {
+                    shadow_tenths: None,
+                    shadow_allocated: 0,
+                    run_files: crate::artifact_arena::folder_bytes(&folder),
+                    volume_free: free,
+                });
+            };
+            let shadow = meter.observe().ok()?.backing_file;
             Some(n2r_win32::perf::StorageSample {
                 shadow_tenths: match n2r_win32::shadow_blocks::allocated_by_tenth(
                     std::path::Path::new(&shadow.final_path),
@@ -381,6 +398,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
         .checked_mul(4)
         .context("placement-work byte format overflow")?;
     let request = ResourcePreparationRequest {
+        release_shadow,
         pair: pair.clone(),
         journal: journal.clone(),
         resources,
@@ -732,8 +750,18 @@ pub(super) fn recover_preparation_in_workspace(
     rollback: bool,
     workspace: Option<&Path>,
 ) -> Result<u8> {
-    if !rollback {
+    // A run that gave its shadow up after the capture has nothing to resume
+    // with; it had written nothing to the volume, and is cancelled.
+    let released = directory
+        .join(crate::resource_preparation::SHADOW_RELEASED_FILE)
+        .try_exists()?;
+    if !rollback && !released {
         return resumable::resume_preparation_in_workspace(directory, parse_sha(sha)?, workspace);
+    }
+    if !rollback {
+        println!(
+            "The run was cut off after it had given up its temporary volume and before it wrote to the volume to convert: it is cancelled, not resumed. Run the conversion again."
+        );
     }
     ensure!(
         workspace.is_none(),

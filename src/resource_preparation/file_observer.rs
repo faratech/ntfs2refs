@@ -480,6 +480,15 @@ impl PreparationObserver for FilePreparationObserver {
         FilePreparationObserver::backing_resource_guard(self)
     }
 
+    fn shadow_released(&mut self) {
+        // Every handle on the image's file: while one is open, deleting the
+        // file does not give its space back.
+        self.staging_meter = None;
+        if let Some(guard) = self.backing_guard.take() {
+            guard.release();
+        }
+    }
+
     fn restore_source_on_pre_ap_failure(&self) -> bool {
         true
     }

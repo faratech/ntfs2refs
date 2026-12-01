@@ -578,6 +578,28 @@ pub fn set_storage_probe(probe: StorageProbe) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe);
 }
 
+static SHADOW_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The shadow's image is given up: whoever samples it lets go of it.
+pub fn note_shadow_released() {
+    SHADOW_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The probe lets go when it next samples: now, not at the next step
+    // (lab nz31-release: the image's file was still held when it was
+    // deleted, and its space did not come back).
+    if let Some(probe) = STORAGE_PROBE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        let _ = probe();
+    }
+}
+
+/// Whether `note_shadow_released` was called.
+pub fn shadow_is_released() -> bool {
+    SHADOW_RELEASED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// One line beside the timing lines, where they are printed.
 pub fn print_line(line: &str) {
     if crate::console::prints_timing() {

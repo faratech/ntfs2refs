@@ -102,6 +102,10 @@ pub struct SameDiskExclusion {
     /// The source's partition number on its disk.
     pub source_partition: u32,
     pub source_offset: u64,
+    /// The source partition's length when the run began. The run shrinks
+    /// the partition to ReFS's whole units before anything else (by less
+    /// than 64 MiB, its start unchanged), so the partition is known by its
+    /// start and by being no longer than this ([`Self::is_source`]).
     pub source_bytes: u64,
     pub working_offset: u64,
     pub working_bytes: u64,
@@ -126,6 +130,15 @@ struct Record {
 static ACTIVE: OnceLock<SameDiskExclusion> = OnceLock::new();
 
 impl SameDiskExclusion {
+    /// Whether a partition at `offset` of `bytes` is the run's source: at
+    /// its start, and as long as recorded or shorter by the run's own
+    /// shrink to ReFS's whole units.
+    pub fn is_source(&self, offset: u64, bytes: u64) -> bool {
+        offset == self.source_offset
+            && bytes <= self.source_bytes
+            && self.source_bytes - bytes < 64 << 20
+    }
+
     fn validate(&self) -> io::Result<()> {
         let source_end = self
             .source_offset
@@ -308,7 +321,7 @@ impl SameDiskExclusion {
         if info.len() != 144
             || layout::u32_at(&info, 0)? != 1
             || layout::u64_at(&info, 8)? != self.source_offset
-            || layout::u64_at(&info, 16)? != self.source_bytes
+            || !self.is_source(self.source_offset, layout::u64_at(&info, 16)?)
         {
             return Err(invalid(
                 "the source's partition is not the GPT partition recorded",
@@ -593,8 +606,10 @@ pub(crate) fn normalize_layout(disk_number: u32, layout_bytes: &mut [u8]) {
         // attributes changed since the disk was last read, a report of the
         // change rather than of the layout.
         layout_bytes[at + 28] = 0;
-        if layout::u64_at(layout_bytes, at + 8).ok() == Some(exclusion.source_offset)
-            && layout::u64_at(layout_bytes, at + 16).ok() == Some(exclusion.source_bytes)
+        if let (Ok(offset), Ok(bytes)) = (
+            layout::u64_at(layout_bytes, at + 8),
+            layout::u64_at(layout_bytes, at + 16),
+        ) && exclusion.is_source(offset, bytes)
         {
             if let Ok(attributes) = layout::u64_at(layout_bytes, at + 64) {
                 layout_bytes[at + 64..at + 72]
@@ -649,8 +664,10 @@ pub fn apart(
         && same_guid
         && active().is_some_and(|exclusion| {
             exclusion.disk_number == data.disk_number
-                && exclusion.source_offset == data.identity.partition_offset
-                && exclusion.source_bytes == data.identity.partition_bytes
+                && exclusion.is_source(
+                    data.identity.partition_offset,
+                    data.identity.partition_bytes,
+                )
                 && exclusion.working_offset == journal.identity.partition_offset
                 && exclusion.working_bytes == journal.identity.partition_bytes
         }))
@@ -715,6 +732,16 @@ mod tests {
         let cleared = read_only_setter(&set, false).unwrap().unwrap();
         assert_eq!(cleared[40..48], [0; 8]);
         assert_eq!(cleared[48..120], info[72..144]);
+    }
+
+    #[test]
+    fn the_source_is_known_after_its_shrink_to_whole_units() {
+        let ours = exclusion();
+        assert!(ours.is_source(ours.source_offset, ours.source_bytes));
+        assert!(ours.is_source(ours.source_offset, ours.source_bytes - 13_631_488));
+        assert!(!ours.is_source(ours.source_offset, ours.source_bytes + 4096));
+        assert!(!ours.is_source(ours.source_offset, ours.source_bytes - (64 << 20)));
+        assert!(!ours.is_source(ours.working_offset, ours.source_bytes));
     }
 
     #[test]

@@ -90,10 +90,13 @@ pub(crate) struct Source {
 /// sized from the bytes in use was 0.2 GB short for those files
 /// (nz52-files100k-long).
 ///
-/// - Image released: 44 KiB for every file record, a sixteenth of the
-///   volume, and 6 GiB. The last two stand for the 9.2 GB; how that part
-///   grows with the volume, or with the names of a volume's hard links, has
-///   not been measured on another volume.
+/// - Image released: 44 KiB for every file record and 10 GiB. The 10 GiB
+///   stand for the 9.2 GB; they are not a share of the volume: a fresh
+///   format writes 0.35 GiB at every size from 32 GB to 1 TB
+///   (nz70-format-footprint), and the peak was no lower on a volume shrunk
+///   to 31.6 GiB than on one of 44.6 GiB (nz64-left8, nz58-records-base).
+///   What else it grows with (the names of a volume's hard links, for one)
+///   has not been measured on another volume.
 /// - Image kept: a quarter of what is in use more, for the journal beside
 ///   the image: 18.0 to 19.1 GB in four conversions (nz20-builtin,
 ///   nz26-reach, nz27-hold-valid, nz28-carve22).
@@ -105,8 +108,7 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
     let released = source
         .records
         .saturating_mul(44 << 10)
-        .saturating_add(source.volume / 16)
-        .saturating_add(6 << 30);
+        .saturating_add(10 << 30);
     match working {
         Working::ImageReleased => released,
         Working::ImageKept => released.saturating_add(source.in_use / 4),
@@ -117,19 +119,48 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
     }
 }
 
-/// What has to stay free on the Windows volume once it is shrunk: the new
-/// file system's own metadata and the room its placement moves data
-/// through. A third of what is in use, and at least 8 GiB. In the lab, with
-/// files written to the volume first and this rule lowered for the trial:
-/// 9.9 GiB left free with 30.0 GiB in use passed (nz45-fill7-keep6), and
-/// 6.6 GiB with 32.0 GiB stopped seven minutes in, as 4.7 GiB with 23.0 GiB
-/// had ("no independently free scratch span", nz44-fill9-keep6). It is a
-/// share of what is in use, not an amount: 9.6 GiB with 35.0 GiB and
-/// 7.6 GiB with 37.0 GiB stopped the same way (nz62-fill12-keep,
-/// nz63-fill14-keep), and 8.6 GiB with 23.0 GiB passed (nz64-left8). NTFS
-/// was restored each time.
-pub(crate) fn keep_free(in_use: u64) -> u64 {
-    (in_use / 3).max(8 << 30)
+/// What has to stay free on the Windows volume once it is shrunk by
+/// `carve`. The new file system keeps a zone at its start for its own
+/// metadata, where no file data may stay, and has that metadata to put
+/// somewhere besides.
+///
+/// The zone, in the view of a fresh format's allocation that marks it
+/// (lab nz70-format-footprint): none on a 32 GB volume, then 5.00 GiB of
+/// 43.9, 6.94 of 63.9, 13.38 of 127.9, 26.13 of 255.9 and 103.44 of
+/// 1023.9 GiB: a tenth of the volume and 0.6 GiB.
+///
+/// What a conversion needed beyond it, from runs with files written to the
+/// volume first or the working partition made larger; a run without it
+/// stops with "no independently free scratch span" and NTFS is restored:
+///
+/// | Shrunk volume | In use | Left free | Run | |
+/// |---:|---:|---:|---|---|
+/// | 38.6 GiB | 32.0 | 6.6 | nz44-fill9-keep6 | stopped |
+/// | 44.6 | 37.0 | 7.6 | nz63-fill14-keep | stopped |
+/// | 44.6 | 35.0 | 9.6 | nz62-fill12-keep | stopped |
+/// | 39.9 | 30.0 | 9.9 | nz45-fill7-keep6 | passed |
+/// | 44.6 | 34.0 | 10.6 | nz72-fill11-left10 | passed |
+/// | 44.6 | 32.0 | 12.6 | nz59-records-fill9 | passed |
+/// | 31.6 | 23.0 | 8.6 | nz64-left8 | passed |
+/// | 32.2 | 23.5 | 8.7 | nz53, nz54 (248,000 records) | passed |
+///
+/// With the zone taken off, the lines of 38 GiB and more put the rest
+/// between 4.5 and 5.3 GiB at 148,000 file records. The two smallest
+/// volumes are near the size where a format has no zone, and say only that
+/// 100,000 records more need little. Kept free: a tenth of the shrunk
+/// volume and half a hundredth more, 6 GiB, and 2 KiB for every file record.
+/// That refuses the four passing runs with the least to spare and admits
+/// none that stopped. nz72 was run to try the zone's reading: it predicted
+/// that pass, which a third of what is in use would have refused.
+///
+/// The rule before was a third of what is in use. It fits the same lines,
+/// and asks 267 GiB of a 1 TB volume with 800 GiB in use, where this one
+/// asks about 107. No volume of another size has been converted with it.
+pub(crate) fn keep_free(source: Source, carve: u64) -> u64 {
+    let shrunk = source.volume.saturating_sub(carve);
+    (shrunk / 200 * 21)
+        .saturating_add(6 << 30)
+        .saturating_add(source.records.saturating_mul(2 << 10))
 }
 
 /// How much the Windows volume would be shrunk for a run with `working`
@@ -433,10 +464,10 @@ fn walk(directory: &Path) -> Result<Vec<PathBuf>> {
 /// Refuses a carve that would leave the Windows volume without room: what
 /// the shrink can reach has to cover the carve, and the volume keeps at
 /// least 4 GiB free for the new file system's own metadata.
-pub(crate) fn require_room(letter: char, carve: u64, free: u64, in_use: u64) -> Result<()> {
+pub(crate) fn require_room(letter: char, carve: u64, free: u64, source: Source) -> Result<()> {
     let reach = shrinkable(letter)?;
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let stay = keep_free(in_use);
+    let stay = keep_free(source, carve);
     if reach < carve || free.saturating_sub(carve) < stay {
         bail!(
             "there is no --scratch-directory, and {letter}: cannot make room for the run on its own disk: it needs {:.1} GiB of working storage, {letter}: can shrink by {:.1} GiB and has {:.1} GiB free ({:.1} GiB of that has to stay). Free space on {letter}: (a page file, a hibernation file or shadow copies can keep it from shrinking), or give a volume of another disk with --scratch-directory. Nothing was changed.",
@@ -469,12 +500,18 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
             volume: 64 << 30,
             records: 1 << 18,
         };
-        // 262,144 records at 44 KiB are 11 GiB; a sixteenth of 64 GiB is 4.
+        // 262,144 records at 44 KiB are 11 GiB.
         assert_eq!(super::working_bytes(source, ImageReleased), 21 << 30);
         assert_eq!(super::working_bytes(source, ImageKept), 27 << 30);
         assert_eq!(
             super::working_bytes(source, Thorough),
             (48 << 30) + (16 << 30)
+        );
+        // What stays free of the 40 GiB left after a carve of 24 GiB: 10.5%
+        // of it, 6 GiB, and half a GiB for the records.
+        assert_eq!(
+            super::keep_free(source, 24 << 30),
+            (40u64 << 30) / 200 * 21 + (6 << 30) + (1 << 29)
         );
         // More data in the same files asks for no more.
         let fuller = super::Source {

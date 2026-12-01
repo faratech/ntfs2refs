@@ -140,13 +140,23 @@ impl PreparationInventory {
             group,
         )?;
         let mut reader = GeneralPartitionReader::open(source.clone(), events)?;
-        let raw = PagedInspection::inspect_preparation_with_scratch(
-            &mut reader,
-            source.identity.partition_bytes,
-            resources,
-            &output.join("raw"),
-            &scratch,
-        )?;
+        let raw = if source.layout_profile == GeneralDiskLayoutProfile::OfflineWindows {
+            PagedInspection::inspect_windows_preparation_with_scratch(
+                &mut reader,
+                source.identity.partition_bytes,
+                resources,
+                &output.join("raw"),
+                &scratch,
+            )?
+        } else {
+            PagedInspection::inspect_preparation_with_scratch(
+                &mut reader,
+                source.identity.partition_bytes,
+                resources,
+                &output.join("raw"),
+                &scratch,
+            )?
+        };
         ensure!(
             raw.header().inventory_complete
                 && raw.header().stream_hash_bytes == 0

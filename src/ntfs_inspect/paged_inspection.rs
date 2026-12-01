@@ -69,6 +69,10 @@ enum InspectionPurpose {
     Conversion,
     WindowsConversion,
     Preparation,
+    /// A preparation of an installed Windows volume: its FILE records'
+    /// link counters are hints, as in its conversion
+    /// (`ntfs_namespace::reconcile_windows_domains`).
+    WindowsPreparation,
     CachedFacts,
 }
 struct ClosedSource;
@@ -333,6 +337,28 @@ impl PagedInspection {
             root,
             scratch,
             InspectionPurpose::Preparation,
+            None,
+        )
+    }
+    /// As [`Self::inspect_preparation_with_scratch`], of an installed Windows
+    /// volume: a FILE record's link counter is a hint, as in the volume's
+    /// conversion (a Windows volume's component store has records whose
+    /// counter differs from their names: FILE 48922, header 4, names 3).
+    pub(crate) fn inspect_windows_preparation_with_scratch<R: Read + Seek>(
+        reader: &mut R,
+        length: u64,
+        resources: n2r_win32::tree_resources::ResourceBudget,
+        root: &Path,
+        scratch: &SourceScratch,
+    ) -> Result<Self> {
+        inspect_paged_internal(
+            reader,
+            length,
+            resources,
+            crate::verification_policy::VerificationPolicy::ExtentIdentityV1,
+            root,
+            scratch,
+            InspectionPurpose::WindowsPreparation,
             None,
         )
     }
@@ -1196,7 +1222,14 @@ fn inspect_paged_internal<R: Read + Seek>(
     purpose: InspectionPurpose,
     prefetch: Option<&LanePrefetch>,
 ) -> Result<PagedInspection> {
-    let preparation_only = purpose == InspectionPurpose::Preparation;
+    let preparation_only = matches!(
+        purpose,
+        InspectionPurpose::Preparation | InspectionPurpose::WindowsPreparation
+    );
+    let windows_link_counters = matches!(
+        purpose,
+        InspectionPurpose::WindowsConversion | InspectionPurpose::WindowsPreparation
+    );
     let budget = SourceMetadataBudget::from_resource_budget(resources)?;
     let actual = scratch.budget();
     ensure!(
@@ -1482,14 +1515,14 @@ fn inspect_paged_internal<R: Read + Seek>(
         &files,
         &root.join("roles"),
         &scratch,
-        purpose == InspectionPurpose::WindowsConversion,
+        windows_link_counters,
         crate::ntfs_version::legacy_layout_text(report.volume_version.as_deref()),
         |item| emit_blocker(&mut blockers, &mut blocker_count, &item),
     )?;
     files.install_roles(&roles)?;
     n2r_win32::perf::step("NTFS: finish and reconcile namespace");
     let directories = namespace.finish()?;
-    let namespace_entries = if purpose == InspectionPurpose::WindowsConversion {
+    let namespace_entries = if windows_link_counters {
         crate::ntfs_namespace::reconcile_windows_domains(&files, &directories)?
     } else {
         crate::ntfs_namespace::reconcile_domains(&files, &directories)?

@@ -18,6 +18,16 @@
 //! at the end the 6.9 GB ReFS had free) was accepted and released nothing:
 //! the image stayed 11.8 GB. `FSCTL_FILE_LEVEL_TRIM` made ReFS mark the
 //! ranges invalid. Only the block size (1 MiB for 2 MiB) made it smaller.
+//!
+//! Nor does taking the shadow's free space away while its metadata is
+//! restored. A file over all of it but 2.1 GB, never written: as long as
+//! only its size was set, ReFS counted it against the free space and its
+//! bitmap had as many clusters free as before (lab nz26-reach). Called
+//! valid as well, it had its clusters: 2.77 GB stayed free, in 3.16 GB of
+//! blocks the image did not have, and the image still grew by 4.6 GB while
+//! the file was held, to 9.30 GB against 9.4 to 9.9 GB without it (lab
+//! nz27-hold-valid). ReFS writes its metadata to clusters its bitmap does
+//! not call free.
 use std::{
     fs::OpenOptions,
     io::{self, Read, Seek, SeekFrom},

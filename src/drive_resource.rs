@@ -799,7 +799,8 @@ pub(super) fn recover_preparation_in_workspace(
             "preparation recovery journal aliases a data disk"
         );
     }
-    let mounts = n2r_win32::capture_mount_paths_for_journal(&journal)?;
+    let mounts = n2r_win32::capture_mount_paths_for_journal(&journal)
+        .context("preparation cancellation: finding the working volume's drive letter")?;
     let root = mounts
         .paths
         .iter()
@@ -811,7 +812,14 @@ pub(super) fn recover_preparation_in_workspace(
         })
         .map(PathBuf::from)
         .context("the original preparation journal needs a mounted local drive letter")?;
-    let space = n2r_win32::resource_native::observe_available_resources(&root)?;
+    let space = n2r_win32::resource_native::observe_available_resources(&root).with_context(
+        || {
+            format!(
+                "preparation cancellation: reading the free space of {}",
+                root.display()
+            )
+        },
+    )?;
     let mut hash = Sha256::new();
     hash.update(
         SystemTime::now()
@@ -822,7 +830,13 @@ pub(super) fn recover_preparation_in_workspace(
     hash.update(std::process::id().to_le_bytes());
     let id = hex::encode(hash.finalize());
     let output = root.join(format!("ntfs2refs-preparation-cancel-{}", &id[..32]));
-    let _ancestry = crate::resource_preparation::create_external_output(&output, &journal)?;
+    let _ancestry = crate::resource_preparation::create_external_output(&output, &journal)
+        .with_context(|| {
+            format!(
+                "preparation cancellation: creating its folder {}",
+                output.display()
+            )
+        })?;
     let log = output.join("native-events.log");
     let log_ram = FilePreparationObserver::required_ram(&log)?;
     let keep = reserve(space.scratch_available_bytes);
@@ -833,7 +847,13 @@ pub(super) fn recover_preparation_in_workspace(
         aligned(space.scratch_available_bytes / 64),
         log_ram,
         keep,
-    )?;
+    )
+    .with_context(|| {
+        format!(
+            "preparation cancellation: creating its log {}",
+            log.display()
+        )
+    })?;
     let result = (|| -> Result<serde_json::Value> {
         let actual = n2r_win32::resource_native::observe_available_resources(&output)?;
         let scratch = actual

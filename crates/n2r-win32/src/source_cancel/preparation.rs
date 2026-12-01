@@ -1048,12 +1048,28 @@ impl PreparationGuard {
             }
             let mut privileges =
                 crate::attestation_native::Privileges::enable_for(&["SeManageVolumePrivilege"])?;
+            // The source's disk, to itself. Not where the working partition
+            // is on that disk too (a run with no second disk): its files are
+            // open there, this process's own among them, and the disk cannot
+            // be had alone (lab nz35-cut-prep: error 32, and the machine
+            // waited for a person). There the source is apart by its volume,
+            // which is dismounted and held (`same_disk`), not by its disk.
+            let alone = !crate::same_disk::is_same_disk(binding.disk_number);
             let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .share_mode(0)
+                .share_mode(if alone { 0 } else { 3 })
                 .custom_flags(0x8000_0000)
-                .open(format!("\\\\.\\PhysicalDrive{}", binding.disk_number))?;
+                .open(format!("\\\\.\\PhysicalDrive{}", binding.disk_number))
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "opening disk {} to give its volume back: {error}",
+                            binding.disk_number
+                        ),
+                    )
+                })?;
             let before = native_batch(events, |batch| {
                 native::general_disk_state(&file, &binding, batch)
             })?;

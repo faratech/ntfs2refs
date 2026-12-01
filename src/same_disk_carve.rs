@@ -278,11 +278,14 @@ pub(crate) fn give_back() -> Result<u8> {
         PathBuf::from(format!("{letter}:\\{relative}"))
     });
     if let Some(runs) = &runs {
+        // The staging folder lies in the run directory itself (the lab's
+        // first built-in run), or in a folder of it.
         let unfinished: Vec<_> = fs::read_dir(runs)
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.path().join(crate::running_windows::STAGING_DIRECTORY))
+            .chain([runs.join(crate::running_windows::STAGING_DIRECTORY)])
             .filter(|staging| staging.exists() && !staging.join("session-result.txt").exists())
             .collect();
         if !unfinished.is_empty() {

@@ -64,7 +64,8 @@ fn output(value: &impl Serialize, destination: Option<&Path>) -> Result<()> {
 }
 fn run() -> Result<u8> {
     let cli = Cli::parse();
-    if cli.drive.requested() {
+    // The task that gives a run's working partitions back names no drive.
+    if cli.drive.requested() || cli.drive.give_back_working_storage {
         return ntfs2refs::drive_cli::run(cli.drive);
     }
     match cli

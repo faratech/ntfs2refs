@@ -248,6 +248,17 @@ fn set_in_control_sets(mount: &Path, key: &str, name: &str, data: &str) -> Resul
 /// written to it; then a dynamic VHDX is made on it, attached, formatted
 /// ReFS and written through. Every step says what it found; nothing here
 /// decides anything, and everything it made is removed.
+///
+/// It writes and does not read back, and what it wrote did not hold when a
+/// conversion's image was kept there (laboratory trials, not in the tree).
+/// X: has no volume name of the kind the image's guards go by (nz47: error
+/// 87 at once). With the image on an NTFS volume in a VHDX on X:, the whole
+/// image was built (10 GB; the working partition held 3 GB then), and reads
+/// of it afterwards failed with "I/O device error", in Windows' own listing
+/// of a directory (nz48) and in the capture (nz49, nz50, with 24 GB of
+/// memory and the converter kept to 4 GB). At the end X: called 0.7 GB of
+/// its 15 GB used for a 10.5 GB file, and 19.7 GB of memory were free. A
+/// run's image is not kept in this environment's X:.
 fn ram_spike(megabytes: &str) -> Vec<String> {
     let mut lines = vec![format!(
         "ram-spike: the image's writable space was set to {megabytes} MB"

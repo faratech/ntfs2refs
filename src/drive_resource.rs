@@ -206,8 +206,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     if let Some(meter) = &staging_meter {
         let meter = meter.try_clone()?;
         let folder = run.to_path_buf();
-        let (shadow_disk, shadow_bytes) =
-            (pair.shadow.disk_number, pair.shadow.identity.disk_bytes);
+        let shadow_bytes = pair.shadow.identity.disk_bytes;
         n2r_win32::perf::set_storage_probe(Box::new(move || {
             let shadow = meter.observe().ok()?.backing_file;
             let free = n2r_win32::resource_native::observe_available_resources(&folder)
@@ -215,10 +214,11 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 .scratch_available_bytes;
             Some(n2r_win32::perf::StorageSample {
                 shadow_tenths: match n2r_win32::shadow_blocks::allocated_by_tenth(
-                    shadow_disk,
+                    std::path::Path::new(&shadow.final_path),
                     shadow_bytes,
+                    u64::from(n2r_win32::managed_shadow::NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES),
                 ) {
-                    Ok((tenths, _)) => Some(tenths),
+                    Ok(tenths) => Some(tenths),
                     Err(error) => {
                         static SAID: std::sync::Once = std::sync::Once::new();
                         SAID.call_once(|| {

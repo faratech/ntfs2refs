@@ -1660,6 +1660,17 @@ impl PrivatePlaceholder {
         Ok(())
     }
 
+    /// The byte ranges of the shadow volume this file's placed clusters
+    /// lie on (offset, length).
+    pub(super) fn placed_byte_ranges(&self) -> Vec<(u64, u64)> {
+        let cluster = crate::target_cluster::bytes();
+        self.state
+            .placed
+            .iter()
+            .map(|(_, lcn, clusters)| (lcn * cluster, u64::from(*clusters) * cluster))
+            .collect()
+    }
+
     /// Private scratch preparation only. No original physical ownership or
     /// source contents are authenticated by making this prefix storage-valid.
     pub fn prepare_unplaced_prefix(&mut self, bytes: u64) -> io::Result<()> {

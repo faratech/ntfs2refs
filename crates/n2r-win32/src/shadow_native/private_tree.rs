@@ -662,6 +662,14 @@ impl PrivateTree {
             ));
         }
         let backing_guard = self.backing_guard.clone();
+        // Placing the clusters made the shadow's backing allocate them (the
+        // lab's Windows volume: 8 GB after placement and 14 GB in the end,
+        // for 2.4 GB of new content). They stand for data the source holds;
+        // their bytes on the shadow are never read. The backing is told it
+        // may let them go, below ReFS, which keeps its view of them. A
+        // hint: the first refusal ends it and changes nothing else.
+        let volume = &self.volume;
+        let mut trimming = true;
         self.files.for_each_mut(|_, file| {
             let prefix = crate::target_cluster::floor(file.logical_length());
             if prefix > 0 && !file.revalidate_recovered_prefix(prefix)? {
@@ -670,6 +678,14 @@ impl PrivateTree {
                 }
                 file.advance_valid_data(prefix, true).map_err(|e|io::Error::new(e.kind(),
                     format!("source-backed prefix initialization failed: path={:?}, prefix={prefix}: {e}",file.path)))?;
+            }
+            if trimming
+                && let Err(error) = crate::shadow_blocks::trim(volume, &file.placed_byte_ranges())
+            {
+                trimming = false;
+                crate::perf::print_line(&format!(
+                    "shadow-trim: the shadow's backing did not take the hint: {error}"
+                ));
             }
             Ok(())
         })?;

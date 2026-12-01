@@ -50,14 +50,21 @@ fn home(os_root: &str) -> PathBuf {
 }
 
 /// The working storage a run of the Windows volume with `in_use` bytes in
-/// use is given on its own disk: seven eighths of what is in use and 2 GiB.
-/// The lab's volume (23.0 GiB in use, 303,000 objects with their short-name
-/// links) used 18.0 to 19.1 GB of it at its peak in four conversions
-/// (nz20-builtin, nz26-reach, nz27-hold-valid, and nz28-carve22 with this
-/// size, which had 3.8 GB left at its least): the new file system's image
-/// (9.3 to 10.0 GB) and the run's other files (8.7 to 9.2 GB) together.
-pub(crate) fn working_bytes(in_use: u64) -> u64 {
-    (in_use - in_use / 8).saturating_add(2 << 30)
+/// use is given on its own disk. `releases_image`: a `--verify fast` run,
+/// which gives the new file system's image up when its capture ends.
+///
+/// Such a run gets five eighths of what is in use and 2 GiB. The lab's
+/// volume (23.0 GiB in use, 303,000 objects with their short-name links)
+/// used 14.4 GB at its peak, the end of the capture: the image (10.1 GB)
+/// and the run's other files (4.3 GB); 9.0 GB after it (nz33-release).
+///
+/// A run that keeps the image to its end gets seven eighths and 2 GiB: it
+/// used 18.0 to 19.1 GB in four conversions (nz20-builtin, nz26-reach,
+/// nz27-hold-valid, nz28-carve22), the image (9.3 to 10.0 GB) and the other
+/// files (8.7 to 9.2 GB) together.
+pub(crate) fn working_bytes(in_use: u64, releases_image: bool) -> u64 {
+    let share = if releases_image { 3 } else { 1 };
+    (in_use - in_use / 8 * share).saturating_add(2 << 30)
 }
 
 /// What has to stay free on the Windows volume once it is shrunk: the new
@@ -400,8 +407,9 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
 
     #[test]
     fn the_working_storage_follows_what_is_in_use() {
-        assert_eq!(super::working_bytes(24 << 30), 23 << 30);
-        assert_eq!(super::working_bytes(0), 2 << 30);
+        assert_eq!(super::working_bytes(24 << 30, false), 23 << 30);
+        assert_eq!(super::working_bytes(24 << 30, true), 17 << 30);
+        assert_eq!(super::working_bytes(0, true), 2 << 30);
     }
 
     #[test]

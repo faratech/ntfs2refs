@@ -1632,6 +1632,23 @@ where
             selected_capacity_policy: request.selected_capacity_policy,
         };
         let journal_root = format!("{}\\", request.journal.disk.volume_path()?);
+        // What giving the shadow up will return to the working volume before
+        // the journal is laid down (below, when the capture has ended): its
+        // frozen image's size, less an eighth. The capture's free-space
+        // checks count the coming journal against it (lab nz38-carve16
+        // stopped 6.7 MB short of a journal the image's 10 GB were about to
+        // make room for).
+        let release_credit = if resume.is_none()
+            && n2r_win32::verify_policy::verifies_once()
+            && request.release_shadow.is_some()
+        {
+            output
+                .parent()
+                .and_then(|run| std::fs::metadata(run.join("shadow.vhdx")).ok())
+                .map_or(0, |image| image.len() - image.len() / 8)
+        } else {
+            0
+        };
         events.phase("protected-target-capture");
         let capture_progress = events.observer.progress_reporter();
         let proof = crate::general_composite_target::paged::observe_and_select_paged_optional_windows_aliases_with_tails(
@@ -1661,14 +1678,18 @@ where
                             // part of every later free-space check of the
                             // run's ledger, so that the two never count
                             // the same free space twice.
+                            // Less what the shadow's image gives back
+                            // before the journal is laid down, where this
+                            // run gives it up when the capture has ended.
                             arena.note_capture_demand(
                                 p.projected_journal_bytes
+                                    .saturating_sub(release_credit)
                                     .saturating_add(arena.allocation_slack_bytes()),
                                 p.literal_backing_bytes,
                             );
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
                             // A shortage the run's own files explain is not waited for.
-                            p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())
+                            p.require_available(&journal_root, space.available_bytes_to_caller.saturating_add(release_credit), arena.allocation_slack_bytes())
                                 .map_err(|error| arena.reclassify_shortfall(error))?;
                             capture_progress.report(n2r_win32::progress::Update::new(
                                 n2r_win32::progress::Phase::TargetCapture,

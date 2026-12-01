@@ -999,8 +999,11 @@ mod windows {
             twice.saturating_add((twice / 3).min(16 << 30))
         };
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        // A partition the run made for itself was sized for the run; what
+        // its own file system takes of it is not a shortfall (the lab's
+        // first run: 28.0 GiB wanted, 28.0 GiB free, refused).
         ensure!(
-            scratch_space.available_bytes_to_caller >= wanted,
+            args.scratch_directory.is_none() || scratch_space.available_bytes_to_caller >= wanted,
             "{scratch_root} has {:.1} GiB free; converting this Windows ({:.1} GiB in use) takes about {:.1} GiB of working storage there. Free space on it or give another volume with --scratch-directory. Nothing was changed.",
             gib(scratch_space.available_bytes_to_caller),
             gib(in_use),

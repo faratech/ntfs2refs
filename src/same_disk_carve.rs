@@ -58,13 +58,18 @@ fn home(os_root: &str) -> PathBuf {
 /// used 14.4 GB at its peak, the end of the capture: the image (10.1 GB)
 /// and the run's other files (4.3 GB); 9.0 GB after it (nz33-release).
 ///
-/// A run that keeps the image to its end gets seven eighths and 2 GiB: it
-/// used 18.0 to 19.1 GB in four conversions (nz20-builtin, nz26-reach,
-/// nz27-hold-valid, nz28-carve22), the image (9.3 to 10.0 GB) and the other
-/// files (8.7 to 9.2 GB) together.
+/// A run that keeps the image to its end (`--verify thorough`,
+/// `--recheck-everything`) gets what is in use, an eighth more and 2 GiB.
+/// A thorough run keeps every old byte in its journal and has not been
+/// measured on its own disk; with a second disk this volume's thorough
+/// conversion held 27.7 GB at its peak. (Fast runs that kept the image used
+/// 18.0 to 19.1 GB: nz20-builtin, nz26-reach, nz27-hold-valid, nz28-carve22.)
 pub(crate) fn working_bytes(in_use: u64, releases_image: bool) -> u64 {
-    let share = if releases_image { 3 } else { 1 };
-    (in_use - in_use / 8 * share).saturating_add(2 << 30)
+    if releases_image {
+        (in_use - in_use / 8 * 3).saturating_add(2 << 30)
+    } else {
+        in_use.saturating_add(in_use / 8).saturating_add(2 << 30)
+    }
 }
 
 /// What has to stay free on the Windows volume once it is shrunk: the new
@@ -407,7 +412,7 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
 
     #[test]
     fn the_working_storage_follows_what_is_in_use() {
-        assert_eq!(super::working_bytes(24 << 30, false), 23 << 30);
+        assert_eq!(super::working_bytes(24 << 30, false), 29 << 30);
         assert_eq!(super::working_bytes(24 << 30, true), 17 << 30);
         assert_eq!(super::working_bytes(0, true), 2 << 30);
     }

@@ -1224,7 +1224,12 @@ pub(crate) fn general_disk_state(
         // `check_once`, on every query.
         static PACED: crate::verify_policy::Paced = crate::verify_policy::Paced::new();
         static LAST_FULL: crate::verify_policy::LastFull = crate::verify_policy::LastFull::new();
-        if PACED.due_once_per_step(15_000, &LAST_FULL) {
+        let due = if crate::verify_policy::roles_are_by_time() {
+            PACED.due_by_time(15_000)
+        } else {
+            PACED.due_once_per_step(15_000, &LAST_FULL)
+        };
+        if due {
             let _timed = crate::perf::scope(crate::perf::Point::DetachedRoles);
             offline_windows::require_detached_roles(disk, binding, events)?;
             PACED.passed();

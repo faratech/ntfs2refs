@@ -295,6 +295,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");
+        // Every move asks for the disk's state; its Windows roles are
+        // checked every fifteen seconds meanwhile, not at every move.
+        n2r_win32::verify_policy::roles_by_time(true);
         let prepass = (|| -> Result<()> {
             let available = n2r_win32::resource_native::observe_available_resources(run)?;
             let scratch = aligned(
@@ -320,6 +323,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 &authority,
             )
         })();
+        n2r_win32::verify_policy::roles_by_time(false);
         if let Err(error) = prepass {
             if let Ok(evidence) = observer.finish() {
                 if let Err(save_error) = save(&run.join("native-events-summary.json"), &evidence) {

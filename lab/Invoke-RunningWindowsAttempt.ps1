@@ -102,11 +102,12 @@ param(
     # Fill C: with a file of this many GiB (C:\n2r-fill.bin, written, not
     # only allocated) before the run: a conversion with little free space.
     [int]$FillGB,
-    # Laboratory spike: raise the recovery environment's RAM-backed writable
-    # space to this many MB and measure what it holds (`ram_spike` in
-    # src/running_windows.rs); the conversion then runs as usual, and the
-    # findings are in session-result.txt.
-    [int]$RamSpikeMB
+    # Give C: this many files of 2 KiB (under C:\n2r-fill, 500 to a folder)
+    # before the run: what a conversion's working storage costs per object.
+    # Their names are long, and so get short names too, unless
+    # -FillShortNames makes them 8.3 names.
+    [int]$FillFiles,
+    [switch]$FillShortNames
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -538,6 +539,22 @@ try {
             }
             Say "C: filled with $FillGB GiB: $filled"
         }
+        if ($FillFiles) {
+            $filled = Invoke-Command -Session $session -ArgumentList $FillFiles, [bool]$FillShortNames -ScriptBlock {
+                param($count, $short)
+                $bytes = [byte[]]::new(2048); [Random]::new(2).NextBytes($bytes)
+                foreach ($n in 0..($count - 1)) {
+                    $folder = 'C:\n2r-fill\{0:D4}' -f [int][Math]::Floor($n / 500)
+                    if ($n % 500 -eq 0) { $null = [IO.Directory]::CreateDirectory($folder) }
+                    # 8.3 names have no short name of their own; the long ones get one.
+                    $name = if ($short) { 'F{0:D7}.DAT' -f $n } else { 'a file with a long name {0:D7}.data' -f $n }
+                    [IO.File]::WriteAllBytes("$folder\$name", $bytes)
+                }
+                $c = Get-Volume -DriveLetter C
+                '{0:N1} GiB in use, {1:N1} GiB free' -f (($c.Size - $c.SizeRemaining) / 1GB), ($c.SizeRemaining / 1GB)
+            }
+            Say "C: given $FillFiles files of 2 KiB with $(if ($FillShortNames) { '8.3' } else { 'long' }) names: $filled"
+        }
         if ($Listing) {
             $manifestBinary = Join-Path (Split-Path -Parent $Binary) 'lab-volume-manifest.exe'
             if (-not (Test-Path -LiteralPath $manifestBinary)) { throw "Listing tool not found beside the converter: $manifestBinary" }
@@ -553,9 +570,8 @@ try {
         $verdict.converter_arguments = $arguments
         Say "running: ntfs2refs $($arguments -join ' ')"
         # ('none' is no hold point: the converter would refuse the name.)
-        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }), $RamSpikeMB -ScriptBlock {
-            param($arguments, $san, $hold, $image, $holdAt, $ramSpike)
-            if ($ramSpike) { $env:N2R_LAB_RAM_SPIKE = "$ramSpike" }
+        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }) -ScriptBlock {
+            param($arguments, $san, $hold, $image, $holdAt)
             if ($san) { $env:N2R_LAB_SAN_POLICY = $san }
             if ($holdAt) { $env:N2R_LAB_HOLD_AT = $holdAt }
             if ($hold -eq $true) { $env:N2R_LAB_HOLD_IN_IMAGE = '1' } else { Remove-Item Env:N2R_LAB_HOLD_IN_IMAGE -ErrorAction SilentlyContinue }

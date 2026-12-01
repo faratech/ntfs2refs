@@ -9,6 +9,15 @@
 //! "Access is denied" in the recovery environment.) The table is read from
 //! the file while the disk is attached: what the driver has not yet written
 //! of it is missing, which a measurement can bear.
+//!
+//! What the measurement found, and what was tried on it in the lab: the
+//! image grows where the source has data (placing a stream's clusters makes
+//! the backing allocate them) and then by ReFS's metadata writes, each to
+//! new clusters. Telling the backing to let ranges go (`DeviceDsmAction_Trim`
+//! on the shadow volume: the placed prefixes, joined to whole blocks, and
+//! at the end the 6.9 GB ReFS had free) was accepted and released nothing:
+//! the image stayed 11.8 GB. `FSCTL_FILE_LEVEL_TRIM` made ReFS mark the
+//! ranges invalid. Only the block size (1 MiB for 2 MiB) made it smaller.
 use std::{
     fs::OpenOptions,
     io::{self, Read, Seek, SeekFrom},
@@ -67,46 +76,4 @@ pub fn allocated_by_tenth(vhdx: &Path, disk_bytes: u64, block_bytes: u64) -> io:
         }
     }
     Ok(tenths)
-}
-
-/// Tells the storage under `volume` that these byte ranges of it (offset,
-/// length) hold nothing worth keeping (`DeviceDsmAction_Trim`), below the
-/// file system, which is not asked and keeps its own view of them. For the
-/// shadow only: ranges that stand for data the source holds at the same
-/// place, whose bytes on the shadow nothing ever reads.
-pub fn trim(volume: &std::fs::File, ranges: &[(u64, u64)]) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::{
-        IO::DeviceIoControl, Ioctl::IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
-    };
-    for chunk in ranges.chunks(256) {
-        // DEVICE_MANAGE_DATA_SET_ATTRIBUTES, then the ranges at offset 32.
-        let mut input = vec![0u8; 32 + chunk.len() * 16];
-        input[..4].copy_from_slice(&28u32.to_le_bytes());
-        input[4..8].copy_from_slice(&1u32.to_le_bytes()); // DeviceDsmAction_Trim
-        input[20..24].copy_from_slice(&32u32.to_le_bytes());
-        input[24..28].copy_from_slice(&((chunk.len() * 16) as u32).to_le_bytes());
-        for (n, (offset, length)) in chunk.iter().enumerate() {
-            input[32 + n * 16..40 + n * 16].copy_from_slice(&offset.to_le_bytes());
-            input[40 + n * 16..48 + n * 16].copy_from_slice(&length.to_le_bytes());
-        }
-        let mut returned = 0u32;
-        // SAFETY: a live handle and an input buffer of the stated length.
-        let ok = unsafe {
-            DeviceIoControl(
-                volume.as_raw_handle(),
-                IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
-                input.as_ptr().cast(),
-                input.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }

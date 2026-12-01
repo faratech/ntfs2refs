@@ -955,6 +955,13 @@ mod windows {
         );
         let policy = args.verification_policy()?;
         let thorough = policy.is_full_content();
+        let working_kind = if thorough {
+            crate::same_disk_carve::Working::Thorough
+        } else if args.recheck_everything {
+            crate::same_disk_carve::Working::ImageKept
+        } else {
+            crate::same_disk_carve::Working::ImageReleased
+        };
         let letter = selected
             .partition
             .mount_paths
@@ -993,10 +1000,7 @@ mod windows {
         let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
             Some(scratch) => (scratch, inventory, args.boot_partition),
             None => {
-                let working = crate::same_disk_carve::working_bytes(
-                    in_use,
-                    !thorough && !args.recheck_everything,
-                );
+                let working = crate::same_disk_carve::working_bytes(in_use, working_kind);
                 let carve = crate::same_disk_carve::carve_bytes(working);
                 crate::same_disk_carve::require_room(
                     letter,
@@ -1043,7 +1047,7 @@ mod windows {
                 })
         });
         let wanted = if on_windows_disk {
-            crate::same_disk_carve::working_bytes(in_use, !thorough && !args.recheck_everything)
+            crate::same_disk_carve::working_bytes(in_use, working_kind)
         } else {
             twice.saturating_add((twice / 3).min(16 << 30))
         };

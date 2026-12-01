@@ -49,29 +49,42 @@ fn home(os_root: &str) -> PathBuf {
     PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\same-disk"))
 }
 
+/// How a run of the Windows volume on its own disk uses its working
+/// partition, which is what it is sized by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Working {
+    /// `--verify fast`: the new file system's image is given up when its
+    /// capture ends.
+    ImageReleased,
+    /// `--verify fast --recheck-everything`: the image stays to the end.
+    ImageKept,
+    /// `--verify thorough`: the image stays, files are not moved out of the
+    /// new file system's zone first, and the journal keeps every old byte.
+    Thorough,
+}
+
 /// The working storage a run of the Windows volume with `in_use` bytes in
-/// use is given on its own disk. `releases_image`: a `--verify fast` run,
-/// which gives the new file system's image up when its capture ends.
+/// use is given on its own disk. Measured on the lab's volume (23.0 GiB in
+/// use, 303,000 objects with their short-name links):
 ///
-/// Such a run gets five eighths of what is in use and 2 GiB. The lab's
-/// volume (23.0 GiB in use, 303,000 objects with their short-name links)
-/// used 14.4 GB at its peak, the end of the capture: the image (10.1 GB)
-/// and the run's other files (4.3 GB); 9.0 GB after it (nz33-release).
-///
-/// A run that keeps the image to its end (`--verify thorough`,
-/// `--recheck-everything`) gets what a run is given on another disk: twice
-/// what is in use and a third of that (at most 16 GiB) more. A thorough
-/// run does not move files out of the new file system's zone first and
-/// keeps every old byte in its journal; on a partition of what is in use,
-/// an eighth more and 2 GiB (29 GB) it stopped in its capture with the
-/// image at 19.6 GB and its other files at 4.7 GB (lab nz41-thorough,
-/// #357). How much it needs on its own disk has not been measured.
-pub(crate) fn working_bytes(in_use: u64, releases_image: bool) -> u64 {
-    if releases_image {
-        (in_use - in_use / 8 * 3).saturating_add(2 << 30)
-    } else {
-        let twice = in_use.saturating_mul(2);
-        twice.saturating_add((twice / 3).min(16 << 30))
+/// - Image released: five eighths of what is in use and 2 GiB. The peak is
+///   the end of the capture, 14.4 GB: the image (10.1 GB) and the run's
+///   other files (4.3 GB); 9.0 GB after it (nz33-release).
+/// - Image kept: seven eighths and 2 GiB. 18.0 to 19.1 GB in four
+///   conversions (nz20-builtin, nz26-reach, nz27-hold-valid, nz28-carve22):
+///   the image (9.3 to 10.0 GB) and the other files (8.7 to 9.2 GB).
+/// - Thorough: what a run is given on another disk, twice what is in use and
+///   a third of that (at most 16 GiB) more. Not measured on its own disk: on
+///   29 GB it stopped in its capture with the image at 19.6 GB and its
+///   other files at 4.7 GB (nz41-thorough, #357).
+pub(crate) fn working_bytes(in_use: u64, working: Working) -> u64 {
+    match working {
+        Working::ImageReleased => (in_use - in_use / 8 * 3).saturating_add(2 << 30),
+        Working::ImageKept => (in_use - in_use / 8).saturating_add(2 << 30),
+        Working::Thorough => {
+            let twice = in_use.saturating_mul(2);
+            twice.saturating_add((twice / 3).min(16 << 30))
+        }
     }
 }
 
@@ -418,12 +431,14 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
 
     #[test]
     fn the_working_storage_follows_what_is_in_use() {
+        use super::Working::*;
+        assert_eq!(super::working_bytes(24 << 30, ImageReleased), 17 << 30);
+        assert_eq!(super::working_bytes(24 << 30, ImageKept), 23 << 30);
         assert_eq!(
-            super::working_bytes(24 << 30, false),
+            super::working_bytes(24 << 30, Thorough),
             (48 << 30) + (16 << 30)
         );
-        assert_eq!(super::working_bytes(24 << 30, true), 17 << 30);
-        assert_eq!(super::working_bytes(0, true), 2 << 30);
+        assert_eq!(super::working_bytes(0, ImageReleased), 2 << 30);
     }
 
     #[test]

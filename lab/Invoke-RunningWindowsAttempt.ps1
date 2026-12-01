@@ -98,7 +98,10 @@ param(
     # returned. The run's report is then looked for where the give-back keeps
     # it (C:\ProgramData\ntfs2refs\runs), and the attempt says whether the
     # partitions are gone and C: has its size again.
-    [switch]$BuiltInCarve
+    [switch]$BuiltInCarve,
+    # Fill C: with a file of this many GiB (C:\n2r-fill.bin, written, not
+    # only allocated) before the run: a conversion with little free space.
+    [int]$FillGB
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -519,6 +522,17 @@ try {
         Say "boot partition: $($bootLetter): (FAT32, $(if ($SameDiskGB) { 'on the Windows disk' } else { '1 GB disk' }))"
         Invoke-Command -Session $session -ScriptBlock { $null = New-Item -ItemType Directory -Force -Path 'C:\n2r' }
         Copy-Item -ToSession $session -LiteralPath $Binary -Destination 'C:\n2r\ntfs2refs.exe'
+        if ($FillGB) {
+            $filled = Invoke-Command -Session $session -ArgumentList $FillGB -ScriptBlock {
+                param($gib)
+                $block = [byte[]]::new(64MB); [Random]::new(1).NextBytes($block)
+                $file = [IO.File]::Create('C:\n2r-fill.bin')
+                try { foreach ($n in 1..($gib * 16)) { $file.Write($block, 0, $block.Length) } } finally { $file.Dispose() }
+                $c = Get-Volume -DriveLetter C
+                '{0:N1} GiB in use, {1:N1} GiB free' -f (($c.Size - $c.SizeRemaining) / 1GB), ($c.SizeRemaining / 1GB)
+            }
+            Say "C: filled with $FillGB GiB: $filled"
+        }
         if ($Listing) {
             $manifestBinary = Join-Path (Split-Path -Parent $Binary) 'lab-volume-manifest.exe'
             if (-not (Test-Path -LiteralPath $manifestBinary)) { throw "Listing tool not found beside the converter: $manifestBinary" }

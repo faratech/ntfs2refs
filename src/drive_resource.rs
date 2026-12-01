@@ -214,12 +214,21 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 .ok()?
                 .scratch_available_bytes;
             Some(n2r_win32::perf::StorageSample {
-                shadow_tenths: n2r_win32::shadow_blocks::allocated_by_tenth(
+                shadow_tenths: match n2r_win32::shadow_blocks::allocated_by_tenth(
                     shadow_disk,
                     shadow_bytes,
-                )
-                .ok()
-                .map(|(tenths, _)| tenths),
+                ) {
+                    Ok((tenths, _)) => Some(tenths),
+                    Err(error) => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            n2r_win32::perf::print_line(&format!(
+                                "shadow-blocks: the shadow disk did not say where it is allocated: {error}"
+                            ))
+                        });
+                        None
+                    }
+                },
                 shadow_allocated: shadow.allocation_bytes,
                 run_files: crate::artifact_arena::folder_bytes(&folder)
                     .saturating_sub(shadow.file_bytes),
@@ -276,7 +285,13 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // Reduced-scratch capture still requires a fresh frozen allocation and
     // VSS proof. A data disk can also avoid some collisions by moving files
     // through live NTFS before that certificate exists.
-    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile) {
+    // A diagnose run changes nothing on the source: a same-disk run, which
+    // prealigns without being asked, diagnoses the volume as it lies.
+    let diagnose_same_disk = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose)
+        && n2r_win32::same_disk::active().is_some();
+    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile)
+        && !diagnose_same_disk
+    {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");

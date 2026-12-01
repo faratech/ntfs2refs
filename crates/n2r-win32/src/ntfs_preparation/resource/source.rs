@@ -145,7 +145,15 @@ impl OpenedSource {
         )?;
         let memory = payer.reserve(2 * 1024 * 1024 + payer.lease_heap_bytes())?;
         exclude_running_windows_disk(binding.disk_number)?;
-        let privileges = Privileges::enable_for(&["SeManageVolumePrivilege"])?;
+        // Backup and restore: a Windows volume's own files grant write
+        // access to TrustedInstaller alone, and a move needs the file's
+        // handle (the lab's Windows volume stopped at its 329th move with
+        // "Access is denied").
+        let privileges = Privileges::enable_for(&[
+            "SeManageVolumePrivilege",
+            "SeBackupPrivilege",
+            "SeRestorePrivilege",
+        ])?;
         let disk = native::device_file(
             &format!(r"\\.\PhysicalDrive{}", binding.disk_number),
             false,
@@ -241,7 +249,9 @@ impl OpenedSource {
                 0xc000_0080,
                 1,
                 ptr::null(),
-                0x0020_0000,
+                // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+                // (access by the privileges enabled above).
+                0x0220_0000,
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {

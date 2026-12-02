@@ -317,6 +317,11 @@ pub struct DriveArgs {
     #[arg(long, hide = true, requires = "drive",
         conflicts_with_all = ["list", "recover", "rollback", "diagnose", "check", "offline_recovery_media"])]
     pub lab_write_tails_singly: bool,
+    /// Laboratory trial: let file data stay in the zone the new file system
+    /// keeps for its metadata (`n2r_win32::zone_policy`). Also taken from
+    /// the environment variable N2R_LAB_DATA_IN_ZONE.
+    #[arg(long, hide = true, requires = "drive")]
+    pub lab_data_in_zone: bool,
     /// Laboratory: make a run that restarts the machine fail at a named
     /// point, so that each way back from there can be exercised.
     #[arg(long, hide = true, value_name = "POINT",
@@ -1266,6 +1271,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             // disk's offline or read-only state is changed at all.
             n2r_win32::forbid_raw_write_activation();
             n2r_win32::forbid_disk_state_changes();
+        }
+        if args.lab_data_in_zone || std::env::var_os("N2R_LAB_DATA_IN_ZONE").is_some() {
+            n2r_win32::zone_policy::allow_data_in_zone();
+            println!(
+                "Laboratory trial: file data may stay in the zone the new file system keeps for its metadata."
+            );
         }
         if let Some(point) = &args.lab_hold_at {
             ensure!(

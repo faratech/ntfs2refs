@@ -108,7 +108,15 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
     let released = source
         .records
         .saturating_mul(44 << 10)
-        .saturating_add(10 << 30);
+        .saturating_add(10 << 30)
+        // Laboratory trial (`zone_policy`): the image was 11.2 GB on the
+        // plain volume and 12.3 GB with 14 GiB of files more (nz81, nz80),
+        // against 10.1 to 10.3 GB with the zone kept clear.
+        .saturating_add(if n2r_win32::zone_policy::data_in_zone() {
+            4 << 30
+        } else {
+            0
+        });
     match working {
         Working::ImageReleased => released,
         Working::ImageKept => released.saturating_add(source.in_use / 4),
@@ -158,6 +166,12 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
 /// asks about 107. No volume of another size has been converted with it.
 pub(crate) fn keep_free(source: Source, carve: u64) -> u64 {
     let shrunk = source.volume.saturating_sub(carve);
+    // Laboratory trial (`zone_policy`): nothing has to leave the zone, and
+    // what has to stay free then is being measured. Little is asked here so
+    // that the runs find where a conversion stops.
+    if n2r_win32::zone_policy::data_in_zone() {
+        return (shrunk / 128).saturating_add(1 << 30);
+    }
     (shrunk / 200 * 21)
         .saturating_add(6 << 30)
         .saturating_add(source.records.saturating_mul(2 << 10))

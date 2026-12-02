@@ -1484,7 +1484,11 @@ impl PrivatePlaceholder {
                         "destination bitmap window binding or declared domain differs",
                     ));
                 }
-                if legacy.allocated_clusters() != 0 || metadata.allocated_clusters() != 0 {
+                // The file system's reserve alone does not close a
+                // destination where file data may stay in the zone.
+                if legacy.allocated_clusters() != 0
+                    || (!crate::zone_policy::data_in_zone() && metadata.allocated_clusters() != 0)
+                {
                     // Preserve the native refusal when this capture follows a failed move.
                     return Err(io::Error::new(
                         io::ErrorKind::ResourceBusy,

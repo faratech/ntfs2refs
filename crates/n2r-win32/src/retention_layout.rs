@@ -110,7 +110,14 @@ impl<'a> StreamedPlanner<'a> {
             }
         }
         let mut left = legacy.allocated_ranges.iter().peekable();
-        let mut right = metadata.allocated_ranges.iter().peekable();
+        // What only the file system's reserve marks is open to a file's own
+        // data where the policy says so (`zone_policy`).
+        let reserve = if crate::zone_policy::data_in_zone() {
+            &[][..]
+        } else {
+            &metadata.allocated_ranges[..]
+        };
+        let mut right = reserve.iter().peekable();
         let mut occupied: Vec<(u64, u64)> = Vec::new();
         if let Some(capacity) = resource_capacity {
             occupied
@@ -406,7 +413,8 @@ pub fn plan_free_subruns(
             let cluster = first + relative;
             let at = 16 + (cluster / 8) as usize;
             let mask = 1u8 << (cluster % 8);
-            legacy[at] & mask == 0 && metadata[at] & mask == 0
+            legacy[at] & mask == 0
+                && (crate::zone_policy::data_in_zone() || metadata[at] & mask == 0)
         };
         if free {
             free_clusters += 1;

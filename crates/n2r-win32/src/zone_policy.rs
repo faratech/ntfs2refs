@@ -1,0 +1,31 @@
+//! Whether file data may stay in the zone ReFS keeps for its metadata.
+//!
+//! ReFS keeps a zone at the start of a volume for its own metadata, a tenth
+//! of the volume with 4 KiB clusters. The volume's allocation bitmap has two
+//! views: the ordinary one, and one that also marks that zone. The converter
+//! kept every file's data out of what either view marks, so the files that
+//! lie in the zone were moved or copied elsewhere, and a volume without that
+//! much free space could not be converted.
+//!
+//! The zone is a reserve, not a closed area (`docs/history/refs-zone-soft-reserve.md`):
+//! ReFS moves a file's clusters into it on request, gives a file clusters
+//! there itself when the rest of the volume is full, and stays sound with
+//! written file data in it. Where this policy is on, a file's data may stay
+//! where it lies wherever the ordinary view calls its clusters free; what
+//! ReFS has allocated to itself, which that view marks, stays closed. The
+//! zone's clusters that no file is given are still written as zeros, as the
+//! zone probe of 2026-10-30 requires.
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+static DATA_IN_ZONE: AtomicBool = AtomicBool::new(false);
+
+/// Lets file data stay in the zone for the rest of the process.
+pub fn allow_data_in_zone() {
+    DATA_IN_ZONE.store(true, SeqCst);
+}
+
+/// Whether a file's data may stay at clusters that only the view with the
+/// file system's own reserve marks.
+pub fn data_in_zone() -> bool {
+    DATA_IN_ZONE.load(SeqCst)
+}

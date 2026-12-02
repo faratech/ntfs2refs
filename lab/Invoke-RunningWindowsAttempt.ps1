@@ -491,7 +491,8 @@ try {
         elseif ($before.scratch -notmatch '^[A-Z]:$') { throw "the running Windows has no volume labelled N2R_SCRATCH under a letter after $($before.working_disk.seconds) s: $($before.working_disk.last_seen)" }
         if ($GuestScript) {
             # With the built-in carve the script finds the converter in C:\n2r.
-            if ($BuiltInCarve) { Copy-Item -ToSession $session -LiteralPath $Binary -Destination 'C:\n2r\ntfs2refs.exe' }
+            $null = Invoke-Command -Session $session -ScriptBlock { New-Item -ItemType Directory -Force -Path 'C:\n2r' }
+            Copy-Item -ToSession $session -LiteralPath $Binary -Destination 'C:\n2r\ntfs2refs.exe'
             $printed = Invoke-Command -Session $session -FilePath $GuestScript 2>&1 | Out-String -Width 400
             [IO.File]::WriteAllText((Join-Path $records 'guest-script.txt'), $printed, [Text.UTF8Encoding]::new($false))
             $verdict.outcome = 'guest-script'

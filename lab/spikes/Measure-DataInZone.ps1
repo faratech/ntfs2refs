@@ -12,13 +12,22 @@ using Microsoft.Win32.SafeHandles;
 public static class Zone {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] input, int inputBytes, byte[] output, int outputBytes, out int returned, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle h, byte[] info);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-    public static long Files, Unread, Clusters, Inside;
+    public static long Files, Unread, Clusters, Inside, Links;
+    // A file with several names (hard links) is counted once, by its ID.
+    static readonly System.Collections.Generic.HashSet<ulong> seen = new System.Collections.Generic.HashSet<ulong>();
     static readonly byte[] buffer = new byte[16 + 16 * 4096];
     static void One(string file, long zone) {
         using (var h = CreateFileW(@"\\?\" + file, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
             if (h.IsInvalid) { Unread++; return; }
+            var info = new byte[52];
+            if (GetFileInformationByHandle(h, info)) {
+                ulong id = ((ulong)BitConverter.ToUInt32(info, 44) << 32) | BitConverter.ToUInt32(info, 48);
+                if (!seen.Add(id)) { Links++; return; }
+            }
             Files++;
             long vcn = 0;
             while (true) {
@@ -58,4 +67,4 @@ $cluster = $volume.AllocationUnitSize
 $zoneBytes = [long]($volume.Size / 10 + 0.6GB)
 [Zone]::Walk('C:\', [long]($zoneBytes / $cluster))
 "C: is {0}, {1:N2} GiB; the zone of a fresh format of this size: {2:N2} GiB" -f $volume.FileSystemType, ($volume.Size / 1GB), ($zoneBytes / 1GB)
-"{0} files read ({1} not): {2:N2} GiB of data, {3:N2} GiB of it inside that zone" -f [Zone]::Files, [Zone]::Unread, ([Zone]::Clusters * $cluster / 1GB), ([Zone]::Inside * $cluster / 1GB)
+"{0} files read, {4} further names of them skipped ({1} not read): {2:N2} GiB of data, {3:N2} GiB of it inside that zone" -f [Zone]::Files, [Zone]::Unread, ([Zone]::Clusters * $cluster / 1GB), ([Zone]::Inside * $cluster / 1GB), [Zone]::Links

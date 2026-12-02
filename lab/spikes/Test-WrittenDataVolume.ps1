@@ -13,8 +13,8 @@
 # Run in the lab VM's own Windows by Invoke-RunningWindowsAttempt.ps1
 # -BuiltInCarve -GuestScript, which copies the converter to C:\n2r first.
 $ErrorActionPreference = 'Stop'
-$SizeGB = 48        # the volume (44 GB and more have a zone)
-$FreeGB = 5         # what is left free on it (the room rule asks about 4.3 GiB at 48 GB)
+$SizeGB = 44        # the volume (44 GB and more have a zone)
+$FreeGB = 20        # what is left free on it (the lab host has room for no more data; the room rule asks about 4.3 GiB)
 $Switches = @('--lab-data-in-zone')
 function Dp([string]$script) {
     $file = Join-Path $env:TEMP 'full-dp.txt'

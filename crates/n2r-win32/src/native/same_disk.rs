@@ -496,10 +496,9 @@ pub fn settle_keeping_read_only() -> io::Result<u64> {
     Ok(attributes)
 }
 
-/// IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX and
+/// IOCTL_DISK_GET_DRIVE_LAYOUT_EX and
 /// IOCTL_DISK_UPDATE_PROPERTIES.
 const GET_LAYOUT: u32 = 0x0007_0050;
-const SET_LAYOUT: u32 = 0x0007_C054;
 const UPDATE_PROPERTIES: u32 = 0x0007_0140;
 
 /// Gives the partition at `source_offset` of disk `disk_number`, still
@@ -529,12 +528,10 @@ fn set_read_only_in_layout(
     if !mark_in_table(&mut table, source_offset, read_only)? {
         return Ok(false);
     }
-    control(
+    control_set_gpt_layout(
         &disk,
         "same-disk-source-read-only-in-layout",
-        SET_LAYOUT,
         &table,
-        0,
         &mut events,
     )?;
     control(

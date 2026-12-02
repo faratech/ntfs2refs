@@ -756,14 +756,46 @@ impl WritePolicy {
 enum ControlInputBudget {
     Ordinary64,
     GptPartitionInformation120,
+    /// A whole GPT partition table (DRIVE_LAYOUT_INFORMATION_EX): its
+    /// header and at most 128 entries.
+    GptDriveLayout,
 }
 impl ControlInputBudget {
     fn input_limit(self) -> usize {
         match self {
             Self::Ordinary64 => 64,
             Self::GptPartitionInformation120 => 120,
+            Self::GptDriveLayout => 48 + 128 * 144,
         }
     }
+}
+/// IOCTL_DISK_SET_DRIVE_LAYOUT_EX with a GPT table exactly as long as its
+/// count says, for the same-disk source's read-only attribute only. The
+/// caller holds the run's exclusion; this helper grants nothing.
+fn control_set_gpt_layout(
+    file: &File,
+    name: &str,
+    table: &[u8],
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<Vec<u8>> {
+    if table.len() < 48
+        || layout::u32_at(table, 0)? != 1
+        || layout::u32_at(table, 4)? > 128
+        || table.len() != 48 + layout::u32_at(table, 4)? as usize * 144
+    {
+        return Err(invalid(
+            "typed layout setter requires a GPT table exactly as long as its count",
+        ));
+    }
+    control_admitted(
+        file,
+        name,
+        windows_sys::Win32::System::Ioctl::IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+        table,
+        0,
+        events,
+        ControlInputBudget::GptDriveLayout,
+    )
 }
 fn control(
     file: &File,
@@ -834,6 +866,12 @@ fn control_admitted(
         return Err(invalid(
             "typed GPT setter control shape differs from fixed SDK contract",
         ));
+    }
+    if matches!(budget, ControlInputBudget::GptDriveLayout)
+        && (code != windows_sys::Win32::System::Ioctl::IOCTL_DISK_SET_DRIVE_LAYOUT_EX
+            || capacity != 0)
+    {
+        return Err(invalid("typed layout setter control shape differs"));
     }
     let limit = budget.input_limit();
     if input.len() > limit || capacity > 65536 || events.len() >= crate::MAX_BATCH_EVENTS {

@@ -107,7 +107,14 @@ param(
     # Their names are long, and so get short names too, unless
     # -FillShortNames makes them 8.3 names.
     [int]$FillFiles,
-    [switch]$FillShortNames
+    [switch]$FillShortNames,
+    # Laboratory trial: let file data stay in the zone the new file system
+    # keeps for its metadata (N2R_LAB_DATA_IN_ZONE; n2r_win32::zone_policy).
+    [switch]$DataInZone,
+    # A script run in the VM's own Windows once it is back after the run,
+    # before C: is listed; what it prints is kept as after-script.txt and its
+    # last line is said.
+    [string]$AfterScript
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -570,8 +577,9 @@ try {
         $verdict.converter_arguments = $arguments
         Say "running: ntfs2refs $($arguments -join ' ')"
         # ('none' is no hold point: the converter would refuse the name.)
-        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }) -ScriptBlock {
-            param($arguments, $san, $hold, $image, $holdAt)
+        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }), [bool]$DataInZone -ScriptBlock {
+            param($arguments, $san, $hold, $image, $holdAt, $dataInZone)
+            if ($dataInZone) { $env:N2R_LAB_DATA_IN_ZONE = '1' } else { Remove-Item Env:N2R_LAB_DATA_IN_ZONE -ErrorAction SilentlyContinue }
             if ($san) { $env:N2R_LAB_SAN_POLICY = $san }
             if ($holdAt) { $env:N2R_LAB_HOLD_AT = $holdAt }
             if ($hold -eq $true) { $env:N2R_LAB_HOLD_IN_IMAGE = '1' } else { Remove-Item Env:N2R_LAB_HOLD_IN_IMAGE -ErrorAction SilentlyContinue }
@@ -778,6 +786,13 @@ try {
                 if ($verdict.outcome -eq 'PASSED' -and -not $verdict.gave_back) { $verdict.outcome = 'CONVERTED-BUT-NOT-GIVEN-BACK' }
                 Say ("give-back: {0}; C: {1:N2} GB (before the run {2:N2} GB); its log: {3}" -f $(if (@($gave.partitions_left).Count) { "STILL THERE: $(@($gave.partitions_left) -join ', ')" } else { 'the run''s partitions are gone' }),
                     ($gave.c_bytes / 1GB), ($gave.c_bytes_before / 1GB), (("$($gave.log)" -replace '\s+', ' ').Trim()))
+            }
+            if ($AfterScript) {
+                try {
+                    $printed = Invoke-Command -Session $back -FilePath $AfterScript 2>&1 | Out-String -Width 400
+                    [IO.File]::WriteAllText((Join-Path $records 'after-script.txt'), $printed, [Text.UTF8Encoding]::new($false))
+                    Say "after-script $(Split-Path -Leaf $AfterScript): $((($printed -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1) -replace '\s+', ' ').Trim())"
+                } catch { Say "after-script failed: $($_.Exception.Message)" }
             }
             if ($Listing) {
                 try {

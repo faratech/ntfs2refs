@@ -1046,23 +1046,10 @@ mod windows {
         };
         let scratch_space = n2r_win32::discovery::observe_volume_space(&scratch_root)
             .with_context(|| format!("the free space of {scratch_root} could not be read"))?;
-        let twice = in_use.saturating_mul(2);
-        // Working storage on the Windows disk itself: what the lab's
-        // Windows volume took, with headroom (`same_disk_carve::working_bytes`).
-        // Elsewhere twice what is in use and a reserve, as below.
-        let on_windows_disk = inventory.disks.iter().any(|disk| {
-            disk.disk_number == selected.disk_number
-                && disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&scratch_root))
-                })
-        });
-        let wanted = if on_windows_disk {
-            crate::same_disk_carve::working_bytes(carve_source, working_kind)
-        } else {
-            twice.saturating_add((twice / 3).min(16 << 30))
-        };
+        // Working storage on any disk: what the run holds follows the
+        // source's file records and its verification, not where the working
+        // files are (`same_disk_carve::working_bytes`).
+        let wanted = crate::same_disk_carve::working_bytes(carve_source, working_kind);
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         // A partition the run made for itself was sized for the run; what
         // its own file system takes of it is not a shortfall (the lab's

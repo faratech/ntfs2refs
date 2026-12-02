@@ -940,8 +940,13 @@ mod windows {
             args.short_names.is_none(),
             "--short-names is for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
         );
+        // A data partition of the Windows disk is converted there as a data
+        // volume; the Windows volume as Windows.
+        let data_volume = selected.partition.contains_running_windows != Some(true);
         // Not a data volume: its short names are not dropped in this process.
-        crate::short_name_disposition::choose_for_this_run(None, false);
+        if !data_volume {
+            crate::short_name_disposition::choose_for_this_run(None, false);
+        }
         ensure!(
             args.accept_plain.is_none() && args.leave_out_cloud.is_none(),
             "--accept-plain and --leave-out-cloud are for a data volume; the running Windows is converted without plain conversions. Nothing was changed."
@@ -983,15 +988,17 @@ mod windows {
             .map(crate::confirmation::format_volume_serial)
             .context("the volume's serial number could not be read")?;
         let windows = n2r_win32::current_windows_directory()?;
-        super::boot::require_qualified_profile(&windows)
-            .context("The running Windows boot profile check failed. Nothing was changed.")?;
+        if !data_volume {
+            super::boot::require_qualified_profile(&windows)
+                .context("The running Windows boot profile check failed. Nothing was changed.")?;
+        }
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything
         // is changed, the run offers to turn hibernation off, which deletes
         // the file; `powercfg /hibernate on` turns it on again afterwards.
         let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
-        if let Ok(file) = std::fs::metadata(&hibernation) {
+        if let (false, Ok(file)) = (data_volume, std::fs::metadata(&hibernation)) {
             println!(
                 "Hibernation is on: {} holds {:.1} GiB, and the conversion cannot take a volume with a hibernation file. The run can turn hibernation (and Fast Startup with it) off with `powercfg /hibernate off`, which deletes the file; `powercfg /hibernate on` turns it on again after the conversion.",
                 hibernation.display(),
@@ -1201,8 +1208,13 @@ mod windows {
             crate::running_windows::SameDisk { boot_partitions }
         });
         let diagnose = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose);
+        if data_volume {
+            println!(
+                "{letter}: is a data partition of the disk this Windows runs from. It is converted in Windows' own recovery environment, where nothing else uses that disk."
+            );
+        }
         println!(
-            "{letter}: is the Windows this machine runs. It is converted in its own Windows Recovery Environment: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
+            "{letter}: is converted in the Windows Recovery Environment of the Windows this machine runs: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
 The machine restarts, possibly more than once. Do not switch it off while the conversion runs; keep {} connected.",
             scratch.display()
         );
@@ -1233,6 +1245,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             scratch_disk_id,
             windows_disk_id,
             same_disk,
+            data_volume,
             windows_partition_offset: selected.partition.offset_bytes,
         })?;
         *carved = false;
@@ -1543,7 +1556,17 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         } else {
             None
         };
-        if selected.partition.contains_running_windows == Some(true) {
+        // The running Windows, and a data partition of its disk without
+        // restart media: both are converted in Windows' own recovery
+        // environment.
+        if selected.partition.contains_running_windows == Some(true)
+            || !args.windows_boot_volume
+                && args.offline_recovery_media.is_none()
+                && inventory.disks.iter().any(|disk| {
+                    disk.disk_number == selected.disk_number
+                        && disk.contains_running_windows == Some(true)
+                })
+        {
             not_on_a_restart_route(args.defender_exclusion);
             return running_windows_route(&args, &inventory, &selected, mode);
         }

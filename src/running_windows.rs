@@ -38,6 +38,11 @@ pub struct Session {
     /// replaced, put back when the run ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_boot: Option<OwnBoot>,
+    /// The volume converted is a data partition of the Windows disk, not the
+    /// Windows volume: it is found without a Windows on it, and converted as
+    /// a data volume.
+    #[serde(default)]
+    pub data_volume: bool,
     /// Options handed on to the converter.
     pub converter_args: Vec<String>,
     /// Older staged sessions retried recovery with automatic sizing.
@@ -137,6 +142,8 @@ pub struct Request<'a> {
     pub windows_partition_offset: Option<u64>,
     /// The working directory is on the Windows disk itself.
     pub same_disk: Option<SameDisk>,
+    /// A data partition of the Windows disk, not the Windows volume.
+    pub data_volume: bool,
     pub diagnose: bool,
     pub target_format: Option<&'a str>,
     /// `--verify thorough` in either spelling: the converter in the
@@ -612,6 +619,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             windows_partition_offset: request.windows_partition_offset,
             same_disk: request.same_disk.clone(),
             own_boot: own_boot.clone(),
+            data_volume: request.data_volume,
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
@@ -868,10 +876,9 @@ fn run_converter(
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
+        .args(["--drive", &letter.to_string()])
+        .args((!session.data_volume).then_some("--windows-boot-volume"))
         .args([
-            "--drive",
-            &letter.to_string(),
-            "--windows-boot-volume",
             "--yes",
             "--volume-serial",
             &session.volume_serial,
@@ -1417,11 +1424,20 @@ fn find_staging(relative: &str) -> Result<PathBuf> {
 }
 
 /// The Windows volume by its serial number, once its letter is there.
-fn find_windows(serial: &str) -> Option<char> {
+/// Whether the volume under `letter` is the one the session converts: one
+/// with a Windows on it, or for a data partition any volume (its serial or
+/// its place says which).
+fn holds_target(letter: char, session: &Session) -> bool {
+    session.data_volume
+        || Path::new(&format!("{letter}:\\Windows\\System32\\ntoskrnl.exe")).exists()
+}
+
+fn find_windows(session: &Session) -> Option<char> {
+    let serial = &session.volume_serial;
     for _ in 0..30 {
         if let Some(letter) = ('C'..='Z').find(|letter| {
             volume_serial_of(*letter).is_some_and(|found| found.eq_ignore_ascii_case(serial))
-                && Path::new(&format!("{letter}:\\Windows\\System32\\ntoskrnl.exe")).exists()
+                && holds_target(*letter, session)
         }) {
             return Some(letter);
         }
@@ -1463,7 +1479,7 @@ fn windows_by_place(session: &Session) -> Option<char> {
         })
         .flat_map(|partition| partition.mount_paths.iter())
         .filter_map(|path| drive_letter_of(path))
-        .filter(|letter| Path::new(&format!("{letter}:\\Windows\\System32\\ntoskrnl.exe")).exists())
+        .filter(|letter| holds_target(*letter, session))
         .collect();
     letters.sort_unstable();
     letters.dedup();
@@ -1547,7 +1563,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             online_disk(&session.windows_disk_id)
                 .context("bringing the Windows disk online for the conversion")?;
         }
-        find_windows(&session.volume_serial)
+        find_windows(&session)
     };
     if let (Some(same_disk), Some(letter), false) = (&session.same_disk, windows, pending) {
         // A conversion starts again from the volume as it is: an earlier

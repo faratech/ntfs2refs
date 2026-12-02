@@ -1021,22 +1021,21 @@ mod windows {
                 )?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 println!(
-                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {letter}: by {:.1} GiB and makes a working partition ({}) and a boot partition ({}) in that space. When Windows is back they are removed and {letter}: grows over the space again.",
+                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {letter}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {letter}: grows over the space again.",
                     carve_source.records,
                     gib(carve),
                     crate::same_disk_carve::WORKING_LABEL,
-                    crate::same_disk_carve::BOOT_LABEL
                 );
                 if !confirm(&format!("Shrink {letter}: for the run? [y/N]"))? {
                     println!("Nothing was changed.");
                     return Ok(0);
                 }
                 let os_root = format!("{letter}:\\");
-                let (directory, boot) = crate::same_disk_carve::carve(letter, working, &os_root)?;
+                let directory = crate::same_disk_carve::carve(letter, working, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
-                (carved_scratch.as_path(), &fresh_inventory, Some(boot))
+                (carved_scratch.as_path(), &fresh_inventory, None)
             }
         };
         let scratch_text = scratch.to_string_lossy();
@@ -1085,31 +1084,41 @@ mod windows {
                 })
             })
             .collect();
+        // A run that carved its working partition from this volume starts
+        // the recovery environment from the machine's own EFI partition, by
+        // entries in Windows' boot store that the run takes out again.
+        let from_own_efi = args.scratch_directory.is_none() && boot_partition.is_none();
         let boot = match (boot_partition, on_scratch_disk.as_slice()) {
-            (Some(boot), _) => boot,
+            (Some(boot), _) => Some(boot),
+            (None, _) if from_own_efi => None,
             (None, [only]) => {
                 println!(
                     "Boot partition: {only}: (the FAT32 partition on the working directory's disk)."
                 );
-                *only
+                Some(*only)
             }
             (None, _) => anyhow::bail!(
                 "the running Windows converts through its recovery environment, which the machine starts from a FAT32 partition on another disk: format one (a USB stick will do, 100 MB or more; on the working directory's disk it is found by itself) and give its letter with --boot-partition. Nothing was changed."
             ),
         };
-        let root = format!("{}:\\", boot.to_ascii_uppercase());
-        let boot_disk = inventory
-            .disks
-            .iter()
-            .find(|disk| {
-                disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&root))
-                })
-            })
-            .map(|disk| disk.disk_number)
-            .with_context(|| format!("--boot-partition {boot}: is not a partition of a disk this machine lists. Nothing was changed."))?;
+        let root = boot.map(|boot| format!("{}:\\", boot.to_ascii_uppercase()));
+        let boot_disk = match (&root, boot) {
+            (Some(root), Some(boot)) => Some(
+                inventory
+                    .disks
+                    .iter()
+                    .find(|disk| {
+                        disk.partitions.iter().any(|part| {
+                            part.mount_paths
+                                .iter()
+                                .any(|path| path.eq_ignore_ascii_case(root))
+                        })
+                    })
+                    .map(|disk| disk.disk_number)
+                    .with_context(|| format!("--boot-partition {boot}: is not a partition of a disk this machine lists. Nothing was changed."))?,
+            ),
+            _ => None,
+        };
         // The working disk and the Windows disk by their identity: the
         // environment starts with every disk offline and brings these online.
         let identity_of = |number: u32| {
@@ -1143,10 +1152,12 @@ mod windows {
         // disk stays online in the environment and only the Windows volume
         // is excluded; a boot partition there is one of the run's own.
         let same_disk = scratch_disk == selected.disk_number;
-        ensure!(
-            boot_disk != selected.disk_number || same_disk,
-            "--boot-partition {boot}: is on disk {boot_disk}, the Windows disk; it has to be on another disk, which can stay online while the Windows disk is offline. Nothing was changed."
-        );
+        if let (Some(boot), Some(boot_disk)) = (boot, boot_disk) {
+            ensure!(
+                boot_disk != selected.disk_number || same_disk,
+                "--boot-partition {boot}: is on disk {boot_disk}, the Windows disk; it has to be on another disk, which can stay online while the Windows disk is offline. Nothing was changed."
+            );
+        }
         let same_disk = same_disk.then(|| {
             let boot_partitions = inventory
                 .disks
@@ -1154,9 +1165,11 @@ mod windows {
                 .filter(|disk| disk.disk_number == selected.disk_number)
                 .flat_map(|disk| disk.partitions.iter())
                 .filter(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&root))
+                    root.as_ref().is_some_and(|root| {
+                        part.mount_paths
+                            .iter()
+                            .any(|path| path.eq_ignore_ascii_case(root))
+                    })
                 })
                 .filter_map(|part| Some((part.offset_bytes?, part.size_bytes?)))
                 .collect();

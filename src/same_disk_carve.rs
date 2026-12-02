@@ -22,8 +22,6 @@ use std::{
 };
 
 pub(crate) const WORKING_LABEL: &str = "N2R_WORK";
-pub(crate) const BOOT_LABEL: &str = "N2R_BOOT";
-const BOOT_BYTES: u64 = 1 << 30;
 const RECORD_KIND: &str = "same-disk-working-storage-v1";
 const TASK: &str = "ntfs2refs give back working storage";
 
@@ -38,7 +36,10 @@ pub(crate) struct CarveRecord {
     windows_letter: char,
     /// The volumes made, by their GUID paths (`\\?\Volume{...}\`).
     working_volume: String,
-    boot_volume: String,
+    /// The boot partition an earlier version made beside it; none now (the
+    /// recovery environment starts from the machine's own EFI partition).
+    #[serde(default)]
+    boot_volume: Option<String>,
     /// The run's working directory, as it was named when carved.
     run_directory: PathBuf,
 }
@@ -189,9 +190,11 @@ pub(crate) fn room_for_refs(volume: u64, records: u64) -> u64 {
 }
 
 /// How much the Windows volume would be shrunk for a run with `working`
-/// bytes of working storage: that, the boot partition, and nothing more.
+/// bytes of working storage: that and nothing more. (A boot partition of
+/// 1 GiB was carved beside it until the recovery environment was started
+/// from the machine's own EFI partition.)
 pub(crate) fn carve_bytes(working: u64) -> u64 {
-    working.saturating_add(BOOT_BYTES)
+    working
 }
 
 /// How far Windows can shrink the volume `letter` (`diskpart shrink
@@ -253,8 +256,8 @@ fn volume_of(letter: char) -> Result<String> {
 /// Shrinks the Windows volume `letter` by the working storage and the boot
 /// partition, makes both in the space freed, and has a task that starts with
 /// Windows give them back once the run has ended. Answers the run's working
-/// directory and the boot partition's letter.
-pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<(PathBuf, char)> {
+/// directory.
+pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf> {
     let home = home(os_root);
     ensure!(
         !home.join("carve.json").exists(),
@@ -262,24 +265,18 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<(PathBu
         home.display()
     );
     let working_mb = working.div_ceil(1 << 20);
-    let boot_mb = BOOT_BYTES >> 20;
     let working_letter = free_letter('C')?;
-    let boot_letter = free_letter(working_letter)?;
     diskpart(&format!(
-        "select volume {letter}\r\nshrink desired={} minimum={}\r\n",
-        working_mb + boot_mb,
-        working_mb + boot_mb
+        "select volume {letter}\r\nshrink desired={working_mb} minimum={working_mb}\r\n"
     ))
     .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
     let made = diskpart(&format!(
-        "select volume {letter}\r\ncreate partition primary size={working_mb}\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\ncreate partition primary\r\nformat fs=fat32 quick label={BOOT_LABEL}\r\nassign letter={boot_letter}\r\n"
+        "select volume {letter}\r\ncreate partition primary\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\n"
     ));
     if let Err(error) = made {
         // Whatever of it was made goes, and the volume grows back.
-        let _ = remove(&[working_letter, boot_letter], letter);
-        return Err(
-            error.context("making the working and boot partitions; the volume was grown back")
-        );
+        let _ = remove(&[working_letter], letter);
+        return Err(error.context("making the working partition; the volume was grown back"));
     }
     let run_directory = PathBuf::from(format!("{working_letter}:\\ntfs2refs-runs"));
     fs::create_dir_all(&run_directory)?;
@@ -288,7 +285,7 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<(PathBu
         kind: RECORD_KIND.to_owned(),
         windows_letter: letter,
         working_volume: volume_of(working_letter)?,
-        boot_volume: volume_of(boot_letter)?,
+        boot_volume: None,
         run_directory: run_directory.clone(),
     };
     fs::create_dir_all(&home)?;
@@ -313,7 +310,7 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<(PathBu
         ],
     )
     .context("scheduling the return of the working storage")?;
-    Ok((run_directory, boot_letter))
+    Ok(run_directory)
 }
 
 /// Whether a run's partitions are on this machine's Windows disk now.
@@ -399,7 +396,7 @@ pub(crate) fn give_back() -> Result<u8> {
         path.display()
     );
     let working = letter_of(&record.working_volume);
-    let boot = letter_of(&record.boot_volume);
+    let boot = record.boot_volume.as_deref().and_then(letter_of);
     // The run's folders on the working partition, whatever its letter now.
     let runs = working.map(|letter| {
         let relative = record
@@ -547,7 +544,24 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
     }
 
     #[test]
-    fn a_carve_holds_the_working_storage_and_the_boot_partition() {
-        assert_eq!(super::carve_bytes(30 << 30), (30 << 30) + (1 << 30));
+    fn a_carve_holds_the_working_storage_and_nothing_more() {
+        assert_eq!(super::carve_bytes(30 << 30), 30 << 30);
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_carve_with_a_boot_partition_is_read() {
+        let earlier: super::CarveRecord = serde_json::from_str(
+            r#"{"schema_version":1,"kind":"ntfs2refs-same-disk-carve","windows_letter":"C",
+                "working_volume":"\\\\?\\Volume{1}\\","boot_volume":"\\\\?\\Volume{2}\\",
+                "run_directory":"D:\\ntfs2refs-runs"}"#,
+        )
+        .unwrap();
+        assert!(earlier.boot_volume.is_some());
+        let now: super::CarveRecord = serde_json::from_str(
+            r#"{"schema_version":1,"kind":"ntfs2refs-same-disk-carve","windows_letter":"C",
+                "working_volume":"\\\\?\\Volume{1}\\","run_directory":"D:\\ntfs2refs-runs"}"#,
+        )
+        .unwrap();
+        assert!(now.boot_volume.is_none());
     }
 }

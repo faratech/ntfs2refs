@@ -132,6 +132,10 @@ struct Counters {
     deferred_holes: usize,
     direct_pieces: usize,
     scratch_free_intervals: usize,
+    // Bytes parked in the zone the new file system keeps for its metadata,
+    // where nothing else was free (`zone_policy`).
+    #[serde(skip_serializing_if = "zero_bytes")]
+    scratch_zone_bytes: u64,
     planned_deferred_submissions: usize,
     tracked_extents: usize,
     tracked_extents_limit: usize,
@@ -939,6 +943,14 @@ struct Scratch {
     /// that fits without rescanning later too-small spans for every request.
     longest: Vec<u64>,
     leaves: usize,
+    /// Where file data may stay in the zone the new file system keeps for
+    /// its metadata (`zone_policy`): the zone's spans that the ordinary view
+    /// calls free, outside every desired run, taken only when nothing else
+    /// is free. On a volume with no free space beyond the zone they are all
+    /// there is (lab nz82-zone-fill14: "no independently free scratch span").
+    reserve: Option<Box<Scratch>>,
+    /// Bytes granted from `reserve`.
+    reserve_granted: u64,
     _memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
 }
 
@@ -1003,7 +1015,73 @@ impl Scratch {
                 limits.scratch_intervals
             ));
         }
-        let mut occupied: Vec<(u64, u64)> = a
+        let reserve = if crate::zone_policy::data_in_zone() {
+            // Closed: what the ordinary view marks, every desired run, the
+            // margins, and everything outside what only the reserve marks.
+            let mut reserved: Vec<(u64, u64)> = b
+                .ranges
+                .iter()
+                .map(|r| (r.offset, r.offset + r.length))
+                .collect();
+            reserved.sort_unstable();
+            let mut outside = Vec::with_capacity(reserved.len() + 1);
+            let mut cursor = 0;
+            for (start, end) in reserved {
+                if start > cursor {
+                    outside.push((cursor, start));
+                }
+                cursor = cursor.max(end);
+            }
+            if cursor < partition {
+                outside.push((cursor, partition));
+            }
+            let count = a
+                .ranges
+                .len()
+                .checked_add(outside.len())
+                .and_then(|n| n.checked_add(avoid.len()))
+                .and_then(|n| n.checked_add(2))
+                .ok_or("reserve scratch occupancy count overflow")?;
+            if count > limits.scratch_intervals {
+                return Err(format!(
+                    "reserve scratch occupancy budget exceeded: {count} intervals > {}",
+                    limits.scratch_intervals
+                ));
+            }
+            let memory = if limits.resource {
+                let leaves = count
+                    .checked_add(1)
+                    .and_then(usize::checked_next_power_of_two)
+                    .ok_or("reserve scratch index count overflow")?;
+                let bytes = (count as u64)
+                    .checked_mul(128)
+                    .and_then(|n| n.checked_add((leaves as u64).checked_mul(32)?))
+                    .and_then(|n| n.checked_add(65536))
+                    .ok_or("reserve scratch RAM overflow")?;
+                Some(
+                    payer
+                        .ok_or("scratch payer absent")?
+                        .reserve(bytes)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            let occupied: Vec<(u64, u64)> = a
+                .ranges
+                .iter()
+                .map(|r| (r.offset, r.offset + r.length))
+                .chain(outside)
+                .chain(avoid.iter().map(|&(start, length)| (start, start + length)))
+                .chain([(0, MARGIN), (partition.saturating_sub(MARGIN), partition)])
+                .collect();
+            Some(Box::new(Self::from_occupied(
+                occupied, partition, None, memory,
+            )?))
+        } else {
+            None
+        };
+        let occupied: Vec<(u64, u64)> = a
             .ranges
             .iter()
             .chain(&b.ranges)
@@ -1011,6 +1089,17 @@ impl Scratch {
             .chain(avoid.iter().map(|&(start, length)| (start, start + length)))
             .chain([(0, MARGIN), (partition.saturating_sub(MARGIN), partition)])
             .collect();
+        Self::from_occupied(occupied, partition, reserve, memory)
+    }
+
+    /// The free spans of `partition` outside `occupied`, indexed for
+    /// last-fit grants.
+    fn from_occupied(
+        mut occupied: Vec<(u64, u64)>,
+        partition: u64,
+        reserve: Option<Box<Scratch>>,
+        memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
+    ) -> Result<Self, String> {
         occupied.sort_unstable();
         let mut free = Vec::new();
         let mut cursor = 0;
@@ -1045,8 +1134,40 @@ impl Scratch {
             free,
             longest,
             leaves,
+            reserve,
+            reserve_granted: 0,
             _memory: memory,
         })
+    }
+
+    /// A span for `length` bytes: from the free spans if one fits, else from
+    /// the zone's reserve where the policy opens it; and there, where no
+    /// span fits, the longest there is, so that the hole is parked in
+    /// pieces. The destination and the bytes granted.
+    fn take_up_to(&mut self, length: u64) -> Option<(u64, u64)> {
+        if let Some(at) = self.take(length) {
+            return Some((at, length));
+        }
+        let cluster = crate::target_cluster::bytes();
+        let reserve = self.reserve.as_mut()?;
+        if let Some(at) = reserve.take(length) {
+            self.reserve_granted += length;
+            return Some((at, length));
+        }
+        let piece = reserve.longest.get(1).copied().unwrap_or(0).min(length) / cluster * cluster;
+        if piece != 0
+            && let Some(at) = reserve.take(piece)
+        {
+            self.reserve_granted += piece;
+            return Some((at, piece));
+        }
+        let piece = self.longest.get(1).copied().unwrap_or(0).min(length) / cluster * cluster;
+        if piece != 0
+            && let Some(at) = self.take(piece)
+        {
+            return Some((at, piece));
+        }
+        None
     }
 
     /// One contiguous span of at least `length`, highest offset first, taken
@@ -1349,14 +1470,16 @@ fn plan_deferred(
                 ),
                 candidate => {
                     let stop = candidate.map_or(end, |r| r.0.min(end));
-                    let length = (stop - cursor).min(MOVE_BYTES);
-                    let Some(destination) = scratch.take(length) else {
+                    let wanted = (stop - cursor).min(MOVE_BYTES);
+                    let Some((destination, length)) = scratch.take_up_to(wanted) else {
+                        let length = wanted;
                         counters.planned_deferred_submissions = executed + deferred.len();
                         return Ok(Err(format!(
                             "no independently free scratch span outside desired source ranges: {length} bytes requested from {} snapshot intervals",
                             counters.scratch_free_intervals
                         )));
                     };
+                    counters.scratch_zone_bytes = scratch.reserve_granted;
                     (destination, length, DEFERRED_SCRATCH)
                 }
             };

@@ -154,3 +154,19 @@ written data). Converted in 33 s with file data allowed in the zone; every
 file hashed as written. Two earlier attempts at 64 GB filled the lab host's
 disk (the guest's working disk grew and did not shrink), which paused the VM;
 they say nothing of the converter.
+
+## Decisions, 2026-12-02
+
+On the evidence above the owner decided:
+
+- File data may stay in the zone by default (`zone_policy`, commit
+  e95afbe6). `--keep-zone-clear` keeps the rule of earlier releases. A run
+  records its rule in `zone-policy.json` (version 2) and a recovery follows
+  it; a run without the record kept the zone clear.
+- Zeros only where the new file system has allocated to itself (commit
+  e92f81e3): the capture compares with the source, and zeros, what the
+  ordinary bitmap view marks, not the whole zone the metadata view marks.
+  This replaces the rule of 2026-10-30 for runs with the zone rule. The
+  evidence was the zone-deleted spike (the volume stayed sound after zone
+  data was deleted, through remounts and churn), whose last step did not run;
+  it was chosen over a further spike first.

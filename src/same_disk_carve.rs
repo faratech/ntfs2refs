@@ -437,7 +437,12 @@ pub(crate) fn give_back() -> Result<u8> {
         )
     })?;
     say(format!(
-        "The working and boot partitions were removed and {}: grown over their space.",
+        "The {} removed and {}: grown over their space.",
+        if boot.is_some() {
+            "working and boot partitions were"
+        } else {
+            "working partition was"
+        },
         record.windows_letter
     ));
     fs::remove_file(&path)?;

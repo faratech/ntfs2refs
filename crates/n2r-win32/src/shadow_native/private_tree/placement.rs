@@ -3242,9 +3242,35 @@ fn run_domain_inner(
     // refuses before submission and this run and every later one are planned
     // from one fresh snapshot, a bounded number of times. Pieces already
     // placed are allocated in it and so are not planned again.
-    let (mut legacy, mut metadata) = views(tree, limits)?;
+    // A run that verifies each thing once flushes after evacuation and
+    // takes the views once, after the flush: the views before it and the
+    // two summaries of the barrier are a diagnosis only, and each is a full
+    // read of both views (2 x 335 MB at 10 TB).
+    let fast_barrier = counters.evacuation_submissions > 0 && crate::verify_policy::verifies_once();
+    let (mut legacy, mut metadata) = if fast_barrier {
+        let flushed = (|| -> io::Result<(resource::Bitmap, resource::Bitmap)> {
+            tree.require_source_excluded()?;
+            crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+            tree.require_source_excluded()?;
+            views(tree, limits)
+        })();
+        match flushed {
+            Ok(views) => views,
+            Err(error) => {
+                return Err(refuse(
+                    tree,
+                    &counters,
+                    format!(
+                        "post-evacuation barrier failed before source writes: {error}; preserve shadow without retry"
+                    ),
+                ));
+            }
+        }
+    } else {
+        views(tree, limits)?
+    };
     counters.phase_bitmap_snapshots += 1;
-    if counters.evacuation_submissions > 0 {
+    if counters.evacuation_submissions > 0 && !fast_barrier {
         counters.post_evacuation_barrier = Some(serde_json::json!({
             "schema_version":1,"kind":"post-evacuation-volume-flush",
             "status":"observing-before","flush_succeeded":false,

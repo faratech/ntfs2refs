@@ -1338,6 +1338,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             // Whatever the recovery finds: the Defender exclusion an
             // interrupted run added goes now, before anything can stop it.
             crate::defender_exclusion::settle_interrupted(&named);
+            n2r_win32::zone_policy::follow_run(&named);
             if let Some(run) = crate::resource_partition_alpha::recognise_run(&named)? {
                 ensure!(
                     args.recovery_sha256.is_none() && args.resume_workspace.is_none(),

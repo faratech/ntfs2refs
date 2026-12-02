@@ -19,6 +19,22 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 static DATA_IN_ZONE: AtomicBool = AtomicBool::new(false);
 
+/// The file, in a run's folder, that says its file data may stay in the
+/// zone; a recovery of the run takes the rule from it.
+pub const RECORD: &str = "zone-policy.json";
+
+/// Takes the rule of the run whose records are in `directory` or the folder
+/// above it (`--recover` is given the run's `conversion` folder).
+pub fn follow_run(directory: &std::path::Path) {
+    if directory
+        .ancestors()
+        .take(2)
+        .any(|folder| folder.join(RECORD).exists())
+    {
+        allow_data_in_zone();
+    }
+}
+
 /// Lets file data stay in the zone for the rest of the process.
 pub fn allow_data_in_zone() {
     DATA_IN_ZONE.store(true, SeqCst);

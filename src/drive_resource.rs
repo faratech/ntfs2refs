@@ -177,6 +177,15 @@ pub(crate) fn convert_owned_with_provider_commitment(
     observed_handles: Option<u64>,
     release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
 ) -> Result<ConversionOutcome> {
+    // The run's rule for file data in the new file system's zone, beside its
+    // records: a recovery of this run follows it, whatever it is told.
+    if n2r_win32::zone_policy::data_in_zone() {
+        std::fs::write(
+            run.join(n2r_win32::zone_policy::RECORD),
+            b"{\"schema_version\":1,\"data_in_zone\":true}",
+        )
+        .context("recording the run's rule for data in the zone")?;
+    }
     let first = n2r_win32::resource_native::observe_available_resources(run)?;
     let staging_meter = staging_meter.context("observe actual staging backing owner")?;
     let backing_guard = staging_meter

@@ -181,3 +181,14 @@ attached again: ReFS, Healthy, all 66,020 files hashed as before; 30,000 files
 more and another attach: Healthy, no ReFS error or warning events. ReFS keeps
 nothing it needs at clusters its ordinary view calls free; what is there are
 old copies.
+
+A power cut in the apply on one disk (ns20-c-cut-midranges, the first build
+with zeros only where ReFS allocated) did not recover: NTFS mounted the
+half-converted volume as the recovery environment brought the disk online,
+wrote its MFT mirror, and the replay refused bytes that were neither old nor
+new (#359). The fault is older than the decision: the volume's NTFS boot
+sector survives until late in the apply, and the disk came online writable.
+The same cut recovered with the build before, probably because with the
+whole zone written more of NTFS's structures were already gone, so NTFS
+could not mount. Since c4283157 the source partition comes online read-only
+in the recovery environment.

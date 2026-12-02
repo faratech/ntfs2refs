@@ -446,3 +446,49 @@ pub fn plan_free_subruns(
         subruns,
     })
 }
+
+#[cfg(test)]
+mod zone_policy_tests {
+    use super::*;
+
+    const C: u64 = 4096;
+    fn bitmap(clusters: u64, occupied: &[u64]) -> Vec<u8> {
+        let mut bytes = vec![0; 16 + clusters.div_ceil(8) as usize];
+        bytes[8..16].copy_from_slice(&clusters.to_le_bytes());
+        for cluster in occupied {
+            bytes[16 + (*cluster / 8) as usize] |= 1 << (*cluster % 8);
+        }
+        bytes
+    }
+
+    #[test]
+    fn data_may_stay_where_only_the_reserve_is_marked_where_the_rule_says_so() {
+        // Clusters 8 to 23 are the file's place. The ordinary view marks
+        // cluster 20 (the file system's own); the view with its reserve marks
+        // 0 to 31 besides, as a fresh format's zone.
+        let legacy = bitmap(64, &[20]);
+        let metadata = bitmap(64, &(0..32).collect::<Vec<_>>());
+        let run = SourceRun {
+            logical_offset: 0,
+            physical_offset: 8 * C,
+            length: 16 * C,
+        };
+        crate::zone_policy::rule_for_this_thread(Some(false));
+        let closed = plan_free_subruns(&legacy, &metadata, run, 64 * C, 16).unwrap();
+        assert!(closed.subruns.is_empty());
+        assert_eq!(closed.blocked_bytes, 16 * C);
+        crate::zone_policy::rule_for_this_thread(Some(true));
+        let open = plan_free_subruns(&legacy, &metadata, run, 64 * C, 16).unwrap();
+        crate::zone_policy::rule_for_this_thread(None);
+        // Everything but what the file system owns.
+        assert_eq!(open.free_bytes, 15 * C);
+        assert_eq!(open.blocked_bytes, C);
+        assert_eq!(
+            open.subruns
+                .iter()
+                .map(|r| (r.destination_lcn, r.clusters))
+                .collect::<Vec<_>>(),
+            [(8, 12), (21, 3)]
+        );
+    }
+}

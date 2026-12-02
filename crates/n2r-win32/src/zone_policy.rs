@@ -43,5 +43,21 @@ pub fn allow_data_in_zone() {
 /// Whether a file's data may stay at clusters that only the view with the
 /// file system's own reserve marks.
 pub fn data_in_zone() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RULE.with(std::cell::Cell::get) {
+        return on;
+    }
     DATA_IN_ZONE.load(SeqCst)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RULE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the rule for this thread alone, so that it cannot leak into a
+/// test running beside it.
+#[cfg(test)]
+pub(crate) fn rule_for_this_thread(on: Option<bool>) {
+    TEST_RULE.with(|rule| rule.set(on));
 }

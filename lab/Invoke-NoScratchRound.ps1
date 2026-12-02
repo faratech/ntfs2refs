@@ -24,7 +24,7 @@ $scratchOf = @{
 }
 $measure = Join-Path $lab 'spikes\Measure-DataInZone.ps1'
 # name, arguments beyond the common ones
-$cases = @(
+$cases = @(@(
     # The running Windows, no second disk, with file data in the zone.
     @('c-plain', @('-BuiltInCarve', '-Listing', '-DataInZone', '-AfterScript', $measure)),
     @('c-fill10', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 10, '-AfterScript', $measure)),
@@ -44,7 +44,7 @@ $cases = @(
     @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1'))),
     # For the owner's decision on zeroing the zone (no conversion).
     @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1')))
-) | Where-Object { $_[0] -match $Only }
+) | Where-Object { $_[0] -match $Only })
 
 $queue = [System.Collections.Queue]::new()
 foreach ($case in $cases) { $queue.Enqueue($case) }

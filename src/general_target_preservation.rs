@@ -371,7 +371,14 @@ pub fn verify_frozen_layout_residuals_allocation_closed(
     let length = target.byte_len();
     let witness = target.observe_refs_allocation_readonly(resources.native_profile(), events)?;
     target.validate_readonly_allocation_witness(&witness, events)?;
-    let premap = witness.snapshot().metadata_inclusive();
+    // The same view the layout observation takes (`shadow_native`): with the
+    // zone rule on, what the new file system has allocated; else the whole
+    // zone too.
+    let premap = if n2r_win32::zone_policy::data_in_zone() {
+        witness.snapshot().legacy()
+    } else {
+        witness.snapshot().metadata_inclusive()
+    };
     let opening: Vec<_> = premap
         .ranges
         .iter()

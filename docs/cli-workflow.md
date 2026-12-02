@@ -131,7 +131,7 @@ Decided only when the volume is frozen for a conversion: that the NTFS log close
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Room on the volume for the new file system: planning estimate 13.0 GiB; 112.4 GiB are free on it.
+  Room on the volume for the new file system: planning estimate 4.5 GiB; 112.4 GiB are free on it.
   Working storage: planning estimate 11.0 GiB (for 23552 file records, plus copied data twice); 117.1 GiB are free there.
   Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
   Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
@@ -581,6 +581,25 @@ as it lasts, and only with your agreement:
 Defender already excludes the executable, and what `--defender-exclusion add`
 would do; it changes nothing.
 
+### How full a volume can be
+
+ReFS keeps a zone at the start of a volume for its own metadata: about a
+tenth of a volume of 44 GB or more formatted with 4 KiB clusters. The zone is
+a reserve, not a wall: file data may lie in it, and ReFS uses it itself as the
+volume fills. A conversion leaves the files that NTFS already placed there
+where they are, and writes zeros only to what the new file system allocates
+to itself. So a volume needs free space for ReFS's own structures alone:
+about 1 GiB, plus half a percent of the volume, plus 8 KiB for each file
+record, plus 3 GiB of margin. `--check` states the figure for the volume, and
+a run with less free is refused before anything is changed.
+
+In the lab a 1 TB volume with 1.17% free converted, and so did a 44 GB volume
+of written data with every file's hash unchanged.
+
+`--keep-zone-clear` restores the rule of earlier releases: every file is moved
+out of the zone and all of the zone is zeroed. The volume then needs a tenth
+of itself free, and more.
+
 ### How large a volume can be
 
 There is no fixed limit. Memory and working storage decide how many files,
@@ -1021,6 +1040,7 @@ differences it accepts.
 | `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. See the route's handoff policy below |
 | `--recheck-everything` | Repeats the full re-reads at every checkpoint |
 | `--minimize-scratch` | Experimental: less working storage; see below |
+| `--keep-zone-clear` | Moves every file out of the zone ReFS keeps for its metadata and zeros all of it, as earlier releases did; see "How full a volume can be" |
 
 ### Without the prompt
 

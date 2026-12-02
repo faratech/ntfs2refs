@@ -7129,8 +7129,18 @@ fn run_role_content_domain_accounted(
                 "layout allocation requires the protected read-only lease",
             ));
         }
+        // What the capture compares with the source, zeros included: with
+        // the zone rule on (`zone_policy`), what the new file system has
+        // allocated (the ordinary view); without it, the whole zone too
+        // (the view that also marks the reserve).
         let mut input = [0u8; 16];
-        input[8] = 1; // Same existing metadata-inclusive bitmap request.
+        let input_bytes = if crate::zone_policy::data_in_zone() {
+            8
+        } else {
+            input[8] = 1; // The metadata-inclusive bitmap request.
+            16
+        };
+        let input = &input[..input_bytes];
         Some(
             if let (Some(admission), Some(payer), Some(memory)) =
                 (resource_admission, memory_accountant, &mut retained_memory)
@@ -7144,14 +7154,14 @@ fn run_role_content_domain_accounted(
                 )?;
                 crate::bitmap_observation::Observation::capture_with_bounded_ranges(
                     volume,
-                    &input,
+                    input,
                     binding.identity.partition_bytes,
                     limits,
                 )?
             } else {
                 crate::bitmap_observation::Observation::capture(
                     volume,
-                    &input,
+                    input,
                     binding.identity.partition_bytes,
                     resource_profile.is_some(),
                 )?

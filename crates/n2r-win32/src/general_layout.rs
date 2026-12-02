@@ -318,7 +318,11 @@ impl GeneralDiskBinding {
                     // A shared data disk may hold partitions of any kind:
                     // none of them is written to, and each one that
                     // carries a volume is dismounted before the exclusion.
-                    kind == msr || windows && (kind == efi || kind == recovery) || shared,
+                    // So may a Windows disk (a maker's tools partition, a
+                    // second recovery partition, a data partition): the
+                    // recovery environment takes the disk or the Windows
+                    // volume alone out of use, and writes to nothing else.
+                    kind == msr || windows || shared,
                     "other data, EFI or system partitions exclude whole-disk isolation",
                 )?;
                 if kind == msr {
@@ -335,7 +339,10 @@ impl GeneralDiskBinding {
         require(
             target == 1
                 && msr_count <= 1
-                && (!windows || msr_count == 1 && efi_count == 1 && recovery_count == 1)
+                // A Windows disk has at most one EFI partition; it need have
+                // no reserved or recovery partition (machines set up by
+                // their maker often lack the one or have two of the other).
+                && (!windows || efi_count <= 1)
                 // With nothing beside it but a reserved partition the disk
                 // is a dedicated one, and is bound as that.
                 && (!shared || efi_count + recovery_count + other_count >= 1),

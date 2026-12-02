@@ -52,17 +52,19 @@ function Dp([string]$script) {
     Set-Content -LiteralPath $file -Encoding ASCII -Value $script
     (& diskpart.exe /s $file 2>&1 | Out-String)
 }
-foreach ($gb in 32, 44, 64, 128, 256, 1024) {
+# Sizes with 4 KiB clusters, then the large ones with 64 KiB clusters.
+foreach ($case in @(32, 4096), @(44, 4096), @(64, 4096), @(128, 4096), @(256, 4096), @(1024, 4096), @(4096, 4096), @(10240, 4096), @(1024, 65536), @(10240, 65536)) {
+    $gb, $unit = $case
     $vhd = "C:\fmt-$gb.vhdx"
     $null = Dp "create vdisk file=$vhd maximum=$($gb * 1024) type=expandable`r`nselect vdisk file=$vhd`r`nattach vdisk`r`nconvert gpt`r`ncreate partition primary`r`nassign letter=V`r`nexit"
     try {
-        $null = Format-Volume -DriveLetter V -DevDrive -Confirm:$false
+        $null = Format-Volume -DriveLetter V -DevDrive -AllocationUnitSize $unit -Confirm:$false
         Write-VolumeCache -DriveLetter V
         $v = Get-Volume -DriveLetter V
         $map = [Bitmap]::Read('\\.\V:', $false)
         $meta = [Bitmap]::Read('\\.\V:', $true)
         $cluster = $v.AllocationUnitSize
-        "{0} GB disk: volume {1:N2} GiB, used {2:N2} GiB ({3:P1}), image {4:N2} GiB; bitmap: {5:N2} GiB allocated ({6:P1}), {7:N2} GiB from its start ({8:P1}); with its metadata's share: {9:N2} GiB allocated ({10:P1}), {11:N2} GiB from its start ({12:P1})" -f $gb, ($v.Size / 1GB), (($v.Size - $v.SizeRemaining) / 1GB), (($v.Size - $v.SizeRemaining) / $v.Size), ((Get-Item -LiteralPath $vhd).Length / 1GB), ($map[1] * $cluster / 1GB), ($map[1] / $map[0]), ($map[2] * $cluster / 1GB), ($map[2] / $map[0]), ($meta[1] * $cluster / 1GB), ($meta[1] / $meta[0]), ($meta[2] * $cluster / 1GB), ($meta[2] / $meta[0])
+        "{0} GB disk, {13} KiB clusters: volume {1:N2} GiB, used {2:N2} GiB ({3:P1}), image {4:N2} GiB; bitmap: {5:N2} GiB allocated ({6:P1}), {7:N2} GiB from its start ({8:P1}); with its metadata's share: {9:N2} GiB allocated ({10:P1}), {11:N2} GiB from its start ({12:P1})" -f $gb, ($v.Size / 1GB), (($v.Size - $v.SizeRemaining) / 1GB), (($v.Size - $v.SizeRemaining) / $v.Size), ((Get-Item -LiteralPath $vhd).Length / 1GB), ($map[1] * $cluster / 1GB), ($map[1] / $map[0]), ($map[2] * $cluster / 1GB), ($map[2] / $map[0]), ($meta[1] * $cluster / 1GB), ($meta[1] / $meta[0]), ($meta[2] * $cluster / 1GB), ($meta[2] / $meta[0]), ($unit / 1KB)
     } catch { "$gb GB disk: $($_.Exception.Message)" } finally {
         $null = Dp "select vdisk file=$vhd`r`ndetach vdisk`r`nexit"
         Remove-Item -LiteralPath $vhd -Force -ErrorAction SilentlyContinue

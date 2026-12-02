@@ -1,0 +1,115 @@
+# The zone ReFS keeps at the start of a volume is a reserve, not a closed area
+
+Measured 2026-12-01 on branch `same-disk-working-storage`, in a lab guest
+(Windows 11 build 26300, ReFS 3.14 as Dev Drive, dynamic VHDXs). The scripts
+are in `lab/spikes`; each run's output is `guest-script.txt` in its attempt
+folder under `.lab/hyperv/attempts`.
+
+## Why it was measured
+
+The converter keeps every file's data out of the zone: files that lie there
+are moved by NTFS before the freeze or copied through the journal. On a
+volume that is nearly full there is nowhere to move them, and the zone is a
+tenth of the volume. Three conversions stopped for it ("no independently
+free scratch span": nz44, nz62, nz63), and a 10 TB volume with 5% free would
+be refused.
+
+## What the volume's allocation bitmap shows
+
+`FSCTL_GET_VOLUME_BITMAP` has two views of a ReFS volume: the ordinary one,
+and one that also marks what the file system keeps back for its own metadata
+(a second input field of 1; the converter reads both). The zone is the run
+allocated from cluster 0 in the second view only.
+
+Fresh formats (`Test-RefsFormatFootprint.ps1`; nz70, nz73, nz77):
+
+| Volume | Clusters | Ordinary view allocated | Zone | Image written |
+|---:|---:|---:|---:|---:|
+| 32 GB | 4 KiB | 1.13 GiB | none (0.13 GiB) | 0.38 GiB |
+| 44 GB | 4 KiB | 1.19 GiB | 5.00 GiB (11.4%) | 0.35 GiB |
+| 64 GB | 4 KiB | 1.31 GiB | 6.94 GiB (10.9%) | 0.35 GiB |
+| 128 GB | 4 KiB | 1.63 GiB | 13.38 GiB (10.5%) | 0.35 GiB |
+| 256 GB | 4 KiB | 2.25 GiB | 26.13 GiB (10.2%) | 0.35 GiB |
+| 1 TB | 4 KiB | 6.75 GiB (0.7%) | 103.44 GiB (10.1%) | 0.35 GiB |
+| 4 TB | 4 KiB | 22.69 GiB (0.6%) | 410.69 GiB (10.0%) | 0.38 GiB |
+| 10 TB | 4 KiB | 54.63 GiB (0.5%) | 1,025.06 GiB (10.0%) | 0.38 GiB |
+| 1 TB | 64 KiB | 2.25 GiB (0.2%) | 28.69 GiB (2.8%) | |
+| 10 TB | 64 KiB | 9.25 GiB (0.1%) | 277.50 GiB (2.7%) | |
+
+So with 4 KiB clusters the zone is a tenth of the volume and 0.6 GiB, and
+what the file system has allocated to itself is about 1 GiB and half a
+hundredth of the volume, nearly all of it unwritten.
+
+## Formatting small and extending does not avoid it
+
+`Test-RefsExtendZone.ps1` (nz74): a volume formatted at one size and
+extended over the disk (`diskpart extend`).
+
+| Formatted | Extended to | Zone afterwards |
+|---:|---:|---|
+| 32 GB (no zone) | 1 TB | 129.19 GiB from the start |
+| 32 GB (no zone) | 10 TB | 1,031.38 GiB from the start |
+| 44 GB | 1 TB | 5.00 GiB at the start and 96.00 GiB at 44 GiB |
+| 64 GB | 10 TB | 6.94 GiB at the start and 996.31 GiB at 64 GiB |
+| 1 TB | 10 TB | 103.44 GiB at the start and 902.31 GiB at 1,024 GiB |
+
+An extension gets a zone of its own, a tenth of what was added, where the
+extension begins.
+
+## File data may lie in the zone
+
+`Test-RefsZoneRelease.ps1` (nz75), on a 64 GB volume (zone 6.94 GiB):
+
+- A 256 MiB file was moved (`FSCTL_MOVE_FILE`, sixteen pieces of 16 MiB) to
+  clusters inside the zone that the ordinary view called free. Every piece
+  moved. The second view still marked the zone as before.
+- A file over all free space but 1 GiB (61 GiB, allocated and called valid,
+  not written) was given 4.06 GiB inside the zone by the file system itself.
+- With that file deleted the zone was marked as at the start, and a new
+  small file was given clusters inside it.
+
+`Test-RefsZoneData.ps1`, first form (nz76): 200 files of 4 MiB of random
+bytes were moved into the zone (0.78 GiB). The volume was detached and
+attached again, 20,000 small files were made and half deleted, the volume was
+filled but for 1 GiB and emptied, and it was attached again. It was ReFS and
+healthy each time and the 200 files hashed as written.
+
+The same script in its present form (nz79): 923 files of random bytes (16 MiB,
+then 1 MiB, 64 KiB and 4 KiB) were written and moved into the zone until 168
+of its clusters were left free in the ordinary view: 5.62 GiB of written data
+in a zone of 6.94 GiB, the rest of which the file system had allocated to
+itself. Detached and attached again: ReFS, healthy, the files as written.
+After 20,000 small files (half deleted), a fill to 1 GiB free and its
+removal, and another detach and attach: the same. With the zone full of file
+data the second view marked nothing beyond what the ordinary view did; the
+file system kept no other zone.
+
+## What this does and does not say about the zone probe of 2026-10-30
+
+That probe (`evidence/refs-zone-probe-20261030.json`) overwrote every zero
+granule of a fresh volume's zone with random bytes behind the file system's
+back, and the volume mounted RAW. The rule drawn from it stands: the
+converter writes every shadow-zero granule, and the zone's zeros are not
+skipped.
+
+The measurements here are of something else: clusters of the zone that the
+file system itself has given to a file. They are file data like any other,
+in the file system's own records, and they need not be zero.
+
+## First conversions with file data allowed in the zone
+
+With the laboratory switch `--lab-data-in-zone` (`n2r_win32::zone_policy`), on
+the lab's Windows volume (61.7 GiB, 23 GiB in use), converted in its recovery
+environment with the working partition carved from the same disk:
+
+| Run | Volume | Outcome |
+|---|---|---|
+| nz81-zone-base | as it is | Passed. The listing compares as without the switch (25 short names without a link, 173 files with changed content in live-Windows paths, 8 transient files missing). 11 min 6 s restart to restart against 13 min 2 s (nz71): the files NTFS moved before the freeze are nearly all gone. The image was 11.2 GB against 10.1. |
+| nz80-zone-fill14 | 14 GiB of files more: 37 GiB in use, 7.5 GiB left free after the shrink | Placement passed, where it stops without the switch (nz63). The capture then ran 0.2 MB short of working storage: the image was 12.3 GB. NTFS restored. |
+| nz82-zone-fill14 | the same with a larger working partition: 3.5 GiB left free | Stopped in placement: "no independently free scratch span". What cannot stay in place is parked outside the zone, and nothing was free there. NTFS restored. |
+| nz83-zone-fill10 | 10 GiB more: 7.5 GiB left free | Stopped at placement's final comparison: a move of two clusters into the zone had been refused ("Access is denied") after its first cluster was moved, and the piece's old position was kept on record. NTFS restored. |
+
+With the switch a run had 24 to 33 refused moves into the zone, each one
+cluster or two, where a run without it has none: the new file system puts its
+own metadata at the lowest free clusters, which are now files' own places.
+

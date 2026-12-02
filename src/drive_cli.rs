@@ -1373,6 +1373,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
         if args.keep_zone_clear || std::env::var_os("N2R_LAB_KEEP_ZONE_CLEAR").is_some() {
             n2r_win32::zone_policy::keep_zone_clear();
+            println!(
+                "The zone the new file system keeps for its metadata is kept clear of file data ({}).",
+                if args.keep_zone_clear {
+                    "--keep-zone-clear"
+                } else {
+                    "N2R_LAB_KEEP_ZONE_CLEAR"
+                }
+            );
         }
         if let Some(point) = &args.lab_hold_at {
             ensure!(

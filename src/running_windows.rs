@@ -1544,17 +1544,35 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // On one disk the Windows volume arrives with the working partition, and
     // may be half written by a run that was cut off: it arrives read-only, so
     // that nothing that mounts it writes to it (`same_disk`).
+    // Laboratory (a run with a hold, #359): the head of the source at each
+    // step of this start, kept until the run's folder is reachable.
+    let lab_trace = session
+        .converter_args
+        .iter()
+        .any(|arg| arg == "--lab-hold-at");
+    let mut lab_lines: Vec<String> = Vec::new();
+    let mut lab_note = |source: Option<(u32, u64)>, at: &str| {
+        if let (true, Some((number, offset))) = (lab_trace, source) {
+            lab_lines.push(n2r_win32::same_disk::lab_head_of(number, offset, at));
+        }
+    };
     let same_disk_source = match (&session.same_disk, session.windows_partition_offset) {
         (Some(_), Some(offset)) => {
             let number = disk_number(&session.scratch_disk_id)
                 .context("finding the Windows disk, which is the working disk")?;
-            n2r_win32::same_disk::read_only_before_online(number, offset)
+            lab_note(Some((number, offset)), "session-start-disk-offline");
+            let changed = n2r_win32::same_disk::read_only_before_online(number, offset)
                 .context("making the Windows volume read-only before its disk comes online")?;
+            lab_note(
+                Some((number, offset)),
+                &format!("session-read-only-set-{changed}"),
+            );
             Some((number, offset))
         }
         _ => None,
     };
     online_disk(&session.scratch_disk_id).context("bringing the working disk online")?;
+    lab_note(same_disk_source, "session-disk-online");
     // The disks there at the start stay as the image's policy left them
     // (the Windows disk offline); a disk that arrives from now on, the run's
     // own virtual disk, comes online (runc-cut-apply-8: "The media is write
@@ -1564,6 +1582,13 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     tool("diskpart.exe", &["/s", &policy.to_string_lossy()])
         .context("letting the run's own virtual disk come online")?;
     let directory = find_staging(&session.scratch_relative)?;
+    lab_note(same_disk_source, "session-staging-found");
+    if lab_trace {
+        let path = directory.join("lab-source-head.txt");
+        let _ = fs::write(&path, lab_lines.join("\n") + "\n");
+        // The recovery's own process adds its lines to the same file.
+        n2r_win32::same_disk::lab_trace_to(&path);
+    }
     let mut report = String::new();
     let mut note = |line: String| {
         println!("{line}");
@@ -1587,6 +1612,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         n2r_win32::same_disk::resume(&record)
             .and_then(|_| n2r_win32::same_disk::settle_keeping_read_only())
             .context("taking up the exclusion of the Windows volume on its own disk")?;
+        n2r_win32::same_disk::lab_trace_source_head("session-settled");
         // Dismounted, and read-only until the recovery has taken the lock in
         // its own process and sets the attribute through it.
         n2r_win32::same_disk::release_lock();

@@ -44,6 +44,7 @@ pub fn record() -> &'static [u8] {
 /// above it (`--recover` is given the run's `conversion` folder). A run
 /// without the record was made before the rule was on by default, with the
 /// zone kept clear.
+#[track_caller]
 pub fn follow_run(directory: &std::path::Path) {
     let recorded = directory
         .ancestors()
@@ -64,8 +65,16 @@ pub fn allow_data_in_zone() {
 
 /// Keeps every file's data out of the zone, and zeros the whole zone, for
 /// the rest of the process: the rule before 2026-12-02 (`--keep-zone-clear`).
+#[track_caller]
 pub fn keep_zone_clear() {
-    DATA_IN_ZONE.store(false, SeqCst);
+    if DATA_IN_ZONE.swap(false, SeqCst) && !cfg!(test) {
+        // Said where it happens: a run that keeps the zone clear needs a
+        // tenth of its volume free, and the reason has to be findable.
+        eprintln!(
+            "zone-policy: the zone is kept clear from here on ({})",
+            std::panic::Location::caller()
+        );
+    }
 }
 
 /// Whether a file's data may stay at clusters that only the view with the

@@ -426,19 +426,54 @@ fn lock_when_free(exclusion: &'static SameDiskExclusion) {
 /// mirror), read through the raw disk, with where the run is, so that a
 /// write to the source between two points is bracketed.
 pub fn lab_trace_source_head(at: &str) {
-    if crate::lab_hold::armed().is_none() {
+    if crate::lab_hold::armed().is_none() && std::env::var_os(LAB_TRACE).is_none() {
         return;
     }
     let Some(exclusion) = active() else {
         return;
     };
+    let line = lab_head_of(exclusion.disk_number, exclusion.source_offset, at);
+    lab_trace_line(&line);
+}
+
+/// Laboratory: the environment variable that has a process trace the head
+/// of a same-disk source; its value, where not empty, is a file the lines
+/// are added to (a recovery's own process, started by the session).
+pub const LAB_TRACE: &str = "N2R_LAB_TRACE_SOURCE";
+
+/// Laboratory: this process, and the processes it starts from now on,
+/// trace to the file at `path`.
+pub fn lab_trace_to(path: &std::path::Path) {
+    // SAFETY: called once, from the session's main thread, before it starts
+    // any process or thread that reads the environment.
+    unsafe { std::env::set_var(LAB_TRACE, path) };
+}
+
+/// Laboratory: one trace line, to the file `LAB_TRACE` names, else to
+/// standard error.
+pub fn lab_trace_line(line: &str) {
+    if let Some(path) = std::env::var_os(LAB_TRACE).filter(|path| !path.is_empty()) {
+        use std::io::Write;
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+            let _ = file.sync_all();
+            return;
+        }
+    }
+    eprintln!("{line}");
+}
+
+/// Laboratory: the trace line for the head of the partition at
+/// `source_offset` of disk `disk_number` (bytes 8192 to 12287, an NTFS
+/// volume's MFT mirror), read through the raw disk, at `at`.
+pub fn lab_head_of(disk_number: u32, source_offset: u64, at: &str) -> String {
     let read = (|| -> io::Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
         let mut disk = fs::OpenOptions::new()
             .read(true)
             .share_mode(7)
-            .open(format!("\\\\.\\PhysicalDrive{}", exclusion.disk_number))?;
-        disk.seek(SeekFrom::Start(exclusion.source_offset + 8192))?;
+            .open(format!("\\\\.\\PhysicalDrive{disk_number}"))?;
+        disk.seek(SeekFrom::Start(source_offset + 8192))?;
         let mut bytes = vec![0u8; 4096];
         disk.read_exact(&mut bytes)?;
         Ok(bytes)
@@ -455,7 +490,7 @@ pub fn lab_trace_source_head(at: &str) {
         }
         Err(error) => format!("unreadable: {error}"),
     };
-    eprintln!("lab-source-head: {at} pid={} {text}", std::process::id());
+    format!("lab-source-head: {at} pid={} {text}", std::process::id())
 }
 
 /// Starts the same-disk exclusion for this process. Only in a recovery
@@ -512,10 +547,13 @@ pub fn settle() -> io::Result<u64> {
     let exclusion = active().ok_or_else(|| invalid("no same-disk exclusion is active"))?;
     let attributes = exclusion.read()?;
     let mut events = Vec::new();
+    lab_trace_source_head("settle-before");
     if attributes & OFFLINE != 0 {
         exclusion.dismount(true, &mut events)?;
     }
+    lab_trace_source_head("settle-locked");
     let changed = exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
+    lab_trace_source_head("settle-attribute-set");
     if changed && attributes & OFFLINE == 0 {
         exclusion.remount(&mut events);
     }

@@ -53,16 +53,22 @@ public static class Unmarked {
     // lines of text.
     public static string[] Measure(string volume, int cluster) {
         var lines = new List<string>();
+        // The views cannot be taken through a lock (error 21): they are taken
+        // just before it and again after it, and a cluster counts as marked
+        // where either marks it.
+        long n1, n2, n3, n4;
+        byte[] plain, meta, plainAfter, metaAfter;
+        using (var r = CreateFileW(volume, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            plain = Bits(r, false, out n1);
+            meta = Bits(r, true, out n2);
+        }
+        if (n1 != n2) throw new IOException("the views differ in length");
         using (var h = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
             if (h.IsInvalid) throw new IOException("open: error " + Marshal.GetLastWin32Error());
             int returned;
             if (!DeviceIoControl(h, 0x00090018, null, 0, null, 0, out returned, IntPtr.Zero))
                 throw new IOException("lock: error " + Marshal.GetLastWin32Error());
             try {
-                long n1, n2;
-                var plain = Bits(h, false, out n1);
-                var meta = Bits(h, true, out n2);
-                if (n1 != n2) throw new IOException("the views differ in length");
                 long[] marked = new long[3], nonzero = new long[3];
                 var examples = new List<string>();
                 using (var stream = new FileStream(h, FileAccess.Read, 0, false)) {
@@ -95,6 +101,13 @@ public static class Unmarked {
                 DeviceIoControl(h, 0x0009001C, null, 0, null, 0, out returned, IntPtr.Zero);
             }
         }
+        using (var r = CreateFileW(volume, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            plainAfter = Bits(r, false, out n3);
+            metaAfter = Bits(r, true, out n4);
+        }
+        long changed = 0;
+        for (long i = 0; i < n1; i++) if (Set(plain, i) != Set(plainAfter, i)) changed++;
+        lines.Add(string.Format("ordinary view before the lock and after it: {0:N0} clusters differ", changed));
         return lines.ToArray();
     }
 }

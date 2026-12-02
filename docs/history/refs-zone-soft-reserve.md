@@ -170,3 +170,14 @@ On the evidence above the owner decided:
   evidence was the zone-deleted spike (the volume stayed sound after zone
   data was deleted, through remounts and churn), whose last step did not run;
   it was chosen over a further spike first.
+
+Checked after the decision (`Test-RefsZoneUnmarked.ps1`, ns17-zone-unmarked):
+a 48 GB Dev Drive on a new virtual disk, 100,000 small files in 1,000
+directories and 40 large ones, a third deleted and a third renamed, attached
+again. Of the 1,065,340 clusters only the metadata view marks, 48,855 were
+not zero (among them clusters 56 to 63 and 176 onwards). All of them were
+then overwritten with random bytes under a lock, the volume dismounted and
+attached again: ReFS, Healthy, all 66,020 files hashed as before; 30,000 files
+more and another attach: Healthy, no ReFS error or warning events. ReFS keeps
+nothing it needs at clusters its ordinary view calls free; what is there are
+old copies.

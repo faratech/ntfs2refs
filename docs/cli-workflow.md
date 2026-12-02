@@ -124,7 +124,8 @@ Decided only when the volume is frozen for a conversion: that the NTFS log close
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Working storage: planning estimate 4102 MiB (4 GiB for metadata plus copied data twice); 117.1 GiB are free there.
+  Room on the volume for the new file system: planning estimate 13.0 GiB; 112.4 GiB are free on it.
+  Working storage: planning estimate 11.0 GiB (for 23552 file records, plus copied data twice); 117.1 GiB are free there.
   Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
   Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```

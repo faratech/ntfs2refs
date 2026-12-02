@@ -166,15 +166,26 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
 /// asks about 107. No volume of another size has been converted with it.
 pub(crate) fn keep_free(source: Source, carve: u64) -> u64 {
     let shrunk = source.volume.saturating_sub(carve);
-    // Laboratory trial (`zone_policy`): nothing has to leave the zone, and
-    // what has to stay free then is being measured. Little is asked here so
-    // that the runs find where a conversion stops.
     if n2r_win32::zone_policy::data_in_zone() {
-        return (shrunk / 128).saturating_add(1 << 30);
+        return room_for_refs(shrunk, source.records);
     }
     (shrunk / 200 * 21)
         .saturating_add(6 << 30)
         .saturating_add(source.records.saturating_mul(2 << 10))
+}
+
+/// The free space a volume of `volume` bytes with `records` file records
+/// needs for the new file system itself, where file data may stay in the
+/// zone it keeps for its metadata (`zone_policy`): what ReFS allocates to
+/// itself at format (1 GiB and half a hundredth of the volume with 4 KiB
+/// clusters, measured from 32 GB to 10 TB, docs/history/refs-zone-soft-reserve.md),
+/// 8 KiB of metadata for every file record, and 3 GiB to rewrite it in.
+/// The last two are not yet measured; lab fills set them.
+pub(crate) fn room_for_refs(volume: u64, records: u64) -> u64 {
+    (1u64 << 30)
+        .saturating_add(volume / 200)
+        .saturating_add(records.saturating_mul(8 << 10))
+        .saturating_add(3 << 30)
 }
 
 /// How much the Windows volume would be shrunk for a run with `working`

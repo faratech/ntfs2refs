@@ -74,6 +74,13 @@ pub(super) struct Estimate {
     /// Free working storage a conversion needs at least, and what is free.
     pub working_needed_bytes: u64,
     pub working_free_bytes: u64,
+    /// The volume's file records, its size, its free space, and the free
+    /// space the new file system needs on it (`same_disk_carve::room_for_refs`
+    /// where file data may stay in the zone; a tenth of it and more without).
+    pub records: u64,
+    pub volume_bytes: u64,
+    pub volume_free_bytes: u64,
+    pub room_needed_bytes: u64,
 }
 
 impl Estimate {
@@ -140,10 +147,32 @@ pub(super) enum Outcome {
     ScratchLimited { reason: String },
 }
 
-/// Planning estimate for metadata and two copies of the replaced data.
-/// Exact space is checked against the actual staging and recovery files.
-fn working_needed(copied_bytes: u64) -> u64 {
-    (4u64 << 30).saturating_add(copied_bytes.saturating_mul(2))
+/// Planning estimate: what a run holds for the volume's file records (the
+/// image of the new file system and the run's records,
+/// `same_disk_carve::working_bytes`) and two copies of the data it writes
+/// anew. Exact space is checked against the actual staging and recovery
+/// files.
+fn working_needed(records: u64, copied_bytes: u64) -> u64 {
+    crate::same_disk_carve::working_bytes(
+        crate::same_disk_carve::Source {
+            in_use: 0,
+            volume: 0,
+            records,
+        },
+        crate::same_disk_carve::Working::ImageReleased,
+    )
+    .saturating_add(copied_bytes.saturating_mul(2))
+}
+
+/// The free space the new file system needs on a volume of `volume` bytes
+/// with `records` file records.
+fn room_needed(volume: u64, records: u64) -> u64 {
+    if n2r_win32::zone_policy::data_in_zone() {
+        crate::same_disk_carve::room_for_refs(volume, records)
+    } else {
+        // Everything in the zone it keeps for its metadata moves out.
+        (volume / 100 * 11).saturating_add(6 << 30)
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, text: &str) {
@@ -646,8 +675,14 @@ fn read(
             .ok()
             .map(|(free, _)| free),
         commit_available_bytes: n2r_win32::resource_native::committable_bytes().ok(),
-        working_needed_bytes: working_needed(logical_bytes),
+        working_needed_bytes: working_needed(raw.file_count(), logical_bytes),
         working_free_bytes: available.scratch_available_bytes,
+        records: raw.file_count(),
+        volume_bytes: binding.identity.partition_bytes,
+        volume_free_bytes: n2r_win32::discovery::observe_volume_space(&root)
+            .map(|space| space.total_free_bytes)
+            .unwrap_or(0),
+        room_needed_bytes: room_needed(binding.identity.partition_bytes, raw.file_count()),
     };
     if files == 0 {
         report.refusals.push(
@@ -910,7 +945,8 @@ fn read(
                 sis.iter()
                     .fold(0u64, |sum, link| sum.saturating_add(link.plain_bytes)),
             );
-            estimate.working_needed_bytes = working_needed(copied).saturating_add(copies);
+            estimate.working_needed_bytes =
+                working_needed(estimate.records, copied).saturating_add(copies);
         }
     }
 
@@ -1008,8 +1044,14 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             }
         ),
         format!(
-            "Working storage: planning estimate {} (4 GiB for metadata plus copied data twice); {} are free there.",
+            "Room on the volume for the new file system: planning estimate {}; {} are free on it.",
+            mib(estimate.room_needed_bytes),
+            mib(estimate.volume_free_bytes)
+        ),
+        format!(
+            "Working storage: planning estimate {} (for {} file records, plus copied data twice); {} are free there.",
             mib(estimate.working_needed_bytes),
+            estimate.records,
             mib(estimate.working_free_bytes)
         ),
         format!(
@@ -1109,8 +1151,12 @@ mod tests {
             memory_free_bytes: 8 << 30,
             physical_available_bytes: Some(8 << 30),
             commit_available_bytes: Some(12 << 30),
-            working_needed_bytes: working_needed(0),
+            working_needed_bytes: working_needed(0, 0),
             working_free_bytes: 100 << 30,
+            records: 0,
+            volume_bytes: 64 << 30,
+            volume_free_bytes: 20 << 30,
+            room_needed_bytes: room_needed(64 << 30, 0),
         }
     }
 
@@ -1153,8 +1199,9 @@ mod tests {
         let small = memory_needed(130, 100, 10, 100);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");
         // Use the planning allowance for metadata and two copies of relocated data.
-        assert_eq!(working_needed(0), 4 << 30);
-        assert_eq!(working_needed(10 << 30), 24 << 30);
+        assert_eq!(working_needed(0, 0), 10 << 30);
+        assert_eq!(working_needed(0, 10 << 30), 30 << 30);
+        assert_eq!(working_needed(1 << 18, 0), (10 << 30) + (11 << 30));
     }
 
     #[test]
@@ -1332,7 +1379,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Working storage: planning estimate 4096 MiB"),
+            text.contains("Working storage: planning estimate 10.0 GiB (for 0 file records"),
             "{text}"
         );
 

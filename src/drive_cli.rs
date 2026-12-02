@@ -2064,7 +2064,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 root.to_ascii_uppercase()
             }
-            None => os_root.clone(),
+            None => choose_work_root(&os_root, source),
         };
         let journal = discovery::discover(
             &work_root,
@@ -2084,6 +2084,75 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         Ok((os_root, work_root, journal))
     }
 
+    /// Where a run's working files go when no `--scratch-directory` is given:
+    /// the Windows volume where it holds what the run will need, else the
+    /// volume of another disk than the source's with the most free space
+    /// that does. What it will need follows the source's file records
+    /// (`same_disk_carve::working_bytes`); where no volume holds it, the
+    /// Windows volume, and the run's own checks say what is short.
+    fn choose_work_root(os_root: &str, source: &discovery::VolumeDiscovery) -> String {
+        let records = source
+            .resolved_root
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_alphabetic())
+            .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
+            .unwrap_or(0);
+        let need = crate::same_disk_carve::working_bytes(
+            crate::same_disk_carve::Source {
+                in_use: 0,
+                volume: 0,
+                records,
+            },
+            crate::same_disk_carve::Working::ImageReleased,
+        );
+        let free = |root: &str| {
+            n2r_win32::discovery::observe_volume_space(root)
+                .map(|space| space.total_free_bytes)
+                .unwrap_or(0)
+        };
+        let Ok(inventory) = n2r_win32::drive_inventory::inventory_drives_readonly() else {
+            return os_root.to_owned();
+        };
+        let source_disk = source.binding.disk_number;
+        let mut candidates: Vec<(u64, String)> = inventory
+            .volumes
+            .iter()
+            .filter(|volume| {
+                matches!(volume.filesystem.as_deref(), Some("NTFS" | "ReFS"))
+                    && volume.filesystem_read_only != Some(true)
+                    && !volume.extents.is_empty()
+                    && volume
+                        .extents
+                        .iter()
+                        .all(|extent| extent.disk_number != source_disk)
+            })
+            .flat_map(|volume| volume.mount_paths.iter())
+            .filter(|path| {
+                path.len() == 3 && path.as_bytes()[0].is_ascii_alphabetic() && path.ends_with(":\\")
+            })
+            .map(|path| (free(path), path.to_ascii_uppercase()))
+            .collect();
+        let os = os_root.to_ascii_uppercase();
+        if let Some((room, _)) = candidates.iter().find(|(_, root)| *root == os)
+            && *room >= need
+        {
+            return os;
+        }
+        candidates.sort();
+        match candidates.last() {
+            Some((room, root)) if *room >= need => {
+                println!(
+                    "Working files: {root} ({:.1} GiB free), the volume of another disk with the most room; the run needs about {:.1} GiB there for {records} file records. --scratch-directory names another.",
+                    *room as f64 / (1u64 << 30) as f64,
+                    need as f64 / (1u64 << 30) as f64
+                );
+                root.clone()
+            }
+            _ => os,
+        }
+    }
+
     /// The working directory itself, made if it is not there: an ordinary
     /// path on the working volume.
     fn working_directory(
@@ -2091,8 +2160,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         os_root: &str,
         work_root: &str,
     ) -> Result<PathBuf> {
-        let parent = scratch
-            .unwrap_or_else(|| PathBuf::from(format!("{}ProgramData\\ntfs2refs\\runs", os_root)));
+        let parent = scratch.unwrap_or_else(|| {
+            if work_root.eq_ignore_ascii_case(os_root) {
+                PathBuf::from(format!("{}ProgramData\\ntfs2refs\\runs", os_root))
+            } else {
+                PathBuf::from(format!("{work_root}ntfs2refs-runs"))
+            }
+        });
         let text = parent.to_str().context("Unicode scratch path required")?;
         ensure!(
             parent.is_absolute()

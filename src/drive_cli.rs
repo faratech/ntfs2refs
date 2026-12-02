@@ -2625,6 +2625,33 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         defender: Option<crate::defender_exclusion::Offer>,
         exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
     ) -> Result<u8> {
+        // Room on the volume for the new file system itself, before anything
+        // is made: a volume short of it was found out only while the new
+        // file system was built (lab ns4-data-written: 64 GB, 1.0 GiB free,
+        // "There is not enough space on the disk"). The measured rule holds
+        // where file data may stay in the zone (`zone_policy`).
+        if n2r_win32::zone_policy::data_in_zone() {
+            let records = before
+                .resolved_root
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
+                .unwrap_or(0);
+            let free = discovery::observe_volume_space(&before.volume_guid_path)?.total_free_bytes;
+            let need = crate::same_disk_carve::room_for_refs(
+                before.binding.identity.partition_bytes,
+                records,
+            );
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            ensure!(
+                free >= need,
+                "{} has {:.1} GiB free, and the new file system needs about {:.1} GiB of it for itself on a volume of this size with {records} file records. Free space on it. Nothing was changed.",
+                before.resolved_root,
+                gib(free),
+                gib(need)
+            );
+        }
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
         let journal_bytes = super::resource::bootstrap_journal_budget(

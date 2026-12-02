@@ -207,3 +207,5 @@ In the order they were last changed:
 | 2026-11-11 | [release-0.0.1-readiness.md](release-0.0.1-readiness.md) | Release readiness |
 | 2026-11-11 | [release-readiness-before-boot-alpha-closeout-20261111.md](release-readiness-before-boot-alpha-closeout-20261111.md) | 0.0.1 release readiness — 2026-10-29 |
 | 2026-11-12 | [public-cancel-and-operation-state.md](public-cancel-and-operation-state.md) | Public run status and preactivation cancel |
+| 2026-12-01 | [recovery-environment-ram.md](recovery-environment-ram.md) | The new file system's image does not hold in the recovery environment's memory |
+| 2026-12-01 | [refs-zone-soft-reserve.md](refs-zone-soft-reserve.md) | The zone ReFS keeps at the start of a volume is a reserve, not a closed area |

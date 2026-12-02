@@ -59,8 +59,15 @@ pub(crate) fn memory_needed(
     files: u64,
     directories: u64,
     streams: u64,
+    runs: u64,
 ) -> u64 {
-    free_memory_for(ledger_needed(raw_identities, files, directories, streams))
+    free_memory_for(ledger_needed(
+        raw_identities,
+        files,
+        directories,
+        streams,
+        runs,
+    ))
 }
 
 /// What a run's ledger must be allowed to hold for such a volume: two
@@ -71,11 +78,18 @@ pub(crate) fn memory_needed(
 /// directories, 107,606 streams, 112,609 such links) is asked 1,619 MiB by
 /// this, and converted and started on a machine with 4 GB of RAM, whose
 /// run was given 1,725 MiB and could not do without 1,195.
+///
+/// Placement holds a slot for every run of the volume's data, a kilobyte of
+/// a quarter of the run's memory (`placement_slots`): 4 KiB of the budget a
+/// run. A volume of many fragmented files was refused for it only once its
+/// new file system was built; it is counted here, before anything is
+/// changed.
 pub(crate) fn ledger_needed(
     raw_identities: u64,
     files: u64,
     directories: u64,
     streams: u64,
+    runs: u64,
 ) -> u64 {
     let objects = files.saturating_add(directories);
     // Leased per object (`SourceResourceAdmission::leased_index_bytes`),
@@ -99,8 +113,17 @@ pub(crate) fn ledger_needed(
         .saturating_add(objects.saturating_mul(LEDGER_BYTES_AN_OBJECT))
         / (100 - LEDGER_FIXED_PERCENT)
         * 100;
-    admitted.max(ledger).saturating_add(LEDGER_FIXED_BYTES)
+    let placement = runs.saturating_mul(PLACEMENT_BYTES_A_RUN);
+    admitted
+        .max(ledger)
+        .max(placement)
+        .saturating_add(LEDGER_FIXED_BYTES)
 }
+
+/// The run memory placement needs for a run of the volume's data: a slot
+/// (`n2r_win32::tree_resources::SourceResourceAdmission::placement_slots`)
+/// is a kilobyte of the quarter of the memory kept for retained indexes.
+pub(crate) const PLACEMENT_BYTES_A_RUN: u64 = 4096;
 /// What the ledger holds for a stream beside its file: the constructor's
 /// index of its placeholder (16 bytes), its retained source coordinates
 /// and tail in their compact indexes, and its share of placement's
@@ -198,9 +221,10 @@ pub(crate) fn refuse_frozen_source(raw: &PagedInspection, ram_bytes: u64) -> Res
         files,
         directories,
         streams,
+        runs,
         ..
     } = counts;
-    let needed = ledger_needed(raw.file_count(), files, directories, streams);
+    let needed = ledger_needed(raw.file_count(), files, directories, streams, runs);
     // A run held to a limit is measured against the limit, which is what
     // the estimate asks for: the ledger's own budget is the limit less what
     // the run's records take, and a run given exactly the limit it was
@@ -238,17 +262,27 @@ mod tests {
     fn the_lab_windows_volume_fits_a_machine_with_four_gigabytes() {
         // With per-object state windowed, the estimate is the fixed part
         // and a few hundred bytes an object.
-        let needed = ledger_needed(191_101, 107_000, 36_552, 107_606) >> 20;
+        let needed = ledger_needed(191_101, 107_000, 36_552, 107_606, 0) >> 20;
         assert!((280..400).contains(&needed), "{needed}");
         // Two million files fit a machine with 2 GiB: the ledger asks
         // under 1 GiB of free memory's two thirds.
-        let two_million = ledger_needed(2_000_030, 2_000_000, 100_000, 2_000_000) >> 20;
+        let two_million = ledger_needed(2_000_030, 2_000_000, 100_000, 2_000_000, 0) >> 20;
         assert!((600..1_000).contains(&two_million), "{two_million}");
         // The check of a data volume asks the free memory that leaves a
         // run as much: half as much again.
         assert_eq!(
-            memory_needed(191_101, 107_000, 36_552, 107_606),
-            free_memory_for(ledger_needed(191_101, 107_000, 36_552, 107_606))
+            memory_needed(191_101, 107_000, 36_552, 107_606, 0),
+            free_memory_for(ledger_needed(191_101, 107_000, 36_552, 107_606, 0))
         );
+    }
+
+    #[test]
+    fn a_volume_of_many_runs_is_asked_for_placement_memory() {
+        // A thousand files of a thousand runs each: placement's slots, 4 KiB
+        // of the budget a run, are the larger part, and asked up front.
+        let runs = 1_000_000;
+        let needed = ledger_needed(1_100, 1_000, 10, 1_000, runs);
+        assert!(needed >= runs * PLACEMENT_BYTES_A_RUN, "{needed}");
+        assert!(needed > ledger_needed(1_100, 1_000, 10, 1_000, 0) * 4);
     }
 }

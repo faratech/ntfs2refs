@@ -634,6 +634,7 @@ fn read(
         directories,
         streams,
         logical_bytes,
+        runs,
     } = counts;
     // Two names that differ only by case would have stopped the reading.
     // Whether the mark alone is set on the new volume depends on the
@@ -669,7 +670,7 @@ fn read(
         stays_bytes: 0,
         copied_bytes: logical_bytes,
         object_ids: object_ids.as_ref().map_or(0, |ids| ids.len()),
-        memory_needed_bytes: memory_needed(raw.file_count(), files, directories, streams),
+        memory_needed_bytes: memory_needed(raw.file_count(), files, directories, streams, runs),
         memory_free_bytes: available.available_physical_bytes,
         physical_available_bytes: n2r_win32::resource_native::physical_memory_now()
             .ok()
@@ -707,6 +708,7 @@ fn read(
             files,
             directories,
             streams,
+            runs,
         ));
         super::resource::budget(available, resources.scratch_bytes, 0)?
     } else {
@@ -1147,7 +1149,13 @@ mod tests {
             stays_bytes: logical_bytes,
             copied_bytes: 0,
             object_ids: 0,
-            memory_needed_bytes: memory_needed(files + directories + 30, files, directories, files),
+            memory_needed_bytes: memory_needed(
+                files + directories + 30,
+                files,
+                directories,
+                files,
+                files,
+            ),
             memory_free_bytes: 8 << 30,
             physical_available_bytes: Some(8 << 30),
             commit_available_bytes: Some(12 << 30),
@@ -1186,9 +1194,9 @@ mod tests {
         // that two million files are asked about what a 2 GiB machine has
         // free.
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        let half_million = gib(memory_needed(500_511, 500_003, 508, 500_003));
-        let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003));
-        let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000));
+        let half_million = gib(memory_needed(500_511, 500_003, 508, 500_003, 0));
+        let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003, 0));
+        let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000, 0));
         assert!(hundred_thousand < half_million && half_million < two_million);
         assert!(
             (0.38..0.6).contains(&hundred_thousand),
@@ -1196,7 +1204,7 @@ mod tests {
         );
         assert!(two_million < 1.5, "{two_million}");
         // A volume of a hundred files: what a run holds whatever it converts.
-        let small = memory_needed(130, 100, 10, 100);
+        let small = memory_needed(130, 100, 10, 100, 0);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");
         // Use the planning allowance for metadata and two copies of relocated
         // data; with file data in the zone (the default) the image is 4 GiB

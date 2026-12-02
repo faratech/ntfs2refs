@@ -14,7 +14,7 @@
 # -BuiltInCarve -GuestScript, which copies the converter to C:\n2r first.
 $ErrorActionPreference = 'Stop'
 $SizeGB = 64        # the volume
-$FreeGB = 1         # what is left free on it
+$FreeGB = 5         # what is left free on it (the room rule asks about 4.3 GiB at 64 GB)
 $Switches = @('--lab-data-in-zone')
 function Dp([string]$script) {
     $file = Join-Path $env:TEMP 'full-dp.txt'

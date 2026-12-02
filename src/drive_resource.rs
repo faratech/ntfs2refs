@@ -232,13 +232,28 @@ pub(crate) fn convert_owned_with_provider_commitment(
             };
             let shadow = meter.observe().ok()?.backing_file;
             Some(n2r_win32::perf::StorageSample {
-                shadow_tenths: match n2r_win32::shadow_blocks::allocated_by_tenth(
-                    std::path::Path::new(&shadow.final_path),
-                    shadow_bytes,
-                    u64::from(n2r_win32::managed_shadow::NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES),
-                ) {
-                    Ok(tenths) => Some(tenths),
-                    Err(error) => {
+                // The whole block table (80 MB at 10 TB) is read at most
+                // every 30 seconds, not at each of a run's hundred steps.
+                shadow_tenths: match {
+                    static LAST: std::sync::Mutex<Option<std::time::Instant>> =
+                        std::sync::Mutex::new(None);
+                    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+                    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
+                        None
+                    } else {
+                        *last = Some(std::time::Instant::now());
+                        Some(n2r_win32::shadow_blocks::allocated_by_tenth(
+                            std::path::Path::new(&shadow.final_path),
+                            shadow_bytes,
+                            u64::from(
+                                n2r_win32::managed_shadow::NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES,
+                            ),
+                        ))
+                    }
+                } {
+                    None => None,
+                    Some(Ok(tenths)) => Some(tenths),
+                    Some(Err(error)) => {
                         static SAID: std::sync::Once = std::sync::Once::new();
                         SAID.call_once(|| {
                             n2r_win32::perf::print_line(&format!(

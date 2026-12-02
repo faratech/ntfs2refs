@@ -192,3 +192,17 @@ The same cut recovered with the build before, probably because with the
 whole zone written more of NTFS's structures were already gone, so NTFS
 could not mount. Since c4283157 the source partition comes online read-only
 in the recovery environment.
+
+The round on build d6966c20 (the zone rule on by default, zeros only where
+ReFS allocated, the source read-only as the disk comes online), one case at
+a time on one VM for the lab host's disk:
+
+| Case | Outcome |
+|---|---|
+| ns20 C: plain | PASSED; 1.70 GiB of file data inside the zone afterwards (before the read-only fix) |
+| ns20 C: `--keep-zone-clear` | PASSED |
+| ns18 data volume, zone holding deleted files' bytes | hashes unchanged; 100,000 files more, attached again: Healthy, no ReFS errors |
+| ns22 C: plain | PASSED |
+| ns22 cut in preparation | back to NTFS, Windows started |
+| ns22 cut mid-apply | recovered to ReFS by itself (the case of #359) |
+| ns23 data volume, 13.8 GiB written, 44 GB | converted in 36 s, hashes unchanged |

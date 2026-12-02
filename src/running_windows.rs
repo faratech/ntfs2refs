@@ -1335,21 +1335,26 @@ pub fn disk_identity(disk: &n2r_win32::drive_inventory::DiskInventory) -> Option
         })
 }
 
-/// Brings the disk with this identity online and writable (`diskpart`).
-fn online_disk(identity: &str) -> Result<u32> {
+/// The number of the attached disk with this identity.
+fn disk_number(identity: &str) -> Result<u32> {
     let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
     let disk = inventory
         .disks
         .iter()
         .find(|disk| disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(identity)))
         .with_context(|| format!("no disk with identity {identity} is attached"))?;
-    let left = n2r_win32::bring_disk_online_for_admission(disk.disk_number)?;
+    Ok(disk.disk_number)
+}
+
+/// Brings the disk with this identity online and writable (`diskpart`).
+fn online_disk(identity: &str) -> Result<u32> {
+    let number = disk_number(identity)?;
+    let left = n2r_win32::bring_disk_online_for_admission(number)?;
     ensure!(
         left == 0,
-        "disk {} still has attributes {left:#x} after it was brought online",
-        disk.disk_number
+        "disk {number} still has attributes {left:#x} after it was brought online"
     );
-    Ok(disk.disk_number)
+    Ok(number)
 }
 
 /// The converter's and the recovery's option for a same-disk session.
@@ -1528,6 +1533,19 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
 fn run_session_inner(session_path: &Path) -> Result<u8> {
     let session: Session = serde_json::from_slice(&fs::read(session_path)?)
         .with_context(|| format!("reading {}", session_path.display()))?;
+    // On one disk the Windows volume arrives with the working partition, and
+    // may be half written by a run that was cut off: it arrives read-only, so
+    // that nothing that mounts it writes to it (`same_disk`).
+    let same_disk_source = match (&session.same_disk, session.windows_partition_offset) {
+        (Some(_), Some(offset)) => {
+            let number = disk_number(&session.scratch_disk_id)
+                .context("finding the Windows disk, which is the working disk")?;
+            n2r_win32::same_disk::read_only_before_online(number, offset)
+                .context("making the Windows volume read-only before its disk comes online")?;
+            Some((number, offset))
+        }
+        _ => None,
+    };
     online_disk(&session.scratch_disk_id).context("bringing the working disk online")?;
     // The disks there at the start stay as the image's policy left them
     // (the Windows disk offline); a disk that arrives from now on, the run's
@@ -1559,9 +1577,10 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         // The Windows disk is the working disk, online already: its volume,
         // half converted or not, is dismounted again before anything else.
         n2r_win32::same_disk::resume(&record)
-            .and_then(|_| n2r_win32::same_disk::settle())
+            .and_then(|_| n2r_win32::same_disk::settle_keeping_read_only())
             .context("taking up the exclusion of the Windows volume on its own disk")?;
-        // Dismounted; the recovery takes the lock in its own process.
+        // Dismounted, and read-only until the recovery has taken the lock in
+        // its own process and sets the attribute through it.
         n2r_win32::same_disk::release_lock();
     }
     let windows = if pending {
@@ -1572,7 +1591,13 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             online_disk(&session.windows_disk_id)
                 .context("bringing the Windows disk online for the conversion")?;
         }
-        find_windows(&session)
+        let found = find_windows(&session);
+        // A new start converts the volume: writable again.
+        if let (Some((number, offset)), Some(letter)) = (same_disk_source, found) {
+            n2r_win32::same_disk::writable_again(number, offset, &format!("\\\\.\\{letter}:"))
+                .context("making the Windows volume writable again")?;
+        }
+        found
     };
     if let (Some(same_disk), Some(letter), false) = (&session.same_disk, windows, pending) {
         // A conversion starts again from the volume as it is: an earlier

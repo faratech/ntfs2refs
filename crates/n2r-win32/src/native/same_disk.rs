@@ -467,14 +467,162 @@ fn install(exclusion: SameDiskExclusion) -> io::Result<()> {
 /// Where the source was left offline (a run cut off), dismounts it again
 /// and holds it locked: the disk has just come online with the working
 /// partition, and nothing may mount a source that may be half written.
-/// Answers its attributes.
+/// Then the source partition's read-only attribute is as the record has it
+/// ([`read_only_before_online`] set it). Answers its attributes.
 pub fn settle() -> io::Result<u64> {
+    let exclusion = active().ok_or_else(|| invalid("no same-disk exclusion is active"))?;
+    let attributes = exclusion.read()?;
+    let mut events = Vec::new();
+    if attributes & OFFLINE != 0 {
+        exclusion.dismount(true, &mut events)?;
+    }
+    exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
+    if attributes & OFFLINE == 0 {
+        exclusion.remount(&mut events);
+    }
+    Ok(attributes)
+}
+
+/// As [`settle`], but the source partition's read-only attribute stays as
+/// it is: for a process that lets the lock go to the recovery, which takes
+/// it and then sets the attribute through it. A volume mounted in between
+/// mounts read-only.
+pub fn settle_keeping_read_only() -> io::Result<u64> {
     let exclusion = active().ok_or_else(|| invalid("no same-disk exclusion is active"))?;
     let attributes = exclusion.read()?;
     if attributes & OFFLINE != 0 {
         exclusion.dismount(true, &mut Vec::new())?;
     }
     Ok(attributes)
+}
+
+/// IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX and
+/// IOCTL_DISK_UPDATE_PROPERTIES.
+const GET_LAYOUT: u32 = 0x0007_0050;
+const SET_LAYOUT: u32 = 0x0007_C054;
+const UPDATE_PROPERTIES: u32 = 0x0007_0140;
+
+/// Gives the partition at `source_offset` of disk `disk_number`, still
+/// offline, the GPT read-only attribute, or takes it away, through the
+/// disk's partition table. Answers whether it changed anything.
+fn set_read_only_in_layout(
+    disk_number: u32,
+    source_offset: u64,
+    read_only: bool,
+) -> io::Result<bool> {
+    let disk = device_file(&format!("\\\\.\\PhysicalDrive{disk_number}"), true, true)?;
+    let mut events = Vec::new();
+    // A disk that arrives under the environment's SAN policy is offline and
+    // read-only; its table is written with the disk offline and writable.
+    let attributes = attributes_raw(&disk, &mut events)?;
+    if attributes & READ_ONLY != 0 {
+        set_attributes(&disk, OFFLINE, &mut events)?;
+    }
+    let mut table = control(
+        &disk,
+        "same-disk-layout",
+        GET_LAYOUT,
+        &[],
+        65536,
+        &mut events,
+    )?;
+    if !mark_in_table(&mut table, source_offset, read_only)? {
+        return Ok(false);
+    }
+    control(
+        &disk,
+        "same-disk-source-read-only-in-layout",
+        SET_LAYOUT,
+        &table,
+        0,
+        &mut events,
+    )?;
+    control(
+        &disk,
+        "same-disk-update-properties",
+        UPDATE_PROPERTIES,
+        &[],
+        0,
+        &mut events,
+    )?;
+    Ok(true)
+}
+
+/// Gives the partition at `source_offset` of the GPT layout `table`
+/// (DRIVE_LAYOUT_INFORMATION_EX) the read-only attribute, or takes it away,
+/// with every entry marked to be written and the table cut to its count.
+/// Answers whether the attribute changed; an error where no partition
+/// starts there.
+fn mark_in_table(table: &mut Vec<u8>, source_offset: u64, read_only: bool) -> io::Result<bool> {
+    if table.len() < 48 || layout::u32_at(table, 0)? != 1 {
+        return Err(invalid("the disk of a same-disk run has no GPT"));
+    }
+    let count = layout::u32_at(table, 4)? as usize;
+    let end = 48 + count * 144;
+    if table.len() < end {
+        return Err(invalid(
+            "the disk's partition table is shorter than its count",
+        ));
+    }
+    table.truncate(end);
+    let mut found = None;
+    for at in (48..end).step_by(144) {
+        table[at + 28] = 1; // RewritePartition
+        if layout::u64_at(table, at + 8)? == source_offset && layout::u64_at(table, at + 16)? != 0 {
+            found = Some(at);
+        }
+    }
+    let at =
+        found.ok_or_else(|| invalid("no partition of the disk starts where the source does"))?;
+    let current = layout::u64_at(table, at + GPT_ATTRIBUTES)?;
+    let wanted = if read_only {
+        current | GPT_READ_ONLY
+    } else {
+        current & !GPT_READ_ONLY
+    };
+    if wanted == current {
+        return Ok(false);
+    }
+    table[at + GPT_ATTRIBUTES..at + GPT_ATTRIBUTES + 8].copy_from_slice(&wanted.to_le_bytes());
+    Ok(true)
+}
+
+/// Before the disk of a same-disk run comes online in a recovery
+/// environment: the source partition gets the GPT read-only attribute, so
+/// that whatever mounts it as the disk arrives mounts it read-only and
+/// writes nothing. A run cut off while it wrote the source leaves its old
+/// boot sector there; NTFS mounted that half-written volume as the disk came
+/// online, wrote its MFT mirror, and the recovery found bytes that were
+/// neither old nor new (lab ns20-c-cut-midranges). Its recovery takes the
+/// attribute back to its record ([`settle`]); a new start, to writable
+/// ([`writable_again`]).
+pub fn read_only_before_online(disk_number: u32, source_offset: u64) -> io::Result<bool> {
+    if !offline_environment::in_recovery_environment() {
+        return Err(invalid(
+            "the source's attribute is set before its disk comes online only in a recovery environment",
+        ));
+    }
+    set_read_only_in_layout(disk_number, source_offset, true)
+}
+
+/// A new start (no recovery pending): the source partition is writable
+/// again, and its file system, mounted read-only as the disk came online, is
+/// dismounted through `volume` (`\\.\C:`) so that the next open mounts it
+/// writable.
+pub fn writable_again(disk_number: u32, source_offset: u64, volume: &str) -> io::Result<()> {
+    if set_read_only_in_layout(disk_number, source_offset, false)? {
+        let mut events = Vec::new();
+        let file = device_file(volume, true, false)?;
+        control(
+            &file,
+            "same-disk-remount-source",
+            DISMOUNT,
+            &[],
+            0,
+            &mut events,
+        )?;
+    }
+    Ok(())
 }
 
 /// What a run leaves free on a working volume with `free` bytes free: a
@@ -689,6 +837,43 @@ mod tests {
             boot_partitions: vec![((316 << 20) + (60 << 30), 1 << 30)],
             record: PathBuf::from("record.json"),
         }
+    }
+
+    #[test]
+    fn the_source_alone_is_marked_read_only_in_the_table() {
+        // A GPT table of two partitions, with 16 bytes of slack after them.
+        let mut table = vec![0u8; 48 + 2 * 144 + 16];
+        table[..4].copy_from_slice(&1u32.to_le_bytes());
+        table[4..8].copy_from_slice(&2u32.to_le_bytes());
+        for (i, (offset, bytes, attributes)) in [
+            (1u64 << 20, 100u64 << 20, 0u64),
+            (316 << 20, 27 << 30, 0x8000_0000_0000_0000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 48 + i * 144;
+            table[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+            table[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            table[at + 16..at + 24].copy_from_slice(&bytes.to_le_bytes());
+            table[at + 64..at + 72].copy_from_slice(&attributes.to_le_bytes());
+        }
+        assert!(mark_in_table(&mut table, 316 << 20, true).unwrap());
+        assert_eq!(table.len(), 48 + 2 * 144);
+        let attributes = |table: &[u8], i: usize| layout::u64_at(table, 48 + i * 144 + 64).unwrap();
+        assert_eq!(attributes(&table, 1), 0x9000_0000_0000_0000);
+        assert_eq!(attributes(&table, 0), 0);
+        assert!(table[48 + 28] == 1 && table[48 + 144 + 28] == 1);
+        // Already so: nothing to write. Then taken away, the other bit kept.
+        assert!(!mark_in_table(&mut table, 316 << 20, true).unwrap());
+        assert!(mark_in_table(&mut table, 316 << 20, false).unwrap());
+        assert_eq!(attributes(&table, 1), 0x8000_0000_0000_0000);
+        // No partition there.
+        assert!(mark_in_table(&mut table, 5 << 20, true).is_err());
+        // Not GPT.
+        let mut mbr = table.clone();
+        mbr[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(mark_in_table(&mut mbr, 316 << 20, true).is_err());
     }
 
     #[test]

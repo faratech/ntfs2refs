@@ -985,6 +985,31 @@ mod windows {
         let windows = n2r_win32::current_windows_directory()?;
         super::boot::require_qualified_profile(&windows)
             .context("The running Windows boot profile check failed. Nothing was changed.")?;
+        // A hibernation file (Windows keeps one for Fast Startup) is a state
+        // the conversion cannot prove closed, and it refuses the volume in
+        // the recovery environment, after the restart. Here, before anything
+        // is changed, the run offers to turn hibernation off, which deletes
+        // the file; `powercfg /hibernate on` turns it on again afterwards.
+        let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
+        if let Ok(file) = std::fs::metadata(&hibernation) {
+            println!(
+                "Hibernation is on: {} holds {:.1} GiB, and the conversion cannot take a volume with a hibernation file. The run can turn hibernation (and Fast Startup with it) off with `powercfg /hibernate off`, which deletes the file; `powercfg /hibernate on` turns it on again after the conversion.",
+                hibernation.display(),
+                file.len() as f64 / (1u64 << 30) as f64
+            );
+            ensure!(
+                confirm("Turn hibernation off? [y/N]")?,
+                "hibernation stays on, and a volume with a hibernation file is not converted. Nothing was changed."
+            );
+            crate::running_windows::tool("powercfg.exe", &["/hibernate", "off"])
+                .context("turning hibernation off")?;
+            ensure!(
+                !hibernation.exists(),
+                "hibernation was turned off, but {} is still there. Nothing else was changed.",
+                hibernation.display()
+            );
+            println!("Hibernation is off; {} is gone.", hibernation.display());
+        }
         // Working storage, measured in the lab on a volume with 19.6 GiB in
         // use: the shadow and its capture take about twice that, and the run
         // keeps a quarter of what is free (at most 16 GiB) untouched besides.

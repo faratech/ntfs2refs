@@ -174,6 +174,35 @@ impl PreparedMapping {
         Ok(covered == limit)
     }
 
+    /// How many clusters from `starting_vcn` on, of `clusters`, lie in order
+    /// from `destination_lcn` on: what a move that was refused part of the
+    /// way had moved before the refusal.
+    fn landed(&self, starting_vcn: u64, destination_lcn: u64, clusters: u32) -> io::Result<u32> {
+        let limit = starting_vcn
+            .checked_add(u64::from(clusters))
+            .ok_or_else(|| invalid("retention range overflow"))?;
+        let first = self
+            .runs
+            .partition_point(|run| run.vcn + run.clusters <= starting_vcn);
+        let mut covered = starting_vcn;
+        for run in &self.runs[first..] {
+            if run.vcn > covered || covered >= limit {
+                break;
+            }
+            let there = run
+                .lcn
+                .and_then(|lcn| lcn.checked_add(covered - run.vcn))
+                .is_some_and(|lcn| {
+                    destination_lcn.checked_add(covered - starting_vcn) == Some(lcn)
+                });
+            if !there {
+                break;
+            }
+            covered = (run.vcn + run.clusters).min(limit);
+        }
+        u32::try_from(covered - starting_vcn).map_err(|_| invalid("landed cluster count overflow"))
+    }
+
     /// What `vcn` maps to, for an error that has to say where a tracked
     /// piece is now.
     fn describe(&self, vcn: u64) -> String {
@@ -193,6 +222,62 @@ impl PreparedMapping {
             None => "nothing (the mapping ends before it)".into(),
         }
     }
+}
+
+/// The tracked pieces of a file after `end - starting_vcn` clusters from
+/// `starting_vcn` have been moved to `destination_lcn`: `placed`, which is
+/// sorted by VCN, with what the move covered taken out of it (a reposition
+/// splits the pieces it cuts and needs the whole range tracked) and the
+/// moved piece put in.
+fn tracked_after(
+    placed: &[(u64, u64, u32)],
+    starting_vcn: u64,
+    end: u64,
+    destination_lcn: u64,
+    reposition: bool,
+) -> io::Result<Vec<(u64, u64, u32)>> {
+    let clusters = u32::try_from(end - starting_vcn)
+        .map_err(|_| invalid("private placement cluster count overflow"))?;
+    let mut next = Vec::with_capacity(placed.len() + 2);
+    let mut covered = starting_vcn;
+    for &(v, l, n) in placed {
+        let old_end = v + u64::from(n);
+        if old_end <= starting_vcn || v >= end {
+            next.push((v, l, n));
+            continue;
+        }
+        if reposition {
+            let from = v.max(starting_vcn);
+            let to = old_end.min(end);
+            if from != covered {
+                return Err(invalid("private reposition has untracked logical gap"));
+            }
+            covered = to;
+            if v < starting_vcn {
+                next.push((
+                    v,
+                    l,
+                    u32::try_from(starting_vcn - v)
+                        .map_err(|_| invalid("private left split overflow"))?,
+                ));
+            }
+            if old_end > end {
+                next.push((
+                    end,
+                    l + end - v,
+                    u32::try_from(old_end - end)
+                        .map_err(|_| invalid("private right split overflow"))?,
+                ));
+            }
+        }
+    }
+    if reposition && covered != end {
+        return Err(invalid("private reposition range is not fully tracked"));
+    }
+    next.push((starting_vcn, destination_lcn, clusters));
+    next.sort_by_key(|r| r.0);
+    coalesce(&mut next);
+    Ok(next)
 }
 
 /// Merge VCN- and LCN-contiguous neighbours of a VCN-sorted list. The covered
@@ -1407,48 +1492,16 @@ impl PrivatePlaceholder {
             return Err(error);
         }
         let end = logical_end.unwrap();
-        let mut next = Vec::with_capacity(self.state.placed.len() + 2);
         if !self.state.placed.windows(2).all(|w| w[0].0 <= w[1].0) {
             self.state.placed.sort_by_key(|r| r.0);
         }
-        let mut covered = starting_vcn;
-        for &(v, l, n) in &self.state.placed {
-            let old_end = v + u64::from(n);
-            if old_end <= starting_vcn || v >= end {
-                next.push((v, l, n));
-                continue;
-            }
-            if reposition {
-                let from = v.max(starting_vcn);
-                let to = old_end.min(end);
-                if from != covered {
-                    return Err(invalid("private reposition has untracked logical gap"));
-                }
-                covered = to;
-                if v < starting_vcn {
-                    next.push((
-                        v,
-                        l,
-                        u32::try_from(starting_vcn - v)
-                            .map_err(|_| invalid("private left split overflow"))?,
-                    ));
-                }
-                if old_end > end {
-                    next.push((
-                        end,
-                        l + end - v,
-                        u32::try_from(old_end - end)
-                            .map_err(|_| invalid("private right split overflow"))?,
-                    ));
-                }
-            }
-        }
-        if reposition && covered != end {
-            return Err(invalid("private reposition range is not fully tracked"));
-        }
-        next.push((starting_vcn, destination_lcn, clusters));
-        next.sort_by_key(|r| r.0);
-        coalesce(&mut next);
+        let next = tracked_after(
+            &self.state.placed,
+            starting_vcn,
+            end,
+            destination_lcn,
+            reposition,
+        )?;
         if next.len() > max_placements {
             return Err(invalid(&format!(
                 "private reposition split budget exceeded: {} tracked entries > {}",
@@ -1531,6 +1584,63 @@ impl PrivatePlaceholder {
             // ResourceBusy so the planner re-snapshots and re-plans.
             if let Err(err) = capture_destination_windows(Some(move_error)) {
                 if OccupiedDestination::from_error(&err).is_some() {
+                    // The system moves a range cluster by cluster and may
+                    // refuse it part of the way, when a later cluster's
+                    // destination was taken: the clusters before it are then
+                    // where they were sent (lab nz83-zone-fill10: two
+                    // clusters asked for, "Access is denied", the first one
+                    // moved; its old position stayed on record and the final
+                    // comparison refused the run). What the file's mapping
+                    // has at the destination is recorded as moved; the rest
+                    // of the range is as it was.
+                    let capture = if let Some(resource) = &self.state.resource {
+                        resource.capture(&self.file)?
+                    } else {
+                        crate::stream_native::retrieval_capture(&self.file)?
+                    };
+                    let mapping = if self.state.resource.is_some() {
+                        PreparedMapping::from_runs(capture.runs)?
+                    } else {
+                        PreparedMapping::parse(&capture.canonical)?
+                    };
+                    let landed = mapping.landed(starting_vcn, destination_lcn, clusters)?;
+                    if landed != 0 {
+                        let partial = tracked_after(
+                            &self.state.placed,
+                            starting_vcn,
+                            starting_vcn + u64::from(landed),
+                            destination_lcn,
+                            reposition,
+                        )?;
+                        if partial.len() > max_placements {
+                            return Err(invalid(&format!(
+                                "private reposition split budget exceeded after a move refused part of the way: {} tracked entries > {}",
+                                partial.len(),
+                                max_placements
+                            )));
+                        }
+                        for &(v, l, n) in &partial {
+                            if !mapping.matches(v, l, n)? {
+                                return Err(invalid(&format!(
+                                    "after a move of {} refused part of the way ({landed} of {clusters} clusters from VCN {starting_vcn} moved to LCN {destination_lcn}), {n} clusters from VCN {v} are not at LCN {l}: VCN {v} maps to {}",
+                                    self.state.path,
+                                    mapping.describe(v)
+                                )));
+                            }
+                        }
+                        let memory = self
+                            .resource
+                            .as_ref()
+                            .map(|r| r.reserve_placed(partial.len(), partial.capacity()))
+                            .transpose()?;
+                        self.state.placed = partial;
+                        if let Some(resource) = self.state.resource.as_mut() {
+                            resource.replace_placed_lease(
+                                memory
+                                    .ok_or_else(|| invalid("actual tracked map memory absent"))?,
+                            );
+                        }
+                    }
                     self.state.poisoned = false;
                     return Err(err);
                 }
@@ -2145,5 +2255,67 @@ mod occupied_destination_tests {
             OccupiedDestination::from_error(&io::Error::new(io::ErrorKind::ResourceBusy, message,))
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod refused_part_of_the_way_tests {
+    use super::*;
+    use crate::stream_layout::Run;
+
+    fn mapping(runs: &[(u64, Option<u64>, u64)]) -> PreparedMapping {
+        PreparedMapping::from_runs(
+            runs.iter()
+                .map(|&(vcn, lcn, clusters)| Run { vcn, lcn, clusters })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_clusters_a_refused_move_had_moved_are_counted_from_the_mapping() {
+        // Lab nz83: two clusters from VCN 0 were sent to LCN 11663; the
+        // first arrived, the second stayed at 10589453.
+        let after = mapping(&[(0, Some(11_663), 1), (1, Some(10_589_453), 1)]);
+        assert_eq!(after.landed(0, 11_663, 2).unwrap(), 1);
+        // Nothing moved: both are where they were.
+        let unmoved = mapping(&[(0, Some(10_589_452), 2)]);
+        assert_eq!(unmoved.landed(0, 11_663, 2).unwrap(), 0);
+        // All of it moved, in two extents that join.
+        let whole = mapping(&[(0, Some(11_663), 1), (1, Some(11_664), 1)]);
+        assert_eq!(whole.landed(0, 11_663, 2).unwrap(), 2);
+        // A range inside a file: the count starts at its first cluster and
+        // stops at the first one that is elsewhere or a hole.
+        let inside = mapping(&[(0, Some(500), 4), (4, Some(900), 3), (7, None, 2)]);
+        assert_eq!(inside.landed(4, 900, 5).unwrap(), 3);
+        assert_eq!(inside.landed(5, 901, 2).unwrap(), 2);
+        assert_eq!(inside.landed(4, 901, 3).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_move_refused_part_of_the_way_keeps_the_rest_of_its_piece_on_record() {
+        // One piece of two clusters parked at 10589452, sent home to 11663;
+        // the first cluster arrived.
+        let placed = [(0, 10_589_452, 2)];
+        let partial = tracked_after(&placed, 0, 1, 11_663, true).unwrap();
+        assert_eq!(partial, vec![(0, 11_663, 1), (1, 10_589_453, 1)]);
+        let after = mapping(&[(0, Some(11_663), 1), (1, Some(10_589_453), 1)]);
+        for &(v, l, n) in &partial {
+            assert!(after.matches(v, l, n).unwrap());
+        }
+        // A first placement of a range no piece covers: only what arrived is
+        // put on record, and the pieces beside it stay.
+        let beside = [(8, 700, 4)];
+        assert_eq!(
+            tracked_after(&beside, 0, 3, 100, false).unwrap(),
+            vec![(0, 100, 3), (8, 700, 4)]
+        );
+        // The whole range, as an ordinary move leaves it.
+        assert_eq!(
+            tracked_after(&placed, 0, 2, 11_663, true).unwrap(),
+            vec![(0, 11_663, 2)]
+        );
+        // A reposition of a range that is not all on record is refused.
+        assert!(tracked_after(&beside, 6, 10, 100, true).is_err());
     }
 }

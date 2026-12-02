@@ -110,6 +110,48 @@ public static class Unmarked {
         lines.Add(string.Format("ordinary view before the lock and after it: {0:N0} clusters differ", changed));
         return lines.ToArray();
     }
+    // What a conversion now leaves there: every cluster only the metadata
+    // view marks (and the ordinary view marks in neither of two takes,
+    // around a lock and unlock that flush the volume) is overwritten with
+    // random bytes under a lock, and the volume dismounted so that nothing
+    // is written after. Returns the clusters overwritten.
+    public static long Overwrite(string volume, int cluster) {
+        long n;
+        byte[] plain1, plain2, meta;
+        using (var r = CreateFileW(volume, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            plain1 = Bits(r, false, out n);
+        }
+        int returned;
+        using (var h = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (!DeviceIoControl(h, 0x00090018, null, 0, null, 0, out returned, IntPtr.Zero))
+                throw new IOException("lock: error " + Marshal.GetLastWin32Error());
+            DeviceIoControl(h, 0x0009001C, null, 0, null, 0, out returned, IntPtr.Zero);
+        }
+        using (var r = CreateFileW(volume, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            plain2 = Bits(r, false, out n);
+            meta = Bits(r, true, out n);
+        }
+        long written = 0;
+        var random = new Random(23);
+        var bytes = new byte[cluster];
+        using (var h = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (!DeviceIoControl(h, 0x00090018, null, 0, null, 0, out returned, IntPtr.Zero))
+                throw new IOException("lock: error " + Marshal.GetLastWin32Error());
+            var stream = new FileStream(h, FileAccess.ReadWrite, 4096, false);
+            for (long lcn = 0; lcn < n; lcn++) {
+                if (Set(plain1, lcn) || Set(plain2, lcn) || !Set(meta, lcn)) continue;
+                random.NextBytes(bytes);
+                stream.Position = lcn * cluster;
+                stream.Write(bytes, 0, cluster);
+                written++;
+            }
+            stream.Flush();
+            if (!DeviceIoControl(h, 0x00090020, null, 0, null, 0, out returned, IntPtr.Zero))
+                throw new IOException("dismount: error " + Marshal.GetLastWin32Error());
+            DeviceIoControl(h, 0x0009001C, null, 0, null, 0, out returned, IntPtr.Zero);
+        }
+        return written;
+    }
 }
 '@
 function Dp([string]$script) {
@@ -165,6 +207,35 @@ try {
     Remount
     "attached again: $((Get-Volume -DriveLetter V).FileSystemType), health $((Get-Volume -DriveLetter V).HealthStatus)"
     [Unmarked]::Measure('\\.\V:', 4096)
+    $hashes = {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $all = [IO.MemoryStream]::new()
+        $files = [IO.Directory]::GetFiles('V:\', '*', 'AllDirectories') | Where-Object { $_ -notmatch 'System Volume Information' } | Sort-Object
+        foreach ($file in $files) {
+            $stream = [IO.File]::OpenRead($file)
+            try { $digest = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+            $all.Write($digest, 0, $digest.Length)
+        }
+        "{0} files, {1}" -f @($files).Count, [BitConverter]::ToString($sha.ComputeHash($all.ToArray())).Replace('-', '').Substring(0, 16)
+    }
+    $before = & $hashes
+    "files before: $before"
+    $since = Get-Date
+    $written = [Unmarked]::Overwrite('\\.\V:', 4096)
+    "overwritten with random bytes under a lock, then dismounted: $written clusters only the metadata view marks"
+    Remount
+    "attached again: $((Get-Volume -DriveLetter V).FileSystemType), health $((Get-Volume -DriveLetter V).HealthStatus)"
+    $after = & $hashes
+    "files after: $after ($(if ($after -eq $before) { 'the same' } else { 'DIFFERENT' }))"
+    # Churn again, through the zone.
+    foreach ($d in 0..299) { $dir = "V:\again\$d"; $null = [IO.Directory]::CreateDirectory($dir); foreach ($f in 0..99) { [IO.File]::WriteAllBytes("$dir\f$f", $small) } }
+    Write-VolumeCache -DriveLetter V
+    Remount
+    $last = & $hashes
+    "30,000 files more, attached again: $((Get-Volume -DriveLetter V).FileSystemType), health $((Get-Volume -DriveLetter V).HealthStatus); $last"
+    $events = Get-WinEvent -LogName 'Microsoft-Windows-ReFS/Operational' -ErrorAction SilentlyContinue | Where-Object { $_.TimeCreated -gt $since -and $_.LevelDisplayName -in 'Error', 'Critical', 'Warning' }
+    "ReFS errors, warnings and critical events since the overwrite: $(@($events).Count)"
+    $events | Select-Object -First 8 | ForEach-Object { "  $($_.Id) $($_.LevelDisplayName): $($_.Message -replace '\s+', ' ')" }
 } catch { "stopped: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" } finally {
     $null = Dp "select vdisk file=$vhd`r`ndetach vdisk`r`nexit"
     Remove-Item -LiteralPath $vhd -Force -ErrorAction SilentlyContinue

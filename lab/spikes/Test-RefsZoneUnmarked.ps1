@@ -214,7 +214,8 @@ try {
     $hashes = {
         $sha = [Security.Cryptography.SHA256]::Create()
         $all = [IO.MemoryStream]::new()
-        $files = [IO.Directory]::GetFiles('V:\', '*', 'AllDirectories') | Where-Object { $_ -notmatch 'System Volume Information' } | Sort-Object
+        $files = foreach ($folder in 'V:\tree', 'V:\large', 'V:\again') { if ([IO.Directory]::Exists($folder)) { [IO.Directory]::GetFiles($folder, '*', 'AllDirectories') } }
+        $files = $files | Sort-Object
         foreach ($file in $files) {
             $stream = [IO.File]::OpenRead($file)
             try { $digest = $sha.ComputeHash($stream) } finally { $stream.Dispose() }

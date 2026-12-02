@@ -25,7 +25,10 @@ function Hashes {
     $sha = [Security.Cryptography.SHA256]::Create()
     $all = [IO.MemoryStream]::new()
     foreach ($file in [IO.Directory]::GetFiles('V:\real', '*', 'AllDirectories') + [IO.Directory]::GetFiles('V:\bulk') | Sort-Object) {
-        $digest = $sha.ComputeHash([IO.File]::ReadAllBytes($file)); $all.Write($digest, 0, $digest.Length)
+        # Streamed: a file is up to 256 MiB.
+        $stream = [IO.File]::OpenRead($file)
+        try { $digest = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+        $all.Write($digest, 0, $digest.Length)
     }
     [BitConverter]::ToString($sha.ComputeHash($all.ToArray())).Replace('-', '').Substring(0, 16)
 }
@@ -54,8 +57,11 @@ try {
         if ($room -lt 64MB) { break }
         $bytes = [long][Math]::Min($room, 256MB); $bytes -= $bytes % 1MB
         $path = 'V:\bulk\{0:D5}.bin' -f $n
-        $block = [byte[]]::new($bytes); $random.NextBytes($block)
-        [IO.File]::WriteAllBytes($path, $block)
+        # One buffer for all files, refilled for each.
+        if (-not $block) { $block = [byte[]]::new(256MB) }
+        $random.NextBytes($block)
+        $out = [IO.File]::Create($path)
+        try { $out.Write($block, 0, [int]$bytes) } finally { $out.Dispose() }
         $n++
     }
     Write-VolumeCache -DriveLetter V

@@ -45,12 +45,14 @@ $cases = @(@(
     # The running Windows with a second disk.
     @('c-two-disk', @('-Listing', '-DataInZone'), '^PASSED$'),
     # A data partition on the Windows disk, converted in the recovery
-    # environment: with plenty of free space, with 1% free, and power cuts.
+    # environment: with plenty of free space, and power cuts. With 5% or 1%
+    # of 10 GB free it is short of the room the new file system needs (about
+    # 4 GiB below 100 GB), and refused in Windows before anything changes.
     @('d-part-plenty', @('-DataPartitionGB', 10, '-DataFill', 'plenty'), '^PASSED$'),
-    @('d-part-pct5', @('-DataPartitionGB', 10, '-DataFill', 'pct5'), '^PASSED$'),
+    @('d-part-pct5', @('-DataPartitionGB', 10, '-DataFill', 'pct5'), '^REFUSED-IN-WINDOWS$'),
     # Below the room the new file system needs: refused before the restart.
     @('d-part-pct1', @('-DataPartitionGB', 10, '-DataFill', 'pct1'), '^REFUSED-IN-WINDOWS$'),
-    @('d-part-cut-midranges', @('-DataPartitionGB', 10, '-DataFill', 'pct5', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19), '^CUT-RECOVERED-TO-REFS$'),
+    @('d-part-cut-midranges', @('-DataPartitionGB', 10, '-DataFill', 'plenty', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19), '^CUT-RECOVERED-TO-REFS$'),
     @('d-part-cut-prep', @('-DataPartitionGB', 10, '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15), '^CUT-BACK-TO-NTFS$'),
     # Data volumes (no restart): written data to 1 GiB free; 1 TB to 12 GiB free.
     @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1')), '^guest-script$'),

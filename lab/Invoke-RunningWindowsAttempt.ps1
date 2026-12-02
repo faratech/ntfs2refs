@@ -108,9 +108,12 @@ param(
     # -FillShortNames makes them 8.3 names.
     [int]$FillFiles,
     [switch]$FillShortNames,
-    # Laboratory trial: let file data stay in the zone the new file system
-    # keeps for its metadata (N2R_LAB_DATA_IN_ZONE; n2r_win32::zone_policy).
+    # File data may stay in the zone the new file system keeps for its
+    # metadata: the default since 2026-12-02; the switch is kept for old
+    # command lines. -KeepZoneClear runs the rule from before
+    # (N2R_LAB_KEEP_ZONE_CLEAR; n2r_win32::zone_policy).
     [switch]$DataInZone,
+    [switch]$KeepZoneClear,
     # A script run in the VM's own Windows once it is back after the run,
     # before C: is listed; what it prints is kept as after-script.txt and its
     # last line is said.
@@ -578,9 +581,9 @@ try {
         $verdict.converter_arguments = $arguments
         Say "running: ntfs2refs $($arguments -join ' ')"
         # ('none' is no hold point: the converter would refuse the name.)
-        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }), [bool]$DataInZone -ScriptBlock {
-            param($arguments, $san, $hold, $image, $holdAt, $dataInZone)
-            if ($dataInZone) { $env:N2R_LAB_DATA_IN_ZONE = '1' } else { Remove-Item Env:N2R_LAB_DATA_IN_ZONE -ErrorAction SilentlyContinue }
+        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }), [bool]$KeepZoneClear -ScriptBlock {
+            param($arguments, $san, $hold, $image, $holdAt, $keepZoneClear)
+            if ($keepZoneClear) { $env:N2R_LAB_KEEP_ZONE_CLEAR = '1' } else { Remove-Item Env:N2R_LAB_KEEP_ZONE_CLEAR -ErrorAction SilentlyContinue }
             if ($san) { $env:N2R_LAB_SAN_POLICY = $san }
             if ($holdAt) { $env:N2R_LAB_HOLD_AT = $holdAt }
             if ($hold -eq $true) { $env:N2R_LAB_HOLD_IN_IMAGE = '1' } else { Remove-Item Env:N2R_LAB_HOLD_IN_IMAGE -ErrorAction SilentlyContinue }

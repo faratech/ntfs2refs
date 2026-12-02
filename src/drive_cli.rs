@@ -317,11 +317,22 @@ pub struct DriveArgs {
     #[arg(long, hide = true, requires = "drive",
         conflicts_with_all = ["list", "recover", "rollback", "diagnose", "check", "offline_recovery_media"])]
     pub lab_write_tails_singly: bool,
-    /// Laboratory trial: let file data stay in the zone the new file system
-    /// keeps for its metadata (`n2r_win32::zone_policy`). Also taken from
-    /// the environment variable N2R_LAB_DATA_IN_ZONE.
-    #[arg(long, hide = true, requires = "drive")]
+    /// Laboratory: the rule that is now the default (file data may stay in
+    /// the zone the new file system keeps for its metadata); kept so that
+    /// lab commands that name it still run.
+    #[arg(
+        long,
+        hide = true,
+        requires = "drive",
+        conflicts_with = "keep_zone_clear"
+    )]
     pub lab_data_in_zone: bool,
+    /// Keep every file's data out of the zone the new file system keeps for
+    /// its metadata, and write zeros over all of it, as releases before
+    /// 2026-12-02 did: such a volume needs a tenth of itself free and more
+    /// to convert.
+    #[arg(long, requires = "drive")]
+    pub keep_zone_clear: bool,
     /// Laboratory: make a run that restarts the machine fail at a named
     /// point, so that each way back from there can be exercised.
     #[arg(long, hide = true, value_name = "POINT",
@@ -1310,11 +1321,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             n2r_win32::forbid_raw_write_activation();
             n2r_win32::forbid_disk_state_changes();
         }
-        if args.lab_data_in_zone || std::env::var_os("N2R_LAB_DATA_IN_ZONE").is_some() {
-            n2r_win32::zone_policy::allow_data_in_zone();
-            println!(
-                "Laboratory trial: file data may stay in the zone the new file system keeps for its metadata."
-            );
+        if args.keep_zone_clear || std::env::var_os("N2R_LAB_KEEP_ZONE_CLEAR").is_some() {
+            n2r_win32::zone_policy::keep_zone_clear();
         }
         if let Some(point) = &args.lab_hold_at {
             ensure!(

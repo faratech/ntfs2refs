@@ -32,8 +32,8 @@ $cases = @(@(
     @('c-fill17', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 17)),
     @('c-fill20', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 20)),
     @('c-files100k', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillFiles', 100000)),
-    # The same without the rule: what a release without it does.
-    @('c-plain-norule', @('-BuiltInCarve', '-Listing')),
+    # The same with the zone kept clear (--keep-zone-clear).
+    @('c-plain-norule', @('-BuiltInCarve', '-Listing', '-KeepZoneClear')),
     # Power cuts with data in the zone.
     @('c-cut-prep', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15)),
     @('c-cut-midranges', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19)),

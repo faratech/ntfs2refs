@@ -9,13 +9,13 @@
 #
 # What is asked: does a volume with a hundredth of its space free convert,
 # with file data allowed to stay in the zone the new file system keeps for
-# its metadata (--lab-data-in-zone)?
+# its metadata (the default since 2026-12-02)?
 # Run in the lab VM's own Windows by Invoke-RunningWindowsAttempt.ps1
 # -BuiltInCarve -GuestScript, which copies the converter to C:\n2r first.
 $ErrorActionPreference = 'Stop'
 $SizeGB = 44        # the volume (44 GB and more have a zone)
 $FreeGB = 20        # what is left free on it (the lab host has room for no more data; the room rule asks about 4.3 GiB)
-$Switches = @('--lab-data-in-zone')
+$Switches = @()
 function Dp([string]$script) {
     $file = Join-Path $env:TEMP 'full-dp.txt'
     Set-Content -LiteralPath $file -Encoding ASCII -Value $script

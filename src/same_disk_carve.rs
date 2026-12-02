@@ -522,6 +522,9 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
     #[test]
     fn the_working_storage_follows_what_is_in_use() {
         use super::Working::*;
+        // The rule of earlier releases (`--keep-zone-clear`); the default is
+        // in the test below.
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
         let source = super::Source {
             in_use: 24 << 30,
             volume: 64 << 30,
@@ -546,6 +549,26 @@ The maximum number of reclaimable bytes is:   38 GB (39712 MB)
             ..source
         };
         assert_eq!(super::working_bytes(fuller, ImageReleased), 21 << 30);
+    }
+
+    #[test]
+    fn with_data_in_the_zone_the_image_is_larger_and_less_stays_free() {
+        use super::Working::*;
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        let source = super::Source {
+            in_use: 24 << 30,
+            volume: 64 << 30,
+            records: 1 << 18,
+        };
+        // 11 GiB for the records, 10, and 4 for a larger image.
+        assert_eq!(super::working_bytes(source, ImageReleased), 25 << 30);
+        assert_eq!(super::working_bytes(source, ImageKept), 31 << 30);
+        // What stays free of the 40 GiB left: room for ReFS itself.
+        assert_eq!(
+            super::keep_free(source, 24 << 30),
+            super::room_for_refs(40 << 30, 1 << 18)
+        );
+        assert!(super::keep_free(source, 24 << 30) < 7 << 30);
     }
 
     #[test]

@@ -1198,10 +1198,16 @@ mod tests {
         // A volume of a hundred files: what a run holds whatever it converts.
         let small = memory_needed(130, 100, 10, 100);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");
-        // Use the planning allowance for metadata and two copies of relocated data.
+        // Use the planning allowance for metadata and two copies of relocated
+        // data; with file data in the zone (the default) the image is 4 GiB
+        // larger.
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        assert_eq!(working_needed(0, 0), 14 << 30);
+        assert_eq!(working_needed(0, 10 << 30), 34 << 30);
+        assert_eq!(working_needed(1 << 18, 0), (14 << 30) + (11 << 30));
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
         assert_eq!(working_needed(0, 0), 10 << 30);
-        assert_eq!(working_needed(0, 10 << 30), 30 << 30);
-        assert_eq!(working_needed(1 << 18, 0), (10 << 30) + (11 << 30));
+        n2r_win32::zone_policy::rule_for_this_thread(None);
     }
 
     #[test]
@@ -1360,6 +1366,7 @@ mod tests {
 
     #[test]
     fn a_report_says_what_is_refused_what_is_left_and_what_it_takes() {
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
         let clean = Outcome::Read(Report {
             estimate: Some(estimate(20_000, 400, 300 << 20)),
             ..Report::default()
@@ -1379,7 +1386,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Working storage: planning estimate 10.0 GiB (for 0 file records"),
+            text.contains("Working storage: planning estimate 14.0 GiB (for 0 file records"),
             "{text}"
         );
 

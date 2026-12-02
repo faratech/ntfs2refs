@@ -820,9 +820,9 @@ fn converter_args(request: &Request<'_>) -> Vec<String> {
         args.push("--memory-limit".to_owned());
         args.push(mib.to_string());
     }
-    // Laboratory trial: file data may stay in the new file system's zone.
-    if n2r_win32::zone_policy::data_in_zone() {
-        args.push("--lab-data-in-zone".to_owned());
+    // The rule for the new file system's zone, where it is not the default.
+    if !n2r_win32::zone_policy::data_in_zone() {
+        args.push("--keep-zone-clear".to_owned());
     }
     // Laboratory: a hold point for the converter in the environment, to cut
     // the power there and exercise the recovery after it.

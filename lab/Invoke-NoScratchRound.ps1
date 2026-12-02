@@ -41,7 +41,9 @@ $cases = @(
     @('c-two-disk', @('-Listing', '-DataInZone')),
     # Data volumes (no restart): written data to 1 GiB free; 1 TB to 12 GiB free.
     @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1'))),
-    @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1')))
+    @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1'))),
+    # For the owner's decision on zeroing the zone (no conversion).
+    @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1')))
 ) | Where-Object { $_[0] -match $Only }
 
 $queue = [System.Collections.Queue]::new()

@@ -41,6 +41,12 @@ function State([string]$at) {
 $place = Get-Volume | Where-Object { $_.DriveType -eq 'Fixed' -and $_.DriveLetter -and $_.DriveLetter -ne 'C' -and $_.FileSystemType -in 'NTFS', 'ReFS' } |
     Sort-Object SizeRemaining -Descending | Select-Object -First 1
 $vhd = if ($place) { "$($place.DriveLetter):\written-volume.vhdx" } else { 'C:\written-volume.vhdx' }
+# A run cut off before its end leaves its disk on the lab's working disk,
+# which a checkpoint does not put back.
+if (Test-Path -LiteralPath $vhd) {
+    $null = Dp "select vdisk file=$vhd`r`ndetach vdisk`r`nexit"
+    Remove-Item -LiteralPath $vhd -Force
+}
 $null = Dp "create vdisk file=$vhd maximum=$($SizeGB * 1024) type=expandable`r`nselect vdisk file=$vhd`r`nattach vdisk`r`nconvert gpt`r`ncreate partition primary`r`nformat fs=ntfs quick label=FULL`r`nassign letter=V`r`nexit"
 try {
     $random = [Random]::new(11)

@@ -125,6 +125,11 @@ pub fn armed() -> Option<&'static str> {
 /// reports the hold on standard output and never returns.
 pub fn reached(point: &'static str) {
     debug_assert!(known(point).is_some(), "undeclared hold point {point}");
+    // A run with a hold armed traces the head of a same-disk source at
+    // every point it passes (#359).
+    if ARMED.get().is_some() {
+        crate::same_disk::lab_trace_source_head(point);
+    }
     if ARMED.get().copied() != Some(point) {
         return;
     }

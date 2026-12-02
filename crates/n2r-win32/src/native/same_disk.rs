@@ -397,9 +397,11 @@ fn lock_when_free(exclusion: &'static SameDiskExclusion) {
                 let Ok(volume) = device_file(&exclusion.source_volume, true, false) else {
                     continue;
                 };
+                lab_trace_source_head("lock-when-free-opened");
                 if control(&volume, "same-disk-lock-source", LOCK, &[], 0, &mut events).is_err() {
                     continue;
                 }
+                lab_trace_source_head("lock-when-free-locked");
                 let _ = control(
                     &volume,
                     "same-disk-dismount-source",
@@ -417,6 +419,43 @@ fn lock_when_free(exclusion: &'static SameDiskExclusion) {
                 return;
             }
         });
+}
+
+/// Laboratory only (a run with a hold armed, #359): writes to standard error
+/// the SHA-256 of the source's bytes 8192 to 12287 (an NTFS volume's MFT
+/// mirror), read through the raw disk, with where the run is, so that a
+/// write to the source between two points is bracketed.
+pub fn lab_trace_source_head(at: &str) {
+    if crate::lab_hold::armed().is_none() {
+        return;
+    }
+    let Some(exclusion) = active() else {
+        return;
+    };
+    let read = (|| -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut disk = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(format!("\\\\.\\PhysicalDrive{}", exclusion.disk_number))?;
+        disk.seek(SeekFrom::Start(exclusion.source_offset + 8192))?;
+        let mut bytes = vec![0u8; 4096];
+        disk.read_exact(&mut bytes)?;
+        Ok(bytes)
+    })();
+    let text = match read {
+        Ok(bytes) => {
+            let zero = bytes.iter().all(|b| *b == 0);
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+            format!(
+                "sha256={}{}",
+                hex::encode(digest),
+                if zero { " (zeros)" } else { "" }
+            )
+        }
+        Err(error) => format!("unreadable: {error}"),
+    };
+    eprintln!("lab-source-head: {at} pid={} {text}", std::process::id());
 }
 
 /// Starts the same-disk exclusion for this process. Only in a recovery
@@ -734,6 +773,7 @@ pub(super) fn set_attributes_of(
             )));
         }
         let read_only = value & READ_ONLY != 0;
+        lab_trace_source_head(&format!("attributes-{value}-before"));
         if value & OFFLINE != 0 {
             // Read-only first where it is to be: a lock taken up later then
             // mounts nothing writable.
@@ -741,6 +781,7 @@ pub(super) fn set_attributes_of(
                 exclusion.set_read_only(true, events)?;
             }
             if !holding_lock() && !exclusion.dismount(false, events)? {
+                lab_trace_source_head("lock-when-free-spawned");
                 lock_when_free(exclusion);
             }
             if !read_only {

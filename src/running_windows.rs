@@ -96,6 +96,11 @@ impl OwnBoot {
         if let Some(timeout) = &self.previous_timeout {
             commands.push(vec!["/timeout".to_owned(), timeout.clone()]);
         }
+        commands.push(vec![
+            "/displayorder".to_owned(),
+            self.loader.clone(),
+            "/remove".to_owned(),
+        ]);
         commands.push(vec!["/delete".to_owned(), self.loader.clone()]);
         commands.push(vec!["/delete".to_owned(), self.options.clone()]);
         commands
@@ -373,8 +378,12 @@ fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
         }
     };
     let own = OwnBoot { loader, ..own };
-    // Last: the loader becomes the default, started without a menu.
-    let armed = tool("bcdedit.exe", &["/default", &own.loader])
+    // Last: the loader becomes the default, started without a menu. The boot
+    // manager starts only an entry of its display order (lab ns2-c-plain: the
+    // default alone was passed over, and Windows started), so it goes first
+    // there too.
+    let armed = tool("bcdedit.exe", &["/displayorder", &own.loader, "/addfirst"])
+        .and_then(|_| tool("bcdedit.exe", &["/default", &own.loader]))
         .and_then(|_| tool("bcdedit.exe", &["/timeout", "0"]));
     if let Err(error) = armed {
         let _ = own.restore();
@@ -1747,6 +1756,7 @@ mod tests {
         for line in [
             "bcdedit /default {current}",
             "bcdedit /timeout 30",
+            "bcdedit /displayorder {11111111-1111-1111-1111-111111111111} /remove",
             "bcdedit /delete {11111111-1111-1111-1111-111111111111}",
             "bcdedit /delete {22222222-2222-2222-2222-222222222222}",
         ] {

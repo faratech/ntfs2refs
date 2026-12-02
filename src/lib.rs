@@ -44,6 +44,7 @@ pub mod block_io;
 pub(crate) mod boot_alias;
 pub mod boot_profile;
 pub mod capability_evidence;
+pub(crate) mod cloud_roots;
 #[cfg(windows)]
 pub(crate) mod compact_recovery_bundle;
 pub(crate) mod confirmation;

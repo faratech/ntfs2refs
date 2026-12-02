@@ -1003,6 +1003,16 @@ mod windows {
             super::boot::require_qualified_profile(&windows)
                 .context("The running Windows boot profile check failed. Nothing was changed.")?;
         }
+        // Cloud placeholders are refused on a Windows volume; found here,
+        // before a restart, not in the recovery environment after one.
+        if !data_volume {
+            let found = crate::cloud_roots::placeholders_on(letter)?;
+            ensure!(
+                found.is_empty(),
+                "{}",
+                crate::cloud_roots::refusal(letter, &found)
+            );
+        }
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything

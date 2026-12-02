@@ -68,10 +68,11 @@ public static class Unmarked {
             int returned;
             if (!DeviceIoControl(h, 0x00090018, null, 0, null, 0, out returned, IntPtr.Zero))
                 throw new IOException("lock: error " + Marshal.GetLastWin32Error());
+            FileStream stream = null;
             try {
                 long[] marked = new long[3], nonzero = new long[3];
                 var examples = new List<string>();
-                { var stream = new FileStream(h, FileAccess.Read, 4096, false); // not disposed: it would close the handle before the unlock
+                { stream = new FileStream(h, FileAccess.Read, 4096, false); // not disposed: it would close the handle before the unlock
                     var chunk = new byte[cluster * 256];
                     for (long at = 0; at < n1; at += 256) {
                         int count = (int)Math.Min(256, n1 - at);
@@ -99,6 +100,8 @@ public static class Unmarked {
                 if (examples.Count > 0) lines.Add("first clusters of (b) not zero: " + string.Join(", ", examples));
             } finally {
                 DeviceIoControl(h, 0x0009001C, null, 0, null, 0, out returned, IntPtr.Zero);
+                // Its finalizer would close the handle before the unlock.
+                GC.KeepAlive(stream);
             }
         }
         using (var r = CreateFileW(volume, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
@@ -149,6 +152,7 @@ public static class Unmarked {
             if (!DeviceIoControl(h, 0x00090020, null, 0, null, 0, out returned, IntPtr.Zero))
                 throw new IOException("dismount: error " + Marshal.GetLastWin32Error());
             DeviceIoControl(h, 0x0009001C, null, 0, null, 0, out returned, IntPtr.Zero);
+            GC.KeepAlive(stream);
         }
         return written;
     }

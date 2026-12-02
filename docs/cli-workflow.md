@@ -844,7 +844,8 @@ it, and `S:` is working storage on a third place.
 
 This is admitted for one profile, which `ntfs2refs capabilities` lists: the
 Windows 11 build 26300 whose `winload.efi` and `refs.sys` have the listed
-checksums. The converting Windows must have an identical kernel or a ReFS
+checksums, or carry that build in their file versions after later monthly
+updates. The converting Windows must have an identical kernel or a ReFS
 driver from the same Windows build. The target is a Dev Drive with 4 KiB
 clusters. Any other installation is refused before
 anything is written. In the lab that installation was converted, started from

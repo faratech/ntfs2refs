@@ -13,6 +13,11 @@ pub struct BootProfile {
     pub winload_efi_sha256: &'static str,
     /// SHA-256 of the source's `Windows\System32\drivers\refs.sys`.
     pub refs_sys_sha256: &'static str,
+    /// The Windows build (major, minor, build) of the loader and the ReFS
+    /// driver the profile was qualified with. A monthly update changes both
+    /// files' revisions and hashes but not their build: such a source
+    /// matches too ([`matching_build`]).
+    pub windows_build: (u16, u16, u16),
     /// How the source's kernel must relate to the Windows running the converter.
     pub kernel_rule: &'static str,
     pub target_format: &'static str,
@@ -31,6 +36,7 @@ pub const QUALIFIED: &[BootProfile] = &[BootProfile {
     id: "windows-11-build-26300-dev-drive",
     winload_efi_sha256: "1c1a978448b8e0fc2284c13d6e55fde8bf9827dca432cdc8a9be66c2e729adda",
     refs_sys_sha256: "3aa5d90958fc582c5f6567d2b970a3a37b3d4d80a4b58b5a8676943b7860d3c4",
+    windows_build: (10, 0, 26300),
     kernel_rule: "The source and converting Windows have identical ntoskrnl.exe files or ReFS drivers of the same Windows build.",
     target_format: "dev-drive",
     refs_major_version: 3,
@@ -47,6 +53,19 @@ pub fn matching(winload_efi_sha256: &str, refs_sys_sha256: &str) -> Option<&'sta
         profile.winload_efi_sha256 == winload_efi_sha256
             && profile.refs_sys_sha256 == refs_sys_sha256
     })
+}
+
+/// The qualified profile of the build that both the loader and the ReFS
+/// driver carry, whatever their revisions: the same Windows after its
+/// monthly updates. The ReFS version, the format and the converting
+/// Windows' own driver are checked as for an exact match.
+pub fn matching_build(
+    winload: (u16, u16, u16),
+    refs: (u16, u16, u16),
+) -> Option<&'static BootProfile> {
+    QUALIFIED
+        .iter()
+        .find(|profile| profile.windows_build == winload && profile.windows_build == refs)
 }
 
 /// The identifiers of every qualified profile, for a refusal to name.
@@ -102,5 +121,23 @@ mod tests {
         assert_eq!(matching(&other, profile.refs_sys_sha256), None);
         assert_eq!(matching(profile.winload_efi_sha256, &other), None);
         assert!(qualified_ids().contains(profile.id));
+    }
+
+    #[test]
+    fn a_later_revision_of_the_same_build_matches_and_another_build_does_not() {
+        let profile = &QUALIFIED[0];
+        assert_eq!(
+            matching_build(profile.windows_build, profile.windows_build),
+            Some(profile)
+        );
+        let (major, minor, build) = profile.windows_build;
+        assert_eq!(
+            matching_build((major, minor, build + 1), profile.windows_build),
+            None
+        );
+        assert_eq!(
+            matching_build(profile.windows_build, (major, minor, build - 200)),
+            None
+        );
     }
 }

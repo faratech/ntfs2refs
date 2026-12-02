@@ -583,13 +583,28 @@ pub(super) fn require_qualified_profile(
     };
     let winload = component_hash("System32\\winload.efi")?;
     let refs = component_hash("System32\\drivers\\refs.sys")?;
-    crate::boot_profile::matching(&winload, &refs).with_context(|| {
-        format!(
-            "Windows at {} is outside every qualified boot profile. System32\\winload.efi SHA-256 is {winload}. System32\\drivers\\refs.sys SHA-256 is {refs}. Qualified profiles are {}.",
-            root.display(),
-            crate::boot_profile::qualified_ids()
-        )
-    })
+    if let Some(profile) = crate::boot_profile::matching(&winload, &refs) {
+        return Ok(profile);
+    }
+    // The same build after its monthly updates: both files' revisions and
+    // hashes change, their build does not.
+    let build = |relative| {
+        n2r_win32::file_version::file_version(&root.join(relative))
+            .map(|version| (version.0, version.1, version.2))
+            .ok()
+    };
+    if let (Some(winload_build), Some(refs_build)) = (
+        build("System32\\winload.efi"),
+        build("System32\\drivers\\refs.sys"),
+    ) && let Some(profile) = crate::boot_profile::matching_build(winload_build, refs_build)
+    {
+        return Ok(profile);
+    }
+    anyhow::bail!(
+        "Windows at {} is outside every qualified boot profile. System32\\winload.efi SHA-256 is {winload}. System32\\drivers\\refs.sys SHA-256 is {refs}. Qualified profiles are {}, of their Windows builds.",
+        root.display(),
+        crate::boot_profile::qualified_ids()
+    )
 }
 
 pub(super) fn validate(

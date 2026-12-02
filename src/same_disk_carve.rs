@@ -213,12 +213,27 @@ pub(crate) fn shrinkable(letter: char) -> Result<u64> {
 /// 38 GB (39712 MB)".
 fn reclaimable(text: &str) -> Option<u64> {
     let line = text.lines().find(|line| line.contains("reclaimable"))?;
-    let megabytes: u64 = line
+    // "38 GB (39712 MB)", or below 10 GB "5070 MB" alone: the figure in MB
+    // where there is one, else the figure with its unit.
+    if let Some(megabytes) = line
         .rsplit_once('(')
-        .and_then(|(_, rest)| rest.split_whitespace().next())?
-        .parse()
-        .ok()?;
-    Some(megabytes << 20)
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        return Some(megabytes << 20);
+    }
+    let after = line.rsplit_once(':')?.1;
+    let mut words = after.split_whitespace();
+    let figure: u64 = words.next()?.parse().ok()?;
+    let shift = match words.next()? {
+        "B" => 0,
+        "KB" => 10,
+        "MB" => 20,
+        "GB" => 30,
+        "TB" => 40,
+        _ => return None,
+    };
+    figure.checked_mul(1 << shift)
 }
 
 fn diskpart(script: &str) -> Result<String> {
@@ -516,6 +531,16 @@ mod tests {
 The maximum number of reclaimable bytes is:   38 GB (39712 MB)
 ";
         assert_eq!(super::reclaimable(text), Some(39712 << 20));
+        // Below 10 GB diskpart gives megabytes alone (lab ns24-d-part-plenty).
+        let small = "Volume 1 is the selected volume.
+
+The maximum number of reclaimable bytes is: 5070 MB
+";
+        assert_eq!(super::reclaimable(small), Some(5070 << 20));
+        assert_eq!(
+            super::reclaimable("The maximum number of reclaimable bytes is: 0 B"),
+            Some(0)
+        );
         assert_eq!(super::reclaimable("There is no volume selected."), None);
     }
 

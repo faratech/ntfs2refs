@@ -1045,10 +1045,40 @@ mod windows {
             records: n2r_win32::ntfs_preparation::file_records(letter)
                 .with_context(|| format!("counting the file records of {letter}:"))?,
         };
+        // A data partition must have room for the new file system itself on
+        // it: found out here, not in the recovery environment after the
+        // restart.
+        if data_volume {
+            let need = crate::same_disk_carve::room_for_refs(
+                windows_space.total_bytes_available_to_caller,
+                carve_source.records,
+            );
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            ensure!(
+                windows_space.total_free_bytes >= need,
+                "{letter}: has {:.1} GiB free; the new file system needs about {:.1} GiB of it for itself ({} file records). Free space on {letter}:. Nothing was changed.",
+                gib(windows_space.total_free_bytes),
+                gib(need),
+                carve_source.records
+            );
+        }
         // No --scratch-directory: no second disk is needed. The run's working
-        // storage and boot partition are carved out of this volume's own free
-        // space, after a question of their own, and given back when Windows
-        // is back (`same_disk_carve`).
+        // storage is carved out of free space on this disk, after a question
+        // of its own, and given back when Windows is back (`same_disk_carve`):
+        // out of the Windows volume's own, or, for a data partition of its
+        // disk, out of the running Windows' volume, which this run does not
+        // convert.
+        let donor = if data_volume {
+            windows
+                .to_string_lossy()
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase())
+                .context("the running Windows has no drive letter")?
+        } else {
+            letter
+        };
         let carved_scratch;
         let fresh_inventory;
         let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
@@ -1056,25 +1086,35 @@ mod windows {
             None => {
                 let working = crate::same_disk_carve::working_bytes(carve_source, working_kind);
                 let carve = crate::same_disk_carve::carve_bytes(working);
-                crate::same_disk_carve::require_room(
-                    letter,
-                    carve,
-                    windows_space.total_free_bytes,
-                    carve_source,
-                )?;
+                let (donor_free, donor_source) = if donor == letter {
+                    (windows_space.total_free_bytes, carve_source)
+                } else {
+                    let space = n2r_win32::discovery::observe_volume_space(&format!("{donor}:\\"))?;
+                    (
+                        space.total_free_bytes,
+                        crate::same_disk_carve::Source {
+                            in_use: space
+                                .total_bytes_available_to_caller
+                                .saturating_sub(space.total_free_bytes),
+                            volume: space.total_bytes_available_to_caller,
+                            records: carve_source.records,
+                        },
+                    )
+                };
+                crate::same_disk_carve::require_room(donor, carve, donor_free, donor_source)?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 println!(
-                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {letter}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {letter}: grows over the space again.",
+                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
                     carve_source.records,
                     gib(carve),
                     crate::same_disk_carve::WORKING_LABEL,
                 );
-                if !confirm(&format!("Shrink {letter}: for the run? [y/N]"))? {
+                if !confirm(&format!("Shrink {donor}: for the run? [y/N]"))? {
                     println!("Nothing was changed.");
                     return Ok(0);
                 }
-                let os_root = format!("{letter}:\\");
-                let directory = crate::same_disk_carve::carve(letter, working, &os_root)?;
+                let os_root = format!("{donor}:\\");
+                let directory = crate::same_disk_carve::carve(donor, working, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;

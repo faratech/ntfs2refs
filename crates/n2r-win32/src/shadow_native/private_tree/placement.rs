@@ -109,6 +109,21 @@ pub(super) fn validate_limits(bytes: u64, submissions: usize) -> io::Result<()> 
     Ok(())
 }
 
+/// One line beside the timing lines: what placement did, and what it could
+/// not put where the files lie.
+fn placement_summary(counters: &Counters, move_bytes: u64) -> String {
+    format!(
+        "placement-summary: {:.2} GB moved | parked {} pieces, {:.2} GB of it in the zone | replans: evacuation {}, deferred {}, final {} | moves at the files' own places {}",
+        move_bytes as f64 / 1e9,
+        counters.deferred_scratch_submissions,
+        counters.scratch_zone_bytes as f64 / 1e9,
+        counters.evacuation_drift_replans,
+        counters.deferred_drift_replans,
+        counters.final_drift_replans,
+        counters.deferred_original_submissions + counters.final_submissions,
+    )
+}
+
 /// Diagnostic counts recorded with every progress update, so a refusal
 /// artifact shows which bounded quantity was exceeded.
 #[derive(Default, serde::Serialize)]
@@ -2817,7 +2832,23 @@ fn run_domain_inner(
     }
     tree.placement_started = true;
     progress(tree, "track-zero-vdl", 0, &evidence, None, &counters);
-    let indexes: Vec<_> = tree.slot_keys().map(|(slot, _)| slot).collect();
+    let mut indexes: Vec<_> = tree.slot_keys().map(|(slot, _)| slot).collect();
+    // Where file data may stay in the zone the new file system keeps for its
+    // metadata (`zone_policy`), the files that lie lowest are placed first:
+    // the new file system puts the metadata it allocates while files are
+    // placed at the lowest free clusters, and a file whose place it took
+    // first has to be parked instead (lab: 24 to 33 refused moves a run).
+    if crate::zone_policy::data_in_zone() {
+        let lowest = |slot: &usize| {
+            desired
+                .get(slot)
+                .and_then(|runs: &Vec<SourceRun>| {
+                    runs.iter().filter_map(|r| r.physical_offset).min()
+                })
+                .unwrap_or(u64::MAX)
+        };
+        indexes.sort_by_key(|slot| (lowest(slot), *slot));
+    }
     // Bind existing allocated ownership of every file before any native move.
     // Tracking only reads a placeholder's own live retrieval map, a move never
     // changes another placeholder's mapping, and a file's complete tracked
@@ -3962,11 +3993,13 @@ fn run_domain_inner(
             "conversion_qualified":false});
         actual.retain_from(&mut coordinates_memory, retained)?;
         tree.original_coordinates = retained_streams;
+        crate::perf::print_line(&placement_summary(&counters, move_bytes));
         progress(tree, "complete", move_bytes, &evidence, None, &counters);
         return Ok(result);
     }
     tree.original_coordinates = retained_streams;
     tree.placement_complete = true;
+    crate::perf::print_line(&placement_summary(&counters, move_bytes));
     progress(tree, "complete", move_bytes, &evidence, None, &counters);
     tree.placement_progress["placement_complete"] = true.into();
     let mut result = serde_json::json!({"schema_version":2,"kind":"private-unwritten-tree-placement",

@@ -511,12 +511,17 @@ fn change_objects<D: InputDomain, A: Send>(
         }
         return Ok(());
     };
+    // Four times a walk's batch: each batch starts its writing threads and
+    // waits for them (about a millisecond), and the metadata passes make
+    // that for every object of the volume a dozen times over; an object's
+    // decoded row is a few KiB. A batch still ends where the depth changes.
+    const CHANGE_BATCH: usize = 4 * PARALLEL_BATCH;
     let mut objects = objects.peekable();
-    let mut batch: Vec<(usize, usize)> = Vec::with_capacity(PARALLEL_BATCH);
+    let mut batch: Vec<(usize, usize)> = Vec::with_capacity(CHANGE_BATCH);
     loop {
         batch.clear();
         while let Some(&(ordinal, index, group)) = objects.peek() {
-            if batch.len() == PARALLEL_BATCH || batch.first().is_some_and(|&(_, g)| g != group) {
+            if batch.len() == CHANGE_BATCH || batch.first().is_some_and(|&(_, g)| g != group) {
                 break;
             }
             if batch.is_empty() {

@@ -71,7 +71,7 @@ public static class Unmarked {
             try {
                 long[] marked = new long[3], nonzero = new long[3];
                 var examples = new List<string>();
-                using (var stream = new FileStream(h, FileAccess.Read, 0, false)) {
+                using (var stream = new FileStream(h, FileAccess.Read, 4096, false)) {
                     var chunk = new byte[cluster * 256];
                     for (long at = 0; at < n1; at += 256) {
                         int count = (int)Math.Min(256, n1 - at);

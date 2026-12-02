@@ -28,37 +28,39 @@ $scratchOf = @{
     '7c687062-37b5-4309-b28a-486a44305202' = 'D:\code\ntfs2refs\.lab\hyperv\attempts\rwfix-c-work-1\scratch.vhdx'
 }
 $measure = Join-Path $lab 'spikes\Measure-DataInZone.ps1'
-# name, arguments beyond the common ones
+# name, arguments beyond the common ones, the outcome expected (a pattern)
 $cases = @(@(
     # The running Windows, no second disk, with file data in the zone.
-    @('c-plain', @('-BuiltInCarve', '-Listing', '-DataInZone', '-AfterScript', $measure)),
-    @('c-fill10', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 10, '-AfterScript', $measure)),
-    @('c-fill14', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 14, '-AfterScript', $measure)),
-    @('c-fill17', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 17)),
-    @('c-fill20', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 20)),
-    @('c-files100k', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillFiles', 100000)),
+    @('c-plain', @('-BuiltInCarve', '-Listing', '-DataInZone', '-AfterScript', $measure), '^PASSED$'),
+    @('c-fill10', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 10, '-AfterScript', $measure), '^PASSED$'),
+    @('c-fill14', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 14, '-AfterScript', $measure), '^(PASSED|REFUSED-IN-WINDOWS)$'),
+    @('c-fill17', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 17), '^REFUSED-IN-WINDOWS$'),
+    @('c-fill20', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillGB', 20), '^REFUSED-IN-WINDOWS$'),
+    @('c-files100k', @('-BuiltInCarve', '-Listing', '-DataInZone', '-FillFiles', 100000), '^PASSED$'),
     # The same with the zone kept clear (--keep-zone-clear).
-    @('c-plain-norule', @('-BuiltInCarve', '-Listing', '-KeepZoneClear')),
+    @('c-plain-norule', @('-BuiltInCarve', '-Listing', '-KeepZoneClear'), '^PASSED$'),
     # Power cuts with data in the zone.
-    @('c-cut-prep', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15)),
-    @('c-cut-midranges', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19)),
+    @('c-cut-prep', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15), '^CUT-BACK-TO-NTFS$'),
+    @('c-cut-midranges', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19), '^CUT-RECOVERED-TO-REFS$'),
     # The running Windows with a second disk.
-    @('c-two-disk', @('-Listing', '-DataInZone')),
+    @('c-two-disk', @('-Listing', '-DataInZone'), '^PASSED$'),
     # A data partition on the Windows disk, converted in the recovery
     # environment: with plenty of free space, with 1% free, and power cuts.
-    @('d-part-plenty', @('-DataPartitionGB', 10, '-DataFill', 'plenty')),
-    @('d-part-pct1', @('-DataPartitionGB', 10, '-DataFill', 'pct1')),
-    @('d-part-cut-midranges', @('-DataPartitionGB', 10, '-DataFill', 'pct5', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19)),
-    @('d-part-cut-prep', @('-DataPartitionGB', 10, '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15)),
+    @('d-part-plenty', @('-DataPartitionGB', 10, '-DataFill', 'plenty'), '^PASSED$'),
+    @('d-part-pct5', @('-DataPartitionGB', 10, '-DataFill', 'pct5'), '^PASSED$'),
+    # Below the room the new file system needs: refused before the restart.
+    @('d-part-pct1', @('-DataPartitionGB', 10, '-DataFill', 'pct1'), '^REFUSED-IN-WINDOWS$'),
+    @('d-part-cut-midranges', @('-DataPartitionGB', 10, '-DataFill', 'pct5', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19), '^CUT-RECOVERED-TO-REFS$'),
+    @('d-part-cut-prep', @('-DataPartitionGB', 10, '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15), '^CUT-BACK-TO-NTFS$'),
     # Data volumes (no restart): written data to 1 GiB free; 1 TB to 12 GiB free.
-    @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1'))),
-    @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1'))),
+    @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1')), '^guest-script$'),
+    @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1')), '^guest-script$'),
     # For the owner's decision on zeroing the zone (no conversion).
-    @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1'))),
+    @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1')), '^guest-script$'),
     # Zeros only where ReFS has allocated (2026-12-02): nothing ReFS wrote
     # lies outside its ordinary view; a converted zone with old bytes stays sound.
-    @('zone-unmarked', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneUnmarked.ps1'))),
-    @('data-stale', @('-GuestScript', (Join-Path $lab 'spikes\Test-StaleZoneDataVolume.ps1')))
+    @('zone-unmarked', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneUnmarked.ps1')), '^guest-script$'),
+    @('data-stale', @('-GuestScript', (Join-Path $lab 'spikes\Test-StaleZoneDataVolume.ps1')), '^guest-script$')
 ) | Where-Object { $_[0] -match $Only })
 
 $queue = [System.Collections.Queue]::new()
@@ -111,11 +113,20 @@ $rows = foreach ($case in $cases) {
     $errors = Get-Content -LiteralPath (Join-Path $folder 'converter-errors.txt') -ErrorAction SilentlyContinue
     $least = $errors | Where-Object { $_ -match '^working-storage: .*\| free ([0-9.]+) GB' } |
         ForEach-Object { [double]($_ -replace '.*\| free ([0-9.]+) GB.*', '$1') } | Measure-Object -Minimum
+    $outcome = (($progress | Where-Object { $_ -match 'outcome:' } | Select-Object -Last 1) -replace '.*outcome: ', '')
+    $guestText = (Get-Content -LiteralPath (Join-Path $folder 'guest-script.txt') -ErrorAction SilentlyContinue) -join "`n"
+    $hashes = $(try { (Get-Content -LiteralPath (Join-Path $folder 'verdict.json') -Raw | ConvertFrom-Json).hashes_match } catch { $null })
+    # As expected: the outcome, and for a guest script no different hash,
+    # no stop, and a converter that ended with 0 where one ran; for a data
+    # partition hashes that match where they were taken.
+    $asExpected = $outcome -match $case[2] -and $hashes -ne $false -and
+        $guestText -notmatch 'DIFFERENT|stopped:|exit code [1-9]|RAW'
     [pscustomobject]@{
         case = $case[0]
-        outcome = (($progress | Where-Object { $_ -match 'outcome:' } | Select-Object -Last 1) -replace '.*outcome: ', '')
+        verdict = $(if (-not $outcome) { 'NOT-RUN' } elseif ($asExpected) { 'as expected' } else { "UNEXPECTED (expected $($case[2]))" })
+        outcome = $outcome
         least_free_gb = $least.Minimum
-        hashes_match = $(try { (Get-Content -LiteralPath (Join-Path $folder 'verdict.json') -Raw | ConvertFrom-Json).hashes_match } catch { $null })
+        hashes_match = $hashes
         error = (($errors | Where-Object { $_ -match '^error' } | Select-Object -First 1) -replace '\s+', ' ')
         placement = (($errors | Where-Object { $_ -match '^placement-summary' } | Select-Object -Last 1) -replace '^placement-summary: ', '')
         in_zone = ((Get-Content -LiteralPath (Join-Path $folder 'after-script.txt') -ErrorAction SilentlyContinue | Select-Object -Last 1) -replace '\s+', ' ')
@@ -123,7 +134,7 @@ $rows = foreach ($case in $cases) {
             Where-Object { $_ -match 'exit code|hash of every|hash of the|stopped:' }) -join ' | ')
     }
 }
-$table = $rows | Format-List | Out-String -Width 400
+$table = ($rows | Format-List | Out-String -Width 400) + ("{0} of {1} case(s) as expected`n" -f @($rows | Where-Object verdict -eq 'as expected').Count, @($rows).Count)
 $table
 $total = (Get-Date) - $started
 "round took {0:N0} minutes" -f $total.TotalMinutes

@@ -1,5 +1,6 @@
 # The laboratory round of the plan "convert any volume, fast, with no scratch":
-# every case on the two Windows 11 data VMs, two at a time, one case per VM.
+# every case on the Windows 11 data VMs given (by default the first, one case
+# at a time), one case per VM, each started only when the host disk has room.
 #
 #   .\Invoke-NoScratchRound.ps1 -Binary D:\code\ntfs2refs\.lab\builds\<build>\ntfs2refs.exe
 #
@@ -13,7 +14,11 @@ param(
     [string]$Prefix = 'ns',
     # Run only the cases whose names match.
     [string]$Only = '.',
-    [string[]]$VmIds = @('6b0a455e-9fa2-4536-bd7c-71dc7db31871', '7c687062-37b5-4309-b28a-486a44305202')
+    # One VM at a time by default: the host disk holds one one-disk case.
+    [string[]]$VmIds = @('6b0a455e-9fa2-4536-bd7c-71dc7db31871'),
+    # The host's free space each running VM needs; a case starts only when
+    # the host disk has this much for it and for every case already running.
+    [int]$HostFreeGBPerVm = 30
 )
 $ErrorActionPreference = 'Stop'
 $lab = Split-Path -Parent $PSCommandPath
@@ -39,6 +44,12 @@ $cases = @(@(
     @('c-cut-midranges', @('-BuiltInCarve', '-Listing', '-DataInZone', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19)),
     # The running Windows with a second disk.
     @('c-two-disk', @('-Listing', '-DataInZone')),
+    # A data partition on the Windows disk, converted in the recovery
+    # environment: with plenty of free space, with 1% free, and power cuts.
+    @('d-part-plenty', @('-DataPartitionGB', 10, '-DataFill', 'plenty')),
+    @('d-part-pct1', @('-DataPartitionGB', 10, '-DataFill', 'pct1')),
+    @('d-part-cut-midranges', @('-DataPartitionGB', 10, '-DataFill', 'pct5', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19)),
+    @('d-part-cut-prep', @('-DataPartitionGB', 10, '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15)),
     # Data volumes (no restart): written data to 1 GiB free; 1 TB to 12 GiB free.
     @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1'))),
     @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1'))),
@@ -54,9 +65,21 @@ $queue = [System.Collections.Queue]::new()
 foreach ($case in $cases) { $queue.Enqueue($case) }
 $running = @{}
 $started = Get-Date
+$hostCheckAt = $started
 while ($queue.Count -or $running.Count) {
     foreach ($vm in $VmIds) {
         if ($running.ContainsKey($vm) -or -not $queue.Count) { continue }
+        # The host disk (D:) holds the VMs' differencing disks: a case waits
+        # for room for itself and every case already running, looked at
+        # again every minute (cases that end meanwhile are still collected).
+        if ((Get-Date) -lt $hostCheckAt) { continue }
+        $needGB = $HostFreeGBPerVm * ($running.Count + 1)
+        $freeGB = [Math]::Floor((Get-PSDrive -Name D -PSProvider FileSystem).Free / 1GB)
+        if ($freeGB -lt $needGB) {
+            "{0:HH:mm:ss} host D: has {1} GB free, {2} GB needed to start the next case: waiting" -f (Get-Date), $freeGB, $needGB
+            $hostCheckAt = (Get-Date).AddSeconds(60)
+            continue
+        }
         $case = $queue.Dequeue()
         $name = "$Prefix-$($case[0])"
         $arguments = @('-Name', $name, '-VmId', $vm, '-Binary', $Binary, '-ScratchVhdx', $scratchOf[$vm],
@@ -92,6 +115,7 @@ $rows = foreach ($case in $cases) {
         case = $case[0]
         outcome = (($progress | Where-Object { $_ -match 'outcome:' } | Select-Object -Last 1) -replace '.*outcome: ', '')
         least_free_gb = $least.Minimum
+        hashes_match = $(try { (Get-Content -LiteralPath (Join-Path $folder 'verdict.json') -Raw | ConvertFrom-Json).hashes_match } catch { $null })
         error = (($errors | Where-Object { $_ -match '^error' } | Select-Object -First 1) -replace '\s+', ' ')
         placement = (($errors | Where-Object { $_ -match '^placement-summary' } | Select-Object -Last 1) -replace '^placement-summary: ', '')
         in_zone = ((Get-Content -LiteralPath (Join-Path $folder 'after-script.txt') -ErrorAction SilentlyContinue | Select-Object -Last 1) -replace '\s+', ' ')

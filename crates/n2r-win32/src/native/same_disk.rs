@@ -300,7 +300,7 @@ impl SameDiskExclusion {
     /// Sets or clears the source partition's GPT read-only attribute: through
     /// the held lock's handle where there is one (other opens are refused
     /// while the volume is locked), else through the volume.
-    fn set_read_only(&self, read_only: bool, events: &mut Vec<NativeEvent>) -> io::Result<()> {
+    fn set_read_only(&self, read_only: bool, events: &mut Vec<NativeEvent>) -> io::Result<bool> {
         let held = HELD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let own;
         let partition = match held.as_ref() {
@@ -328,10 +328,10 @@ impl SameDiskExclusion {
             ));
         }
         let Some(input) = read_only_setter(&info, read_only)? else {
-            return Ok(());
+            return Ok(false);
         };
         control_set_gpt_partition(partition, "same-disk-source-read-only", &input, events)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Dismounts the source's file system where one is mounted, so that the
@@ -476,8 +476,8 @@ pub fn settle() -> io::Result<u64> {
     if attributes & OFFLINE != 0 {
         exclusion.dismount(true, &mut events)?;
     }
-    exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
-    if attributes & OFFLINE == 0 {
+    let changed = exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
+    if changed && attributes & OFFLINE == 0 {
         exclusion.remount(&mut events);
     }
     Ok(attributes)
@@ -606,13 +606,36 @@ pub fn read_only_before_online(disk_number: u32, source_offset: u64) -> io::Resu
 }
 
 /// A new start (no recovery pending): the source partition is writable
-/// again, and its file system, mounted read-only as the disk came online, is
-/// dismounted through `volume` (`\\.\C:`) so that the next open mounts it
-/// writable.
-pub fn writable_again(disk_number: u32, source_offset: u64, volume: &str) -> io::Result<()> {
-    if set_read_only_in_layout(disk_number, source_offset, false)? {
-        let mut events = Vec::new();
-        let file = device_file(volume, true, false)?;
+/// again. Where its volume was found (`volume`, `\\.\C:`), through the
+/// volume, as the run's own transitions change it, and its file system,
+/// mounted read-only as the disk came online, is dismounted so that the next
+/// open mounts it writable; else through the disk's partition table.
+pub fn writable_again(
+    disk_number: u32,
+    source_offset: u64,
+    volume: Option<&str>,
+) -> io::Result<()> {
+    let Some(volume) = volume else {
+        set_read_only_in_layout(disk_number, source_offset, false)?;
+        return Ok(());
+    };
+    let mut events = Vec::new();
+    let file = device_file(volume, true, false)?;
+    let info = control(
+        &file,
+        "same-disk-source-partition",
+        PARTITION_INFO,
+        &[],
+        144,
+        &mut events,
+    )?;
+    if info.len() != 144 || layout::u64_at(&info, 8)? != source_offset {
+        return Err(invalid(
+            "the Windows volume found is not on the partition recorded",
+        ));
+    }
+    if let Some(input) = read_only_setter(&info, false)? {
+        control_set_gpt_partition(&file, "same-disk-source-writable", &input, &mut events)?;
         control(
             &file,
             "same-disk-remount-source",

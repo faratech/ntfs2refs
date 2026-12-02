@@ -1296,8 +1296,16 @@ fn run_or_recover(
                 Recovered::Failed => {
                     // On this start's drive letter, as the recovery itself
                     // was run: the printed one may name another.
+                    // On one disk the recovery takes up the Windows volume's
+                    // exclusion from its record (read-only until it holds
+                    // the lock), so the command names it.
+                    let same_disk = same_disk_args(directory, session)
+                        .iter()
+                        .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
+                        .collect::<String>()
+                        .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
                     note(format!(
-                        "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {} --rollback` from a command prompt in this environment.",
+                        "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
                         rebased(&command.directory, directory),
                         command.sha256
                     ));
@@ -1592,9 +1600,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
                 .context("bringing the Windows disk online for the conversion")?;
         }
         let found = find_windows(&session);
-        // A new start converts the volume: writable again.
-        if let (Some((number, offset)), Some(letter)) = (same_disk_source, found) {
-            n2r_win32::same_disk::writable_again(number, offset, &format!("\\\\.\\{letter}:"))
+        // A new start: the volume is writable again, whether or not a
+        // Windows was found on it (where none was, Windows starts again).
+        if let Some((number, offset)) = same_disk_source {
+            let volume = found.map(|letter| format!("\\\\.\\{letter}:"));
+            n2r_win32::same_disk::writable_again(number, offset, volume.as_deref())
                 .context("making the Windows volume writable again")?;
         }
         found

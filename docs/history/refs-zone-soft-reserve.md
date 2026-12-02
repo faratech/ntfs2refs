@@ -146,3 +146,11 @@ file through 20,000 files made and half deleted and a fill. (Its scan step is
 not supported on this ReFS, and its last emptying step did not free the
 space; it is evidence for the owner's decision on zeroing the zone, not
 proof.)
+
+Written data (`Test-WrittenDataVolume.ps1`, ns10-data-written): a 44 GB NTFS
+volume, the smallest with a zone, with 95 files of random bytes (23.8 GiB) and
+2,000 small ones, 20 GiB left free (the lab host had room for no more
+written data). Converted in 33 s with file data allowed in the zone; every
+file hashed as written. Two earlier attempts at 64 GB filled the lab host's
+disk (the guest's working disk grew and did not shrink), which paused the VM;
+they say nothing of the converter.

@@ -43,7 +43,11 @@ $cases = @(@(
     @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1'))),
     @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1'))),
     # For the owner's decision on zeroing the zone (no conversion).
-    @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1')))
+    @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1'))),
+    # Zeros only where ReFS has allocated (2026-12-02): nothing ReFS wrote
+    # lies outside its ordinary view; a converted zone with old bytes stays sound.
+    @('zone-unmarked', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneUnmarked.ps1'))),
+    @('data-stale', @('-GuestScript', (Join-Path $lab 'spikes\Test-StaleZoneDataVolume.ps1')))
 ) | Where-Object { $_[0] -match $Only })
 
 $queue = [System.Collections.Queue]::new()

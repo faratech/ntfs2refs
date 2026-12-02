@@ -17,13 +17,20 @@ and the [recovery matrix](recovery-matrix.md).
    (Windows Server 2025) and 26300 (Windows 11). On another build, or when
    Windows formats a ReFS other than 3.14,
    the run says before it starts that the lab has not tried that.
-3. **Working storage on another disk**, given with `--scratch-directory`.
-   The run builds the new file system there, on a virtual disk as large as the
-   volume that takes only the space its contents need, and keeps there the
-   old content of every sector it changes. Spare RAM can hold some of the
-   temporary capture payload, which reduces its writes to working storage.
-   The recovery journal is still durable on the working disk. Leave it
-   alone until the conversion has finished and you have looked at the result.
+3. **Working storage on another disk than the volume's.** Given with
+   `--scratch-directory`, or chosen by the run: the Windows volume where it
+   has room for what the run needs (which follows the volume's number of
+   files, not its bytes; `--check` says how much), else the volume of
+   another disk with the most room. For the Windows volume itself no second
+   disk is needed ([below](#the-windows-this-machine-runs)). The run builds
+   the new file system there, on a virtual disk as large as the volume that
+   takes only the space its contents need, and gives that up as soon as what
+   it holds has been captured (with `--verify fast`). It keeps there the old
+   content of every sector it changes that NTFS uses; of space NTFS has free
+   it keeps a hash. Spare RAM can hold some of the temporary capture payload,
+   which reduces its writes to working storage. The recovery journal is
+   durable on the working disk. Leave it alone until the conversion has
+   finished and you have looked at the result.
 4. **The volume's layout.** A data volume has to be on a disk that is not
    the disk of the running Windows. The disk may be GPT or MBR (on MBR, a
    primary partition) and may hold other partitions; they
@@ -769,9 +776,40 @@ leaves the boot order and the machine starts the converted Windows.
 - **If the volume needs a person:** the environment keeps its entry first and
   stops at a command prompt that says so.
 - **`--diagnose`:** works the same way and leaves the volume NTFS.
+- **Hibernation:** a volume with a hibernation file (which Fast Startup keeps)
+  is not converted. Before it changes anything the run says so and asks to
+  turn hibernation off (`powercfg /hibernate off`, which deletes the file);
+  `powercfg /hibernate on` turns it on again afterwards.
 - **Refused:** a Windows Recovery Environment that is turned off, a BitLocker
   volume, a working directory on the Windows volume, and a boot partition that
   is not FAT32 or that is on the Windows disk.
+
+#### With no second disk
+
+```powershell
+.\ntfs2refs.exe --drive C
+```
+
+Without `--scratch-directory` the run works on the Windows disk itself. Before
+anything changes it says how much it needs and asks:
+
+- It shrinks `C:` and makes one working partition (`N2R_WORK`) in the space.
+  Its size follows the number of file records of `C:` (44 KiB each and
+  10 GiB; about 17 GiB for a volume of 150,000 files with `--verify fast`), not
+  the bytes in use. `C:` must keep free besides what the new file system needs
+  on it (`--check` of a data volume shows the rule).
+- It starts the recovery environment from the machine's own EFI partition:
+  two entries in Windows' boot store (the environment's image on the working
+  partition, and a loader for it as the boot manager's default, with no
+  wait). Windows' boot files are not touched. When the run ends, and if the
+  converter fails, the store is put back; the report names the commands.
+- When Windows is back, a task it scheduled removes the working partition and
+  grows `C:` over the space again; its records are kept in
+  `C:\ProgramData\ntfs2refs\runs`. A run that ends before its restart gives
+  the partition back at once.
+
+A power cut while it prepares, or while it writes `C:`, is recovered by the
+run itself at the next start, back to NTFS or on to ReFS.
 
 Shown in the lab on a Windows 11 build 26300 VM (`runc-convert3`: C: ReFS and
 healthy afterwards, `sfc` and DISM clean; `runc-convert1`: power cut during
@@ -1061,10 +1099,9 @@ plain").
     new contents. It is not read again immediately before it is written.
   - **Short names.** The short-name links of a converted Windows volume are
     probed once.
-  - **The new volume's image, on a run with no second disk.** Once what the
-    image holds has been captured, a run that works on the source's own disk
-    detaches and deletes it, so that the image and the journal are not on
-    the working partition together. The later re-checks that the image's
+  - **The new volume's image.** Once what the image holds has been captured,
+    the run detaches and deletes it, so that the image and the journal are
+    not on the working volume together. The later re-checks that the image's
     disk is still the frozen one are answered by the state it had at that
     moment. Nothing reads the image again (a read is refused), and the
     captured files, which hold everything that was read from it, stay hashed
@@ -1231,10 +1268,11 @@ after any run:
 ### Experimental and older options
 
 `--minimize-scratch` reduces working storage by omitting the rollback payload
-for ranges proven free on frozen NTFS. Rollback restores allocated files and
-metadata, and the contents of unused space may change. A whole-disk data
-conversion can also move files through NTFS before the freeze. Those moves
-survive cancellation and rollback. An offline Windows conversion uses the
+for ranges proven free on frozen NTFS. Every `--verify fast` run now does so
+without being asked; the option is kept for the runs that name it. Rollback
+restores allocated files and metadata, and the contents of unused space may
+change. A whole-disk data conversion can also move files through NTFS before
+the freeze. Those moves survive cancellation and rollback. An offline Windows conversion uses the
 frozen allocation proof directly. Temporary capture can pack zero-filled
 regions before writing the journal. The journal receives the original bytes
 it needs for recovery. The option requires fast verification and

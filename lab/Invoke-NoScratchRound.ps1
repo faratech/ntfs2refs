@@ -61,7 +61,9 @@ while ($queue.Count -or $running.Count) {
         "{0:HH:mm:ss} {1} on {2}" -f (Get-Date), $name, $vm.Substring(0, 8)
         $running[$vm] = Start-Job -Name $name -ArgumentList (Join-Path $lab 'Invoke-RunningWindowsAttempt.ps1'), $arguments, $log -ScriptBlock {
             param($script, $arguments, $log)
-            & $script @arguments *> $log
+            # As a process of its own: an array splatted into a script passes
+            # "-Name" as a value, not as the parameter.
+            & pwsh.exe -NoProfile -ExecutionPolicy Bypass -File $script @arguments *> $log
         }
     }
     Start-Sleep -Seconds 20

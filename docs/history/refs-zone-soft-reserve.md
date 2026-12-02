@@ -113,3 +113,36 @@ With the switch a run had 24 to 33 refused moves into the zone, each one
 cluster or two, where a run without it has none: the new file system puts its
 own metadata at the lowest free clusters, which are now files' own places.
 
+
+## The no-scratch round (2026-12-02)
+
+`lab/Invoke-NoScratchRound.ps1`, build of `e9a23597`'s tree, file data allowed
+in the zone unless said otherwise. The running Windows (61.7 GiB, 23 GiB in
+use, 148,000 file records) with no second disk, its recovery environment
+started from the machine's own EFI partition:
+
+| Case | Outcome |
+|---|---|
+| ns3-c-plain | Passed, listing as before. 4.15 GiB of the converted volume's file data lies in the zone a fresh format of its size keeps (6.77 GiB). |
+| ns3-c-fill10 (33 GiB in use) | Passed; 4.38 GiB of file data in the zone. |
+| ns4-c-fill14, -fill17, -fill20 | Refused before anything changed: the working partition (20.2 GiB) and what stays free on C: (5.3 GiB) need 25.5 GiB; 24.7 GiB and less were free. On one disk the working partition is now the larger term. |
+| ns4-c-files100k | Passed. |
+| ns4-c-plain-norule (switch off) | Passed. |
+| ns4-c-cut-prep (cut while preparing) | Back to NTFS by itself; Windows' boot store put back; the working partition given back. |
+| ns4-c-cut-midranges (cut while writing C:) | Recovered to ReFS by itself. |
+| ns4-c-two-disk | Passed. |
+
+Data volumes, converted in the lab guest with working files on its C::
+
+| Case | Outcome |
+|---|---|
+| ns4-data-1tb: 1,024 GB NTFS, 12.0 GiB free (1.17%), 127 allocated files of 1,011.7 GiB and 2,000 written files | Converted in 82 s; ReFS, 1.22 GiB free afterwards; the written files as before. The bulk files were never written, so this shows limits and space, not where data lands. |
+| ns4-data-written: 64 GB, 1.0 GiB free, 62.8 GiB of written data | Stopped while the new file system was built ("not enough space"), NTFS restored, every file as written: below the room the new file system needs (1.3 GiB for itself at 64 GB). The run now refuses this up front. |
+
+`Test-RefsZoneDeleted.ps1` (ns4-zone-deleted): 5.62 GiB of written data was
+moved into the zone of a 64 GB volume and deleted, so the zone's free clusters
+held old data, not zeros. The volume remounted healthy twice and kept every
+file through 20,000 files made and half deleted and a fill. (Its scan step is
+not supported on this ReFS, and its last emptying step did not free the
+space; it is evidence for the owner's decision on zeroing the zone, not
+proof.)

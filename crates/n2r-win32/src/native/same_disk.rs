@@ -999,10 +999,15 @@ pub(super) fn set_attributes_of(
         } else {
             // Through the lock while it is held: the volume is not opened,
             // so not mounted, before its attribute is as it is to be.
+            // And on the disk, where it was read-only alone: Windows writes
+            // its view only where that changes, so a writable view is made
+            // read-only and writable again, through Windows (the run's own
+            // exclusive handle on the disk refuses a second writer, lab
+            // ns34: "being used by another process").
+            if !read_only {
+                exclusion.set_read_only(true, events)?;
+            }
             exclusion.set_read_only(read_only, events)?;
-            // And on the disk, which Windows does not write where its own
-            // view did not change.
-            read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, read_only)?;
             release_lock();
             exclusion.remount(events);
         }

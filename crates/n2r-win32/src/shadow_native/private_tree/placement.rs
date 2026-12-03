@@ -1160,15 +1160,10 @@ impl Scratch {
                     limits.scratch_intervals
                 ));
             }
+            // Paged, the spans are paid for as counted: the run's memory,
+            // not the slots, is what limits them.
             let spans = if paged {
-                let spans = count_free_spans(sources(), partition)?;
-                if spans > limits.scratch_intervals {
-                    return Err(format!(
-                        "reserve scratch free-span index exceeded: {spans} spans > {}",
-                        limits.scratch_intervals
-                    ));
-                }
-                spans
+                count_free_spans(sources(), partition)?
             } else {
                 0
             };
@@ -1214,12 +1209,6 @@ impl Scratch {
         };
         let (spans, more) = if paged {
             let spans = count_free_spans(sources(), partition)?;
-            if spans > limits.scratch_intervals {
-                return Err(format!(
-                    "scratch free-span index exceeded: {spans} spans > {}",
-                    limits.scratch_intervals
-                ));
-            }
             let more = if limits.resource {
                 Some(
                     payer
@@ -2115,6 +2104,13 @@ pub(super) fn run_recovered_resource_domain(
             moves,
             sink.maximum_bytes(),
         )?;
+        // A recovered placement keeps its runs in memory (one past the
+        // ceiling is refused): the lab's hold on the ceiling does not reach
+        // it, so that it recovers as an ordinary run would.
+        let limits = PlacementLimits {
+            desired: limits.slots,
+            ..limits
+        };
         let mut lacking = false;
         tree.files.for_each_state(|_, state| {
             lacking |= !state.resource_placement_enabled();

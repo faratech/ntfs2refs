@@ -131,7 +131,8 @@ pub(crate) fn ledger_needed(
 /// is the scratch planner's free spans: at worst one between every two
 /// runs, 16 bytes in the list and up to 32 in the tree of the longest above
 /// it (`free_span_bytes`), and again for the zone's reserve where data may
-/// lie in the zone: 96 bytes. The evacuation's blocked intersections are
+/// lie in the zone: 96 bytes, paid as counted and limited by the run's
+/// memory alone. The evacuation's blocked intersections are
 /// held to the slots and so within the budget that gives them.
 pub(crate) const PLACEMENT_BYTES_A_RUN: u64 = 96;
 /// What the ledger holds for a stream beside its file: the constructor's

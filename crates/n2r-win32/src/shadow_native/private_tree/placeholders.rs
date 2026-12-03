@@ -1340,6 +1340,8 @@ struct CoordinateEntry {
     count: u32,
 }
 const COORDINATE_RECORD: usize = 24;
+/// A stream's kept pieces, borrowed from memory or read from storage.
+type Pieces<'a> = Cow<'a, [(u64, u64, u64)]>;
 impl Coordinates {
     fn name_of(&self, entry: &CoordinateEntry) -> &[u16] {
         match entry.name {
@@ -1481,7 +1483,7 @@ impl Coordinates {
             .ok()?;
         Some(self.entries[at])
     }
-    fn pieces_of(&self, entry: CoordinateEntry) -> io::Result<Cow<'_, [(u64, u64, u64)]>> {
+    fn pieces_of(&self, entry: CoordinateEntry) -> io::Result<Pieces<'_>> {
         let (start, count) = (entry.start as usize, entry.count as usize);
         match &self.stored {
             Some(stored) => {
@@ -1502,7 +1504,7 @@ impl Coordinates {
         }
     }
     /// The pieces of `key`, where it has any.
-    pub(super) fn get(&self, key: &StreamKey) -> io::Result<Option<Cow<'_, [(u64, u64, u64)]>>> {
+    pub(super) fn get(&self, key: &StreamKey) -> io::Result<Option<Pieces<'_>>> {
         self.entry(key)
             .map(|entry| self.pieces_of(entry))
             .transpose()
@@ -1529,9 +1531,7 @@ impl Coordinates {
     }
     /// Every stream with pieces and its pieces, in index order.
     #[allow(dead_code)]
-    pub(super) fn iter(
-        &self,
-    ) -> impl Iterator<Item = io::Result<(StreamKey, Cow<'_, [(u64, u64, u64)]>)>> + '_ {
+    pub(super) fn iter(&self) -> impl Iterator<Item = io::Result<(StreamKey, Pieces<'_>)>> + '_ {
         self.entries
             .iter()
             .map(|entry| Ok((self.entry_key(entry), self.pieces_of(*entry)?)))

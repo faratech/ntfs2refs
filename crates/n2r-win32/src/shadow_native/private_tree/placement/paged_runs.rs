@@ -13,7 +13,7 @@
 //! run of each page, which finds the page an offset is in. Lookups read
 //! through a few pages leased with the store
 //! ([`super::super::paged_records`]).
-use super::super::paged_records::{READER_BYTES, RecordFile, STORE_BYTES};
+use super::super::paged_records::{READER_BYTES, RecordFile};
 use super::*;
 use crate::shadow_native::report_memory::SpillSource;
 use std::borrow::Cow;
@@ -26,8 +26,6 @@ const FAN_IN: usize = 16;
 /// runs being sorted, or the pages of the chunks being merged.
 pub(super) const BUILD_BYTES: u64 =
     (CHUNK_RUNS * AVOID_RECORD + FAN_IN * READER_BYTES + 64 * 1024) as u64;
-/// What the paged runs hold in memory beside their indexes: both stores.
-pub(super) const PAGED_BYTES: u64 = 2 * STORE_BYTES;
 /// What the index of the paged desired runs holds for a stream with runs.
 pub(super) const INDEX_BYTES_A_STREAM: u64 = mem::size_of::<Entry>() as u64;
 
@@ -88,7 +86,7 @@ fn decode_run(bytes: &[u8]) -> SourceRun {
 
 /// A stream with runs in the paged desired runs.
 #[derive(Clone, Copy)]
-struct Entry {
+pub(super) struct Entry {
     slot: u32,
     count: u32,
     first: u64,
@@ -154,6 +152,7 @@ impl DesiredRuns {
         }
     }
     /// Whether the runs are in working storage.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn paged(&self) -> bool {
         matches!(self, Self::Paged { .. })
     }

@@ -277,12 +277,34 @@ fn script(firmware_entry: &str, own_boot: Option<&OwnBoot>) -> String {
 /// Writes a SAN policy into every control set of the mounted image's SYSTEM
 /// hive: 4 brings every disk up offline.
 fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
-    set_in_control_sets(mount, r"Services\partmgr\Parameters", "SanPolicy", policy)
+    set_in_control_sets(
+        mount,
+        r"Services\partmgr\Parameters",
+        "SanPolicy",
+        "REG_DWORD",
+        policy,
+    )
+}
+
+/// Empties the Session Manager's BootExecute of every control set of the
+/// mounted image's SYSTEM hive: its `autocheck autochk *` opens every volume
+/// as the environment starts, before anything of the run, and so mounts a
+/// half-converted source whose NTFS boot sector is still in place, read and
+/// write; NTFS then rewrites its MFT mirror (#359; lab ns31: the bytes had
+/// changed before the run's guard, the first thing the start script runs).
+fn no_boot_check(mount: &Path) -> Result<()> {
+    set_in_control_sets(
+        mount,
+        r"Control\Session Manager",
+        "BootExecute",
+        "REG_MULTI_SZ",
+        "",
+    )
 }
 
 /// Writes the DWORD `name` = `data` under `key` of every control set of the
 /// mounted image's SYSTEM hive.
-fn set_in_control_sets(mount: &Path, key: &str, name: &str, data: &str) -> Result<()> {
+fn set_in_control_sets(mount: &Path, key: &str, name: &str, kind: &str, data: &str) -> Result<()> {
     let hive = mount.join(r"Windows\System32\config\SYSTEM");
     tool(
         "reg.exe",
@@ -303,7 +325,7 @@ fn set_in_control_sets(mount: &Path, key: &str, name: &str, data: &str) -> Resul
                     "/v",
                     name,
                     "/t",
-                    "REG_DWORD",
+                    kind,
                     "/d",
                     data,
                     "/f",
@@ -643,6 +665,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             // after a power cut the disk came back online and its recovery
             // refused it).
             set_san_policy(&mount, "4")?;
+            no_boot_check(&mount)?;
             fs::create_dir_all(mount.join("n2r"))?;
             fs::copy(std::env::current_exe()?, mount.join(r"n2r\ntfs2refs.exe"))?;
             fs::write(mount.join(r"n2r\session.json"), &session_json)?;

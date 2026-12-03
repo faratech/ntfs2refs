@@ -661,6 +661,44 @@ fn mark_in_table(table: &mut Vec<u8>, source_offset: u64, read_only: bool) -> io
     Ok(true)
 }
 
+/// The number of the disk whose GPT disk GUID is `guid`, found by reading
+/// each disk's partition table through its own device: no volume is
+/// opened, so none is mounted. In a recovery environment started from the
+/// source's own disk, that disk is online from the start (it is the boot
+/// disk, which the SAN policy does not take offline), and opening one of its
+/// volumes mounts a half-converted source (#359).
+pub fn disk_by_guid(guid: &str) -> io::Result<u32> {
+    let wanted = layout::guid_bytes(guid)?;
+    for number in 0..64u32 {
+        let Ok(disk) = device_file(&format!("\\\\.\\PhysicalDrive{number}"), false, false) else {
+            continue;
+        };
+        let mut events = Vec::new();
+        let Ok(table) = control(
+            &disk,
+            "same-disk-find-layout",
+            GET_LAYOUT,
+            &[],
+            65536,
+            &mut events,
+        ) else {
+            continue;
+        };
+        if table.len() >= 24 && layout::u32_at(&table, 0)? == 1 && table[8..24] == wanted[..] {
+            return Ok(number);
+        }
+    }
+    Err(invalid(&format!(
+        "no attached disk has the GPT disk GUID {guid}"
+    )))
+}
+
+/// The disk's own attributes (offline 1, read-only 2), for a trace.
+pub fn disk_attributes(disk_number: u32) -> io::Result<u64> {
+    let disk = device_file(&format!("\\\\.\\PhysicalDrive{disk_number}"), false, false)?;
+    attributes_raw(&disk, &mut Vec::new())
+}
+
 /// Before the disk of a same-disk run comes online in a recovery
 /// environment: the source partition gets the GPT read-only attribute, so
 /// that whatever mounts it as the disk arrives mounts it read-only and
@@ -673,9 +711,11 @@ fn mark_in_table(table: &mut Vec<u8>, source_offset: u64, read_only: bool) -> io
 pub fn read_only_before_online(disk_number: u32, source_offset: u64) -> io::Result<bool> {
     if !offline_environment::in_recovery_environment() {
         return Err(invalid(
-            "the source's attribute is set before its disk comes online only in a recovery environment",
+            "the source's attribute is set before its volumes are opened only in a recovery environment",
         ));
     }
+    // An online disk's table is written as it is; an offline one is first
+    // made writable (`set_read_only_in_layout`).
     set_read_only_in_layout(disk_number, source_offset, true)
 }
 

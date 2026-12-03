@@ -247,6 +247,10 @@ fn script(firmware_entry: &str, own_boot: Option<&OwnBoot>) -> String {
     };
     [
         "@echo off".to_owned(),
+        // Before anything in the environment can open a volume: on one disk
+        // the Windows volume, half converted after a cut, is made read-only
+        // first (#359).
+        r"X:\n2r\ntfs2refs.exe --running-windows-guard X:\n2r\session.json".to_owned(),
         "wpeinit".to_owned(),
         r"if exist X:\n2r-hold.flag cmd /k".to_owned(),
         r"X:\n2r\ntfs2refs.exe --running-windows-session X:\n2r\session.json".to_owned(),
@@ -1354,6 +1358,70 @@ fn disk_number(identity: &str) -> Result<u32> {
     Ok(disk.disk_number)
 }
 
+/// The first step of the recovery environment, before `wpeinit`: on one
+/// disk, the Windows volume (or data partition) the session converts gets
+/// its partition's read-only attribute, through the disk's partition table
+/// alone, before anything opens one of its volumes. The disk is found by its
+/// GPT disk GUID, not by an inventory, which opens volumes. Never fails the
+/// start: what it could not do, the session does again.
+pub fn guard_session(session_path: &Path) -> Result<u8> {
+    let session: Session = serde_json::from_slice(&fs::read(session_path)?)
+        .with_context(|| format!("reading {}", session_path.display()))?;
+    let (Some(_), Some(offset)) = (&session.same_disk, session.windows_partition_offset) else {
+        return Ok(0);
+    };
+    let lab = session
+        .converter_args
+        .iter()
+        .any(|arg| arg == "--lab-hold-at");
+    match n2r_win32::same_disk::disk_by_guid(&session.scratch_disk_id) {
+        Ok(number) => {
+            if lab {
+                let attributes = n2r_win32::same_disk::disk_attributes(number).map_or_else(
+                    |error| format!("unreadable: {error}"),
+                    |a| format!("{a:#x}"),
+                );
+                GUARD_LINES.lock().unwrap_or_else(|p| p.into_inner()).push(
+                    n2r_win32::same_disk::lab_head_of(
+                        number,
+                        offset,
+                        &format!("guard-before-wpeinit-disk-attributes-{attributes}"),
+                    ),
+                );
+            }
+            match n2r_win32::same_disk::read_only_before_online(number, offset) {
+                Ok(changed) => println!(
+                    "ntfs2refs: the converted volume is read-only until the run takes it up ({}).",
+                    if changed { "set now" } else { "already" }
+                ),
+                Err(error) => println!(
+                    "ntfs2refs: the converted volume could not be made read-only before the environment starts ({error}); the run tries again."
+                ),
+            }
+            if lab {
+                let line = n2r_win32::same_disk::lab_head_of(number, offset, "guard-read-only-set");
+                GUARD_LINES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(line);
+                // Kept beside the session file for the session to add to its
+                // trace (the working partition is not opened here).
+                let lines = GUARD_LINES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .join("\n");
+                let _ = fs::write(session_path.with_extension("guard.txt"), lines + "\n");
+            }
+        }
+        Err(error) => println!(
+            "ntfs2refs: the disk of the converted volume was not found before the environment starts ({error}); the run tries again."
+        ),
+    }
+    Ok(0)
+}
+
+static GUARD_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Brings the disk with this identity online and writable (`diskpart`).
 fn online_disk(identity: &str) -> Result<u32> {
     let number = disk_number(identity)?;
@@ -1550,7 +1618,14 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         .converter_args
         .iter()
         .any(|arg| arg == "--lab-hold-at");
-    let mut lab_lines: Vec<String> = Vec::new();
+    // The guard's lines, from before `wpeinit`, come first.
+    let mut lab_lines: Vec<String> = if lab_trace {
+        fs::read_to_string(session_path.with_extension("guard.txt"))
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut lab_note = |source: Option<(u32, u64)>, at: &str| {
         if let (true, Some((number, offset))) = (lab_trace, source) {
             lab_lines.push(n2r_win32::same_disk::lab_head_of(number, offset, at));
@@ -1558,8 +1633,10 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     };
     let same_disk_source = match (&session.same_disk, session.windows_partition_offset) {
         (Some(_), Some(offset)) => {
-            let number = disk_number(&session.scratch_disk_id)
+            // By its GUID, not by an inventory, which opens volumes.
+            let number = n2r_win32::same_disk::disk_by_guid(&session.scratch_disk_id)
                 .context("finding the Windows disk, which is the working disk")?;
+
             lab_note(Some((number, offset)), "session-start-disk-offline");
             let changed = n2r_win32::same_disk::read_only_before_online(number, offset)
                 .context("making the Windows volume read-only before its disk comes online")?;
@@ -1805,6 +1882,9 @@ mod tests {
         ));
         let run = text.find("--running-windows-session").unwrap();
         assert!(run < text.find(":hold").unwrap());
+        // The guard first, before wpeinit can open a volume (#359).
+        let guard = text.find("--running-windows-guard").unwrap();
+        assert!(guard < text.find("wpeinit").unwrap() && guard < run);
         assert!(text.contains("if errorlevel 3 goto :hold"));
     }
 

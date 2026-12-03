@@ -2865,6 +2865,13 @@ fn run_domain_inner(
         None => paged_runs::Builder::memory(),
     };
     let paged = spill.is_some();
+    if paged {
+        // Said, since it is what a volume beyond memory takes.
+        eprintln!(
+            "placement: more data runs than the {} held in memory; they are kept in working storage and read a page at a time",
+            limits.desired
+        );
+    }
 
     for (index, key) in tree.slot_keys() {
         let key = &key;

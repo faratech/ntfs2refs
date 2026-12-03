@@ -92,6 +92,7 @@ try {
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     "the converter ended with exit code $code after $([int]$clock.Elapsed.TotalSeconds) s; what it said last:"
+    ($said -split "`n" | Where-Object { $_ -match '^lab: placement|^placement: |^placement-summary' }) -join "`n"
     ($said -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\{"kind"' -and $_ -notmatch '^#' } | Select-Object -Last 25) -join "`n"
     State 'after'
     $after = Hashes

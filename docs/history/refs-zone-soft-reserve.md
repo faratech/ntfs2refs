@@ -206,3 +206,23 @@ a time on one VM for the lab host's disk:
 | ns22 cut in preparation | back to NTFS, Windows started |
 | ns22 cut mid-apply | recovered to ReFS by itself (the case of #359) |
 | ns23 data volume, 13.8 GiB written, 44 GB | converted in 36 s, hashes unchanged |
+
+## Correction, 2026-12-02 evening
+
+The running-Windows and data-partition cases above (ns18 to ns26 C: and
+d-part rows) did not test the default zone rule: the lab harness passed
+`[bool]$KeepZoneClear` unparenthesised in an `Invoke-Command` argument list,
+where it is the string "[bool]False", which is true, so every such run kept
+the zone clear (78ce82d6 fixed the harness; a converter now says when and
+why it keeps the zone clear). The data-volume trials ran the converter
+directly and did use the default.
+
+#359 was not what the first fix assumed. Traced (ns27 to ns30): the mirror
+holds the apply's zeros through the whole hold; at the next start it holds
+newer NTFS bytes before the session has looked at anything. On the own-EFI
+route the source's disk is the recovery environment's boot disk, online and
+writable from the start whatever the SAN policy, and something there opens
+the half-converted volume, which NTFS mounts read-write while its boot
+sector is still its own. 563a0740 makes the source read-only before
+`wpeinit`, through the partition table alone; the cut is to be run several
+times per route before #359 closes.

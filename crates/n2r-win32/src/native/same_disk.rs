@@ -9,7 +9,10 @@
 //! is excluded then, and its exclusion stands in for the disk's attributes,
 //! on that disk only:
 //!
-//! - offline (1, 3): the source's volume is locked and dismounted, and this
+//! - offline (1, 3): the partition's GPT read-only attribute is set (the run
+//!   writes through the disk, which it does not hold back; a volume
+//!   something mounts after a cut then mounts read-only, #359), and the
+//!   source's volume is locked and dismounted, and this
 //!   process holds the lock: an open is refused ("The device is not ready")
 //!   and nothing mounts it. A volume that something did mount refuses raw
 //!   writes (the lab found "Access is denied"), so a mount is never written
@@ -552,7 +555,9 @@ pub fn settle() -> io::Result<u64> {
         exclusion.dismount(true, &mut events)?;
     }
     lab_trace_source_head("settle-locked");
-    let changed = exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
+    // Offline (1, 3) or read-only (2): the partition is read-only
+    // (`set_attributes_of`).
+    let changed = exclusion.set_read_only(attributes != 0, &mut events)?;
     lab_trace_source_head("settle-attribute-set");
     if changed && attributes & OFFLINE == 0 {
         exclusion.remount(&mut events);
@@ -853,18 +858,21 @@ pub(super) fn set_attributes_of(
         let read_only = value & READ_ONLY != 0;
         lab_trace_source_head(&format!("attributes-{value}-before"));
         if value & OFFLINE != 0 {
-            // Read-only first where it is to be: a lock taken up later then
-            // mounts nothing writable.
-            if read_only {
-                exclusion.set_read_only(true, events)?;
-            }
+            // Offline, the source's partition is read-only whether or not
+            // the run writes it: the run writes through the disk, which the
+            // partition's attribute does not hold back, and the attribute is
+            // on disk. A volume that something mounts, now or in the next
+            // start after a cut, mounts read-only and is not written (#359:
+            // the recovery environment, on the source's own disk, opened a
+            // half-converted source as it started, and NTFS rewrote its MFT
+            // mirror). Set first: a lock taken up later mounts nothing
+            // writable.
+            exclusion.set_read_only(true, events)?;
             if !holding_lock() && !exclusion.dismount(false, events)? {
                 lab_trace_source_head("lock-when-free-spawned");
                 lock_when_free(exclusion);
             }
-            if !read_only {
-                exclusion.set_read_only(false, events)?;
-            }
+            let _ = read_only;
         } else {
             // Through the lock while it is held: the volume is not opened,
             // so not mounted, before its attribute is as it is to be.

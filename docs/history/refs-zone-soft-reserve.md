@@ -286,3 +286,9 @@ holes, 30,006 tracked mappings and 30,008 evacuation moves in working
 storage and planned deferred steps in batches; converted in 263 s, all
 30,030 files hashed as written. C: plain, the data partition, the written
 data volume and the 300-run paged trial passed on the same build.
+
+#360 (a hard-linked file's attributes stale under its first name in the
+shadow, an intermittent stop before publication): set through every name
+since 0935766e. Lab ns44 and ns45 on that build: C: plain, C: filled with
+10 GiB and C: cut mid-apply, each twice, 6 of 6 as expected (the cut
+recovered to ReFS both times).

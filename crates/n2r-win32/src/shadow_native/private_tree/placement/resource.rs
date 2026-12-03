@@ -63,7 +63,13 @@ impl ResourcePlacementReport {
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
+    /// The desired runs held in memory at once: up to this many are held
+    /// as they always were; a volume of more keeps them in working storage
+    /// (`paged_runs`) and reads them a page at a time.
     pub desired: usize,
+    /// The placement slots the run's memory admits, whatever `desired` was
+    /// held to ([`lab_placement_slots`]).
+    pub slots: usize,
     pub tracked: usize,
     pub owned: usize,
     pub scratch_intervals: usize,
@@ -77,6 +83,7 @@ impl Limits {
     pub(super) fn legacy(partition: u64, moves: usize) -> io::Result<Self> {
         Ok(Self {
             desired: MAX_ADMITTED_RANGES,
+            slots: MAX_ADMITTED_RANGES,
             tracked: MAX_TRACKED_EXTENTS,
             owned: MAX_OWNED_RANGES,
             scratch_intervals: MAX_SCRATCH_INTERVALS,
@@ -134,7 +141,8 @@ impl Limits {
             ));
         }
         Ok(Self {
-            desired: slots,
+            desired: lab_placement_slots().map_or(slots, |held| slots.min(held)),
+            slots,
             tracked: slots,
             owned: slots,
             scratch_intervals,
@@ -144,6 +152,43 @@ impl Limits {
             bitmap,
             resource: true,
         })
+    }
+}
+
+/// The lab's hold on the placement ceiling: `N2R_LAB_PLACEMENT_SLOTS=<n>`
+/// keeps no more than `n` desired runs in memory, so that a small volume
+/// takes the path of one with more runs than its memory holds (runs in
+/// working storage, the evacuation planner reading them a page at a time).
+/// It changes where the runs are kept, never what is planned. Read once;
+/// said once on the error stream.
+fn lab_placement_slots() -> Option<usize> {
+    static HELD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| {
+        let held =
+            parse_lab_placement_slots(std::env::var("N2R_LAB_PLACEMENT_SLOTS").ok().as_deref());
+        if let Some(n) = held {
+            eprintln!("lab: placement ceiling held to {n}");
+        }
+        held
+    })
+}
+
+/// A positive whole number, or nothing.
+fn parse_lab_placement_slots(value: Option<&str>) -> Option<usize> {
+    value
+        .map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn the_lab_placement_ceiling_is_a_positive_whole_number() {
+    assert_eq!(parse_lab_placement_slots(None), None);
+    assert_eq!(parse_lab_placement_slots(Some("2000")), Some(2000));
+    assert_eq!(parse_lab_placement_slots(Some(" 7 ")), Some(7));
+    for wrong in ["", "0", "-3", "two", "1.5"] {
+        assert_eq!(parse_lab_placement_slots(Some(wrong)), None, "{wrong}");
     }
 }
 
@@ -359,13 +404,14 @@ impl std::ops::Deref for Evacuation {
 pub(super) fn evacuation(
     legacy: &Observation,
     metadata: &Observation,
-    eligible: &[shadow_evacuation::Extent],
+    eligible: shadow_evacuation::Source<'_>,
     owned: &[shadow_evacuation::Extent],
     partition: u64,
     remaining: usize,
     limits: Limits,
     payer: Option<&dyn report_memory::ReportMemoryAccountant>,
 ) -> io::Result<Evacuation> {
+    let streamed = matches!(eligible, shadow_evacuation::Source::Stream(_));
     let bounds = shadow_evacuation::RangeLimits {
         max_source_extents: if limits.resource {
             limits.desired
@@ -373,12 +419,16 @@ pub(super) fn evacuation(
             MAX_PLACEMENT_RANGES
         },
         max_shadow_extents: limits.tracked,
+        // Blocked intersections are held in memory: as many as the slots
+        // the run's memory admits, whether or not the runs are paged.
         max_blocked: limits
             .owned
-            .checked_add(if limits.resource {
-                limits.desired
-            } else {
+            .checked_add(if !limits.resource {
                 MAX_PLACEMENT_RANGES
+            } else if streamed {
+                limits.slots
+            } else {
+                limits.desired
             })
             .ok_or_else(|| invalid("resource blocked intersection count overflow"))?,
         max_moves: limits.moves,
@@ -424,6 +474,9 @@ pub(super) fn evacuation(
         )
         .map(Evacuation::Resource)
     } else {
+        let shadow_evacuation::Source::Slice(eligible) = eligible else {
+            return Err(invalid("legacy evacuation needs its runs in memory"));
+        };
         shadow_evacuation::plan_ranges(&a, &b, eligible, owned, partition, remaining, bounds)
             .map(Evacuation::Legacy)
     }

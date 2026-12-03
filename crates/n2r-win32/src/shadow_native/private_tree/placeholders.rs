@@ -36,6 +36,7 @@ use super::*;
 use crate::shadow_native::report_memory::{
     ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource,
 };
+use std::borrow::Cow;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1323,6 +1324,13 @@ pub(super) struct Coordinates {
     // The index is in key order (pieces added out of order are put in it
     // by `finish`).
     sorted: bool,
+    // Where a placement of more runs than memory holds keeps the pieces
+    // beyond `ceiling`: all of them go to a store in working storage
+    // ([`super::paged_records`]) once there are more, and are read back a
+    // page at a time.
+    spill: Option<Box<dyn SpillSource>>,
+    ceiling: usize,
+    stored: Option<super::paged_records::RecordFile>,
 }
 #[derive(Clone, Copy)]
 struct CoordinateEntry {
@@ -1331,6 +1339,7 @@ struct CoordinateEntry {
     start: u32,
     count: u32,
 }
+const COORDINATE_RECORD: usize = 24;
 impl Coordinates {
     fn name_of(&self, entry: &CoordinateEntry) -> &[u16] {
         match entry.name {
@@ -1350,15 +1359,31 @@ impl Coordinates {
             ..Self::default()
         }
     }
+    /// Coordinates whose pieces beyond `ceiling` are kept in working storage
+    /// made through `spill`, where there is any.
+    pub(super) fn paged(spill: Option<Box<dyn SpillSource>>, ceiling: usize) -> Self {
+        Self {
+            sorted: true,
+            spill,
+            ceiling,
+            ..Self::default()
+        }
+    }
     pub(super) fn clear(&mut self) {
         *self = Self::new();
+    }
+    fn piece_count(&self) -> usize {
+        match &self.stored {
+            Some(stored) => stored.len() as usize,
+            None => self.pieces.len(),
+        }
     }
     /// Adds one piece of `key`'s coordinates. A stream's pieces are added
     /// one after another, with no other stream's between them.
     pub(super) fn push_piece(&mut self, key: &StreamKey, piece: (u64, u64, u64)) -> io::Result<()> {
         let overflow = || invalid("retained coordinate index exceeds 32 bits");
         let object = u32::try_from(key.object_index).map_err(|_| overflow())?;
-        let start = u32::try_from(self.pieces.len()).map_err(|_| overflow())?;
+        let start = u32::try_from(self.piece_count()).map_err(|_| overflow())?;
         let same = self.entries.last().is_some_and(|last| {
             last.object == object && self.name_of(last) == key.name_utf16.as_slice()
         });
@@ -1384,7 +1409,25 @@ impl Coordinates {
                 count: 1,
             });
         }
+        if let Some(stored) = self.stored.as_mut() {
+            return stored.push(&encode_piece(piece));
+        }
         self.pieces.push(piece);
+        if self.pieces.len() > self.ceiling
+            && let Some(spill) = self.spill.as_deref()
+        {
+            let mut stored = super::paged_records::RecordFile::create(
+                spill,
+                COORDINATE_RECORD,
+                "kept source coordinates",
+                None,
+            )?;
+            for &piece in &self.pieces {
+                stored.push(&encode_piece(piece))?;
+            }
+            self.stored = Some(stored);
+            self.pieces = Vec::new();
+        }
         Ok(())
     }
     /// Adds the pieces of a stream that has none yet.
@@ -1413,10 +1456,12 @@ impl Coordinates {
         }) {
             return Err(invalid("retained streams collide after slot translation"));
         }
+        if let Some(stored) = self.stored.as_mut() {
+            stored.flush()?;
+        }
         Ok(())
     }
-    /// The pieces of `key`, where it has any.
-    pub(super) fn get(&self, key: &StreamKey) -> Option<&[(u64, u64, u64)]> {
+    fn entry(&self, key: &StreamKey) -> Option<CoordinateEntry> {
         if !self.sorted {
             return self
                 .entries
@@ -1425,9 +1470,7 @@ impl Coordinates {
                     entry.object as usize == key.object_index
                         && self.name_of(entry) == key.name_utf16.as_slice()
                 })
-                .map(|entry| {
-                    &self.pieces[entry.start as usize..entry.start as usize + entry.count as usize]
-                });
+                .copied();
         }
         let object = u32::try_from(key.object_index).ok()?;
         let at = self
@@ -1436,19 +1479,62 @@ impl Coordinates {
                 (entry.object, self.name_of(entry)).cmp(&(object, key.name_utf16.as_slice()))
             })
             .ok()?;
-        let entry = self.entries[at];
-        self.pieces
-            .get(entry.start as usize..entry.start as usize + entry.count as usize)
+        Some(self.entries[at])
+    }
+    fn pieces_of(&self, entry: CoordinateEntry) -> io::Result<Cow<'_, [(u64, u64, u64)]>> {
+        let (start, count) = (entry.start as usize, entry.count as usize);
+        match &self.stored {
+            Some(stored) => {
+                let mut bytes = Vec::new();
+                stored.read(start as u64, count, &mut bytes)?;
+                Ok(Cow::Owned(
+                    bytes
+                        .chunks_exact(COORDINATE_RECORD)
+                        .map(decode_piece)
+                        .collect(),
+                ))
+            }
+            None => self
+                .pieces
+                .get(start..start + count)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| invalid("retained coordinate index differs")),
+        }
+    }
+    /// The pieces of `key`, where it has any.
+    pub(super) fn get(&self, key: &StreamKey) -> io::Result<Option<Cow<'_, [(u64, u64, u64)]>>> {
+        self.entry(key)
+            .map(|entry| self.pieces_of(entry))
+            .transpose()
+    }
+    /// Whether any piece of `key` is one `test` holds to.
+    pub(super) fn any_piece(
+        &self,
+        key: &StreamKey,
+        test: impl Fn(&(u64, u64, u64)) -> bool,
+    ) -> io::Result<bool> {
+        Ok(self.get(key)?.is_some_and(|pieces| pieces.iter().any(test)))
+    }
+    /// How many pieces `key` has.
+    pub(super) fn count(&self, key: &StreamKey) -> usize {
+        self.entry(key).map_or(0, |entry| entry.count as usize)
+    }
+    /// The most pieces any stream has.
+    pub(super) fn largest(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| entry.count as usize)
+            .max()
+            .unwrap_or(0)
     }
     /// Every stream with pieces and its pieces, in index order.
     #[allow(dead_code)]
-    pub(super) fn iter(&self) -> impl Iterator<Item = (StreamKey, &[(u64, u64, u64)])> + '_ {
-        self.entries.iter().map(|entry| {
-            (
-                self.entry_key(entry),
-                &self.pieces[entry.start as usize..entry.start as usize + entry.count as usize],
-            )
-        })
+    pub(super) fn iter(
+        &self,
+    ) -> impl Iterator<Item = io::Result<(StreamKey, Cow<'_, [(u64, u64, u64)]>)>> + '_ {
+        self.entries
+            .iter()
+            .map(|entry| Ok((self.entry_key(entry), self.pieces_of(*entry)?)))
     }
     /// What it holds in memory.
     pub(super) fn retained_bytes(&self) -> io::Result<u64> {
@@ -1467,9 +1553,27 @@ impl Coordinates {
                     (self.pieces.capacity() * std::mem::size_of::<(u64, u64, u64)>()) as u64,
                 )
             })
+            .and_then(|n| {
+                n.checked_add(if self.stored.is_some() {
+                    super::paged_records::STORE_BYTES
+                } else {
+                    0
+                })
+            })
             .and_then(|n| n.checked_add(65536))
             .ok_or_else(|| invalid("retained coordinate RAM overflow"))
     }
+}
+fn encode_piece(piece: (u64, u64, u64)) -> [u8; COORDINATE_RECORD] {
+    let mut out = [0u8; COORDINATE_RECORD];
+    out[..8].copy_from_slice(&piece.0.to_le_bytes());
+    out[8..16].copy_from_slice(&piece.1.to_le_bytes());
+    out[16..].copy_from_slice(&piece.2.to_le_bytes());
+    out
+}
+fn decode_piece(bytes: &[u8]) -> (u64, u64, u64) {
+    let word = |at: usize| u64::from_le_bytes(bytes[at * 8..at * 8 + 8].try_into().unwrap());
+    (word(0), word(1), word(2))
 }
 
 /// The plain tails the constructor materialized, by stream: what metadata
@@ -1590,5 +1694,80 @@ impl Tails {
         if let Ok(at) = self.position(key) {
             self.entries[at].present = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::super::paged_records::test_storage::Directory;
+    use super::*;
+
+    fn fill(coordinates: &mut Coordinates, streams: &[(StreamKey, Vec<(u64, u64, u64)>)]) {
+        for (key, pieces) in streams {
+            for &piece in pieces {
+                coordinates.push_piece(key, piece).unwrap();
+            }
+        }
+        coordinates.finish().unwrap();
+    }
+
+    #[test]
+    fn coordinates_past_the_ceiling_are_kept_in_working_storage_and_read_alike() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Streams out of key order, some named, some with many pieces.
+        let mut streams = Vec::new();
+        for n in 0..600u64 {
+            let object = ((n * 7919) % 1000) as usize;
+            let key = if next() % 4 == 0 {
+                StreamKey::named(object, &[0x61, (n % 26) as u16 + 0x61])
+            } else {
+                StreamKey::unnamed(object)
+            };
+            if streams.iter().any(|(k, _): &(StreamKey, _)| *k == key) {
+                continue;
+            }
+            let count = if n % 50 == 0 { 3000 } else { next() % 9 };
+            let pieces = (0..count)
+                .map(|p| (p * 4096, next() % (1 << 30) * 4096, 4096))
+                .collect::<Vec<_>>();
+            if !pieces.is_empty() {
+                streams.push((key, pieces));
+            }
+        }
+        let directory = Directory::new("coordinates");
+        let mut memory = Coordinates::new();
+        fill(&mut memory, &streams);
+        let mut paged = Coordinates::paged(Some(directory.source()), 500);
+        fill(&mut paged, &streams);
+        assert!(paged.stored.is_some() && memory.stored.is_none());
+        assert_eq!(memory.largest(), paged.largest());
+        assert!(paged.retained_bytes().unwrap() < memory.retained_bytes().unwrap());
+        for (key, pieces) in &streams {
+            for coordinates in [&memory, &paged] {
+                assert_eq!(
+                    coordinates.get(key).unwrap().unwrap().as_ref(),
+                    pieces.as_slice()
+                );
+                assert_eq!(coordinates.count(key), pieces.len());
+                let first = pieces[0];
+                assert!(coordinates.any_piece(key, |p| *p == first).unwrap());
+                assert!(!coordinates.any_piece(key, |p| p.2 == 0).unwrap());
+            }
+        }
+        let absent = StreamKey::unnamed(5000);
+        assert!(paged.get(&absent).unwrap().is_none());
+        assert_eq!(paged.count(&absent), 0);
+        paged.clear();
+        assert_eq!(
+            directory.closed.load(std::sync::atomic::Ordering::SeqCst),
+            directory.made()
+        );
+        assert!(directory.made() >= 1);
     }
 }

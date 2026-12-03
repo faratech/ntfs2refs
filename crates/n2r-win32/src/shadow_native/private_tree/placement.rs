@@ -4,8 +4,10 @@ use super::super::input_domain::{InputDomain, ObjectInput, SliceInputs};
 use super::*;
 use crate::{bitmap_observation::Observation, retention_layout, shadow_evacuation};
 
+mod paged_runs;
 mod resource;
 mod rounds;
+use paged_runs::{AvoidRanges, DesiredRuns};
 use resource::Limits as PlacementLimits;
 pub use resource::{PlacementEvidenceSink, ResourcePlacementReport};
 
@@ -143,6 +145,10 @@ struct Counters {
     named_carrier_bytes: u64,
     desired_runs: usize,
     desired_runs_limit: usize,
+    // Desired runs kept in working storage, more than the limit holds in
+    // memory; none where they are all in memory.
+    #[serde(skip_serializing_if = "zero_count")]
+    paged_desired_runs: usize,
     initial_tracked_extents: usize,
     deferred_holes: usize,
     direct_pieces: usize,
@@ -226,11 +232,6 @@ fn placement_path(tree: &PrivateTree, key: &StreamKey, item: &Input<'_>) -> io::
             &key.name_utf16,
         )
     }
-}
-
-/// The runs wanted of the stream of `slot`: none where it has none.
-fn desired_runs(desired: &BTreeMap<usize, Vec<SourceRun>>, slot: usize) -> &[SourceRun] {
-    desired.get(&slot).map_or(&[], Vec::as_slice)
 }
 
 /// Slots are temporary planner IDs. A default stream keeps its historical
@@ -913,7 +914,7 @@ fn views(
 fn barrier_snapshot(
     legacy: &Observation,
     metadata: &Observation,
-    desired: &BTreeMap<usize, Vec<SourceRun>>,
+    desired: &DesiredRuns,
     partition: u64,
     limits: PlacementLimits,
     payer: Option<&dyn report_memory::ReportMemoryAccountant>,
@@ -922,21 +923,24 @@ fn barrier_snapshot(
     let b = metadata.view(partition)?.candidate(0, partition)?;
     let planner = resource::planner(legacy, metadata, partition, limits, payer)?;
     let mut free_bytes = 0u64;
-    for run in desired.values().flatten() {
-        let plan = planner.plan(
-            retention_layout::SourceRun {
-                logical_offset: run.logical_offset,
-                physical_offset: run.physical_offset.ok_or_else(|| {
-                    invalid("barrier measurement desired range lacks physical ownership")
-                })?,
-                length: run.length,
-            },
-            limits.subruns,
-        )?;
-        free_bytes = free_bytes
-            .checked_add(plan.free_bytes)
-            .ok_or_else(|| invalid("barrier desired free-byte count overflow"))?;
-    }
+    desired.for_each(|_, runs| {
+        for run in runs {
+            let plan = planner.plan(
+                retention_layout::SourceRun {
+                    logical_offset: run.logical_offset,
+                    physical_offset: run.physical_offset.ok_or_else(|| {
+                        invalid("barrier measurement desired range lacks physical ownership")
+                    })?,
+                    length: run.length,
+                },
+                limits.subruns,
+            )?;
+            free_bytes = free_bytes
+                .checked_add(plan.free_bytes)
+                .ok_or_else(|| invalid("barrier desired free-byte count overflow"))?;
+        }
+        Ok(())
+    })?;
     Ok(serde_json::json!({
         "legacy_full_map_sha256":a.bitmap_sha256,
         "metadata_full_map_sha256":b.bitmap_sha256,
@@ -967,17 +971,85 @@ struct Scratch {
     /// Bytes granted from `reserve`.
     reserve_granted: u64,
     _memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
+    // The free spans' index, where the desired runs are paged.
+    _more: Option<Box<dyn report_memory::ReportMemoryLease>>,
+}
+
+type ScratchIntervals<'a> = Box<dyn Iterator<Item = io::Result<(u64, u64)>> + 'a>;
+
+/// Calls `span` with each free span of `partition` outside the union of
+/// `occupied` (each stream sorted), in order.
+fn walk_free_spans(
+    occupied: Vec<ScratchIntervals<'_>>,
+    partition: u64,
+    mut span: impl FnMut(u64, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut union = shadow_evacuation::Union::new(occupied).map_err(|e| e.to_string())?;
+    let mut cursor = 0;
+    while let Some((start, end)) = union.next_merged().map_err(|e| e.to_string())? {
+        if start > cursor {
+            span(cursor, start)?;
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < partition {
+        span(cursor, partition)?;
+    }
+    Ok(())
+}
+
+fn count_free_spans(occupied: Vec<ScratchIntervals<'_>>, partition: u64) -> Result<usize, String> {
+    let mut count = 0usize;
+    walk_free_spans(occupied, partition, |_, _| {
+        count += 1;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// The free spans, in a list of `capacity` (or one that grows, at none).
+fn free_spans(
+    occupied: Vec<ScratchIntervals<'_>>,
+    partition: u64,
+    capacity: usize,
+) -> Result<Vec<(u64, u64)>, String> {
+    let mut free = Vec::new();
+    free.try_reserve_exact(capacity)
+        .map_err(|e| format!("scratch span allocation failed: {e}"))?;
+    walk_free_spans(occupied, partition, |start, end| {
+        free.push((start, end));
+        Ok(())
+    })?;
+    Ok(free)
+}
+
+/// What the free spans' index holds for `spans` spans: each span, and its
+/// share of the tree of the longest (two leaves at most a span, and as many
+/// nodes above them).
+fn free_span_bytes(spans: usize) -> Result<u64, String> {
+    let leaves = spans
+        .checked_next_power_of_two()
+        .ok_or("scratch span index size overflow")?;
+    (spans as u64)
+        .checked_mul(16)
+        .and_then(|n| n.checked_add((leaves as u64).checked_mul(16)?))
+        .and_then(|n| n.checked_add(65536))
+        .ok_or_else(|| "scratch RAM overflow".to_string())
 }
 
 impl Scratch {
     fn new(
         legacy: &Observation,
         metadata: &Observation,
-        avoid: &[(u64, u64)],
+        avoid: &AvoidRanges,
         partition: u64,
         limits: PlacementLimits,
         payer: Option<&dyn report_memory::ReportMemoryAccountant>,
     ) -> Result<Self, String> {
+        // Desired runs in working storage are merged in, a page at a time,
+        // and what is held is the free spans: those are counted first, and
+        // limited and paid for, where the runs in memory were.
+        let paged = matches!(avoid, AvoidRanges::Paged { .. });
         let count_ranges = |view: &Observation| -> Result<usize, String> {
             match view {
                 Observation::Streamed { summary, .. } => Ok(summary.allocated_ranges.len()),
@@ -988,20 +1060,27 @@ impl Scratch {
             let maps = count_ranges(legacy)?
                 .checked_add(count_ranges(metadata)?)
                 .ok_or("scratch map count overflow")?;
-            let occupied = maps
-                .checked_add(avoid.len())
-                .and_then(|n| n.checked_add(2))
-                .ok_or("scratch occupancy count overflow")?;
-            let leaves = occupied
-                .checked_add(1)
-                .and_then(usize::checked_next_power_of_two)
-                .ok_or("scratch index count overflow")?;
-            let bytes = (maps as u64)
-                .checked_mul(64)
-                .and_then(|n| n.checked_add((occupied as u64).checked_mul(128)?))
-                .and_then(|n| n.checked_add((leaves as u64).checked_mul(32)?))
-                .and_then(|n| n.checked_add(65536))
-                .ok_or("scratch RAM overflow")?;
+            let bytes = if paged {
+                (maps as u64)
+                    .checked_mul(64)
+                    .and_then(|n| n.checked_add(65536))
+                    .ok_or("scratch RAM overflow")?
+            } else {
+                let occupied = maps
+                    .checked_add(avoid.len())
+                    .and_then(|n| n.checked_add(2))
+                    .ok_or("scratch occupancy count overflow")?;
+                let leaves = occupied
+                    .checked_add(1)
+                    .and_then(usize::checked_next_power_of_two)
+                    .ok_or("scratch index count overflow")?;
+                (maps as u64)
+                    .checked_mul(64)
+                    .and_then(|n| n.checked_add((occupied as u64).checked_mul(128)?))
+                    .and_then(|n| n.checked_add((leaves as u64).checked_mul(32)?))
+                    .and_then(|n| n.checked_add(65536))
+                    .ok_or("scratch RAM overflow")?
+            };
             Some(
                 payer
                     .ok_or("scratch payer absent")?
@@ -1017,18 +1096,28 @@ impl Scratch {
         let b = metadata
             .allocation_map(partition)
             .map_err(|e| e.to_string())?;
-        let count = a
-            .ranges
-            .len()
-            .checked_add(b.ranges.len())
-            .and_then(|n| n.checked_add(avoid.len()))
-            .and_then(|n| n.checked_add(2))
-            .ok_or("scratch occupancy count overflow")?;
-        if count > limits.scratch_intervals {
-            return Err(format!(
-                "scratch occupancy budget exceeded: {count} intervals > {}",
-                limits.scratch_intervals
-            ));
+        if !paged {
+            let count = a
+                .ranges
+                .len()
+                .checked_add(b.ranges.len())
+                .and_then(|n| n.checked_add(avoid.len()))
+                .and_then(|n| n.checked_add(2))
+                .ok_or("scratch occupancy count overflow")?;
+            if count > limits.scratch_intervals {
+                return Err(format!(
+                    "scratch occupancy budget exceeded: {count} intervals > {}",
+                    limits.scratch_intervals
+                ));
+            }
+        }
+        let margins = [(0, MARGIN), (partition.saturating_sub(MARGIN), partition)];
+        fn ranges(map: &crate::bitmap_layout::AllocationMap) -> ScratchIntervals<'_> {
+            Box::new(
+                map.ranges
+                    .iter()
+                    .map(|r| Ok((r.offset, r.offset + r.length))),
+            )
         }
         let reserve = if crate::zone_policy::data_in_zone() {
             // Closed: what the ordinary view marks, every desired run, the
@@ -1050,6 +1139,14 @@ impl Scratch {
             if cursor < partition {
                 outside.push((cursor, partition));
             }
+            let sources = || -> Vec<ScratchIntervals<'_>> {
+                vec![
+                    ranges(&a),
+                    Box::new(outside.iter().copied().map(Ok)),
+                    avoid.ranges(),
+                    Box::new(margins.iter().copied().map(Ok)),
+                ]
+            };
             let count = a
                 .ranges
                 .len()
@@ -1057,22 +1154,38 @@ impl Scratch {
                 .and_then(|n| n.checked_add(avoid.len()))
                 .and_then(|n| n.checked_add(2))
                 .ok_or("reserve scratch occupancy count overflow")?;
-            if count > limits.scratch_intervals {
+            if !paged && count > limits.scratch_intervals {
                 return Err(format!(
                     "reserve scratch occupancy budget exceeded: {count} intervals > {}",
                     limits.scratch_intervals
                 ));
             }
+            let spans = if paged {
+                let spans = count_free_spans(sources(), partition)?;
+                if spans > limits.scratch_intervals {
+                    return Err(format!(
+                        "reserve scratch free-span index exceeded: {spans} spans > {}",
+                        limits.scratch_intervals
+                    ));
+                }
+                spans
+            } else {
+                0
+            };
             let memory = if limits.resource {
-                let leaves = count
-                    .checked_add(1)
-                    .and_then(usize::checked_next_power_of_two)
-                    .ok_or("reserve scratch index count overflow")?;
-                let bytes = (count as u64)
-                    .checked_mul(128)
-                    .and_then(|n| n.checked_add((leaves as u64).checked_mul(32)?))
-                    .and_then(|n| n.checked_add(65536))
-                    .ok_or("reserve scratch RAM overflow")?;
+                let bytes = if paged {
+                    free_span_bytes(spans)?
+                } else {
+                    let leaves = count
+                        .checked_add(1)
+                        .and_then(usize::checked_next_power_of_two)
+                        .ok_or("reserve scratch index count overflow")?;
+                    (count as u64)
+                        .checked_mul(128)
+                        .and_then(|n| n.checked_add((leaves as u64).checked_mul(32)?))
+                        .and_then(|n| n.checked_add(65536))
+                        .ok_or("reserve scratch RAM overflow")?
+                };
                 Some(
                     payer
                         .ok_or("scratch payer absent")?
@@ -1082,51 +1195,60 @@ impl Scratch {
             } else {
                 None
             };
-            let occupied: Vec<(u64, u64)> = a
-                .ranges
-                .iter()
-                .map(|r| (r.offset, r.offset + r.length))
-                .chain(outside)
-                .chain(avoid.iter().map(|&(start, length)| (start, start + length)))
-                .chain([(0, MARGIN), (partition.saturating_sub(MARGIN), partition)])
-                .collect();
-            Some(Box::new(Self::from_occupied(
-                occupied, partition, None, memory,
+            Some(Box::new(Self::from_free(
+                free_spans(sources(), partition, spans)?,
+                None,
+                memory,
+                None,
             )?))
         } else {
             None
         };
-        let occupied: Vec<(u64, u64)> = a
-            .ranges
-            .iter()
-            .chain(&b.ranges)
-            .map(|r| (r.offset, r.offset + r.length))
-            .chain(avoid.iter().map(|&(start, length)| (start, start + length)))
-            .chain([(0, MARGIN), (partition.saturating_sub(MARGIN), partition)])
-            .collect();
-        Self::from_occupied(occupied, partition, reserve, memory)
+        let sources = || -> Vec<ScratchIntervals<'_>> {
+            vec![
+                ranges(&a),
+                ranges(&b),
+                avoid.ranges(),
+                Box::new(margins.iter().copied().map(Ok)),
+            ]
+        };
+        let (spans, more) = if paged {
+            let spans = count_free_spans(sources(), partition)?;
+            if spans > limits.scratch_intervals {
+                return Err(format!(
+                    "scratch free-span index exceeded: {spans} spans > {}",
+                    limits.scratch_intervals
+                ));
+            }
+            let more = if limits.resource {
+                Some(
+                    payer
+                        .ok_or("scratch payer absent")?
+                        .reserve(free_span_bytes(spans)?)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            (spans, more)
+        } else {
+            (0, None)
+        };
+        Self::from_free(
+            free_spans(sources(), partition, spans)?,
+            reserve,
+            memory,
+            more,
+        )
     }
 
-    /// The free spans of `partition` outside `occupied`, indexed for
-    /// last-fit grants.
-    fn from_occupied(
-        mut occupied: Vec<(u64, u64)>,
-        partition: u64,
+    /// The free spans `free`, in order, indexed for last-fit grants.
+    fn from_free(
+        free: Vec<(u64, u64)>,
         reserve: Option<Box<Scratch>>,
         memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
+        more: Option<Box<dyn report_memory::ReportMemoryLease>>,
     ) -> Result<Self, String> {
-        occupied.sort_unstable();
-        let mut free = Vec::new();
-        let mut cursor = 0;
-        for (start, end) in occupied {
-            if start > cursor {
-                free.push((cursor, start));
-            }
-            cursor = cursor.max(end);
-        }
-        if cursor < partition {
-            free.push((cursor, partition));
-        }
         let leaves = free
             .len()
             .checked_next_power_of_two()
@@ -1152,6 +1274,7 @@ impl Scratch {
             reserve,
             reserve_granted: 0,
             _memory: memory,
+            _more: more,
         })
     }
 
@@ -1215,14 +1338,6 @@ impl Scratch {
         }
         Some(at)
     }
-}
-
-fn intersects_desired(avoid: &[(u64, u64)], offset: u64, length: u64) -> bool {
-    // `avoid` is sorted and disjoint, so its ends are sorted as well.
-    let first = avoid.partition_point(|&(start, len)| start + len <= offset);
-    avoid
-        .get(first)
-        .is_some_and(|&(start, _)| start < offset + length)
 }
 
 pub(super) fn source_runs(item: &Input<'_>, partition: u64) -> io::Result<Vec<SourceRun>> {
@@ -1345,8 +1460,8 @@ impl<'a> StepMemory<'a> {
 /// Inputs fixed before the first native move.
 #[derive(Clone, Copy)]
 struct Wanted<'a> {
-    desired: &'a BTreeMap<usize, Vec<SourceRun>>,
-    avoid: &'a [(u64, u64)],
+    desired: &'a DesiredRuns,
+    avoid: &'a AvoidRanges,
     partition: u64,
     max_moves: usize,
     limits: PlacementLimits,
@@ -1407,7 +1522,7 @@ fn plan_deferred(
         // Desired runs were validated once as a disjoint logical prefix.
         // Skip runs ending before this hole, then visit only its intersections.
         // The old full scan emitted these same pieces in this same order.
-        let runs = desired_runs(desired, index);
+        let runs = desired.get(index)?;
         let first = runs.partition_point(|run| run.logical_offset + run.length <= start);
         for run in &runs[first..] {
             if run.logical_offset >= end {
@@ -2609,8 +2724,12 @@ fn run_domain_inner(
         return Err(invalid("private placement object count differs"));
     }
     let payer = tree.memory.as_ref().map(|m| m.payer());
+    // Working storage for the desired runs, where there are more than the
+    // placement ceiling holds in memory and the run has storage to offer.
+    let mut spill = None;
     let _index_memory = if limits.resource {
         let mut ranges = 0usize;
+        let mut streams_with_runs = 0usize;
         let mut named = 0usize;
         let mut name_units = 0usize;
         for (_, key) in tree.slot_keys() {
@@ -2618,9 +2737,14 @@ fn run_domain_inner(
             let owner = input.object(key.object_index)?;
             let object = owner.input();
             let item = tree.placement_view_object(&object, key)?;
+            let runs = item
+                .source_runs
+                .len()
+                .checked_add(usize::from(item.source_offset.is_some()))
+                .ok_or_else(|| invalid("resource desired count overflow"))?;
+            streams_with_runs += usize::from(runs != 0);
             ranges = ranges
-                .checked_add(item.source_runs.len())
-                .and_then(|n| n.checked_add(usize::from(item.source_offset.is_some())))
+                .checked_add(runs)
                 .ok_or_else(|| invalid("resource desired count overflow"))?;
             if !key.name_utf16.is_empty() {
                 named += 1;
@@ -2639,12 +2763,23 @@ fn run_domain_inner(
                 .checked_add(key.name_utf16.len())
                 .ok_or_else(|| invalid("resource stream name count overflow"))?;
         }
+        if ranges > limits.desired {
+            spill = payer.as_deref().and_then(|payer| payer.spill_source());
+        }
+        // Paged runs hold an index entry a stream with runs; their stores
+        // and their build are paid for by themselves (`paged_runs`).
         let bytes = memory::placement_index_bytes(&memory::PlacementIndex {
             streams: tree.slot_count().max(tree.files.len()),
-            ranges,
+            ranges: if spill.is_some() { 0 } else { ranges },
             map_rows,
             map_name_units: name_units,
-        })?;
+        })?
+        .checked_add(if spill.is_some() {
+            (streams_with_runs as u64) * paged_runs::INDEX_BYTES_A_STREAM
+        } else {
+            0
+        })
+        .ok_or_else(|| invalid("resource placement index RAM overflow"))?;
         Some(
             payer
                 .as_deref()
@@ -2726,8 +2861,14 @@ fn run_domain_inner(
     } else {
         Reservation::new().map_err(|message| invalid(&message))?
     };
-    let mut desired = BTreeMap::new();
-    let mut avoid = Vec::new();
+    // Up to the placement ceiling the runs are held in memory, as they
+    // always were; beyond it, where the run has working storage, they are
+    // kept there and read a page at a time (`paged_runs`).
+    let mut builder = match spill.as_deref() {
+        Some(source) => paged_runs::Builder::paged(source, payer.as_deref())?,
+        None => paged_runs::Builder::memory(),
+    };
+    let paged = spill.is_some();
 
     for (index, key) in tree.slot_keys() {
         let key = &key;
@@ -2755,41 +2896,47 @@ fn run_domain_inner(
             )));
         }
         let runs = source_runs(&item, partition)?;
-        for run in &runs {
-            avoid.push((run.physical_offset.unwrap(), run.length));
-        }
-        // Only streams with runs are kept: the runs are admitted to a
-        // tree-wide ceiling, and a stream without one was an entry and an
-        // empty vector for every small file of the volume.
-        if !runs.is_empty() {
-            desired.insert(index, runs);
-        }
-        if avoid.len() > limits.desired {
+        drop(file);
+        builder.push(index, runs)?;
+        if !paged && builder.run_count() > limits.desired {
             break;
         }
     }
-    counters.desired_runs = avoid.len();
-    if avoid.len() > limits.desired {
+    counters.desired_runs = builder.run_count();
+    if !paged && builder.run_count() > limits.desired {
         return Err(refuse(
             tree,
             &counters,
             format!(
-                "global source placement range budget exceeded: {} desired NTFS runs > {}",
-                avoid.len(),
-                limits.desired
+                "global source placement range budget exceeded: {} desired NTFS runs > {}{}",
+                builder.run_count(),
+                limits.desired,
+                if limits.resource {
+                    "; the run's memory has no working storage to keep the rest in"
+                } else {
+                    ""
+                }
             ),
         ));
     }
-    avoid.sort_by_key(|r| r.0);
-    if let Some(pair) = avoid
-        .windows(2)
-        .find(|w| w[0].0.checked_add(w[0].1).is_none_or(|end| end > w[1].0))
-    {
-        return Err(invalid(&format!(
-            "source desired physical ownership overlaps: {} bytes at offset {} and {} bytes at offset {}",
-            pair[0].1, pair[0].0, pair[1].1, pair[1].0
-        )));
+    if paged {
+        counters.paged_desired_runs = builder.run_count();
+        if recovered.is_some() {
+            // A recovered placement plans what is left of each run from the
+            // file's present mapping, a file at a time: with the runs read in
+            // place order that is every file reopened for each of its runs.
+            return Err(refuse(
+                tree,
+                &counters,
+                format!(
+                    "a recovered placement of {} desired NTFS runs, more than the {} held in memory at once, is not supported; start the conversion again from its beginning",
+                    builder.run_count(),
+                    limits.desired
+                ),
+            ));
+        }
     }
+    let (desired, avoid) = builder.finish()?;
     let mut evidence = Evidence::new(sink, limits.evidence);
     let mut move_bytes = 0u64;
     let mut parked = Vec::new();
@@ -2839,15 +2986,7 @@ fn run_domain_inner(
     // placed at the lowest free clusters, and a file whose place it took
     // first has to be parked instead (lab: 24 to 33 refused moves a run).
     if crate::zone_policy::data_in_zone() {
-        let lowest = |slot: &usize| {
-            desired
-                .get(slot)
-                .and_then(|runs: &Vec<SourceRun>| {
-                    runs.iter().filter_map(|r| r.physical_offset).min()
-                })
-                .unwrap_or(u64::MAX)
-        };
-        indexes.sort_by_key(|slot| (lowest(slot), *slot));
+        indexes.sort_by_key(|slot| (desired.lowest(*slot), *slot));
     }
     // Bind existing allocated ownership of every file before any native move.
     // Tracking only reads a placeholder's own live retrieval map, a move never
@@ -2953,7 +3092,11 @@ fn run_domain_inner(
                 payer
                     .as_deref()
                     .ok_or_else(|| invalid("ownership payer absent"))?
-                    .reserve(memory::placement_ownership_bytes(tracked, avoid.len())?)?,
+                    .reserve(memory::placement_ownership_bytes(
+                        tracked,
+                        // Paged runs are read by the planner, not listed.
+                        if paged { 0 } else { avoid.len() },
+                    )?)?,
             )
         } else {
             None
@@ -2976,7 +3119,10 @@ fn run_domain_inner(
                     length: u64::from(n) * cluster(),
                 });
             }
-            for run in desired_runs(&desired, *index) {
+            if paged {
+                continue;
+            }
+            for run in desired.get(*index)?.iter() {
                 let remaining;
                 let runs = if recovered.is_some() {
                     remaining = unfinished_runs(&file, run, limits.tracked)?;
@@ -3000,11 +3146,13 @@ fn run_domain_inner(
         // therefore bounds the intersecting set, not one entry per file; the
         // planner still validates every tracked mapping against both views.
         counters.tracked_extents = owned.len();
-        counters.eligible_runs = eligible.len();
-        counters.owned_intersecting_desired = owned
-            .iter()
-            .filter(|e| intersects_desired(&avoid, e.physical_offset, e.length))
-            .count();
+        counters.eligible_runs = if paged { avoid.len() } else { eligible.len() };
+        counters.owned_intersecting_desired = 0;
+        for extent in &owned {
+            if avoid.intersects(extent.physical_offset, extent.length)? {
+                counters.owned_intersecting_desired += 1;
+            }
+        }
         if owned.len() > limits.tracked {
             return Err(refuse(
                 tree,
@@ -3046,10 +3194,18 @@ fn run_domain_inner(
                 ),
             ));
         };
+        // Paged runs are read by the planner in place order, a page at a
+        // time, as often as it needs them: the plan is the one the whole
+        // list would give.
+        let stream = paged_runs::Eligible(&avoid);
         let evacuation = resource::evacuation(
             &legacy,
             &metadata,
-            &eligible,
+            if paged {
+                shadow_evacuation::Source::Stream(&stream)
+            } else {
+                shadow_evacuation::Source::Slice(&eligible)
+            },
             &owned,
             partition,
             remaining,
@@ -3422,17 +3578,26 @@ fn run_domain_inner(
         let most = mover.most(tree);
         let mut cursor = (0usize, 0usize);
         let mut queue: std::collections::VecDeque<Piece> = std::collections::VecDeque::new();
+        // The runs of the stream at the cursor, read once while it is there.
+        let mut held: Option<(usize, std::borrow::Cow<'_, [SourceRun]>)> = None;
         loop {
             while queue.len() < 2 * most {
-                while cursor.0 < indexes.len()
-                    && cursor.1 >= desired_runs(&desired, indexes[cursor.0]).len()
-                {
+                while let Some(&slot) = indexes.get(cursor.0) {
+                    if held.as_ref().is_none_or(|(at, _)| *at != slot) {
+                        held = Some((slot, desired.get(slot)?));
+                    }
+                    if cursor.1 < held.as_ref().map_or(0, |(_, runs)| runs.len()) {
+                        break;
+                    }
                     cursor = (cursor.0 + 1, 0);
                 }
                 let Some(&index) = indexes.get(cursor.0) else {
                     break;
                 };
-                let run = &desired_runs(&desired, index)[cursor.1];
+                let run = &held
+                    .as_ref()
+                    .ok_or_else(|| invalid("desired runs at the placement cursor absent"))?
+                    .1[cursor.1];
                 let used = evidence.len() + queue.len();
                 let Some(remaining) = max_moves.checked_sub(used).filter(|v| *v > 0) else {
                     if queue.is_empty() {
@@ -3646,7 +3811,7 @@ fn run_domain_inner(
         }
     } else {
         for &index in &indexes {
-            for run in desired_runs(&desired, index) {
+            for run in desired.get(index)?.iter() {
                 // Current ownership, never old FSCTL records, identifies pieces
                 // already at the exact desired logical/physical coordinates.
                 let remaining;
@@ -3827,22 +3992,39 @@ fn run_domain_inner(
                 .checked_add(tree.slot_key(index).map_or(0, |key| key.name_utf16.len()))
                 .ok_or_else(|| invalid("coordinate name count overflow"))?;
         }
+        // Where the runs are paged the pieces beyond the ceiling go to
+        // working storage too: memory holds the ceiling's worth while they
+        // are gathered, and the store's pages.
+        let bytes = if paged {
+            memory::placement_coordinates_bytes(
+                indexes.len(),
+                name_units,
+                pieces.min(limits.desired),
+            )?
+            .checked_add(super::paged_records::STORE_BYTES)
+            .ok_or_else(|| invalid("coordinate RAM overflow"))?
+        } else {
+            memory::placement_coordinates_bytes(indexes.len(), name_units, pieces)?
+        };
         Some(
             payer
                 .as_deref()
                 .ok_or_else(|| invalid("coordinate payer absent"))?
-                .reserve(memory::placement_coordinates_bytes(
-                    indexes.len(),
-                    name_units,
-                    pieces,
-                )?)?,
+                .reserve(bytes)?,
         )
     } else {
         None
     };
     let mut retained = Vec::new();
     // Kept by stream as the slots are taken, then put in key order.
-    let mut original_coordinates = super::placeholders::Coordinates::new();
+    let mut original_coordinates = if paged {
+        super::placeholders::Coordinates::paged(
+            payer.as_deref().and_then(|payer| payer.spill_source()),
+            limits.desired,
+        )
+    } else {
+        super::placeholders::Coordinates::new()
+    };
     let mut retained_bytes = 0u64;
     // Every stream's complete mapping, read now and compared with every
     // piece tracked for it. For a run that verifies each thing once this
@@ -3937,7 +4119,7 @@ fn run_domain_inner(
                 previous_end = end;
             }
             let mut first_tracked = 0;
-            for source in desired_runs(&desired, index) {
+            for source in desired.get(index)?.iter() {
                 let wanted_vcn = source.logical_offset / cluster();
                 let wanted_lcn = source.physical_offset.unwrap() / cluster();
                 let wanted_end = wanted_vcn + source.length / cluster();

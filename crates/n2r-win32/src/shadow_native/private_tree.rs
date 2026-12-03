@@ -9,6 +9,7 @@ mod enrollment;
 mod memory;
 pub(super) mod metadata;
 pub(in crate::shadow_native) mod object_handles;
+mod paged_records;
 mod parallel;
 mod placeholders;
 use placeholders::StreamSlots;
@@ -923,13 +924,14 @@ impl PrivateTree {
         }
         if let Some(target) = self.sparse_targets.get(&key) {
             let parts = target.parts(offset, output.len() as u64, false)?;
-            if parts.iter().any(|part| {
-                self.original_coordinates.get(&key).is_some_and(|ranges| {
-                    ranges.iter().any(|(start, _, length)| {
-                        part.dense < *start + *length && *start < part.dense + part.length
-                    })
-                })
-            }) {
+            if self
+                .original_coordinates
+                .any_piece(&key, |&(start, _, length)| {
+                    parts
+                        .iter()
+                        .any(|part| part.dense < start + length && start < part.dense + part.length)
+                })?
+            {
                 return Err(invalid("sparse shadow read overlaps retained source bytes"));
             }
             let file = self
@@ -952,11 +954,9 @@ impl PrivateTree {
             .checked_add(output.len() as u64)
             .ok_or_else(|| invalid("hybrid read overflow"))?;
         if !output.is_empty()
-            && self.original_coordinates.get(&key).is_some_and(|ranges| {
-                ranges
-                    .iter()
-                    .any(|(start, _, len)| offset < *start + *len && *start < end)
-            })
+            && self
+                .original_coordinates
+                .any_piece(&key, |&(start, _, len)| offset < start + len && start < end)?
         {
             return Err(invalid(
                 "hybrid source reference cannot read shadow placeholder bytes",
@@ -1403,11 +1403,11 @@ impl PrivateTree {
             }
             if !item.bytes.is_empty()
                 && self.placement_complete
-                && self.original_coordinates.get(&key).is_some_and(|ranges| {
-                    ranges
-                        .iter()
-                        .any(|(start, _, len)| item.offset < *start + *len && *start < write_end)
-                })
+                && self
+                    .original_coordinates
+                    .any_piece(&key, |&(start, _, len)| {
+                        item.offset < start + len && start < write_end
+                    })?
             {
                 return Err(item.error(
                     target,
@@ -1618,13 +1618,13 @@ impl PrivateTree {
                 ));
             }
             if self.placement_complete
-                && parts.iter().any(|part| {
-                    self.original_coordinates.get(&key).is_some_and(|ranges| {
-                        ranges.iter().any(|(start, _, length)| {
-                            part.dense < *start + *length && *start < part.dense + part.length
+                && self
+                    .original_coordinates
+                    .any_piece(&key, |&(start, _, length)| {
+                        parts.iter().any(|part| {
+                            part.dense < start + length && start < part.dense + part.length
                         })
-                    })
-                })
+                    })?
             {
                 return Err(invalid(
                     "sparse materialization overlaps retained source reference",
@@ -1681,11 +1681,9 @@ impl PrivateTree {
             .ok_or_else(|| invalid("materialization range overflow"))?;
         if !bytes.is_empty()
             && self.placement_complete
-            && self.original_coordinates.get(&key).is_some_and(|ranges| {
-                ranges
-                    .iter()
-                    .any(|(start, _, len)| offset < *start + *len && *start < end)
-            })
+            && self
+                .original_coordinates
+                .any_piece(&key, |&(start, _, len)| offset < start + len && start < end)?
         {
             return Err(invalid(
                 "materialization overlaps an original-coordinate source reference",

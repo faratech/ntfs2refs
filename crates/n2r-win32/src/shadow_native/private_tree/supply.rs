@@ -125,12 +125,7 @@ pub(super) fn largest_workspace_bytes(tree: &PrivateTree) -> io::Result<u64> {
         .max()
         .unwrap_or(0)
         .max(largest.name);
-    let references = tree
-        .original_coordinates
-        .iter()
-        .map(|(_, pieces)| pieces.len())
-        .max()
-        .unwrap_or(0);
+    let references = tree.original_coordinates.largest();
     let mut bytes = (crate::retrieval_paging::returned_bytes_for_stream(largest.length) as u64)
         .checked_mul(32)
         .and_then(|n| n.checked_add(4 * 1024 * 1024))
@@ -201,7 +196,7 @@ fn workspace_bytes_with(
         .as_ref()
         .or_else(|| sparse.map(|(key, _)| key))
         .ok_or_else(|| invalid("private supply stream absent"))?;
-    let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
+    let references = tree.original_coordinates.count(key);
     let file = match &file_key {
         Some(key) => tree.files.get(key)?,
         None => None,
@@ -292,8 +287,8 @@ fn visit_data_inner(
     let mut cursor = 0;
     let mut reference = tree
         .original_coordinates
-        .get(key)
-        .map(<[_]>::to_vec)
+        .get(key)?
+        .map(std::borrow::Cow::into_owned)
         .unwrap_or_default();
     reference.sort_by_key(|r| r.0);
     for (logical, physical, bytes) in reference {
@@ -421,7 +416,7 @@ fn stream_inner(
         ));
     }
     if let Some(admission) = tree.metadata_resource_admission {
-        let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
+        let references = tree.original_coordinates.count(key);
         let bytes = (references as u64)
             .checked_mul(std::mem::size_of::<(u64, u64, u64)>() as u64)
             .ok_or_else(|| invalid("stream reference working RAM overflow"))?;

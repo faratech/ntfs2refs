@@ -632,7 +632,7 @@ try {
             Say "C: filled with $FillGB GiB: $filled"
         }
         if ($FillFiles) {
-            $filled = Invoke-Command -Session $session -ArgumentList $FillFiles, [bool]$FillShortNames -ScriptBlock {
+            $filled = Invoke-Command -Session $session -ArgumentList $FillFiles, ([bool]$FillShortNames) -ScriptBlock {
                 param($count, $short)
                 $bytes = [byte[]]::new(2048); [Random]::new(2).NextBytes($bytes)
                 foreach ($n in 0..($count - 1)) {
@@ -662,7 +662,7 @@ try {
         $verdict.converter_arguments = $arguments
         Say "running: ntfs2refs $($arguments -join ' ')"
         # ('none' is no hold point: the converter would refuse the name.)
-        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, [bool]$Hold, $Image, $(if ($timedCut) { '' } else { $HoldAt }), [bool]$KeepZoneClear -ScriptBlock {
+        $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, ([bool]$Hold), $Image, $(if ($timedCut) { '' } else { $HoldAt }), ([bool]$KeepZoneClear) -ScriptBlock {
             param($arguments, $san, $hold, $image, $holdAt, $keepZoneClear)
             if ($keepZoneClear) { $env:N2R_LAB_KEEP_ZONE_CLEAR = '1' } else { Remove-Item Env:N2R_LAB_KEEP_ZONE_CLEAR -ErrorAction SilentlyContinue }
             if ($san) { $env:N2R_LAB_SAN_POLICY = $san }

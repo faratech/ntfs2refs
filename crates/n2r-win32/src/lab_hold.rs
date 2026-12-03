@@ -142,8 +142,15 @@ pub fn reached(point: &'static str) {
         );
         let _ = out.flush();
     }
+    // While parked, the head of a same-disk source is traced every five
+    // seconds: a write to it while the run is held is timed (#359).
+    let mut seconds = 0u64;
     loop {
-        std::thread::park();
+        std::thread::park_timeout(std::time::Duration::from_secs(5));
+        seconds += 5;
+        if seconds <= 1200 {
+            crate::same_disk::lab_trace_source_head(&format!("held-{seconds}s"));
+        }
     }
 }
 

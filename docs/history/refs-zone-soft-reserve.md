@@ -276,3 +276,13 @@ Regression on the same build (a92420b9), round ns40: C: plain PASSED; C: cut
 mid-apply recovered to ReFS; data partition PASSED, hashes unchanged; data
 partition cut mid-apply recovered to ReFS, hashes unchanged; written data
 volume converted, hashes unchanged. 5 of 5 as expected.
+
+The remaining slot-capped structures (tracked mappings, owned extents,
+deferred holes, deferred steps, blocked intersections) are paged or
+streamed beyond the ceiling too (3b0ab01b). Lab ns43 on 0dcc356b, 5 of 5 as
+expected: `data-paged-small` (30,000 files of 8 to 40 KiB in 300
+directories and 5 GiB larger, ceiling held to 300) kept 30,030 deferred
+holes, 30,006 tracked mappings and 30,008 evacuation moves in working
+storage and planned deferred steps in batches; converted in 263 s, all
+30,030 files hashed as written. C: plain, the data partition, the written
+data volume and the 300-run paged trial passed on the same build.

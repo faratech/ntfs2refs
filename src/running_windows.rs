@@ -1584,10 +1584,14 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     let directory = find_staging(&session.scratch_relative)?;
     lab_note(same_disk_source, "session-staging-found");
     if lab_trace {
+        // Added to, not replaced: each start of the run (the first, and the
+        // one after a cut) keeps the lines of the ones before it. The
+        // processes this one starts (the converter, the recovery) add theirs.
         let path = directory.join("lab-source-head.txt");
-        let _ = fs::write(&path, lab_lines.join("\n") + "\n");
-        // The recovery's own process adds its lines to the same file.
         n2r_win32::same_disk::lab_trace_to(&path);
+        for line in &lab_lines {
+            n2r_win32::same_disk::lab_trace_line(line);
+        }
     }
     let mut report = String::new();
     let mut note = |line: String| {

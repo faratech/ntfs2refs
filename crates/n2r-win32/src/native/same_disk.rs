@@ -560,7 +560,7 @@ pub fn settle() -> io::Result<u64> {
     // (offline alone), read-only where it does not. On the disk read-only in
     // every offline state (`set_attributes_of`).
     let changed = exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
-    if attributes & OFFLINE != 0 {
+    if attributes & OFFLINE != 0 && attributes & READ_ONLY == 0 {
         read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, true)?;
     }
     lab_trace_source_head("settle-attribute-set");
@@ -994,8 +994,12 @@ pub(super) fn set_attributes_of(
             // cut reads the attribute from the disk, and whatever opens the
             // half-converted source then mounts it read-only (#359: the
             // recovery environment opens it as it starts, before anything
-            // of the run, and NTFS rewrote its MFT mirror).
-            read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, true)?;
+            // of the run, and NTFS rewrote its MFT mirror). Offline and
+            // read-only, Windows wrote it to the disk itself, and the run may
+            // hold the disk exclusively by then (ns34: os error 32).
+            if !read_only {
+                read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, true)?;
+            }
         } else {
             // Through the lock while it is held: the volume is not opened,
             // so not mounted, before its attribute is as it is to be.

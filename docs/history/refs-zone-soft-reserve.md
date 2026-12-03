@@ -226,3 +226,29 @@ the half-converted volume, which NTFS mounts read-write while its boot
 sector is still its own. 563a0740 makes the source read-only before
 `wpeinit`, through the partition table alone; the cut is to be run several
 times per route before #359 closes.
+
+## The round on build 0ee34a84, 2026-12-03
+
+The zone rule on by default and actually in force (each run's Windows-side
+output says when the zone is kept clear; only the `--keep-zone-clear` case
+did), and #359 fixed: in the offline-writable state the source partition's
+read-only attribute is written into the GPT on the disk alone, through the
+run's own disk handle, so whatever the recovery environment opens after a
+cut mounts it read-only.
+
+| Case | Outcome |
+|---|---|
+| ns36 C: plain | PASSED; 4.17 GiB of file data inside the zone |
+| ns36 data partition, cut mid-apply | recovered to ReFS; 20,001 files unchanged |
+| ns37 C: 10 GiB filled | PASSED; 4.43 GiB inside the zone |
+| ns37 C: `--keep-zone-clear` | PASSED |
+| ns37 C: cut in preparation | back to NTFS |
+| ns37 C: cut mid-apply | recovered to ReFS |
+| ns37 data partition, plenty free | PASSED; hashes unchanged |
+| ns37 data partition, cut mid-apply | recovered to ReFS; hashes unchanged |
+| ns37 data partition, cut in preparation | back to NTFS; hashes unchanged |
+| ns37 data volume, 13.8 GiB written | converted in 35 s; hashes unchanged |
+| ns37 data volume, stale zone bytes | converted in 24 s; hashes unchanged |
+
+9 of 9 in ns37 as expected (`lab/Invoke-NoScratchRound.ps1`, 121 minutes,
+one case at a time).

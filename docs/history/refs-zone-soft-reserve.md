@@ -252,3 +252,22 @@ cut mounts it read-only.
 
 9 of 9 in ns37 as expected (`lab/Invoke-NoScratchRound.ps1`, 121 minutes,
 one case at a time).
+
+## Placement beyond memory, 2026-12-03
+
+A volume with more data runs than placement holds in memory was refused
+(since 1b4b0176 before anything changed). Placement now keeps its desired
+runs and their places in working storage beyond that ceiling and reads them
+a page at a time (7a6f85c6, 0c53b149, 63ca055b): evacuation reads them in
+physical order and plans the same moves as from the whole list (unit tests
+over 200 randomized volumes and several window sizes), the scratch spans are
+merged in one pass, and the kept coordinates are paged too. The memory
+estimate asks 96 bytes a run instead of 4 KiB (a million runs: under 1 GiB,
+was 3.8). Tracked mappings, owned extents and deferred steps are still
+capped by the slot count, so a volume past the ceiling by very many small
+files may still be refused later; one of fewer, fragmented files converts.
+
+Lab ns39-data-paged: the written-data volume (55 files of 13.8 GiB and 2,000
+of 64 KiB, ~2,055 runs) with the ceiling held to 300 (N2R_LAB_PLACEMENT_SLOTS):
+placement said it kept its runs in working storage, converted in 32 s, every
+file hashed as written.

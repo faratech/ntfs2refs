@@ -9,10 +9,11 @@
 //! is excluded then, and its exclusion stands in for the disk's attributes,
 //! on that disk only:
 //!
-//! - offline (1, 3): the partition's GPT read-only attribute is set (the run
-//!   writes through the disk, which it does not hold back; a volume
-//!   something mounts after a cut then mounts read-only, #359), and the
-//!   source's volume is locked and dismounted, and this
+//! - offline (1, 3): the partition's GPT read-only attribute is set on the
+//!   disk alone, Windows' own view left writable for the run's writes (a
+//!   start after a cut reads the disk, and whatever opens the half-converted
+//!   source then mounts it read-only, #359), and the source's volume is
+//!   locked and dismounted, and this
 //!   process holds the lock: an open is refused ("The device is not ready")
 //!   and nothing mounts it. A volume that something did mount refuses raw
 //!   writes (the lab found "Access is denied"), so a mount is never written
@@ -555,9 +556,13 @@ pub fn settle() -> io::Result<u64> {
         exclusion.dismount(true, &mut events)?;
     }
     lab_trace_source_head("settle-locked");
-    // Offline (1, 3) or read-only (2): the partition is read-only
-    // (`set_attributes_of`).
-    let changed = exclusion.set_read_only(attributes != 0, &mut events)?;
+    // As the record has it in Windows' view: writable where the run writes
+    // (offline alone), read-only where it does not. On the disk read-only in
+    // every offline state (`set_attributes_of`).
+    let changed = exclusion.set_read_only(attributes & READ_ONLY != 0, &mut events)?;
+    if attributes & OFFLINE != 0 {
+        read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, true)?;
+    }
     lab_trace_source_head("settle-attribute-set");
     if changed && attributes & OFFLINE == 0 {
         exclusion.remount(&mut events);
@@ -632,6 +637,116 @@ fn set_read_only_in_layout(
 /// with every entry marked to be written and the table cut to its count.
 /// Answers whether the attribute changed; an error where no partition
 /// starts there.
+/// CRC-32 (IEEE), as the GPT's header and entry array carry it.
+fn gpt_crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320u32 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+/// Sets or clears the read-only attribute of the GPT entry whose partition
+/// starts at `source_offset`, in a GPT given as `header` (one sector, from
+/// LBA 1 or the backup) and `entries` (its whole array): the entry, the
+/// array's CRC and the header's CRC. Answers whether it changed.
+fn mark_on_disk_gpt(
+    header: &mut [u8],
+    entries: &mut [u8],
+    sector: u64,
+    source_offset: u64,
+    read_only: bool,
+) -> io::Result<bool> {
+    if header.len() < 92 || &header[..8] != b"EFI PART" {
+        return Err(invalid("not a GPT header"));
+    }
+    let header_size = layout::u32_at(header, 12)? as usize;
+    let count = layout::u32_at(header, 80)? as usize;
+    let size = layout::u32_at(header, 84)? as usize;
+    if !(92..=header.len()).contains(&header_size) || size < 128 || entries.len() < count * size {
+        return Err(invalid("GPT header geometry differs"));
+    }
+    let first_lba = source_offset / sector;
+    let mut changed = false;
+    let mut found = false;
+    for at in (0..count * size).step_by(size) {
+        if layout::u64_at(entries, at + 32)? == first_lba && entries[at..at + 16] != [0; 16] {
+            found = true;
+            let current = layout::u64_at(entries, at + 48)?;
+            let wanted = if read_only {
+                current | GPT_READ_ONLY
+            } else {
+                current & !GPT_READ_ONLY
+            };
+            if wanted != current {
+                entries[at + 48..at + 56].copy_from_slice(&wanted.to_le_bytes());
+                changed = true;
+            }
+        }
+    }
+    if !found {
+        return Err(invalid("no GPT entry starts where the source does"));
+    }
+    let array_crc = gpt_crc32(&entries[..count * size]);
+    header[88..92].copy_from_slice(&array_crc.to_le_bytes());
+    header[16..20].copy_from_slice(&[0; 4]);
+    let header_crc = gpt_crc32(&header[..header_size]);
+    header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    Ok(changed)
+}
+
+/// Sets the source partition's read-only attribute in the GPT on the disk
+/// (primary and backup), leaving Windows' own view of the partition as it
+/// is: the run, writing the source through the disk, is not held back, and
+/// a start after a cut reads the attribute from the disk, so whatever opens
+/// the half-converted source then mounts it read-only (#359: the recovery
+/// environment opens it as it starts, before anything of the run). Partition
+/// changes made through Windows later write its own view over this, which
+/// is what every way out of the offline state does.
+fn read_only_on_disk_only(disk_number: u32, source_offset: u64, read_only: bool) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let disk = device_file(&format!("\\\\.\\PhysicalDrive{disk_number}"), true, false)?;
+    let mut events = Vec::new();
+    // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: BytesPerSector at byte 20.
+    let geometry = control(
+        &disk,
+        "same-disk-geometry",
+        0x0007_00A0,
+        &[],
+        256,
+        &mut events,
+    )?;
+    let sector = u64::from(layout::u32_at(&geometry, 20)?);
+    if !(512..=4096).contains(&sector) {
+        return Err(invalid("disk sector size differs"));
+    }
+    let read = |offset: u64, length: usize| -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0u8; length];
+        disk.seek_read(&mut bytes, offset)?;
+        Ok(bytes)
+    };
+    let mut primary = read(sector, sector as usize)?;
+    let alternate = layout::u64_at(&primary, 32)?;
+    for header_lba in [1u64, alternate] {
+        let mut header = if header_lba == 1 {
+            std::mem::take(&mut primary)
+        } else {
+            read(header_lba * sector, sector as usize)?
+        };
+        let entries_lba = layout::u64_at(&header, 72)?;
+        let array = layout::u32_at(&header, 80)? as u64 * u64::from(layout::u32_at(&header, 84)?);
+        let array_bytes = array.div_ceil(sector) * sector;
+        let mut entries = read(entries_lba * sector, array_bytes as usize)?;
+        mark_on_disk_gpt(&mut header, &mut entries, sector, source_offset, read_only)?;
+        disk.seek_write(&entries, entries_lba * sector)?;
+        disk.seek_write(&header, header_lba * sector)?;
+    }
+    disk.sync_all()
+}
+
 fn mark_in_table(table: &mut Vec<u8>, source_offset: u64, read_only: bool) -> io::Result<bool> {
     if table.len() < 48 || layout::u32_at(table, 0)? != 1 {
         return Err(invalid("the disk of a same-disk run has no GPT"));
@@ -764,7 +879,9 @@ pub fn writable_again(
             &mut events,
         )?;
     }
-    Ok(())
+    // And on the disk, where an earlier start left it read-only there alone
+    // (`read_only_on_disk_only`).
+    read_only_on_disk_only(disk_number, source_offset, false)
 }
 
 /// What a run leaves free on a working volume with `free` bytes free: a
@@ -858,25 +975,34 @@ pub(super) fn set_attributes_of(
         let read_only = value & READ_ONLY != 0;
         lab_trace_source_head(&format!("attributes-{value}-before"));
         if value & OFFLINE != 0 {
-            // Offline, the source's partition is read-only whether or not
-            // the run writes it: the run writes through the disk, which the
-            // partition's attribute does not hold back, and the attribute is
-            // on disk. A volume that something mounts, now or in the next
-            // start after a cut, mounts read-only and is not written (#359:
-            // the recovery environment, on the source's own disk, opened a
-            // half-converted source as it started, and NTFS rewrote its MFT
-            // mirror). Set first: a lock taken up later mounts nothing
-            // writable.
-            exclusion.set_read_only(true, events)?;
+            // Read-only first where it is to be: a lock taken up later then
+            // mounts nothing writable.
+            if read_only {
+                exclusion.set_read_only(true, events)?;
+            }
             if !holding_lock() && !exclusion.dismount(false, events)? {
                 lab_trace_source_head("lock-when-free-spawned");
                 lock_when_free(exclusion);
             }
-            let _ = read_only;
+            if !read_only {
+                // Writable for the run, which writes the source through the
+                // disk; the partition's read-only attribute holds such writes
+                // back too (lab ns33: "Incorrect function").
+                exclusion.set_read_only(false, events)?;
+            }
+            // On the disk, read-only in every offline state: a start after a
+            // cut reads the attribute from the disk, and whatever opens the
+            // half-converted source then mounts it read-only (#359: the
+            // recovery environment opens it as it starts, before anything
+            // of the run, and NTFS rewrote its MFT mirror).
+            read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, true)?;
         } else {
             // Through the lock while it is held: the volume is not opened,
             // so not mounted, before its attribute is as it is to be.
             exclusion.set_read_only(read_only, events)?;
+            // And on the disk, which Windows does not write where its own
+            // view did not change.
+            read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, read_only)?;
             release_lock();
             exclusion.remount(events);
         }
@@ -984,6 +1110,39 @@ mod tests {
             boot_partitions: vec![((316 << 20) + (60 << 30), 1 << 30)],
             record: PathBuf::from("record.json"),
         }
+    }
+
+    #[test]
+    fn the_on_disk_gpt_entry_and_its_checksums_follow_the_attribute() {
+        let sector = 512u64;
+        let mut header = vec![0u8; 512];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        header[80..84].copy_from_slice(&4u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        let mut entries = vec![0u8; 512];
+        for (i, first) in [2048u64, 616_448].into_iter().enumerate() {
+            let at = i * 128;
+            entries[at] = 1; // a type GUID that is not empty
+            entries[at + 32..at + 40].copy_from_slice(&first.to_le_bytes());
+        }
+        assert!(mark_on_disk_gpt(&mut header, &mut entries, sector, 616_448 * 512, true).unwrap());
+        assert_eq!(layout::u64_at(&entries, 128 + 48).unwrap(), GPT_READ_ONLY);
+        assert_eq!(layout::u64_at(&entries, 48).unwrap(), 0);
+        assert_eq!(
+            layout::u32_at(&header, 88).unwrap(),
+            gpt_crc32(&entries[..4 * 128])
+        );
+        let stored = layout::u32_at(&header, 16).unwrap();
+        let mut zeroed = header.clone();
+        zeroed[16..20].copy_from_slice(&[0; 4]);
+        assert_eq!(stored, gpt_crc32(&zeroed[..92]));
+        // Already so: nothing changes; taken away again.
+        assert!(!mark_on_disk_gpt(&mut header, &mut entries, sector, 616_448 * 512, true).unwrap());
+        assert!(mark_on_disk_gpt(&mut header, &mut entries, sector, 616_448 * 512, false).unwrap());
+        assert!(mark_on_disk_gpt(&mut header, &mut entries, sector, 5 << 20, true).is_err());
+        // The CRC of a known string.
+        assert_eq!(gpt_crc32(b"123456789"), 0xcbf4_3926);
     }
 
     #[test]

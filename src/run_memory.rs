@@ -79,11 +79,10 @@ pub(crate) fn memory_needed(
 /// this, and converted and started on a machine with 4 GB of RAM, whose
 /// run was given 1,725 MiB and could not do without 1,195.
 ///
-/// Placement holds a slot for every run of the volume's data, a kilobyte of
-/// a quarter of the run's memory (`placement_slots`): 4 KiB of the budget a
-/// run. A volume of many fragmented files was refused for it only once its
-/// new file system was built; it is counted here, before anything is
-/// changed.
+/// Placement holds in memory as many runs of the volume's data as its slots
+/// (a kilobyte of a quarter of the run's memory, `placement_slots`) and
+/// keeps the rest in working storage; what it still holds for each run is
+/// [`PLACEMENT_BYTES_A_RUN`], counted here before anything is changed.
 pub(crate) fn ledger_needed(
     raw_identities: u64,
     files: u64,
@@ -120,10 +119,21 @@ pub(crate) fn ledger_needed(
         .saturating_add(LEDGER_FIXED_BYTES)
 }
 
-/// The run memory placement needs for a run of the volume's data: a slot
-/// (`n2r_win32::tree_resources::SourceResourceAdmission::placement_slots`)
-/// is a kilobyte of the quarter of the memory kept for retained indexes.
-pub(crate) const PLACEMENT_BYTES_A_RUN: u64 = 4096;
+/// The run memory placement needs for a run of the volume's data beyond
+/// what its slots hold in memory.
+///
+/// It was 4 KiB, a slot (a kilobyte of the quarter of the memory kept for
+/// retained indexes), when every run was held. Beyond the slots the runs
+/// by stream and by place, the evacuation planner's source list and the
+/// kept source coordinates are in working storage (`placement::paged_runs`,
+/// `placeholders::Coordinates::paged`), read a page at a time; their index
+/// is 24 bytes a stream, counted with the streams. What grows with the runs
+/// is the scratch planner's free spans: at worst one between every two
+/// runs, 16 bytes in the list and up to 32 in the tree of the longest above
+/// it (`free_span_bytes`), and again for the zone's reserve where data may
+/// lie in the zone: 96 bytes. The evacuation's blocked intersections are
+/// held to the slots and so within the budget that gives them.
+pub(crate) const PLACEMENT_BYTES_A_RUN: u64 = 96;
 /// What the ledger holds for a stream beside its file: the constructor's
 /// index of its placeholder (16 bytes), its retained source coordinates
 /// and tail in their compact indexes, and its share of placement's
@@ -278,11 +288,17 @@ mod tests {
 
     #[test]
     fn a_volume_of_many_runs_is_asked_for_placement_memory() {
-        // A thousand files of a thousand runs each: placement's slots, 4 KiB
-        // of the budget a run, are the larger part, and asked up front.
+        // A thousand files of a thousand runs each: what placement holds
+        // for a run beyond its slots, 96 bytes, is asked up front. The runs
+        // themselves are in working storage, so a million of them no longer
+        // ask gigabytes (they asked 4 KiB each, 3.8 GiB).
         let runs = 1_000_000;
         let needed = ledger_needed(1_100, 1_000, 10, 1_000, runs);
         assert!(needed >= runs * PLACEMENT_BYTES_A_RUN, "{needed}");
-        assert!(needed > ledger_needed(1_100, 1_000, 10, 1_000, 0) * 4);
+        assert!(needed < 1 << 30, "{needed}");
+        assert!(needed >= ledger_needed(1_100, 1_000, 10, 1_000, 0));
+        // Ten million runs still ask what their spans may take.
+        let many = ledger_needed(1_100, 1_000, 10, 1_000, 10 * runs);
+        assert!(many >= 10 * runs * PLACEMENT_BYTES_A_RUN, "{many}");
     }
 }

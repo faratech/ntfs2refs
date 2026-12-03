@@ -116,7 +116,7 @@ pub(crate) fn plan_ranges(
     plan_ranges_bounded(
         legacy,
         metadata,
-        Source::Slice(eligible_source),
+        eligible_source,
         shadow,
         partition,
         move_budget,
@@ -125,19 +125,9 @@ pub(crate) fn plan_ranges(
     )
 }
 
-/// The eligible source extents a plan is made for: a list in memory, or,
-/// where there are more than memory holds, a stream read in physical order
-/// a page at a time, as often as the planner asks for it.
-#[derive(Clone, Copy)]
-pub(crate) enum Source<'a> {
-    Slice(&'a [Extent]),
-    Stream(&'a dyn SourceStream),
-}
-
-/// Eligible source extents kept outside memory ([`Source::Stream`]).
+/// Extents kept outside memory, read in physical order a page at a time,
+/// as often as a planner asks for them ([`plan_streamed`]).
 pub(crate) trait SourceStream {
-    /// How many extents [`Self::extents`] yields.
-    fn len(&self) -> usize;
     /// Every extent, from the first, sorted by physical offset.
     fn extents(&self) -> io::Result<Box<dyn Iterator<Item = io::Result<Extent>> + '_>>;
 }
@@ -242,13 +232,46 @@ impl Iterator for Checked<'_> {
 fn plan_ranges_bounded(
     legacy: &bitmap_layout::AllocationMap,
     metadata: &bitmap_layout::AllocationMap,
-    eligible_source: Source<'_>,
+    eligible_source: &[Extent],
     shadow: &[Extent],
     partition: u64,
     move_budget: usize,
     limits: RangeLimits,
     max_map_ranges: usize,
 ) -> io::Result<Plan> {
+    check_plan_inputs(
+        legacy,
+        metadata,
+        partition,
+        move_budget,
+        limits,
+        max_map_ranges,
+    )?;
+    let listed = validated_extents_streamed(eligible_source, partition, limits.max_source_extents)?;
+    // The source extents in physical order, from the first.
+    let sources = || -> io::Result<Box<dyn Iterator<Item = io::Result<Extent>> + '_>> {
+        Ok(Box::new(listed.iter().copied().map(Ok)))
+    };
+    plan_ranges_listed(
+        legacy,
+        metadata,
+        sources,
+        shadow,
+        partition,
+        move_budget,
+        limits,
+    )
+}
+
+/// The geometry and both maps, as every plan checks them.
+fn check_plan_inputs(
+    legacy: &bitmap_layout::AllocationMap,
+    metadata: &bitmap_layout::AllocationMap,
+    partition: u64,
+    move_budget: usize,
+    limits: RangeLimits,
+    max_map_ranges: usize,
+) -> io::Result<()> {
     if partition == 0
         || !partition.is_multiple_of(cluster_bytes())
         || partition > i64::MAX as u64
@@ -299,27 +322,18 @@ fn plan_ranges_bounded(
             return Err(invalid("evacuation allocation count differs"));
         }
     }
-    let listed = match eligible_source {
-        Source::Slice(extents) => Some(validated_extents_streamed(
-            extents,
-            partition,
-            limits.max_source_extents,
-        )?),
-        Source::Stream(_) => None,
-    };
-    // The source extents in physical order, from the first: the list, or
-    // the stream read again.
-    let sources = || -> io::Result<Box<dyn Iterator<Item = io::Result<Extent>> + '_>> {
-        Ok(match (&listed, eligible_source) {
-            (Some(list), _) => Box::new(list.iter().copied().map(Ok)),
-            (None, Source::Stream(stream)) => Box::new(Checked {
-                inner: stream.extents()?,
-                partition,
-                end: 0,
-            }),
-            (None, Source::Slice(_)) => return Err(invalid("evacuation source list absent")),
-        })
-    };
+    Ok(())
+}
+
+fn plan_ranges_listed<'s>(
+    legacy: &bitmap_layout::AllocationMap,
+    metadata: &bitmap_layout::AllocationMap,
+    sources: impl Fn() -> io::Result<Box<dyn Iterator<Item = io::Result<Extent>> + 's>>,
+    shadow: &[Extent],
+    partition: u64,
+    move_budget: usize,
+    limits: RangeLimits,
+) -> io::Result<Plan> {
     let owned = validated_extents_streamed(shadow, partition, limits.max_shadow_extents)?;
     let mut blocked = Vec::new();
     let mut already = 0u64;
@@ -481,6 +495,191 @@ fn plan_ranges_bounded(
     })
 }
 
+/// What a streamed plan found, beside the moves it handed on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct StreamedPlan {
+    pub evacuated_bytes: u64,
+    pub already_in_place_bytes: u64,
+    pub remaining_blocked_bytes: u64,
+    pub moves: usize,
+    /// Owned extents read, and those of them that meet a source extent.
+    pub owned_extents: usize,
+    pub owned_meeting_source: usize,
+}
+
+/// [`plan_ranges_bounded`] for a volume whose source and owned extents are
+/// more than memory holds: both are read as streams in physical order, a
+/// blocked piece is given its destination as it is found (the destinations
+/// are chosen in the order the list's plan chooses them, so the moves are
+/// that plan's), and each move is handed to `emit` rather than kept. No
+/// list of either, of the blocked pieces or of the moves is held: only the
+/// source extents that may still meet the owned extent being read.
+///
+/// Every check of the listed plan is made, but the logical one of each
+/// list: a source stream is each stream's runs, one disjoint logical prefix
+/// a slot, and the owned stream is each file's tracked mappings, checked in
+/// logical order by its caller as it is read.
+pub(crate) fn plan_streamed(
+    legacy: &bitmap_layout::AllocationMap,
+    metadata: &bitmap_layout::AllocationMap,
+    source: &dyn SourceStream,
+    owned: &dyn SourceStream,
+    partition: u64,
+    move_budget: usize,
+    limits: RangeLimits,
+    max_map_ranges: usize,
+    emit: &mut dyn FnMut(Move) -> io::Result<()>,
+) -> io::Result<StreamedPlan> {
+    check_plan_inputs(
+        legacy,
+        metadata,
+        partition,
+        move_budget,
+        limits,
+        max_map_ranges,
+    )?;
+    let sources = || -> io::Result<Box<dyn Iterator<Item = io::Result<Extent>> + '_>> {
+        Ok(Box::new(Checked {
+            inner: source.extents()?,
+            partition,
+            end: 0,
+        }))
+    };
+    let margins = [(0, limits.margin), (partition - limits.margin, partition)];
+    let margins: &[(u64, u64)] = if limits.margin > 0 { &margins } else { &[] };
+    let mut occupied = Union::new(vec![
+        Box::new(
+            legacy
+                .ranges
+                .iter()
+                .map(|r| Ok((r.offset, r.offset + r.length))),
+        ),
+        Box::new(
+            metadata
+                .ranges
+                .iter()
+                .map(|r| Ok((r.offset, r.offset + r.length))),
+        ),
+        Box::new(sources()?.map(|r| r.map(|r| (r.physical_offset, r.physical_offset + r.length)))),
+        Box::new(margins.iter().copied().map(Ok)),
+    ])?;
+    let mut next_occupied = occupied.next_merged()?;
+    let mut cursor = 0;
+    // Destinations are chosen until the volume or the budget runs out, as
+    // the listed plan stops; the rest of what is blocked is counted.
+    let mut placing = true;
+    let mut plan = StreamedPlan::default();
+    let mut blocked_bytes = 0u64;
+    let mut source = sources()?;
+    let mut pending: std::collections::VecDeque<Extent> = std::collections::VecDeque::new();
+    let mut ahead: Option<Extent> = None;
+    let owned = Checked {
+        inner: owned.extents()?,
+        partition,
+        end: 0,
+    };
+    for extent in owned {
+        let extent = extent?;
+        plan.owned_extents += 1;
+        for map in [legacy, metadata] {
+            let end = extent.physical_offset + extent.length;
+            let first = map
+                .ranges
+                .partition_point(|r| r.offset + r.length <= extent.physical_offset);
+            let covered: u64 = map.ranges[first..]
+                .iter()
+                .take_while(|r| r.offset < end)
+                .map(|r| (r.offset + r.length).min(end) - r.offset.max(extent.physical_offset))
+                .sum();
+            if covered != extent.length {
+                return Err(invalid(
+                    "measured shadow extent is not allocated in both maps",
+                ));
+            }
+        }
+        let extent_end = extent.physical_offset + extent.length;
+        while pending.front().is_some_and(|candidate| {
+            candidate.physical_offset + candidate.length <= extent.physical_offset
+        }) {
+            pending.pop_front();
+        }
+        loop {
+            if ahead.is_none() {
+                ahead = source.next().transpose()?;
+            }
+            match ahead {
+                Some(candidate) if candidate.physical_offset < extent_end => {
+                    if candidate.physical_offset + candidate.length > extent.physical_offset {
+                        pending.push_back(candidate);
+                    }
+                    ahead = None;
+                }
+                _ => break,
+            }
+        }
+        let mut meets = false;
+        for candidate in &pending {
+            let start = extent.physical_offset.max(candidate.physical_offset);
+            let end = extent_end.min(candidate.physical_offset + candidate.length);
+            if start >= end {
+                continue;
+            }
+            meets = true;
+            let logical = extent.logical_offset + start - extent.physical_offset;
+            let desired = candidate.logical_offset + start - candidate.physical_offset;
+            if extent.file_index == candidate.file_index && logical == desired {
+                plan.already_in_place_bytes += end - start;
+                continue;
+            }
+            let length = end - start;
+            blocked_bytes = blocked_bytes
+                .checked_add(length)
+                .ok_or_else(|| invalid("evacuation byte count overflow"))?;
+            let mut done = 0;
+            while placing && done < length {
+                while let Some((start, end)) = next_occupied
+                    && start <= cursor
+                {
+                    cursor = cursor.max(end);
+                    next_occupied = occupied.next_merged()?;
+                }
+                let free_end = next_occupied.map_or(partition, |r| r.0);
+                if cursor >= partition {
+                    placing = false;
+                    break;
+                }
+                let piece = (free_end - cursor)
+                    .min(length - done)
+                    .min(u32::MAX as u64 * cluster_bytes());
+                if piece == 0 {
+                    return Err(invalid("empty evacuation free interval"));
+                }
+                if plan.moves == move_budget {
+                    placing = false;
+                    break;
+                }
+                emit(Move {
+                    file_index: extent.file_index,
+                    logical_offset: logical + done,
+                    source_offset: start + done,
+                    destination_offset: cursor,
+                    length: piece,
+                    starting_vcn: (logical + done) / cluster_bytes(),
+                    destination_lcn: cursor / cluster_bytes(),
+                    clusters: (piece / cluster_bytes()) as u32,
+                })?;
+                plan.moves += 1;
+                cursor += piece;
+                done += piece;
+                plan.evacuated_bytes += piece;
+            }
+        }
+        plan.owned_meeting_source += usize::from(meets);
+    }
+    plan.remaining_blocked_bytes = blocked_bytes - plan.evacuated_bytes;
+    Ok(plan)
+}
+
 /// The plan owns its real retained output lease; dropping it releases the
 /// corresponding prepaid resource allowance only after its moves are freed.
 pub(crate) struct ResourcePlan {
@@ -500,7 +699,7 @@ impl std::ops::Deref for ResourcePlan {
 pub(crate) fn plan_ranges_resource(
     legacy: &bitmap_layout::AllocationMap,
     metadata: &bitmap_layout::AllocationMap,
-    eligible_source: Source<'_>,
+    eligible_source: &[Extent],
     shadow: &[Extent],
     partition: u64,
     move_budget: usize,
@@ -508,12 +707,7 @@ pub(crate) fn plan_ranges_resource(
     bitmap_range_limit: usize,
     payer: &dyn crate::shadow_native::report_memory::ReportMemoryAccountant,
 ) -> io::Result<ResourcePlan> {
-    // A streamed source is read a page at a time: what of it is in memory
-    // at once is charged as a list of the most a list may hold.
-    let source_count = match eligible_source {
-        Source::Slice(extents) => extents.len(),
-        Source::Stream(stream) => stream.len().min(limits.max_source_extents),
-    };
+    let source_count = eligible_source.len();
     if bitmap_range_limit == 0
         || limits.max_moves == 0
         || move_budget == 0
@@ -859,9 +1053,6 @@ mod streamed_source_tests {
         window: usize,
     }
     impl SourceStream for Windowed {
-        fn len(&self) -> usize {
-            self.extents.len()
-        }
         fn extents(&self) -> io::Result<Box<dyn Iterator<Item = io::Result<Extent>> + '_>> {
             Ok(Box::new(
                 self.extents
@@ -924,12 +1115,13 @@ mod streamed_source_tests {
     }
 
     #[test]
-    fn a_plan_from_a_windowed_stream_is_the_plan_from_the_whole_list() {
+    fn a_streamed_plan_is_the_plan_from_the_whole_lists() {
         let c = cluster_bytes();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        // Rounds whose plan moves something.
-        let mut planned = 0;
-        for round in 0..200 {
+        // Rounds whose plan moves something, stops at its budget, and runs
+        // out of free space.
+        let (mut planned, mut exhausted, mut full) = (0, 0, 0);
+        for round in 0..300 {
             let clusters = 256 + rng.below(4096);
             let partition = clusters * c;
             let margin = if round % 2 == 0 { 0 } else { 4 * c };
@@ -958,8 +1150,10 @@ mod streamed_source_tests {
                 }
             }
             let mut metadata = allocated.clone();
+            // Some volumes have almost no free space left.
+            let busy = if round % 4 == 0 { 1 + round % 3 } else { 20 };
             for n in 0..clusters as usize {
-                if rng.below(20) == 0 {
+                if rng.below(busy) == 0 {
                     allocated[n] = true;
                 }
                 if rng.below(25) == 0 {
@@ -974,13 +1168,17 @@ mod streamed_source_tests {
                 max_moves: MAX_MOVES,
                 margin,
             };
-            let budget = 1 + rng.below(400) as usize;
+            let budget = if round % 3 == 0 {
+                1 + rng.below(8) as usize
+            } else {
+                1 + rng.below(400) as usize
+            };
             let mut shuffled = source.clone();
             shuffled.reverse();
             let whole = plan_ranges_bounded(
                 &legacy,
                 &metadata,
-                Source::Slice(&shuffled),
+                &shuffled,
                 &owned,
                 partition,
                 budget,
@@ -992,25 +1190,55 @@ mod streamed_source_tests {
                     extents: source.clone(),
                     window,
                 };
-                let streamed = plan_ranges_bounded(
+                let owners = Windowed {
+                    extents: owned.clone(),
+                    window: window.min(owned.len().max(1)),
+                };
+                let mut moves = Vec::new();
+                let streamed = plan_streamed(
                     &legacy,
                     &metadata,
-                    Source::Stream(&stream),
-                    &owned,
+                    &stream,
+                    &owners,
                     partition,
                     budget,
                     limits,
                     1 << 20,
+                    &mut |movement| {
+                        moves.push(movement);
+                        Ok(())
+                    },
                 );
                 match (&whole, &streamed) {
                     (Ok(a), Ok(b)) => {
-                        assert_eq!(a.moves, b.moves, "round {round} window {window}");
+                        assert_eq!(a.moves, moves, "round {round} window {window}");
+                        assert_eq!(a.moves.len(), b.moves);
                         assert_eq!(a.already_in_place_bytes, b.already_in_place_bytes);
                         assert_eq!(a.evacuated_bytes, b.evacuated_bytes);
                         assert_eq!(a.remaining_blocked_bytes, b.remaining_blocked_bytes);
+                        assert_eq!(b.owned_extents, owned.len());
+                        let meeting = owned
+                            .iter()
+                            .filter(|o| {
+                                source.iter().any(|s| {
+                                    s.physical_offset < o.physical_offset + o.length
+                                        && o.physical_offset < s.physical_offset + s.length
+                                })
+                            })
+                            .count();
+                        assert_eq!(b.owned_meeting_source, meeting);
                     }
                     (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
                     _ => panic!("round {round} window {window}: {whole:?} against {streamed:?}"),
+                }
+            }
+            if let Ok(plan) = &whole
+                && plan.remaining_blocked_bytes > 0
+            {
+                if plan.moves.len() == budget {
+                    exhausted += 1;
+                } else {
+                    full += 1;
                 }
             }
             // Every destination is free in both views and outside every
@@ -1034,7 +1262,11 @@ mod streamed_source_tests {
                 }
             }
         }
-        assert!(planned > 100, "{planned} of 200 rounds planned moves");
+        assert!(planned > 100, "{planned} of 300 rounds planned moves");
+        assert!(
+            exhausted > 10 && full > 5,
+            "{exhausted} stopped at the budget, {full} at no space"
+        );
     }
 
     #[test]
@@ -1074,15 +1306,20 @@ mod streamed_source_tests {
         }];
         let mut allocated = vec![false; clusters];
         allocated[20] = true;
-        let error = plan_ranges_bounded(
+        let owners = Windowed {
+            extents: owned.to_vec(),
+            window: 1,
+        };
+        let error = plan_streamed(
             &map(&allocated),
             &map(&allocated),
-            Source::Stream(&stream),
-            &owned,
+            &stream,
+            &owners,
             clusters as u64 * c,
             8,
             limits,
             1 << 20,
+            &mut |_| Ok(()),
         )
         .unwrap_err();
         assert!(error.to_string().contains("overlaps"), "{error}");

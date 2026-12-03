@@ -195,30 +195,34 @@ impl AvoidRanges {
             Self::Paged { file, first_ends } => {
                 let per_page = file.page_records();
                 let count = file.len();
+                let entry = |at: u64| -> io::Result<AvoidEntry> {
+                    let mut bytes = Vec::with_capacity(AVOID_RECORD);
+                    file.read(at, 1, &mut bytes)?;
+                    Ok(AvoidEntry::decode(&bytes))
+                };
                 // Pages whose first run ends at or before `offset`: the
                 // first run that ends after it is in the last of them, or
-                // is the first of the next.
+                // is the first of the next. Found by halving within that
+                // page, a record at a time through the cached page.
                 let pages = first_ends.partition_point(|&end| end <= offset) as u64;
-                let first = if pages == 0 {
-                    0
-                } else {
-                    let low = (pages - 1) * per_page;
-                    let high = (pages * per_page).min(count);
-                    let mut bytes = Vec::new();
-                    file.read(low, (high - low) as usize, &mut bytes)?;
-                    low + bytes
-                        .chunks_exact(AVOID_RECORD)
-                        .map(AvoidEntry::decode)
-                        .collect::<Vec<_>>()
-                        .partition_point(|entry| entry.end() <= offset)
-                        as u64
-                };
+                let mut first = 0;
+                if pages > 0 {
+                    let (mut low, mut high) =
+                        ((pages - 1) * per_page, (pages * per_page).min(count));
+                    while low < high {
+                        let middle = low + (high - low) / 2;
+                        if entry(middle)?.end() <= offset {
+                            low = middle + 1;
+                        } else {
+                            high = middle;
+                        }
+                    }
+                    first = low;
+                }
                 if first >= count {
                     return Ok(false);
                 }
-                let mut bytes = Vec::new();
-                file.read(first, 1, &mut bytes)?;
-                Ok(AvoidEntry::decode(&bytes).physical < offset.saturating_add(length))
+                Ok(entry(first)?.physical < offset.saturating_add(length))
             }
         }
     }
@@ -291,9 +295,6 @@ impl Iterator for Reader<'_> {
 /// paged.
 pub(super) struct Eligible<'a>(pub &'a AvoidRanges);
 impl shadow_evacuation::SourceStream for Eligible<'_> {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
     fn extents(
         &self,
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<shadow_evacuation::Extent>> + '_>> {
@@ -323,14 +324,9 @@ enum State<'a> {
     Paged(Box<PagedBuilder<'a>>),
 }
 struct PagedBuilder<'a> {
-    source: &'a dyn SpillSource,
-    payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
     desired: RecordFile,
     index: Vec<Entry>,
-    chunk: Vec<AvoidEntry>,
-    chunks: Option<RecordFile>,
-    spans: Vec<(u64, u64)>,
-    _work: Option<Box<dyn report_memory::ReportMemoryLease>>,
+    ranges: RangeSorter<'a>,
 }
 
 impl<'a> Builder<'a> {
@@ -350,18 +346,13 @@ impl<'a> Builder<'a> {
         source: &'a dyn SpillSource,
         payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
     ) -> io::Result<Self> {
-        let work = payer.map(|payer| payer.reserve(BUILD_BYTES)).transpose()?;
+        let ranges = RangeSorter::new(source, payer, "desired run ranges")?;
         let desired = RecordFile::create(source, DESIRED_RECORD, "desired runs", payer)?;
         Ok(Self {
             state: State::Paged(Box::new(PagedBuilder {
-                source,
-                payer,
                 desired,
                 index: Vec::new(),
-                chunk: Vec::new(),
-                chunks: None,
-                spans: Vec::new(),
-                _work: work,
+                ranges,
             })),
             runs: 0,
         })
@@ -409,7 +400,22 @@ impl<'a> Builder<'a> {
                 }
                 Ok((DesiredRuns::Memory(desired), AvoidRanges::Memory(avoid)))
             }
-            State::Paged(paged) => paged.finish(),
+            State::Paged(paged) => {
+                let PagedBuilder {
+                    mut desired,
+                    index,
+                    ranges,
+                } = *paged;
+                desired.flush()?;
+                let ranges = ranges.finish(overlap)?;
+                Ok((
+                    DesiredRuns::Paged {
+                        file: desired,
+                        index,
+                    },
+                    ranges,
+                ))
+            }
         }
     }
 }
@@ -438,20 +444,12 @@ impl PagedBuilder<'_> {
                 .ok_or_else(|| invalid("a desired run has no place on the source"))?;
             lowest = lowest.min(physical);
             self.desired.push(&encode_run(run)?)?;
-            if self.chunk.capacity() == 0 {
-                self.chunk
-                    .try_reserve_exact(CHUNK_RUNS)
-                    .map_err(io::Error::other)?;
-            }
-            self.chunk.push(AvoidEntry {
+            self.ranges.push(AvoidEntry {
                 physical,
                 length: run.length,
                 logical: run.logical_offset,
                 slot: slot as u64,
-            });
-            if self.chunk.len() == CHUNK_RUNS {
-                self.spill_chunk()?;
-            }
+            })?;
         }
         self.index
             .try_reserve(1)
@@ -462,6 +460,49 @@ impl PagedBuilder<'_> {
             first,
             lowest,
         });
+        Ok(())
+    }
+}
+
+/// Ranges in any order, sorted by place into a ranges file: chunks of
+/// [`CHUNK_RUNS`] sorted in memory and written, then merged [`FAN_IN`] at a
+/// time, every range checked disjoint from the one before it.
+pub(super) struct RangeSorter<'a> {
+    source: &'a dyn SpillSource,
+    payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
+    what: &'static str,
+    chunk: Vec<AvoidEntry>,
+    chunks: Option<RecordFile>,
+    spans: Vec<(u64, u64)>,
+    _work: Option<Box<dyn report_memory::ReportMemoryLease>>,
+}
+impl<'a> RangeSorter<'a> {
+    pub(super) fn new(
+        source: &'a dyn SpillSource,
+        payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
+        what: &'static str,
+    ) -> io::Result<Self> {
+        let work = payer.map(|payer| payer.reserve(BUILD_BYTES)).transpose()?;
+        Ok(Self {
+            source,
+            payer,
+            what,
+            chunk: Vec::new(),
+            chunks: None,
+            spans: Vec::new(),
+            _work: work,
+        })
+    }
+    pub(super) fn push(&mut self, entry: AvoidEntry) -> io::Result<()> {
+        if self.chunk.capacity() == 0 {
+            self.chunk
+                .try_reserve_exact(CHUNK_RUNS)
+                .map_err(io::Error::other)?;
+        }
+        self.chunk.push(entry);
+        if self.chunk.len() == CHUNK_RUNS {
+            self.spill_chunk()?;
+        }
         Ok(())
     }
 
@@ -475,7 +516,7 @@ impl PagedBuilder<'_> {
             self.chunks = Some(RecordFile::create(
                 self.source,
                 AVOID_RECORD,
-                "desired run ranges being sorted",
+                "ranges being sorted",
                 self.payer,
             )?);
         }
@@ -492,10 +533,13 @@ impl PagedBuilder<'_> {
         Ok(())
     }
 
-    fn finish(mut self: Box<Self>) -> io::Result<(DesiredRuns, AvoidRanges)> {
-        self.desired.flush()?;
-        let mut output =
-            RecordFile::create(self.source, AVOID_RECORD, "desired run ranges", self.payer)?;
+    /// The ranges file, sorted; two ranges that meet are refused with
+    /// `overlap` of the first and the second.
+    pub(super) fn finish(
+        mut self,
+        overlap: fn((u64, u64), (u64, u64)) -> io::Error,
+    ) -> io::Result<AvoidRanges> {
+        let mut output = RecordFile::create(self.source, AVOID_RECORD, self.what, self.payer)?;
         let mut first_ends = Vec::new();
         let per_page = output.page_records();
         let mut previous: Option<AvoidEntry> = None;
@@ -537,7 +581,7 @@ impl PagedBuilder<'_> {
                 let mut next = RecordFile::create(
                     self.source,
                     AVOID_RECORD,
-                    "desired run ranges being sorted",
+                    "ranges being sorted",
                     self.payer,
                 )?;
                 let mut merged = Vec::new();
@@ -553,17 +597,203 @@ impl PagedBuilder<'_> {
             merge(&input, &spans, |entry| emit(&mut output, entry))?;
         }
         output.flush()?;
-        let PagedBuilder { desired, index, .. } = *self;
-        Ok((
-            DesiredRuns::Paged {
-                file: desired,
-                index,
-            },
-            AvoidRanges::Paged {
-                file: output,
-                first_ends,
-            },
-        ))
+        Ok(AvoidRanges::Paged {
+            file: output,
+            first_ends,
+        })
+    }
+}
+
+/// Says once on the error stream, for each structure placement keeps in
+/// working storage beyond its in-memory ceiling, that it does and how many
+/// it holds: what tells which of them a run took.
+pub(super) fn note_paged(structure: &'static str, ceiling: usize, count: u64) {
+    note(structure, || {
+        format!("placement: {structure} kept in working storage beyond {ceiling} ({count} of them)")
+    });
+}
+
+/// The same for a structure planned and moved a batch at a time.
+pub(super) fn note_batched(structure: &'static str, batch: usize) {
+    note(structure, || {
+        format!("placement: {structure} planned and moved in batches beyond {batch}")
+    });
+}
+
+fn note(structure: &'static str, line: impl FnOnce() -> String) {
+    static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut said) = SAID.lock() else {
+        return;
+    };
+    if !said.contains(&structure) {
+        said.push(structure);
+        eprintln!("{}", line());
+    }
+}
+
+/// A list of fixed-size records in memory up to a ceiling, and all of them
+/// in working storage once there are more, where the run has it.
+pub(super) struct Spilling<'a, T: Record> {
+    held: Vec<T>,
+    stored: Option<RecordFile>,
+    ceiling: usize,
+    source: Option<&'a dyn SpillSource>,
+    payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
+    what: &'static str,
+}
+/// What a [`Spilling`] list holds.
+pub(super) trait Record: Copy {
+    const BYTES: usize;
+    fn encode(&self, out: &mut [u8]);
+    fn decode(bytes: &[u8]) -> Self;
+}
+impl<'a, T: Record> Spilling<'a, T> {
+    pub(super) fn new(
+        ceiling: usize,
+        source: Option<&'a dyn SpillSource>,
+        payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
+        what: &'static str,
+    ) -> Self {
+        Self {
+            held: Vec::new(),
+            stored: None,
+            ceiling,
+            source,
+            payer,
+            what,
+        }
+    }
+    pub(super) fn len(&self) -> usize {
+        match &self.stored {
+            Some(stored) => stored.len() as usize,
+            None => self.held.len(),
+        }
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Whether the records are in working storage.
+    pub(super) fn stored(&self) -> bool {
+        self.stored.is_some()
+    }
+    /// Whether the next record will go to working storage, there or in
+    /// memory: once memory holds the ceiling, where the run has storage.
+    pub(super) fn spills_next(&self) -> bool {
+        self.stored.is_some() || (self.held.len() >= self.ceiling && self.source.is_some())
+    }
+    pub(super) fn push(&mut self, value: T) -> io::Result<()> {
+        let mut bytes = [0u8; 64];
+        if self.stored.is_none() && self.held.len() >= self.ceiling {
+            if let Some(source) = self.source {
+                let mut stored = RecordFile::create(source, T::BYTES, self.what, self.payer)?;
+                for held in &self.held {
+                    held.encode(&mut bytes[..T::BYTES]);
+                    stored.push(&bytes[..T::BYTES])?;
+                }
+                self.held = Vec::new();
+                self.stored = Some(stored);
+            }
+        }
+        match &mut self.stored {
+            Some(stored) => {
+                value.encode(&mut bytes[..T::BYTES]);
+                stored.push(&bytes[..T::BYTES])
+            }
+            None => {
+                self.held.try_reserve(1).map_err(io::Error::other)?;
+                self.held.push(value);
+                Ok(())
+            }
+        }
+    }
+    /// Up to `count` records from record `first`, in order.
+    pub(super) fn read(&self, first: usize, count: usize) -> io::Result<Cow<'_, [T]>> {
+        let end = first.saturating_add(count).min(self.len());
+        let first = first.min(end);
+        match &self.stored {
+            None => Ok(Cow::Borrowed(&self.held[first..end])),
+            Some(stored) => {
+                let mut bytes = Vec::new();
+                stored.read_direct(first as u64, end - first, &mut bytes)?;
+                Ok(Cow::Owned(
+                    bytes.chunks_exact(T::BYTES).map(T::decode).collect(),
+                ))
+            }
+        }
+    }
+    /// The record at `at`.
+    pub(super) fn get(&self, at: usize) -> io::Result<T> {
+        match &self.stored {
+            None => self
+                .held
+                .get(at)
+                .copied()
+                .ok_or_else(|| invalid("placement record index beyond its records")),
+            Some(stored) => {
+                let mut bytes = Vec::new();
+                stored.read(at as u64, 1, &mut bytes)?;
+                Ok(T::decode(&bytes))
+            }
+        }
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at * 8..at * 8 + 8].try_into().unwrap())
+}
+
+/// A deferred hole: its stream's slot, and its start and end byte.
+impl Record for (usize, u64, u64) {
+    const BYTES: usize = 24;
+    fn encode(&self, out: &mut [u8]) {
+        out[..8].copy_from_slice(&(self.0 as u64).to_le_bytes());
+        out[8..16].copy_from_slice(&self.1.to_le_bytes());
+        out[16..24].copy_from_slice(&self.2.to_le_bytes());
+    }
+    fn decode(bytes: &[u8]) -> Self {
+        (word(bytes, 0) as usize, word(bytes, 1), word(bytes, 2))
+    }
+}
+
+/// A planned evacuation move.
+impl Record for shadow_evacuation::Move {
+    const BYTES: usize = 64;
+    fn encode(&self, out: &mut [u8]) {
+        let words = [
+            u64::from(self.file_index),
+            self.logical_offset,
+            self.source_offset,
+            self.destination_offset,
+            self.length,
+            self.starting_vcn,
+            self.destination_lcn,
+            u64::from(self.clusters),
+        ];
+        for (at, value) in words.into_iter().enumerate() {
+            out[at * 8..at * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            file_index: word(bytes, 0) as u32,
+            logical_offset: word(bytes, 1),
+            source_offset: word(bytes, 2),
+            destination_offset: word(bytes, 3),
+            length: word(bytes, 4),
+            starting_vcn: word(bytes, 5),
+            destination_lcn: word(bytes, 6),
+            clusters: word(bytes, 7) as u32,
+        }
+    }
+}
+
+/// A sorted list in memory, read as a planner's stream.
+pub(super) struct Listed<'a>(pub &'a [shadow_evacuation::Extent]);
+impl shadow_evacuation::SourceStream for Listed<'_> {
+    fn extents(
+        &self,
+    ) -> io::Result<Box<dyn Iterator<Item = io::Result<shadow_evacuation::Extent>> + '_>> {
+        Ok(Box::new(self.0.iter().copied().map(Ok)))
     }
 }
 

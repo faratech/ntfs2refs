@@ -127,7 +127,10 @@ pub(crate) fn ledger_needed(
 /// by stream and by place, the evacuation planner's source list and the
 /// kept source coordinates are in working storage (`placement::paged_runs`,
 /// `placeholders::Coordinates::paged`), read a page at a time; their index
-/// is 24 bytes a stream, counted with the streams. What grows with the runs
+/// is 24 bytes a stream, counted with the streams. So are the shadow's
+/// tracked mappings, the deferred holes and the planned evacuation moves,
+/// and the deferred steps and blocked pieces are planned a batch at a time
+/// or as they are found, none of them held beyond the ceiling. What grows with the runs
 /// is the scratch planner's free spans: at worst one between every two
 /// runs, 16 bytes in the list and up to 32 in the tree of the longest above
 /// it (`free_span_bytes`), and again for the zone's reserve where data may

@@ -401,17 +401,80 @@ impl std::ops::Deref for Evacuation {
         }
     }
 }
+/// What a streamed evacuation plan found, and the maps it was made from.
+pub(super) struct StreamedEvacuation {
+    pub plan: shadow_evacuation::StreamedPlan,
+    pub legacy_bitmap_sha256: String,
+    pub metadata_bitmap_sha256: String,
+}
+
+/// [`evacuation`] for desired runs or tracked mappings beyond the ceiling:
+/// both read as streams, each move handed to `emit`
+/// (`shadow_evacuation::plan_streamed`).
+pub(super) fn evacuation_streamed(
+    legacy: &Observation,
+    metadata: &Observation,
+    eligible: &dyn shadow_evacuation::SourceStream,
+    owned: &dyn shadow_evacuation::SourceStream,
+    partition: u64,
+    remaining: usize,
+    limits: Limits,
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    emit: &mut dyn FnMut(shadow_evacuation::Move) -> io::Result<()>,
+) -> io::Result<StreamedEvacuation> {
+    let count = |view: &Observation| match view {
+        Observation::Streamed { summary, .. } => Ok(summary.allocated_ranges.len()),
+        _ => Err(invalid("resource evacuation needs complete streamed views")),
+    };
+    let rows = count(legacy)?
+        .checked_add(count(metadata)?)
+        .ok_or_else(|| invalid("evacuation map count overflow"))?;
+    // Both maps, as the listed plan charges them, and the source extents
+    // that may still meet the owned extent being read and the streams'
+    // pages, within a fixed allowance.
+    let _maps = payer.reserve(
+        (rows as u64)
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(4 * 1024 * 1024))
+            .ok_or_else(|| invalid("evacuation map RAM overflow"))?,
+    )?;
+    let a = legacy.allocation_map(partition)?;
+    let b = metadata.allocation_map(partition)?;
+    let bounds = shadow_evacuation::RangeLimits {
+        max_source_extents: limits.desired,
+        max_shadow_extents: limits.tracked,
+        max_blocked: limits.owned,
+        max_moves: limits.moves,
+        margin: MARGIN,
+    };
+    let plan = shadow_evacuation::plan_streamed(
+        &a,
+        &b,
+        eligible,
+        owned,
+        partition,
+        remaining,
+        bounds,
+        limits.bitmap.max_allocated_ranges,
+        emit,
+    )?;
+    Ok(StreamedEvacuation {
+        plan,
+        legacy_bitmap_sha256: a.bitmap_sha256.clone(),
+        metadata_bitmap_sha256: b.bitmap_sha256.clone(),
+    })
+}
+
 pub(super) fn evacuation(
     legacy: &Observation,
     metadata: &Observation,
-    eligible: shadow_evacuation::Source<'_>,
+    eligible: &[shadow_evacuation::Extent],
     owned: &[shadow_evacuation::Extent],
     partition: u64,
     remaining: usize,
     limits: Limits,
     payer: Option<&dyn report_memory::ReportMemoryAccountant>,
 ) -> io::Result<Evacuation> {
-    let streamed = matches!(eligible, shadow_evacuation::Source::Stream(_));
     let bounds = shadow_evacuation::RangeLimits {
         max_source_extents: if limits.resource {
             limits.desired
@@ -419,16 +482,12 @@ pub(super) fn evacuation(
             MAX_PLACEMENT_RANGES
         },
         max_shadow_extents: limits.tracked,
-        // Blocked intersections are held in memory: as many as the slots
-        // the run's memory admits, whether or not the runs are paged.
         max_blocked: limits
             .owned
-            .checked_add(if !limits.resource {
-                MAX_PLACEMENT_RANGES
-            } else if streamed {
-                limits.slots
-            } else {
+            .checked_add(if limits.resource {
                 limits.desired
+            } else {
+                MAX_PLACEMENT_RANGES
             })
             .ok_or_else(|| invalid("resource blocked intersection count overflow"))?,
         max_moves: limits.moves,
@@ -474,9 +533,6 @@ pub(super) fn evacuation(
         )
         .map(Evacuation::Resource)
     } else {
-        let shadow_evacuation::Source::Slice(eligible) = eligible else {
-            return Err(invalid("legacy evacuation needs its runs in memory"));
-        };
         shadow_evacuation::plan_ranges(&a, &b, eligible, owned, partition, remaining, bounds)
             .map(Evacuation::Legacy)
     }

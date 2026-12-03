@@ -149,6 +149,14 @@ struct Counters {
     // memory; none where they are all in memory.
     #[serde(skip_serializing_if = "zero_count")]
     paged_desired_runs: usize,
+    // The same for the shadow's tracked mappings, the deferred holes and
+    // the planned evacuation moves.
+    #[serde(skip_serializing_if = "zero_count")]
+    paged_tracked_mappings: usize,
+    #[serde(skip_serializing_if = "zero_count")]
+    paged_deferred_holes: usize,
+    #[serde(skip_serializing_if = "zero_count")]
+    paged_evacuation_moves: usize,
     initial_tracked_extents: usize,
     deferred_holes: usize,
     direct_pieces: usize,
@@ -1446,6 +1454,35 @@ impl<'a> StepMemory<'a> {
     }
 }
 
+/// Owned ranges or moves in one section of a streamed evacuation's plan
+/// record.
+const PLAN_RECORD_PART: usize = 1024;
+
+/// The moves an evacuation plan made: its own list, or a list kept in
+/// working storage beyond the ceiling.
+enum PlannedMoves<'a> {
+    Listed(resource::Evacuation),
+    Stored(paged_runs::Spilling<'a, shadow_evacuation::Move>),
+}
+impl PlannedMoves<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Listed(plan) => plan.moves.len(),
+            Self::Stored(moves) => moves.len(),
+        }
+    }
+    fn get(&self, at: usize) -> io::Result<shadow_evacuation::Move> {
+        match self {
+            Self::Listed(plan) => plan
+                .moves
+                .get(at)
+                .copied()
+                .ok_or_else(|| invalid("evacuation move index beyond its plan")),
+            Self::Stored(moves) => moves.get(at),
+        }
+    }
+}
+
 /// Inputs fixed before the first native move.
 #[derive(Clone, Copy)]
 struct Wanted<'a> {
@@ -1472,37 +1509,78 @@ fn remaining_holes(steps: &[Deferred]) -> Vec<(usize, u64, u64)> {
 }
 
 /// Plan deferred allocation of `holes` (object index, start and end byte)
-/// from one snapshot of both native views. Direct pieces land only in the
+/// from one snapshot of both native views, `scratch` being that snapshot's
+/// free spans less those granted before. Direct pieces land only in the
 /// file's own desired runs (disjoint, checked by the caller) and scratch only
 /// outside every desired run, so moves in this plan cannot change what it
 /// relies on; each move still captures both live views and is refused unless
 /// its destination is free in both. `executed` moves already used the budget.
+///
+/// With a `batch`, the plan stops before the hole that would start past that
+/// many steps, or at one that would need more steps than the plan may hold
+/// after others: the steps then are those of the holes it planned, the ones
+/// a plan of every hole would have given them, and the holes it planned are
+/// said with them. Without one, every hole is planned or the plan refused.
 /// The outer error is native, the inner one a bounded refusal.
-fn plan_deferred(
+fn plan_holes(
     wanted: Wanted<'_>,
+    scratch: &mut Scratch,
     legacy: &Observation,
     metadata: &Observation,
     holes: &[(usize, u64, u64)],
     executed: usize,
     counters: &mut Counters,
+    memory: Option<&mut StepMemory<'_>>,
+    batch: Option<usize>,
+) -> io::Result<Result<(Vec<Deferred>, usize), String>> {
+    let planner = resource::planner(
+        legacy,
+        metadata,
+        wanted.partition,
+        wanted.limits,
+        wanted.payer,
+    )?;
+    plan_holes_with(
+        wanted,
+        scratch,
+        &mut |run, most| Ok(planner.plan(run, most)?.subruns.clone()),
+        holes,
+        executed,
+        counters,
+        memory,
+        batch,
+    )
+}
+
+/// [`plan_holes`] with the free subruns of a run wanted given by `subruns`
+/// (the retention planner's, of the plan's snapshot).
+fn plan_holes_with(
+    wanted: Wanted<'_>,
+    scratch: &mut Scratch,
+    subruns: &mut dyn FnMut(
+        retention_layout::SourceRun,
+        usize,
+    ) -> io::Result<Vec<retention_layout::FreeSubrun>>,
+    holes: &[(usize, u64, u64)],
+    executed: usize,
+    counters: &mut Counters,
     mut memory: Option<&mut StepMemory<'_>>,
-) -> io::Result<Result<Vec<Deferred>, String>> {
+    batch: Option<usize>,
+) -> io::Result<Result<(Vec<Deferred>, usize), String>> {
     let Wanted {
         desired,
-        avoid,
         partition,
         max_moves,
         limits,
-        payer,
+        ..
     } = wanted;
-    let mut scratch = match Scratch::new(legacy, metadata, avoid, partition, limits, payer) {
-        Ok(value) => value,
-        Err(message) => return Ok(Err(message)),
-    };
-    counters.scratch_free_intervals = scratch.free.len();
-    let planner = resource::planner(legacy, metadata, partition, limits, payer)?;
     let mut deferred = Vec::new();
-    for &(index, start, end) in holes {
+    for (planned, &(index, start, end)) in holes.iter().enumerate() {
+        if planned > 0 && batch.is_some_and(|steps| deferred.len() >= steps) {
+            counters.planned_deferred_submissions = executed + deferred.len();
+            return Ok(Ok((deferred, planned)));
+        }
+        let first_step = deferred.len();
         // A deferred range has no old physical ownership to evacuate.
         // Allocate it at the wanted coordinates first where both native
         // views agree they are free, rather than parking the entire range
@@ -1522,7 +1600,7 @@ fn plan_deferred(
             if from >= to {
                 continue;
             }
-            let plan = planner.plan(
+            let plan = subruns(
                 retention_layout::SourceRun {
                     logical_offset: from,
                     physical_offset: run.physical_offset.unwrap() + from - run.logical_offset,
@@ -1530,7 +1608,7 @@ fn plan_deferred(
                 },
                 max_moves.min(limits.subruns),
             )?;
-            for subrun in plan.subruns.iter().copied() {
+            for subrun in plan.iter().copied() {
                 // Keep the same bootstrap margins as scratch allocation.
                 let physical_start = subrun.physical_offset.max(MARGIN);
                 let physical_end =
@@ -1562,6 +1640,13 @@ fn plan_deferred(
         let mut next_direct = 0;
         while cursor < end {
             if limits.resource && deferred.len() == limits.subruns {
+                if planned > 0 && batch.is_some() {
+                    // The holes before this one are the plan; this one is
+                    // planned again, from its start, in the next.
+                    deferred.truncate(first_step);
+                    counters.planned_deferred_submissions = executed + deferred.len();
+                    return Ok(Ok((deferred, planned)));
+                }
                 return Ok(Err(format!(
                     "resource deferred-step index exhausted before native IO: more than the {} steps this much memory indexes",
                     limits.subruns
@@ -1614,22 +1699,68 @@ fn plan_deferred(
         }
     }
     counters.planned_deferred_submissions = executed + deferred.len();
-    Ok(Ok(deferred))
+    Ok(Ok((deferred, holes.len())))
+}
+
+/// The holes `holes` planned again from fresh views `legacy` and
+/// `metadata`, from their own scratch, which takes the place of `scratch`;
+/// the holes a batch did not take go before those `carry` holds.
+fn replan_holes(
+    wanted: Wanted<'_>,
+    legacy: &Observation,
+    metadata: &Observation,
+    scratch: &mut Scratch,
+    holes: &[(usize, u64, u64)],
+    executed: usize,
+    counters: &mut Counters,
+    memory: Option<&mut StepMemory<'_>>,
+    batch: Option<usize>,
+    carry: &mut Vec<(usize, u64, u64)>,
+) -> io::Result<Result<Vec<Deferred>, String>> {
+    *scratch = match Scratch::new(
+        legacy,
+        metadata,
+        wanted.avoid,
+        wanted.partition,
+        wanted.limits,
+        wanted.payer,
+    ) {
+        Ok(value) => value,
+        Err(message) => return Ok(Err(message)),
+    };
+    counters.scratch_free_intervals = scratch.free.len();
+    let (steps, planned) = match plan_holes(
+        wanted, scratch, legacy, metadata, holes, executed, counters, memory, batch,
+    )? {
+        Ok(plan) => plan,
+        Err(message) => return Ok(Err(message)),
+    };
+    if planned == 0 && !holes.is_empty() {
+        return Err(invalid("a deferred allocation plan took no hole"));
+    }
+    carry.splice(0..0, holes[planned..].iter().copied());
+    Ok(Ok(steps))
 }
 
 /// Allocate only still-unmapped logical holes. The same implementation serves
 /// both phase orders; prior verified evacuation moves still consume the shared
 /// move/evidence budgets. Native destination and complete-map checks are unchanged.
+///
+/// With a `batch`, holes are planned and moved that many steps at a time
+/// (`plan_holes`), from the same snapshot and its scratch until a planned
+/// destination is found taken: memory holds a batch of steps, and the holes
+/// in working storage are read a batch at a time.
 fn allocate_deferred(
     tree: &mut PrivateTree,
     wanted: Wanted<'_>,
-    holes: &[(usize, u64, u64)],
+    holes: &paged_runs::Spilling<'_, (usize, u64, u64)>,
     max_move_bytes: u64,
     reservation: &Reservation,
     evidence: &mut Evidence,
     counters: &mut Counters,
     move_bytes: &mut u64,
     initial_views: Option<(resource::Bitmap, resource::Bitmap)>,
+    batch: Option<usize>,
 ) -> io::Result<()> {
     // Plan every deferred hole from one snapshot of both native views. If
     // ReFS allocates a planned destination after it, the mover refuses that
@@ -1645,33 +1776,82 @@ fn allocate_deferred(
     } else {
         None
     };
-    let (legacy, metadata) = match initial_views {
+    let (mut legacy, mut metadata) = match initial_views {
         Some(pair) => pair,
         None => {
             counters.phase_bitmap_snapshots += 1;
             views(tree, wanted.limits)?
         }
     };
-    let mut base_moves = evidence.len();
-    let mut deferred = match plan_deferred(
-        wanted,
+    let mut scratch = match Scratch::new(
         &legacy,
         &metadata,
-        holes,
-        base_moves,
-        counters,
-        deferred_memory.as_mut(),
-    )? {
-        Ok(steps) => steps,
+        wanted.avoid,
+        wanted.partition,
+        wanted.limits,
+        wanted.payer,
+    ) {
+        Ok(value) => value,
         Err(message) => return Err(refuse(tree, counters, message)),
     };
+    counters.scratch_free_intervals = scratch.free.len();
+    let mut base_moves = evidence.len();
+    // Holes a plan cut short did not take, planned before the next of
+    // `holes`, the first not yet taken.
+    let mut carry: Vec<(usize, u64, u64)> = Vec::new();
+    let mut next_hole = 0usize;
+    let mut deferred: Vec<Deferred> = Vec::new();
     let mut next_step = 0;
     // Fresh plans since the last step that moved: the bound is on plans that
     // make no progress, not on how many steps the phase has.
     let mut drifts_since_progress = 0usize;
     // Steps of unrelated files moved at once (`rounds`), where allowed.
     let mover = rounds::Mover::new(tree, wanted.limits.resource);
-    while let Some(&step) = deferred.get(next_step) {
+    loop {
+        if next_step >= deferred.len() {
+            // The next holes, planned from the snapshot the last were.
+            let from_store = carry.is_empty();
+            let chunk: std::borrow::Cow<'_, [(usize, u64, u64)]> = if from_store {
+                holes.read(next_hole, batch.unwrap_or(usize::MAX))?
+            } else {
+                std::borrow::Cow::Owned(std::mem::take(&mut carry))
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            base_moves = evidence.len();
+            let (steps, planned) = match plan_holes(
+                wanted,
+                &mut scratch,
+                &legacy,
+                &metadata,
+                &chunk,
+                base_moves,
+                counters,
+                deferred_memory.as_mut(),
+                batch,
+            )? {
+                Ok(plan) => plan,
+                Err(message) => return Err(refuse(tree, counters, message)),
+            };
+            if planned == 0 {
+                return Err(invalid("a deferred allocation plan took no hole"));
+            }
+            if from_store {
+                next_hole += planned;
+            } else {
+                carry = chunk[planned..].to_vec();
+            }
+            if let Some(steps) = batch
+                && (planned < chunk.len() || next_hole < holes.len())
+            {
+                paged_runs::note_batched("deferred steps", steps);
+            }
+            deferred = steps;
+            next_step = 0;
+            continue;
+        }
+        let step = deferred[next_step];
         if let Some(mover) = &mover {
             let mut gathered = rounds::gather(
                 tree,
@@ -1824,18 +2004,21 @@ fn allocate_deferred(
                 let remaining = remaining_holes(&rest);
                 drop(rest);
                 crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
-                let (legacy, metadata) = views(tree, wanted.limits)?;
+                (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
                 // Every move made was recorded: the budget used is the
                 // evidence's count.
-                deferred = match plan_deferred(
+                deferred = match replan_holes(
                     wanted,
                     &legacy,
                     &metadata,
+                    &mut scratch,
                     &remaining,
                     evidence.len(),
                     counters,
                     deferred_memory.as_mut(),
+                    batch,
+                    &mut carry,
                 )? {
                     Ok(steps) => steps,
                     Err(message) => return Err(refuse(tree, counters, message)),
@@ -1912,16 +2095,19 @@ fn allocate_deferred(
                 // ReFS frees and allocates its own metadata at checkpoints:
                 // let the next views see the volume as it is now.
                 crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
-                let (legacy, metadata) = views(tree, wanted.limits)?;
+                (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
-                let planned = match plan_deferred(
+                let planned = match replan_holes(
                     wanted,
                     &legacy,
                     &metadata,
+                    &mut scratch,
                     &remaining,
                     base_moves + next_step,
                     counters,
                     deferred_memory.as_mut(),
+                    batch,
+                    &mut carry,
                 )? {
                     Ok(steps) => steps,
                     Err(message) => return Err(refuse(tree, counters, message)),
@@ -2720,6 +2906,12 @@ fn run_domain_inner(
         return Err(invalid("private placement object count differs"));
     }
     let payer = tree.memory.as_ref().map(|m| m.payer());
+    // The run's working storage, where it offers any: what placement keeps
+    // there beyond its in-memory ceiling (`limits.desired`).
+    let storage = payer
+        .as_deref()
+        .filter(|_| limits.resource)
+        .and_then(|payer| payer.spill_source());
     // Working storage for the desired runs, where there are more than the
     // placement ceiling holds in memory and the run has storage to offer.
     let mut spill = None;
@@ -2760,7 +2952,7 @@ fn run_domain_inner(
                 .ok_or_else(|| invalid("resource stream name count overflow"))?;
         }
         if ranges > limits.desired {
-            spill = payer.as_deref().and_then(|payer| payer.spill_source());
+            spill = storage.as_deref();
         }
         // Paged runs hold an index entry a stream with runs; their stores
         // and their build are paid for by themselves (`paged_runs`).
@@ -2860,7 +3052,7 @@ fn run_domain_inner(
     // Up to the placement ceiling the runs are held in memory, as they
     // always were; beyond it, where the run has working storage, they are
     // kept there and read a page at a time (`paged_runs`).
-    let mut builder = match spill.as_deref() {
+    let mut builder = match spill {
         Some(source) => paged_runs::Builder::paged(source, payer.as_deref())?,
         None => paged_runs::Builder::memory(),
     };
@@ -3007,7 +3199,13 @@ fn run_domain_inner(
     } else {
         None
     };
-    let mut holes = Vec::new();
+    // Up to the ceiling in memory, beyond it in working storage.
+    let mut holes = paged_runs::Spilling::new(
+        limits.desired,
+        storage.as_deref(),
+        payer.as_deref(),
+        "deferred holes",
+    );
     let mut queried = TrackingQueries::new(payer.as_deref().filter(|_| {
         limits.resource && recovered.is_none() && crate::verify_policy::verifies_once()
     }));
@@ -3031,14 +3229,16 @@ fn run_domain_inner(
                 .checked_add(file_holes.len())
                 .ok_or_else(|| invalid("deferred hole count overflow"))?;
             for (vcn, clusters) in file_holes.iter().copied() {
-                if holes.len() == limits.tracked {
-                    return Err(invalid("resource deferred hole index exhausted"));
-                }
-                if let Some(memory) = hole_memory.as_mut() {
-                    memory.admit(holes.len() + 1, limits.tracked)?;
+                if !holes.spills_next() {
+                    if holes.len() == limits.tracked {
+                        return Err(invalid("resource deferred hole index exhausted"));
+                    }
+                    if let Some(memory) = hole_memory.as_mut() {
+                        memory.admit(holes.len() + 1, limits.tracked)?;
+                    }
                 }
                 let (start, end) = cluster_span(vcn, clusters)?;
-                holes.push((*index, start, end));
+                holes.push((*index, start, end))?;
             }
         } else {
             let file_holes = file.track_current_prefix()?;
@@ -3046,10 +3246,18 @@ fn run_domain_inner(
             counters.deferred_holes += file_holes.len();
             for (vcn, clusters) in file_holes {
                 let (start, end) = cluster_span(vcn, clusters)?;
-                holes.push((*index, start, end));
+                holes.push((*index, start, end))?;
             }
         }
     }
+    if holes.stored() {
+        paged_runs::note_paged("deferred holes", limits.desired, holes.len() as u64);
+        counters.paged_deferred_holes = holes.len();
+    }
+    // Deferred steps are planned and moved a batch at a time where the run
+    // has working storage, the batch held to the ceiling; elsewhere all at
+    // once, as they always were.
+    let deferred_batch = storage.as_ref().map(|_| limits.desired.min(limits.subruns));
     let wanted = Wanted {
         desired: &desired,
         avoid: &avoid,
@@ -3073,6 +3281,7 @@ fn run_domain_inner(
             &mut counters,
             &mut move_bytes,
             None,
+            None,
         )?;
     }
     // Fresh evacuation plans since the last piece that moved.
@@ -3080,7 +3289,12 @@ fn run_domain_inner(
     // The same for the final original-coordinate moves.
     let mut final_stalls = 0usize;
     'evacuation: loop {
-        let _owned_memory = if limits.resource {
+        // The mappings the shadow's files hold now. Beyond the ceiling, where
+        // the run has working storage, they are sorted there and read by a
+        // planner that also reads the desired runs as a stream and keeps
+        // neither the blocked pieces nor the moves in memory
+        // (`evacuation_streamed`); so is it where the desired runs are paged.
+        let tracked = if limits.resource {
             let mut tracked = 0usize;
             tree.files.for_each_state(|_, state| {
                 tracked = tracked
@@ -3088,7 +3302,14 @@ fn run_domain_inner(
                     .ok_or_else(|| invalid("tracked count overflow"))?;
                 Ok(())
             })?;
-            if tracked > limits.tracked {
+            tracked
+        } else {
+            0
+        };
+        let owned_paged = tracked > limits.desired && storage.is_some();
+        let streamed = paged || owned_paged;
+        let _owned_memory = if limits.resource {
+            if !owned_paged && tracked > limits.tracked {
                 return Err(invalid("resource tracked extent index exhausted"));
             }
             Some(
@@ -3096,7 +3317,7 @@ fn run_domain_inner(
                     .as_deref()
                     .ok_or_else(|| invalid("ownership payer absent"))?
                     .reserve(memory::placement_ownership_bytes(
-                        tracked,
+                        if owned_paged { 0 } else { tracked },
                         // Paged runs are read by the planner, not listed.
                         if paged { 0 } else { avoid.len() },
                     )?)?,
@@ -3105,6 +3326,14 @@ fn run_domain_inner(
             None
         };
         let mut owned = Vec::new();
+        let mut owned_sorter = match storage.as_deref() {
+            Some(source) if owned_paged => Some(paged_runs::RangeSorter::new(
+                source,
+                payer.as_deref(),
+                "tracked shadow mappings",
+            )?),
+            _ => None,
+        };
         let mut eligible = Vec::new();
         for index in &indexes {
             let file = tree.file_by_slot(*index)?;
@@ -3113,14 +3342,36 @@ fn run_domain_inner(
             {
                 file.check_placements()?;
             }
+            let mut logical_end = 0;
             for &(v, l, n) in file.tracked_mappings() {
-                owned.push(shadow_evacuation::Extent {
+                let extent = shadow_evacuation::Extent {
                     file_index: u32::try_from(*index)
                         .map_err(|_| invalid("placement slot exceeds planner identity"))?,
                     logical_offset: cluster_span(v, n)?.0,
                     physical_offset: cluster_span(l, n)?.0,
                     length: u64::from(n) * cluster(),
-                });
+                };
+                match owned_sorter.as_mut() {
+                    Some(sorter) => {
+                        // The listed plan holds each file's mappings to
+                        // logical order and no overlap; the streamed one
+                        // takes them as checked here.
+                        if extent.logical_offset < logical_end {
+                            return Err(invalid(&format!(
+                                "tracked placement logical order differs for stream slot {index}, {}",
+                                file.path
+                            )));
+                        }
+                        logical_end = extent.logical_offset + extent.length;
+                        sorter.push(paged_runs::AvoidEntry {
+                            physical: extent.physical_offset,
+                            length: extent.length,
+                            logical: extent.logical_offset,
+                            slot: *index as u64,
+                        })?;
+                    }
+                    None => owned.push(extent),
+                }
             }
             if paged {
                 continue;
@@ -3144,19 +3395,35 @@ fn run_domain_inner(
                 }
             }
         }
+        let owned_ranges = match owned_sorter {
+            Some(sorter) => {
+                Some(sorter.finish(|_, _| invalid("evacuation physical ownership overlaps"))?)
+            }
+            None => None,
+        };
         // Only initial ReFS runs can block a desired range: direct pieces sit at
         // their own coordinates and scratch avoids every desired range. The cap
         // therefore bounds the intersecting set, not one entry per file; the
         // planner still validates every tracked mapping against both views.
-        counters.tracked_extents = owned.len();
+        counters.tracked_extents = owned_ranges.as_ref().map_or(owned.len(), AvoidRanges::len);
         counters.eligible_runs = if paged { avoid.len() } else { eligible.len() };
-        counters.owned_intersecting_desired = 0;
-        for extent in &owned {
-            if avoid.intersects(extent.physical_offset, extent.length)? {
-                counters.owned_intersecting_desired += 1;
+        if owned_paged {
+            counters.paged_tracked_mappings = counters.tracked_extents;
+            paged_runs::note_paged(
+                "tracked shadow mappings",
+                limits.desired,
+                counters.tracked_extents as u64,
+            );
+        }
+        if !streamed {
+            counters.owned_intersecting_desired = 0;
+            for extent in &owned {
+                if avoid.intersects(extent.physical_offset, extent.length)? {
+                    counters.owned_intersecting_desired += 1;
+                }
             }
         }
-        if owned.len() > limits.tracked {
+        if !owned_paged && owned.len() > limits.tracked {
             return Err(refuse(
                 tree,
                 &counters,
@@ -3167,7 +3434,7 @@ fn run_domain_inner(
                 ),
             ));
         }
-        if counters.owned_intersecting_desired > limits.owned {
+        if !streamed && counters.owned_intersecting_desired > limits.owned {
             return Err(refuse(
                 tree,
                 &counters,
@@ -3197,83 +3464,199 @@ fn run_domain_inner(
                 ),
             ));
         };
-        // Paged runs are read by the planner in place order, a page at a
-        // time, as often as it needs them: the plan is the one the whole
-        // list would give.
-        let stream = paged_runs::Eligible(&avoid);
-        let evacuation = resource::evacuation(
-            &legacy,
-            &metadata,
-            if paged {
-                shadow_evacuation::Source::Stream(&stream)
-            } else {
-                shadow_evacuation::Source::Slice(&eligible)
-            },
-            &owned,
-            partition,
-            remaining,
-            limits,
-            payer.as_deref(),
-        )?;
-        let required: usize = evacuation
-            .moves
-            .iter()
-            .map(|m| m.length.div_ceil(MOVE_BYTES) as usize)
-            .sum();
-        counters.evacuation_planned_moves = evacuation.moves.len();
-        counters.evacuation_planned_submissions = required;
-        counters.evacuation_remaining_blocked_bytes = evacuation.remaining_blocked_bytes;
-        if required >= remaining {
-            return Err(refuse(
-                tree,
-                &counters,
-                format!(
-                    "evacuation leaves no final-placement budget: {required} evacuation submissions of {remaining} remaining"
-                ),
-            ));
-        }
-        for movement in &evacuation.moves {
-            if movement.destination_offset < MARGIN
-                || movement
-                    .destination_offset
-                    .checked_add(movement.length)
-                    .is_none_or(|v| v > partition.saturating_sub(MARGIN))
-            {
-                return Err(invalid(
-                    "evacuation destination enters bootstrap safety margin",
-                ));
-            }
-        }
-        // The plan record is complete before any evacuation move, so its saved
-        // size is charged before native IO in this phase.
-        let plan_json_memory = if limits.resource {
-            let rows = owned
-                .len()
-                .checked_add(evacuation.moves.len())
-                .ok_or_else(|| invalid("evacuation JSON count overflow"))?;
-            Some(
+        let planned = if streamed {
+            // Both lists in place order, as streams.
+            owned.sort_unstable_by_key(|extent| extent.physical_offset);
+            eligible.sort_unstable_by_key(|extent| extent.physical_offset);
+            let source_paged = paged_runs::Eligible(&avoid);
+            let source_listed = paged_runs::Listed(&eligible);
+            let source: &dyn shadow_evacuation::SourceStream =
+                if paged { &source_paged } else { &source_listed };
+            let owners_paged = owned_ranges.as_ref().map(paged_runs::Eligible);
+            let owners_listed = paged_runs::Listed(&owned);
+            let owners: &dyn shadow_evacuation::SourceStream = match &owners_paged {
+                Some(stream) => stream,
+                None => &owners_listed,
+            };
+            let mut moves = paged_runs::Spilling::new(
+                limits.desired,
+                storage.as_deref(),
+                payer.as_deref(),
+                "planned evacuation moves",
+            );
+            let mut required = 0usize;
+            let streamed_plan = resource::evacuation_streamed(
+                &legacy,
+                &metadata,
+                source,
+                owners,
+                partition,
+                remaining,
+                limits,
                 payer
                     .as_deref()
-                    .ok_or_else(|| invalid("evacuation JSON payer absent"))?
-                    .reserve(memory::placement_plan_record_bytes(rows)?)?,
-            )
+                    .ok_or_else(|| invalid("evacuation payer absent"))?,
+                &mut |movement| {
+                    if movement.destination_offset < MARGIN
+                        || movement
+                            .destination_offset
+                            .checked_add(movement.length)
+                            .is_none_or(|v| v > partition.saturating_sub(MARGIN))
+                    {
+                        return Err(invalid(
+                            "evacuation destination enters bootstrap safety margin",
+                        ));
+                    }
+                    required = required
+                        .checked_add(movement.length.div_ceil(MOVE_BYTES) as usize)
+                        .ok_or_else(|| invalid("evacuation submission count overflow"))?;
+                    moves.push(movement)
+                },
+            )?;
+            let plan = streamed_plan.plan;
+            counters.evacuation_planned_moves = plan.moves;
+            counters.evacuation_planned_submissions = required;
+            counters.evacuation_remaining_blocked_bytes = plan.remaining_blocked_bytes;
+            counters.owned_intersecting_desired = plan.owned_meeting_source;
+            if moves.stored() {
+                counters.paged_evacuation_moves = moves.len();
+                paged_runs::note_paged(
+                    "planned evacuation moves",
+                    limits.desired,
+                    moves.len() as u64,
+                );
+            }
+            if required >= remaining {
+                return Err(refuse(
+                    tree,
+                    &counters,
+                    format!(
+                        "evacuation leaves no final-placement budget: {required} evacuation submissions of {remaining} remaining"
+                    ),
+                ));
+            }
+            // The plan record, complete before any evacuation move, is
+            // written in sections: its summary, then the owned ranges and
+            // the moves a part at a time.
+            let _plan_json_memory = payer
+                .as_deref()
+                .ok_or_else(|| invalid("evacuation JSON payer absent"))?
+                .reserve(memory::placement_plan_record_bytes(2 * PLAN_RECORD_PART)?)?;
+            let header = serde_json::json!({"strategy":"selective-user-blockers",
+                "initial_owned_range_count":counters.tracked_extents,
+                "initial_owned_ranges_in_parts":true,
+                "evacuation_plan":{"legacy_bitmap_sha256":streamed_plan.legacy_bitmap_sha256,
+                    "metadata_bitmap_sha256":streamed_plan.metadata_bitmap_sha256,
+                    "evacuated_bytes":plan.evacuated_bytes,
+                    "already_in_place_bytes":plan.already_in_place_bytes,
+                    "scanned_clusters":0,"move_count":plan.moves,"moves_in_parts":true,
+                    "remaining_blocked_bytes":plan.remaining_blocked_bytes}});
+            let recorded = (|| -> Result<(), String> {
+                let mut charge = |section: serde_json::Value| -> Result<(), String> {
+                    let charged = evidence.charge(&section);
+                    counters.placement_artifact_bytes = evidence.saved_bytes;
+                    charged
+                };
+                charge(header)?;
+                let mut part = Vec::new();
+                for extent in owners.extents().map_err(|e| e.to_string())? {
+                    part.push(extent.map_err(|e| e.to_string())?);
+                    if part.len() == PLAN_RECORD_PART {
+                        charge(serde_json::json!({"initial_owned_ranges_part":part}))?;
+                        part.clear();
+                    }
+                }
+                if !part.is_empty() {
+                    charge(serde_json::json!({"initial_owned_ranges_part":part}))?;
+                }
+                let mut first = 0;
+                while first < moves.len() {
+                    let part = moves
+                        .read(first, PLAN_RECORD_PART)
+                        .map_err(|e| e.to_string())?;
+                    first += part.len();
+                    charge(serde_json::json!({"evacuation_moves_part":&*part}))?;
+                }
+                Ok(())
+            })();
+            if let Err(message) = recorded {
+                return Err(refuse(tree, &counters, message));
+            }
+            PlannedMoves::Stored(moves)
         } else {
-            None
+            let evacuation = resource::evacuation(
+                &legacy,
+                &metadata,
+                &eligible,
+                &owned,
+                partition,
+                remaining,
+                limits,
+                payer.as_deref(),
+            )?;
+            let required: usize = evacuation
+                .moves
+                .iter()
+                .map(|m| m.length.div_ceil(MOVE_BYTES) as usize)
+                .sum();
+            counters.evacuation_planned_moves = evacuation.moves.len();
+            counters.evacuation_planned_submissions = required;
+            counters.evacuation_remaining_blocked_bytes = evacuation.remaining_blocked_bytes;
+            if required >= remaining {
+                return Err(refuse(
+                    tree,
+                    &counters,
+                    format!(
+                        "evacuation leaves no final-placement budget: {required} evacuation submissions of {remaining} remaining"
+                    ),
+                ));
+            }
+            for movement in &evacuation.moves {
+                if movement.destination_offset < MARGIN
+                    || movement
+                        .destination_offset
+                        .checked_add(movement.length)
+                        .is_none_or(|v| v > partition.saturating_sub(MARGIN))
+                {
+                    return Err(invalid(
+                        "evacuation destination enters bootstrap safety margin",
+                    ));
+                }
+            }
+            // The plan record is complete before any evacuation move, so its saved
+            // size is charged before native IO in this phase.
+            let plan_json_memory = if limits.resource {
+                let rows = owned
+                    .len()
+                    .checked_add(evacuation.moves.len())
+                    .ok_or_else(|| invalid("evacuation JSON count overflow"))?;
+                Some(
+                    payer
+                        .as_deref()
+                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?
+                        .reserve(memory::placement_plan_record_bytes(rows)?)?,
+                )
+            } else {
+                None
+            };
+            let plan_record = serde_json::json!({"strategy":"selective-user-blockers","initial_owned_ranges":owned,
+            "evacuation_plan":&*evacuation});
+            let charged = evidence.charge(&plan_record);
+            counters.placement_artifact_bytes = evidence.saved_bytes;
+            if let Err(message) = charged {
+                return Err(refuse(tree, &counters, message));
+            }
+            if limits.resource {
+                drop(plan_record);
+            } else {
+                parked.push(plan_record);
+            }
+            drop(plan_json_memory);
+            PlannedMoves::Listed(evacuation)
         };
-        let plan_record = serde_json::json!({"strategy":"selective-user-blockers","initial_owned_ranges":owned,
-        "evacuation_plan":&*evacuation});
-        let charged = evidence.charge(&plan_record);
-        counters.placement_artifact_bytes = evidence.saved_bytes;
-        if let Err(message) = charged {
-            return Err(refuse(tree, &counters, message));
-        }
-        if limits.resource {
-            drop(plan_record);
-        } else {
-            parked.push(plan_record);
-        }
-        drop(plan_json_memory);
-        for (moved, movement) in evacuation.moves.iter().enumerate() {
+        let move_count = planned.len();
+        for moved in 0..move_count {
+            let movement = planned.get(moved)?;
             let mut offset = 0;
             while offset < movement.length {
                 let length = (movement.length - offset).min(MOVE_BYTES);
@@ -3375,10 +3758,7 @@ fn run_domain_inner(
                 }
                 // Where another piece follows, the next thing done is to record
                 // it as pending: this record would be replaced unread.
-                let last = offset + length >= movement.length
-                    && evacuation.moves[moved + 1..]
-                        .iter()
-                        .all(|later| later.length == 0);
+                let last = offset + length >= movement.length && moved + 1 == move_count;
                 if last {
                     progress(
                         tree,
@@ -3542,6 +3922,7 @@ fn run_domain_inner(
             &mut counters,
             &mut move_bytes,
             Some((legacy, metadata)),
+            deferred_batch,
         )?;
         // Direct deferred allocations are now occupied and must not be planned
         // again. Never infer these bitmap bits from submitted move receipts.
@@ -4740,6 +5121,277 @@ mod move_record_tests {
                 (before - made) / (after - made),
                 (before - after) * 1e9 / bytes as f64
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod deferred_batch_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    const C: u64 = 4096;
+
+    /// A volume of `streams` streams with runs low on it, holes over parts
+    /// of them and past them, and free spans high on it for scratch.
+    struct Volume {
+        desired: DesiredRuns,
+        avoid: AvoidRanges,
+        holes: Vec<(usize, u64, u64)>,
+        free: Vec<(u64, u64)>,
+        partition: u64,
+    }
+    fn volume(rng: &mut Rng, streams: usize) -> Volume {
+        let mut desired = BTreeMap::new();
+        let mut avoid = Vec::new();
+        let mut holes = Vec::new();
+        let mut at = 1024 * 1024;
+        for slot in 0..streams {
+            let mut logical = 0;
+            let mut runs = Vec::new();
+            for _ in 0..rng.below(4) {
+                let length = (1 + rng.below(6)) * C;
+                runs.push(SourceRun {
+                    logical_offset: logical,
+                    physical_offset: Some(at),
+                    length,
+                });
+                avoid.push((at, length));
+                logical += length;
+                at += length + rng.below(3) * C;
+            }
+            // A hole over part of the runs, or past them (scratch only).
+            if rng.below(3) != 0 {
+                let start = rng.below(logical / C + 1) * C;
+                let end = start + (1 + rng.below(8)) * C;
+                holes.push((slot, start, end));
+            }
+            if !runs.is_empty() {
+                desired.insert(slot, runs);
+            }
+        }
+        let mut free = Vec::new();
+        let mut cursor = at + 64 * C;
+        for _ in 0..streams {
+            let length = (1 + rng.below(12)) * C;
+            free.push((cursor, cursor + length));
+            cursor += length + (1 + rng.below(4)) * C;
+        }
+        Volume {
+            desired: DesiredRuns::Memory(desired),
+            avoid: AvoidRanges::Memory(avoid),
+            holes,
+            free,
+            partition: cursor + 1024 * 1024,
+        }
+    }
+
+    /// Free subruns of a run as a planner of one snapshot gives them: the
+    /// whole run, none of it, or its halves, by its place.
+    fn subruns(
+        run: retention_layout::SourceRun,
+        _: usize,
+    ) -> io::Result<Vec<retention_layout::FreeSubrun>> {
+        let piece = |logical: u64, physical: u64, length: u64| retention_layout::FreeSubrun {
+            logical_offset: logical,
+            physical_offset: physical,
+            length,
+            starting_vcn: logical / C,
+            destination_lcn: physical / C,
+            clusters: (length / C) as u32,
+        };
+        Ok(match (run.physical_offset / C) % 3 {
+            0 => vec![piece(run.logical_offset, run.physical_offset, run.length)],
+            1 => Vec::new(),
+            _ if run.length >= 2 * C => {
+                let half = run.length / C / 2 * C;
+                vec![
+                    piece(run.logical_offset, run.physical_offset, half),
+                    piece(
+                        run.logical_offset + half,
+                        run.physical_offset + half,
+                        run.length - half,
+                    ),
+                ]
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    fn limits(partition: u64, subruns: usize) -> PlacementLimits {
+        PlacementLimits {
+            resource: true,
+            subruns,
+            ..PlacementLimits::legacy(partition, MAX_MOVES).unwrap()
+        }
+    }
+
+    fn fields(steps: &[Deferred]) -> Vec<(usize, u64, u64, u64, &'static str, u64)> {
+        steps
+            .iter()
+            .map(|s| {
+                (
+                    s.index,
+                    s.logical,
+                    s.destination,
+                    s.length,
+                    s.phase,
+                    s.hole_end,
+                )
+            })
+            .collect()
+    }
+
+    /// Plans every hole a batch at a time, from one scratch, as
+    /// `allocate_deferred` does without drift.
+    fn in_batches(
+        wanted: Wanted<'_>,
+        scratch: &mut Scratch,
+        holes: &[(usize, u64, u64)],
+        batch: usize,
+    ) -> (Vec<Deferred>, usize) {
+        let (mut steps, mut next, mut batches) = (Vec::new(), 0, 0);
+        let mut carry: Vec<(usize, u64, u64)> = Vec::new();
+        while next < holes.len() || !carry.is_empty() {
+            let from_store = carry.is_empty();
+            let chunk: Vec<_> = if from_store {
+                holes[next..(next + batch).min(holes.len())].to_vec()
+            } else {
+                std::mem::take(&mut carry)
+            };
+            let (planned_steps, planned) = plan_holes_with(
+                wanted,
+                scratch,
+                &mut subruns,
+                &chunk,
+                steps.len(),
+                &mut Counters::default(),
+                None,
+                Some(batch),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(planned > 0);
+            if from_store {
+                next += planned;
+            } else {
+                carry = chunk[planned..].to_vec();
+            }
+            steps.extend(planned_steps);
+            batches += 1;
+        }
+        (steps, batches)
+    }
+
+    #[test]
+    fn deferred_steps_planned_in_batches_are_the_steps_planned_at_once() {
+        let mut rng = Rng(0xdead_beef_1234);
+        let mut batched_rounds = 0;
+        for round in 0..60 {
+            let volume = volume(&mut rng, 20 + round * 7);
+            let limits = limits(volume.partition, 1 << 20);
+            let wanted = Wanted {
+                desired: &volume.desired,
+                avoid: &volume.avoid,
+                partition: volume.partition,
+                max_moves: MAX_MOVES,
+                limits,
+                payer: None,
+            };
+            let mut scratch = Scratch::from_free(volume.free.clone(), None, None, None).unwrap();
+            let whole = plan_holes_with(
+                wanted,
+                &mut scratch,
+                &mut subruns,
+                &volume.holes,
+                0,
+                &mut Counters::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            for batch in [1, 2, 5, 17, 1000] {
+                let mut scratch =
+                    Scratch::from_free(volume.free.clone(), None, None, None).unwrap();
+                let (steps, batches) = in_batches(wanted, &mut scratch, &volume.holes, batch);
+                match &whole {
+                    Ok((all, planned)) => {
+                        assert_eq!(*planned, volume.holes.len());
+                        assert_eq!(fields(all), fields(&steps), "round {round} batch {batch}");
+                        if batches > 1 {
+                            batched_rounds += 1;
+                        }
+                    }
+                    // Scratch ran out: the batches run out of it too, at
+                    // the same hole.
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(batched_rounds > 100, "{batched_rounds}");
+    }
+
+    #[test]
+    fn a_hole_past_the_step_index_after_others_is_planned_in_the_next_batch() {
+        let mut rng = Rng(77);
+        let volume = volume(&mut rng, 200);
+        let wanted_bytes: u64 = volume.holes.iter().map(|h| h.2 - h.1).sum();
+        // A step index of 12: a plan of every hole would be refused, a
+        // plan a batch at a time is not, as no hole alone needs that many.
+        let limits = limits(volume.partition, 12);
+        let wanted = Wanted {
+            desired: &volume.desired,
+            avoid: &volume.avoid,
+            partition: volume.partition,
+            max_moves: MAX_MOVES,
+            limits,
+            payer: None,
+        };
+        let mut scratch = Scratch::from_free(volume.free.clone(), None, None, None).unwrap();
+        let whole = plan_holes_with(
+            wanted,
+            &mut scratch,
+            &mut subruns,
+            &volume.holes,
+            0,
+            &mut Counters::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(whole.is_err());
+        let mut scratch = Scratch::from_free(volume.free.clone(), None, None, None).unwrap();
+        let (steps, batches) = in_batches(wanted, &mut scratch, &volume.holes, 10);
+        assert!(batches > 10, "{batches}");
+        assert_eq!(steps.iter().map(|s| s.length).sum::<u64>(), wanted_bytes);
+        // Each hole is covered once, from its start to its end.
+        let mut covered: Vec<(usize, u64, u64)> = steps
+            .iter()
+            .map(|s| (s.index, s.logical, s.logical + s.length))
+            .collect();
+        covered.sort_unstable();
+        let mut wanted_holes = volume.holes.clone();
+        wanted_holes.sort_unstable();
+        let mut at = 0;
+        for (slot, start, end) in wanted_holes {
+            let mut cursor = start;
+            while cursor < end {
+                assert_eq!((covered[at].0, covered[at].1), (slot, cursor));
+                cursor = covered[at].2;
+                at += 1;
+            }
         }
     }
 }

@@ -56,6 +56,8 @@ $cases = @(@(
     @('d-part-cut-prep', @('-DataPartitionGB', 10, '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15), '^CUT-BACK-TO-NTFS$'),
     # Data volumes (no restart): written data to 1 GiB free; 1 TB to 12 GiB free.
     @('data-written', @('-GuestScript', (Join-Path $lab 'spikes\Test-WrittenDataVolume.ps1')), '^guest-script$'),
+    # Placement past its in-memory ceiling (held to 300 runs): paged and streamed.
+    @('data-paged', @('-GuestScript', (Join-Path $lab 'spikes\Test-PagedPlacement.ps1')), '^guest-script$'),
     @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1')), '^guest-script$'),
     # For the owner's decision on zeroing the zone (no conversion).
     @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1')), '^guest-script$'),

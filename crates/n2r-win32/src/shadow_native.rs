@@ -2493,11 +2493,16 @@ impl ExpectedNamespaceChild {
         }
     }
 
+    /// Holds a listed entry to the child it names. `child_components` is the
+    /// child's first name (its row's path); `listed_components` the name
+    /// that was listed, which for a file with other names (hard links) may
+    /// be another of them: an error names both.
     fn observe(
         &mut self,
         actual_attributes: u32,
         identity_matches: bool,
         child_components: impl FnOnce() -> io::Result<Vec<String>>,
+        listed_components: impl FnOnce() -> io::Result<Vec<String>>,
     ) -> io::Result<()> {
         let duplicate = self.tagged_index & Self::OBSERVED != 0;
         // Windows lists a file with no attributes as NORMAL (0x80).
@@ -2506,6 +2511,7 @@ impl ExpectedNamespaceChild {
         if duplicate || !attributes_match || !identity_matches {
             let context = serde_json::json!({
                 "path": child_components()?,
+                "listed_path": listed_components()?,
                 "duplicate": duplicate,
                 "actual_attributes": actual_attributes,
                 "expected_attributes": self.attributes,
@@ -2518,6 +2524,13 @@ impl ExpectedNamespaceChild {
         self.tagged_index |= Self::OBSERVED;
         Ok(())
     }
+}
+
+/// The path of a listed entry: its directory's and its own name.
+fn listed_path(directory: &[String], name_utf16: &[u16]) -> Vec<String> {
+    let mut path = directory.to_vec();
+    path.push(String::from_utf16_lossy(name_utf16));
+    path
 }
 
 /// A separate identity pass keeps the checker's temporary array out of the
@@ -3079,11 +3092,16 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     // The child's identity as its row has it: what the map
                     // of identities holds under the child's path.
                     let identity = report.objects.identity(child_index)?;
-                    child.observe(entry.attributes, identity[8..] == entry.file_id[..], || {
-                        report
-                            .objects
-                            .with(child_index, |child| Ok(child.components.clone()))
-                    })?;
+                    child.observe(
+                        entry.attributes,
+                        identity[8..] == entry.file_id[..],
+                        || {
+                            report
+                                .objects
+                                .with(child_index, |child| Ok(child.components.clone()))
+                        },
+                        || Ok(listed_path(components, &entry.name_utf16)),
+                    )?;
                 }
                 NamespaceChild::Alias(alias_index) => {
                     let alias = aliases
@@ -3093,6 +3111,7 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                         entry.attributes,
                         alias.file_id_info[8..] == entry.file_id,
                         || Ok(alias.components.clone()),
+                        || Ok(listed_path(components, &entry.name_utf16)),
                     )?;
                 }
             }
@@ -7918,20 +7937,28 @@ mod tests {
     #[test]
     fn expected_namespace_children_mark_only_successful_observations() {
         let path = || Ok(vec!["wide".to_owned(), "child".to_owned()]);
+        let listed = || Ok(vec!["other".to_owned(), "link".to_owned()]);
         let mut source = ExpectedNamespaceChild::new(NamespaceChild::Source(23), 0).unwrap();
-        let error = source.observe(0x80, false, path).unwrap_err();
+        let error = source.observe(0x80, false, path, listed).unwrap_err();
         assert!(error.to_string().contains("\"identity_matches\":false"));
-        let error = source.observe(0x20, true, path).unwrap_err();
+        let error = source.observe(0x20, true, path, listed).unwrap_err();
         assert!(error.to_string().contains("\"actual_attributes\":32"));
-        source.observe(0x80, true, path).unwrap();
+        // The name that was listed is named beside the child's first name.
+        assert!(
+            error
+                .to_string()
+                .contains("\"listed_path\":[\"other\",\"link\"]")
+        );
+        assert!(error.to_string().contains("\"path\":[\"wide\",\"child\"]"));
+        source.observe(0x80, true, path, listed).unwrap();
         assert!(matches!(source.child(), NamespaceChild::Source(23)));
-        let error = source.observe(0, true, path).unwrap_err();
+        let error = source.observe(0, true, path, listed).unwrap_err();
         assert!(error.to_string().contains("\"duplicate\":true"));
 
         let mut alias = ExpectedNamespaceChild::new(NamespaceChild::Alias(23), 0x410).unwrap();
-        alias.observe(0x410, true, path).unwrap();
+        alias.observe(0x410, true, path, listed).unwrap();
         assert!(matches!(alias.child(), NamespaceChild::Alias(23)));
-        assert!(alias.observe(0x410, true, path).is_err());
+        assert!(alias.observe(0x410, true, path, listed).is_err());
         assert!(ExpectedNamespaceChild::new(NamespaceChild::Source(usize::MAX), 0).is_err());
     }
 

@@ -707,12 +707,20 @@ fn mark_on_disk_gpt(
 /// changes made through Windows later write its own view over this, which
 /// is what every way out of the offline state does.
 fn read_only_on_disk_only(disk_number: u32, source_offset: u64, read_only: bool) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
     let disk = device_file(&format!("\\\\.\\PhysicalDrive{disk_number}"), true, false)?;
+    read_only_on_disk_through(&disk, source_offset, read_only)
+}
+
+/// [`read_only_on_disk_only`] through an open handle of the disk: the run's
+/// own, which holds the disk exclusively while it writes it, so that a
+/// second writer is refused (lab ns35: os error 32). The handle may be
+/// unbuffered: every transfer is whole sectors from sector-aligned memory.
+fn read_only_on_disk_through(disk: &File, source_offset: u64, read_only: bool) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
     let mut events = Vec::new();
     // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: BytesPerSector at byte 20.
     let geometry = control(
-        &disk,
+        disk,
         "same-disk-geometry",
         0x0007_00A0,
         &[],
@@ -723,26 +731,60 @@ fn read_only_on_disk_only(disk_number: u32, source_offset: u64, read_only: bool)
     if !(512..=4096).contains(&sector) {
         return Err(invalid("disk sector size differs"));
     }
-    let read = |offset: u64, length: usize| -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0u8; length];
-        disk.seek_read(&mut bytes, offset)?;
-        Ok(bytes)
+    // Memory aligned to 4096 bytes, as an unbuffered handle requires.
+    struct Aligned {
+        storage: Vec<u8>,
+        start: usize,
+        length: usize,
+    }
+    impl Aligned {
+        fn new(length: usize) -> Self {
+            let storage = vec![0u8; length + 4096];
+            let start = storage.as_ptr().align_offset(4096);
+            Self {
+                storage,
+                start,
+                length,
+            }
+        }
+        fn bytes(&mut self) -> &mut [u8] {
+            &mut self.storage[self.start..self.start + self.length]
+        }
+    }
+    let read = |offset: u64, length: usize| -> io::Result<Aligned> {
+        let mut buffer = Aligned::new(length);
+        let got = disk.seek_read(buffer.bytes(), offset)?;
+        if got != length {
+            return Err(invalid("short read of the GPT"));
+        }
+        Ok(buffer)
+    };
+    let write = |buffer: &mut Aligned, offset: u64| -> io::Result<()> {
+        let put = disk.seek_write(buffer.bytes(), offset)?;
+        if put != buffer.length {
+            return Err(invalid("short write of the GPT"));
+        }
+        Ok(())
     };
     let mut primary = read(sector, sector as usize)?;
-    let alternate = layout::u64_at(&primary, 32)?;
-    for header_lba in [1u64, alternate] {
-        let mut header = if header_lba == 1 {
-            std::mem::take(&mut primary)
-        } else {
-            read(header_lba * sector, sector as usize)?
-        };
-        let entries_lba = layout::u64_at(&header, 72)?;
-        let array = layout::u32_at(&header, 80)? as u64 * u64::from(layout::u32_at(&header, 84)?);
+    let alternate = layout::u64_at(primary.bytes(), 32)?;
+    let mut headers = vec![(1u64, primary)];
+    headers.push((alternate, read(alternate * sector, sector as usize)?));
+    for (header_lba, header) in &mut headers {
+        let entries_lba = layout::u64_at(header.bytes(), 72)?;
+        let array = layout::u32_at(header.bytes(), 80)? as u64
+            * u64::from(layout::u32_at(header.bytes(), 84)?);
         let array_bytes = array.div_ceil(sector) * sector;
         let mut entries = read(entries_lba * sector, array_bytes as usize)?;
-        mark_on_disk_gpt(&mut header, &mut entries, sector, source_offset, read_only)?;
-        disk.seek_write(&entries, entries_lba * sector)?;
-        disk.seek_write(&header, header_lba * sector)?;
+        mark_on_disk_gpt(
+            header.bytes(),
+            entries.bytes(),
+            sector,
+            source_offset,
+            read_only,
+        )?;
+        write(&mut entries, entries_lba * sector)?;
+        write(header, *header_lba * sector)?;
     }
     disk.sync_all()
 }
@@ -998,7 +1040,7 @@ pub(super) fn set_attributes_of(
             // read-only, Windows wrote it to the disk itself, and the run may
             // hold the disk exclusively by then (ns34: os error 32).
             if !read_only {
-                read_only_on_disk_only(exclusion.disk_number, exclusion.source_offset, true)?;
+                read_only_on_disk_through(file, exclusion.source_offset, true)?;
             }
         } else {
             // Through the lock while it is held: the volume is not opened,

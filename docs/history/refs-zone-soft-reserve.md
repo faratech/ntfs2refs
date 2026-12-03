@@ -271,3 +271,8 @@ Lab ns39-data-paged: the written-data volume (55 files of 13.8 GiB and 2,000
 of 64 KiB, ~2,055 runs) with the ceiling held to 300 (N2R_LAB_PLACEMENT_SLOTS):
 placement said it kept its runs in working storage, converted in 32 s, every
 file hashed as written.
+
+Regression on the same build (a92420b9), round ns40: C: plain PASSED; C: cut
+mid-apply recovered to ReFS; data partition PASSED, hashes unchanged; data
+partition cut mid-apply recovered to ReFS, hashes unchanged; written data
+volume converted, hashes unchanged. 5 of 5 as expected.

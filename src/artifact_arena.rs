@@ -4203,6 +4203,7 @@ impl ArtifactLease {
                 .into_inner()
                 .map_err(|_| anyhow::anyhow!("artifact file lock poisoned"))?,
         );
+        n2r_win32::metadata_pages::forget_known_path(&path);
         let mut file = OpenOptions::new()
             .access_mode(0x80000000 | 0x10000)
             .share_mode(0)

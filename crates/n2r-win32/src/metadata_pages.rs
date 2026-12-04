@@ -280,9 +280,6 @@ impl Snapshot {
 fn page_digest(algorithm: Algorithm, bytes: &[u8]) -> io::Result<[u8; 32]> {
     bulk_digest::digest(algorithm, bytes)
 }
-/// A page this large is hashed on a second thread while the writer's own
-/// thread brings the file hash up to date with the page before it.
-const OVERLAP_PAGE_BYTES: usize = 256 * 1024;
 fn file_hash(algorithm: Algorithm, file: &mut File, bytes: u64) -> io::Result<[u8; 32]> {
     bulk_digest::held_file(algorithm, file, bytes)
 }
@@ -349,6 +346,18 @@ struct Known {
 /// By file identity and final path.
 type KnownFiles = std::collections::HashMap<(String, String), Known>;
 static KNOWN: std::sync::Mutex<Option<KnownFiles>> = std::sync::Mutex::new(None);
+
+/// Removes any cached page-checksum entry for `path` when a temporary
+/// metadata file is retired and deleted.
+pub fn forget_known_path(path: &Path) {
+    let needle = path.to_string_lossy();
+    let mut guard = KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.retain(|(_, final_path), _| !final_path.eq_ignore_ascii_case(&needle));
+    }
+}
 
 fn note_written(snapshot: &Snapshot, digest: [u8; 32], page_sums: Vec<u64>) {
     KNOWN
@@ -523,10 +532,7 @@ pub struct Writer {
     last_key: Option<Vec<u8>>,
     poisoned: bool,
     // Every byte in file order as it is written: the complete-file digest.
-    // It runs one page behind (`lagging`), so that a page's own hash and the
-    // file hash of the page before it can be computed at the same time.
     hash: Option<bulk_digest::Hasher>,
-    lagging: Option<([u8; 64], Vec<u8>)>,
     // XXH3-64 of each page body written, for this process's own readers.
     page_sums: Vec<u64>,
 }
@@ -585,7 +591,6 @@ impl Writer {
             last_key: None,
             poisoned: false,
             hash: Some(hash),
-            lagging: None,
             page_sums: Vec::new(),
         })
     }
@@ -682,33 +687,14 @@ impl Writer {
         frame[8..12].copy_from_slice(&(self.body.len() as u32).to_le_bytes());
         frame[12..16].copy_from_slice(&self.pending.to_le_bytes());
         frame[16..24].copy_from_slice(&(self.records - self.pending as u64).to_le_bytes());
-        let previous = self.lagging.take();
         let file_hash = self
             .hash
             .as_mut()
             .ok_or_else(|| io::Error::other("metadata writer hash absent"))?;
-        let mut catch_up = || -> io::Result<()> {
-            if let Some((frame, body)) = &previous {
-                file_hash.update(frame)?;
-                file_hash.update(body)?;
-            }
-            Ok(())
-        };
-        let body = &self.body;
-        let page = if body.len() >= OVERLAP_PAGE_BYTES && previous.is_some() {
-            let (page, caught_up) = std::thread::scope(|scope| {
-                crate::perf::add_call(crate::perf::Point::ThreadStarts);
-                let page = scope.spawn(move || page_digest(Algorithm::WRITTEN, body));
-                let caught_up = catch_up();
-                (page.join(), caught_up)
-            });
-            caught_up?;
-            page.map_err(|_| io::Error::other("metadata page hashing thread panicked"))??
-        } else {
-            catch_up()?;
-            page_digest(Algorithm::WRITTEN, body)?
-        };
+        let page = page_digest(Algorithm::WRITTEN, &self.body)?;
         frame[32..].copy_from_slice(&page);
+        file_hash.update(&frame)?;
+        file_hash.update(&self.body)?;
         self.file.seek(SeekFrom::Start(self.data_end))?;
         self.file.write_all(&frame)?;
         self.file.write_all(&self.body)?;
@@ -716,17 +702,7 @@ impl Writer {
         self.data_end = next;
         self.pages += 1;
         self.pending = 0;
-        // This page waits for the file hash; the page before it gives up its
-        // buffer for the records that come next.
-        let mut spare = previous.map(|(_, buffer)| buffer).unwrap_or_default();
-        spare.clear();
-        if spare.capacity() == 0 {
-            spare
-                .try_reserve_exact(self.body.capacity())
-                .map_err(io::Error::other)?;
-        }
-        let written = std::mem::replace(&mut self.body, spare);
-        self.lagging = Some((frame, written));
+        self.body.clear();
         Ok(())
     }
     pub fn finish(mut self) -> io::Result<Summary> {
@@ -737,10 +713,6 @@ impl Writer {
             .hash
             .take()
             .ok_or_else(|| io::Error::other("metadata writer hash absent"))?;
-        if let Some((frame, body)) = self.lagging.take() {
-            running.update(&frame)?;
-            running.update(&body)?;
-        }
         let mut at = HEADER;
         let mut first = 0;
         let mut index_hash = Sha256::new();
@@ -1512,6 +1484,8 @@ impl Reader {
                 resident.downgrade(),
             );
         });
+        self.others.retain(|slot| !matches!(slot, Slot::Leased { .. }));
+        self.index_entries = None;
         self.resident = Some(resident);
         Ok(())
     }
@@ -1790,6 +1764,10 @@ impl Reader {
                 if self.share_resident_pages() {
                     return self.with_record(ordinal, callback);
                 }
+                // Drop our own leased page slots first so we do not evict
+                // other readers' caches for pages that are about to become
+                // redundant once the whole file is resident.
+                self.others.retain(|slot| !matches!(slot, Slot::Leased { .. }));
                 // The run's ledger pays for it, and gets it back when memory
                 // is short. A ledger with no room is asked again only after
                 // as many misses again.

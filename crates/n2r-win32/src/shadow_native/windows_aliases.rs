@@ -356,7 +356,16 @@ fn probe_aliases(
         )
     };
     let (at_once, in_turn) = numbered.split_at(workspaces.len());
-    let mut natives = super::observe_read_back(at_once, &probe_one)?;
+    // Group probes by parent directory so helper threads observe distinct
+    // directories concurrently instead of contending on one parent directory's
+    // lock in GetSecurityInfo (#140).
+    let (natives_res, ()) = super::observe_read_back_grouped_while(
+        at_once,
+        |(_, probe)| &probe.components[..probe.components.len().saturating_sub(1)],
+        &probe_one,
+        || (),
+    );
+    let mut natives = natives_res?;
     drop(workspaces);
     for native in super::observe_in_turn(in_turn, &probe_one) {
         natives.push(native?);

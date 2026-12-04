@@ -1159,24 +1159,42 @@ impl PagedNativeObservation {
             sha256: sha256.to_owned(),
             _refreshed_header_memory: None,
         };
-        // Rows and directory listings are looked up in every order by the
-        // stages that follow. With one page per reader, each lookup that
-        // lands on another page re-reads and re-hashes 4 MiB; at 26,000
-        // objects that was most of three stages. Keep every page in memory
-        // when the same ledger can pay; a refusal keeps the paged reader.
-        if let Some(memory) = &result.memory {
+        let promote_resident = |result: &Self| -> io::Result<()> {
+            let Some(memory) = &result.memory else {
+                return Ok(());
+            };
             for reader in [&result.reader, &result.namespace_reader] {
                 if reader.borrow_mut().share_resident_pages() {
                     continue;
                 }
                 let bytes = reader.borrow().resident_page_bytes()?;
-                if let Ok(lease) = memory.accountant.reserve_optional(bytes) {
-                    // Given up together when the run's memory is short.
-                    reader
-                        .borrow_mut()
-                        .install_resident_pages_paid(Box::new(lease))?;
+                match crate::evict::pay_for_cache(bytes) {
+                    crate::evict::CachePayment::Paid(lease) => {
+                        reader
+                            .borrow_mut()
+                            .install_resident_pages_paid(lease)?;
+                    }
+                    crate::evict::CachePayment::Refused => break,
+                    crate::evict::CachePayment::NoLedger => {
+                        if let Ok(lease) = memory.accountant.reserve_optional(bytes) {
+                            reader
+                                .borrow_mut()
+                                .install_resident_pages_paid(Box::new(lease))?;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
+            Ok(())
+        };
+        // Rows and directory listings are looked up in every order by the
+        // stages that follow. When validation is not deferred, promote before
+        // validating so validation avoids re-reading pages; when validation is
+        // deferred, close the large collection window first so promotion
+        // succeeds under tight --memory-limit budgets.
+        if !defer_validation {
+            promote_resident(&result)?;
         }
         // Each row's identities close over its request, checked on the same
         // decoding of the row that the resource validation makes (every row
@@ -1192,6 +1210,9 @@ impl PagedNativeObservation {
         result.revalidate()?;
         if let Some(memory) = &mut result.memory {
             memory.close(&result.header, &result.files, &result.namespace)?;
+        }
+        if defer_validation {
+            promote_resident(&result)?;
         }
         Ok(result)
     }

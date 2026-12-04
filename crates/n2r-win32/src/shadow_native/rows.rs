@@ -633,7 +633,57 @@ impl Drop for Paged {
     }
 }
 
+/// Borrowed in-memory view of [`Rows`] when every block is resident (not
+/// spilled), allowing lock-free indexed reads during sorting.
+pub enum InMemoryRows<'a> {
+    Held(&'a [ObjectReport]),
+    Paged(MutexGuard<'a, State>),
+}
+impl InMemoryRows<'_> {
+    pub fn get(&self, index: usize) -> Option<&ObjectReport> {
+        match self {
+            Self::Held(rows) => rows.get(index),
+            Self::Paged(state) => {
+                let number = state.block_of(index).ok()?;
+                let block = state.blocks.get(number)?;
+                let held = block.held.as_deref()?;
+                held.get(index - block.first)
+            }
+        }
+    }
+}
+
 impl Rows {
+    /// Whether any block has been spilled to working storage.
+    pub fn is_spilled(&self) -> bool {
+        match &self.store {
+            Store::Held(_) => false,
+            Store::Paged(paged) => paged
+                .state
+                .lock()
+                .map_or(true, |state| state.written_blocks > 0),
+        }
+    }
+
+    /// Returns a lock-holding in-memory view when every block is resident,
+    /// avoiding per-element mutex acquisition during O(N log N) sorts.
+    pub fn in_memory(&self) -> Option<InMemoryRows<'_>> {
+        match &self.store {
+            Store::Held(rows) => Some(InMemoryRows::Held(rows)),
+            Store::Paged(paged) => {
+                let state = paged.state.lock().ok()?;
+                if state.complete
+                    && state.written_blocks == 0
+                    && state.blocks.iter().all(|block| block.held.is_some())
+                {
+                    Some(InMemoryRows::Paged(state))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// No rows and no storage.
     pub(super) fn new() -> Self {
         Self {

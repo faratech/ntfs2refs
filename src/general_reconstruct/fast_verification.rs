@@ -163,18 +163,25 @@ impl<I: Iterator<Item = u8> + Clone> std::fmt::Display for Base64Display<I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut bytes = self.0.clone();
+        let mut out = [0u8; 64];
+        let mut used = 0usize;
         while let Some(a) = bytes.next() {
             let b = bytes.next();
             let c = bytes.next();
-            let encoded = [
-                ABC[(a >> 2) as usize],
-                ABC[(((a & 3) << 4) | (b.unwrap_or(0) >> 4)) as usize],
-                b.map_or(b'=', |b| {
-                    ABC[(((b & 15) << 2) | (c.unwrap_or(0) >> 6)) as usize]
-                }),
-                c.map_or(b'=', |c| ABC[(c & 63) as usize]),
-            ];
-            f.write_str(std::str::from_utf8(&encoded).map_err(|_| std::fmt::Error)?)?;
+            out[used] = ABC[(a >> 2) as usize];
+            out[used + 1] = ABC[(((a & 3) << 4) | (b.unwrap_or(0) >> 4)) as usize];
+            out[used + 2] = b.map_or(b'=', |b| {
+                ABC[(((b & 15) << 2) | (c.unwrap_or(0) >> 6)) as usize]
+            });
+            out[used + 3] = c.map_or(b'=', |c| ABC[(c & 63) as usize]);
+            used += 4;
+            if used == out.len() {
+                f.write_str(std::str::from_utf8(&out).map_err(|_| std::fmt::Error)?)?;
+                used = 0;
+            }
+        }
+        if used > 0 {
+            f.write_str(std::str::from_utf8(&out[..used]).map_err(|_| std::fmt::Error)?)?;
         }
         Ok(())
     }
@@ -194,7 +201,25 @@ impl Serialize for Base64Ranges<'_> {
         })))
     }
 }
-fn decode_base64(value: &str, maximum: usize) -> Result<Vec<u8>> {
+const B64_INVALID: u8 = 0xFF;
+const B64_LUT: [u8; 256] = {
+    let mut lut = [B64_INVALID; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        lut[(b'A' + i) as usize] = i;
+        lut[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        lut[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    lut
+};
+fn decode_base64_into(value: &str, maximum: usize, out: &mut Vec<u8>) -> Result<usize> {
     let input = value.as_bytes();
     ensure!(input.len().is_multiple_of(4), "map base64 length differs");
     let padding = input.iter().rev().take_while(|b| **b == b'=').count();
@@ -206,41 +231,43 @@ fn decode_base64(value: &str, maximum: usize) -> Result<Vec<u8>> {
         .and_then(|n| n.checked_sub(padding))
         .context("map base64 length overflow")?;
     ensure!(length <= maximum, "decoded map field exceeds native bound");
-    let digit = |b: u8| -> Result<u8> {
-        Ok(match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => anyhow::bail!("noncanonical map base64 alphabet"),
-        })
-    };
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
+    let start = out.len();
+    out.try_reserve(length)
         .context("decoded map storage unavailable")?;
+    let groups = input.len() / 4;
     for (index, chunk) in input.chunks_exact(4).enumerate() {
-        let last = index + 1 == input.len() / 4;
-        let a = digit(chunk[0])?;
-        let b = digit(chunk[1])?;
-        bytes.push((a << 2) | (b >> 4));
+        let last = index + 1 == groups;
+        let a = B64_LUT[chunk[0] as usize];
+        let b = B64_LUT[chunk[1] as usize];
+        ensure!(
+            a != B64_INVALID && b != B64_INVALID,
+            "noncanonical map base64 alphabet"
+        );
+        out.push((a << 2) | (b >> 4));
         if chunk[2] == b'=' {
             ensure!(
                 last && chunk[3] == b'=' && b & 15 == 0,
                 "noncanonical map base64 padding bits"
             );
         } else {
-            let c = digit(chunk[2])?;
-            bytes.push((b << 4) | (c >> 2));
+            let c = B64_LUT[chunk[2] as usize];
+            ensure!(c != B64_INVALID, "noncanonical map base64 alphabet");
+            out.push((b << 4) | (c >> 2));
             if chunk[3] == b'=' {
                 ensure!(last && c & 3 == 0, "noncanonical map base64 padding bits");
             } else {
-                bytes.push((c << 6) | digit(chunk[3])?);
+                let d = B64_LUT[chunk[3] as usize];
+                ensure!(d != B64_INVALID, "noncanonical map base64 alphabet");
+                out.push((c << 6) | d);
             }
         }
     }
-    ensure!(bytes.len() == length, "decoded map length differs");
+    ensure!(out.len() - start == length, "decoded map length differs");
+    Ok(length)
+}
+fn decode_base64(value: &str, maximum: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    decode_base64_into(value, maximum, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -820,6 +847,37 @@ impl Read for MapChunkReader<'_> {
         Ok(n)
     }
 }
+fn decode_map_entry_from_slice(
+    bytes: &[u8],
+    admission: n2r_win32::tree_resources::SourceResourceAdmission,
+) -> Result<MapEntry> {
+    let row_bytes = bytes.len() as u64;
+    ensure!(
+        row_bytes <= admission.budget.max_row_bytes,
+        "map row exceeds resource budget"
+    );
+    // Skip the MapMemory pre-pass when even worst-case 16x expansion cannot
+    // exceed `max_row_bytes`; `check_decoded_map_memory` still runs below.
+    if row_bytes.saturating_mul(16) > admission.budget.max_row_bytes {
+        let used = initial_row_memory(row_bytes, admission.budget.max_row_bytes)?;
+        let mut decoder = serde_json::Deserializer::from_slice(bytes);
+        serde::de::DeserializeSeed::deserialize(
+            MapMemory {
+                kind: MapMemoryKind::Entry,
+                used: &used,
+                maximum: admission.budget.max_row_bytes,
+            },
+            &mut decoder,
+        )?;
+        decoder.end()?;
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let entry = PagedMapEntry::deserialize(&mut decoder)?;
+    decoder.end()?;
+    let entry = entry.into_entry(Some(admission))?;
+    check_decoded_map_memory(&entry, row_bytes, admission.budget.max_row_bytes)?;
+    Ok(entry)
+}
 fn read_map_row(
     reader: &mut metadata_pages::Reader,
     key: &[u8],
@@ -832,45 +890,42 @@ fn read_map_row(
             "map row exceeds resource budget"
         );
         let maximum = chunk_capacity(admission.map_page_budget()?, key.len())?;
-        {
-            let input = MapChunkReader {
-                reader: &mut *reader,
-                key,
-                row,
-                maximum,
-                next: 0,
-                loaded: 0,
-                buffer: Vec::new(),
-                position: 0,
-            };
-            let used = initial_row_memory(row.bytes, admission.budget.max_row_bytes)?;
-            let mut decoder = serde_json::Deserializer::from_reader(input);
-            serde::de::DeserializeSeed::deserialize(
-                MapMemory {
-                    kind: MapMemoryKind::Entry,
-                    used: &used,
-                    maximum: admission.budget.max_row_bytes,
+        let length = usize::try_from(row.bytes).context("map row exceeds address space")?;
+        let mut assembled = Vec::new();
+        assembled
+            .try_reserve_exact(length)
+            .context("assembled map row storage unavailable")?;
+        for chunk_idx in 0..row.chunks {
+            let ordinal = row
+                .first
+                .checked_add(chunk_idx)
+                .context("map chunk ordinal overflow")?;
+            let record = reader.get(ordinal)?;
+            ensure!(
+                record.key == chunk_key(key, chunk_idx),
+                "held map chunk key differs"
+            );
+            let text: &str = serde_json::from_slice(&record.payload)?;
+            let decoded = decode_base64_into(text, maximum, &mut assembled)?;
+            ensure!(
+                assembled.len() <= length,
+                "map row chunk bytes exceed directory"
+            );
+            let is_last = chunk_idx + 1 == row.chunks;
+            ensure!(
+                if is_last {
+                    decoded < maximum
+                } else {
+                    decoded == maximum
                 },
-                &mut decoder,
-            )?;
-            decoder.end()?;
+                "map row chunk length differs"
+            );
         }
-        let input = MapChunkReader {
-            reader: &mut *reader,
-            key,
-            row,
-            maximum,
-            next: 0,
-            loaded: 0,
-            buffer: Vec::new(),
-            position: 0,
-        };
-        let mut decoder = serde_json::Deserializer::from_reader(input);
-        let entry = PagedMapEntry::deserialize(&mut decoder)?;
-        decoder.end()?;
-        let entry = entry.into_entry(Some(admission))?;
-        check_decoded_map_memory(&entry, row.bytes, admission.budget.max_row_bytes)?;
-        Ok(entry)
+        ensure!(
+            assembled.len() == length,
+            "complete map row byte count differs"
+        );
+        decode_map_entry_from_slice(&assembled, admission)
     } else {
         let record = reader.get(row.first)?;
         ensure!(record.key == key, "held map record key changed");
@@ -1226,13 +1281,30 @@ fn maps_with_resources(
             }
             Ok(())
         })?;
-    locations.sort_unstable_by(|a, b| a.cmp_key(*b, report));
-    ensure!(
-        locations
-            .windows(2)
-            .all(|v| v[0].cmp_key(v[1], report).is_lt()),
-        "duplicate native map binding"
-    );
+    if let Some(view) = report.objects.in_memory() {
+        let key_of = |loc: StreamLocation| {
+            let object = view
+                .get(loc.object)
+                .expect("a stream location names a row of its own report");
+            let name = loc.named.map_or(&[] as &[u16], |index| {
+                object.named_streams[index].name_utf16.as_slice()
+            });
+            (object.components.as_slice(), name)
+        };
+        locations.sort_unstable_by(|a, b| key_of(*a).cmp(&key_of(*b)));
+        ensure!(
+            locations.windows(2).all(|v| key_of(v[0]) < key_of(v[1])),
+            "duplicate native map binding"
+        );
+    } else {
+        locations.sort_unstable_by(|a, b| a.cmp_key(*b, report));
+        ensure!(
+            locations
+                .windows(2)
+                .all(|v| v[0].cmp_key(v[1], report).is_lt()),
+            "duplicate native map binding"
+        );
+    }
     Ok(locations)
 }
 
@@ -1679,11 +1751,13 @@ impl RecoveryPayloadProof {
             );
             let mut ordinal = 1u64;
             let mut total = 0u64;
+            let mut assembled = Vec::new();
             for key in keys {
                 let first = ordinal;
                 let maximum = chunk_capacity(budget, key.len())?;
                 let mut chunks = 0u64;
                 let mut bytes = 0u64;
+                assembled.clear();
                 loop {
                     ensure!(
                         ordinal < reader.len(),
@@ -1695,16 +1769,16 @@ impl RecoveryPayloadProof {
                         "resource map chunk key/order differs"
                     );
                     let text: &str = serde_json::from_slice(&record.payload)?;
-                    let data = decode_base64(text, maximum)?;
+                    let decoded = decode_base64_into(text, maximum, &mut assembled)?;
                     bytes = bytes
-                        .checked_add(data.len() as u64)
+                        .checked_add(decoded as u64)
                         .filter(|n| *n <= admission.budget.max_row_bytes)
                         .context("resource map row byte budget exhausted")?;
                     chunks = chunks.checked_add(1).context("map chunk count overflow")?;
                     ordinal = ordinal
                         .checked_add(1)
                         .context("map record ordinal overflow")?;
-                    if data.len() < maximum {
+                    if decoded < maximum {
                         break;
                     }
                 }
@@ -1717,7 +1791,7 @@ impl RecoveryPayloadProof {
                     chunks,
                     bytes,
                 };
-                let entry = read_map_row(&mut reader, &key, location, Some(admission))?;
+                let entry = decode_map_entry_from_slice(&assembled, admission)?;
                 ensure!(
                     entry.map.file_id != [0; 16]
                         && encoded_stream_key(&entry.components, &entry.name_utf16)? == key,
@@ -1821,7 +1895,7 @@ impl RecoveryPayloadProof {
                     let bytes = (index.len().max(sorted.unwrap_or(0) as usize) as u64)
                         .checked_mul(std::mem::size_of::<StreamLocation>() as u64)
                         .context("mounted map lookup accounting overflow")?;
-                    _actual_ram = if sorted.is_some() {
+                    _actual_ram = if sorted.is_some() || report.objects.is_spilled() {
                         None
                     } else {
                         sorting.scratch.lease_ram_if_room(bytes).ok()

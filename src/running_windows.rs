@@ -132,6 +132,9 @@ impl OwnBoot {
 /// to be told.
 pub struct Request<'a> {
     pub windows_drive: char,
+    /// The running OS's Windows directory (e.g. `C:\Windows`), used for
+    /// `bcdboot.exe` even when converting a data partition on the same disk.
+    pub os_windows_directory: &'a Path,
     pub volume_serial: String,
     pub scratch_directory: &'a Path,
     /// A FAT32 volume on another disk than Windows', from which the machine
@@ -519,11 +522,9 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     };
     let directory = absolute.join(STAGING_DIRECTORY);
     if directory.exists() {
-        let _ = Command::new("dism.exe")
-            .args(["/Unmount-Image", "/MountDir:"])
-            .arg(directory.join("mount"))
-            .arg("/Discard")
-            .output();
+        let mount_dir = directory.join("mount");
+        let unmount_args = dism_discard_unmount_args(&mount_dir);
+        let _ = Command::new("dism.exe").args(&unmount_args).output();
         fs::remove_dir_all(&directory)
             .with_context(|| format!("clearing an earlier {}", directory.display()))?;
     }
@@ -546,17 +547,9 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             println!(
                 "Writing boot files to {boot}: (bcdboot); Windows' own boot files are not touched"
             );
-            tool(
-                "bcdboot.exe",
-                &[
-                    &format!(r"{windows}:\Windows"),
-                    "/s",
-                    &format!("{boot}:"),
-                    "/f",
-                    "UEFI",
-                    "/addlast",
-                ],
-            )?;
+            let bcdboot = bcdboot_args(request.os_windows_directory, boot);
+            let bcdboot_refs: Vec<&str> = bcdboot.iter().map(String::as_str).collect();
+            tool("bcdboot.exe", &bcdboot_refs)?;
             // A firmware entry of its own: a copy of the Windows Boot Manager entry
             // that starts the boot manager on the boot partition, which reads the
             // store beside it.
@@ -1811,6 +1804,25 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     Ok(if !restored_ok && code == 0 { 1 } else { code })
 }
 
+fn dism_discard_unmount_args(mount_dir: &Path) -> [String; 3] {
+    [
+        "/Unmount-Image".to_owned(),
+        format!("/MountDir:{}", mount_dir.to_string_lossy()),
+        "/Discard".to_owned(),
+    ]
+}
+
+fn bcdboot_args(os_windows_directory: &Path, boot: char) -> [String; 6] {
+    [
+        os_windows_directory.to_string_lossy().into_owned(),
+        "/s".to_owned(),
+        format!("{boot}:"),
+        "/f".to_owned(),
+        "UEFI".to_owned(),
+        "/addlast".to_owned(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1941,5 +1953,23 @@ mod tests {
         )
         .unwrap();
         assert!(earlier.own_boot.is_none());
+    }
+
+    #[test]
+    fn dism_unmount_keeps_mount_dir_in_one_argument_and_bcdboot_uses_os_windows() {
+        let unmount = dism_discard_unmount_args(Path::new(r"E:\n2r-running\mount"));
+        assert_eq!(
+            unmount,
+            [
+                "/Unmount-Image",
+                r"/MountDir:E:\n2r-running\mount",
+                "/Discard",
+            ]
+        );
+        let bcdboot = bcdboot_args(Path::new(r"C:\Windows"), 'S');
+        assert_eq!(
+            bcdboot,
+            [r"C:\Windows", "/s", "S:", "/f", "UEFI", "/addlast"]
+        );
     }
 }

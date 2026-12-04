@@ -1331,6 +1331,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
         crate::running_windows::stage_and_restart(&crate::running_windows::Request {
             windows_drive: letter,
+            os_windows_directory: &windows,
             volume_serial: serial,
             scratch_directory: scratch,
             diagnose,

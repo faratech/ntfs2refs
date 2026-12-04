@@ -338,3 +338,10 @@ partition given back and C: its full size again; listing comparison PASSED.
 The first try (ns48) was refused before anything changed because the C:
 extended to its maximum less 2 GB was not whole 4 KiB units long (#361); C:
 was aligned to 64 MiB for the second.
+
+#361 fixed (04ac9491): the running Windows' route shrinks a partition that
+is not whole 4 KiB units long to whole 64 MiB units before the carve. Lab
+ns50-c-10tb-unaligned: the 10 TB C: made 512 bytes past a whole 4 KiB unit;
+the run said so, shrank it by 67,105,280 bytes, converted (staged 20:17:44,
+Windows back 20:44:11, ReFS Healthy, working partition given back), listing
+comparison PASSED.

@@ -479,6 +479,19 @@ impl PrivateTree {
             .get(&key)?
             .ok_or_else(|| invalid("stream placement slot absent"))
     }
+    /// Observes a placement slot's state without reopening a closed placeholder.
+    fn with_state_by_slot<R>(
+        &self,
+        slot: usize,
+        observe: impl FnOnce(&super::unwritten::PlaceholderState) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let key = self
+            .slot_key(slot)
+            .ok_or_else(|| invalid("stream placement slot absent"))?;
+        self.files
+            .with_state(&key, observe)?
+            .ok_or_else(|| invalid("stream placement slot absent"))
+    }
     fn file_by_slot_mut(&mut self, slot: usize) -> io::Result<&mut unwritten::PrivatePlaceholder> {
         let key = self
             .slot_key(slot)

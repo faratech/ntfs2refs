@@ -3341,7 +3341,7 @@ fn run_domain_inner(
         let mut eligible = Vec::new();
         for index in &indexes {
             if skip_reopen_for_evacuation {
-                tree.files.with_state_by_slot(*index, |state| {
+                tree.with_state_by_slot(*index, |state| {
                     let mut logical_end = 0;
                     for &(v, l, n) in state.tracked_mappings() {
                         let extent = shadow_evacuation::Extent {
@@ -4419,9 +4419,8 @@ fn run_domain_inner(
         let mut pieces = avoid.len();
         let mut name_units = 0usize;
         for &index in &indexes {
-            let tracked_len = tree
-                .files
-                .with_state_by_slot(index, |state| Ok(state.tracked_mappings().len()))?;
+            let tracked_len =
+                tree.with_state_by_slot(index, |state| Ok(state.tracked_mappings().len()))?;
             pieces = pieces
                 .checked_add(tracked_len)
                 .ok_or_else(|| invalid("coordinate piece count overflow"))?;

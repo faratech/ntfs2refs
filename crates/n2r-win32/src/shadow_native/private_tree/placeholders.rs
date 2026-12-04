@@ -1164,28 +1164,25 @@ impl Placeholders {
         Ok(())
     }
 
-    /// `observe` for the state of a single placeholder by slot index, without
-    /// opening a closed placeholder.
-    pub(super) fn with_state_by_slot<R>(
+    /// `observe` for the state of a single placeholder by key, without opening
+    /// a closed placeholder.
+    pub(super) fn with_state<R>(
         &self,
-        slot_index: usize,
+        key: &StreamKey,
         observe: impl FnOnce(&PlaceholderState) -> io::Result<R>,
-    ) -> io::Result<R> {
+    ) -> io::Result<Option<R>> {
         let (parts, window) = self.locked()?;
         if let Some(message) = &window.failed {
             return Err(unusable(message));
         }
-        let raw_key = *parts
-            .keys
-            .get(slot_index)
-            .ok_or_else(|| invalid("placeholder slot index out of range"))?;
-        let key = parts.key_of(raw_key);
-        if let Some(slot) = window.open.get(&key) {
-            observe(&slot.file)
-        } else {
-            let state = read_record(&window.log, parts.payer, window.records[slot_index])?;
-            observe(&state)
+        if let Some(slot) = window.open.get(key) {
+            return observe(&slot.file).map(Some);
         }
+        let Ok(position) = parts.position(key) else {
+            return Ok(None);
+        };
+        let state = read_record(&window.log, parts.payer, window.records[position])?;
+        observe(&state).map(Some)
     }
 
     /// `observe` for the state of every placeholder in key order, without

@@ -60,6 +60,7 @@ $cases = @(@(
     @('data-paged', @('-GuestScript', (Join-Path $lab 'spikes\Test-PagedPlacement.ps1')), '^guest-script$'),
     # The same with 30,000 small files: every per-file structure past it.
     @('data-paged-small', @('-GuestScript', (Join-Path $lab 'spikes\Test-PagedManySmall.ps1')), '^guest-script$'),
+    @('data-10tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-TenTerabyteVolume.ps1')), '^guest-script$'),
     @('data-1tb', @('-GuestScript', (Join-Path $lab 'spikes\Test-FullDataVolume.ps1')), '^guest-script$'),
     # For the owner's decision on zeroing the zone (no conversion).
     @('zone-deleted', @('-GuestScript', (Join-Path $lab 'spikes\Test-RefsZoneDeleted.ps1')), '^guest-script$'),

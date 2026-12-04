@@ -720,40 +720,32 @@ fn observe_read_back_while<T: Sync, U: Send, M>(
     }
     let threads = helpers.min(items.len().div_ceil(RUN));
     let claimed = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
-    let done = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let _sampled = crate::stack_sampler::helper();
-                    let mut seen = Vec::new();
-                    loop {
-                        let start = claimed.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
-                        if start >= items.len() {
-                            break;
-                        }
-                        for (index, item) in items.iter().enumerate().skip(start).take(RUN) {
-                            let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
-                            seen.push((index, observe(item)));
-                        }
-                    }
-                    seen
-                })
-            })
-            .collect();
-        let done = meanwhile();
-        for handle in handles {
-            match handle.join() {
-                Ok(seen) => {
-                    for (index, result) in seen {
-                        results[index] = Some(result);
-                    }
+    let chunks: std::sync::Mutex<Vec<Vec<(usize, io::Result<U>)>>> =
+        std::sync::Mutex::new(Vec::with_capacity(threads));
+    let done = crate::ordered_observation::run_scoped(
+        threads,
+        &|| {
+            let mut seen = Vec::new();
+            loop {
+                let start = claimed.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
+                if start >= items.len() {
+                    break;
                 }
-                Err(panic) => std::panic::resume_unwind(panic),
+                for (index, item) in items.iter().enumerate().skip(start).take(RUN) {
+                    let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                    seen.push((index, observe(item)));
+                }
             }
+            chunks.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
+        },
+        meanwhile,
+    );
+    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
+    for seen in chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (index, result) in seen {
+            results[index] = Some(result);
         }
-        done
-    });
+    }
     let observed = results
         .into_iter()
         .map(|result| {
@@ -822,40 +814,32 @@ fn observe_read_back_grouped_while<T: Sync, U: Send, M, K: PartialEq + ?Sized>(
     }
     let threads = helpers.min(units.len());
     let claimed = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
-    let done = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let _sampled = crate::stack_sampler::helper();
-                    let mut seen = Vec::new();
-                    loop {
-                        let unit = claimed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(range) = units.get(unit) else {
-                            break;
-                        };
-                        for index in range.clone() {
-                            let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
-                            seen.push((index, observe(&items[index])));
-                        }
-                    }
-                    seen
-                })
-            })
-            .collect();
-        let done = meanwhile();
-        for handle in handles {
-            match handle.join() {
-                Ok(seen) => {
-                    for (index, result) in seen {
-                        results[index] = Some(result);
-                    }
+    let chunks: std::sync::Mutex<Vec<Vec<(usize, io::Result<U>)>>> =
+        std::sync::Mutex::new(Vec::with_capacity(threads));
+    let done = crate::ordered_observation::run_scoped(
+        threads,
+        &|| {
+            let mut seen = Vec::new();
+            loop {
+                let unit = claimed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(range) = units.get(unit) else {
+                    break;
+                };
+                for index in range.clone() {
+                    let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                    seen.push((index, observe(&items[index])));
                 }
-                Err(panic) => std::panic::resume_unwind(panic),
             }
+            chunks.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
+        },
+        meanwhile,
+    );
+    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
+    for seen in chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (index, result) in seen {
+            results[index] = Some(result);
         }
-        done
-    });
+    }
     let observed = results
         .into_iter()
         .map(|result| {

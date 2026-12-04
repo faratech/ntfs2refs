@@ -602,7 +602,7 @@ fn set_read_only_in_layout(
     // read-only; its table is written with the disk offline and writable.
     let attributes = attributes_raw(&disk, &mut events)?;
     if attributes & READ_ONLY != 0 {
-        set_attributes(&disk, OFFLINE, &mut events)?;
+        set_attributes(&disk, attributes & !READ_ONLY, &mut events)?;
     }
     let mut table = control(
         &disk,
@@ -781,27 +781,62 @@ fn read_only_on_disk_through_mode(
         }
         Ok(())
     };
+    const MAX_GPT_ENTRY_ARRAY_BYTES: u64 = 16 * 1024 * 1024;
     let mut primary = read(sector, sector as usize)?;
+    if primary.bytes().len() < 92 || &primary.bytes()[..8] != b"EFI PART" {
+        return Err(invalid("primary GPT header signature differs"));
+    }
+    let primary_header_size = layout::u32_at(primary.bytes(), 12)? as usize;
+    if !(92..=primary.bytes().len()).contains(&primary_header_size) {
+        return Err(invalid("primary GPT header size differs"));
+    }
     let alternate = layout::u64_at(primary.bytes(), 32)?;
+    let alternate_offset = alternate
+        .checked_mul(sector)
+        .ok_or_else(|| invalid("backup GPT header offset overflow"))?;
     let mut headers = vec![(1u64, primary)];
-    headers.push((alternate, read(alternate * sector, sector as usize)?));
+    headers.push((alternate, read(alternate_offset, sector as usize)?));
+    let mut any_changed = false;
     for (header_lba, header) in &mut headers {
+        if header.bytes().len() < 92 || &header.bytes()[..8] != b"EFI PART" {
+            return Err(invalid("GPT header signature differs"));
+        }
         let entries_lba = layout::u64_at(header.bytes(), 72)?;
-        let array = layout::u32_at(header.bytes(), 80)? as u64
-            * u64::from(layout::u32_at(header.bytes(), 84)?);
-        let array_bytes = array.div_ceil(sector) * sector;
-        let mut entries = read(entries_lba * sector, array_bytes as usize)?;
-        mark_on_disk_gpt(
+        let entries_offset = entries_lba
+            .checked_mul(sector)
+            .ok_or_else(|| invalid("GPT entry array offset overflow"))?;
+        let header_offset = header_lba
+            .checked_mul(sector)
+            .ok_or_else(|| invalid("GPT header offset overflow"))?;
+        let array = u64::from(layout::u32_at(header.bytes(), 80)?)
+            .checked_mul(u64::from(layout::u32_at(header.bytes(), 84)?))
+            .ok_or_else(|| invalid("GPT entry array size overflow"))?;
+        let array_bytes = array
+            .div_ceil(sector)
+            .checked_mul(sector)
+            .ok_or_else(|| invalid("GPT entry array aligned size overflow"))?;
+        if array_bytes == 0 || array_bytes > MAX_GPT_ENTRY_ARRAY_BYTES {
+            return Err(invalid("GPT entry array size out of bounds"));
+        }
+        let array_len = usize::try_from(array_bytes)
+            .map_err(|_| invalid("GPT entry array exceeds address space"))?;
+        let mut entries = read(entries_offset, array_len)?;
+        if mark_on_disk_gpt(
             header.bytes(),
             entries.bytes(),
             sector,
             source_offset,
             read_only,
-        )?;
-        write(&mut entries, entries_lba * sector)?;
-        write(header, *header_lba * sector)?;
+        )? {
+            write(&mut entries, entries_offset)?;
+            write(header, header_offset)?;
+            any_changed = true;
+        }
     }
-    disk.sync_all()
+    if any_changed {
+        disk.sync_all()?;
+    }
+    Ok(())
 }
 
 fn mark_in_table(table: &mut Vec<u8>, source_offset: u64, read_only: bool) -> io::Result<bool> {

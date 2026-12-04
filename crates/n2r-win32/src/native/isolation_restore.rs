@@ -380,6 +380,7 @@ impl GeneralFrozenPartition {
         close_file(management, "close-general-management", events)?;
         Ok(Self {
             file,
+            file_overlapped: false,
             binding,
             frozen_state: frozen_state.clone(),
             position: 0,

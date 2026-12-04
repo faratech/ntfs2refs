@@ -455,52 +455,60 @@ fn write_staged(
     let _sampled = n2r_win32::stack_sampler::helper();
     let reported = target.io_profile().queue_depth;
     if overlapped_depth >= 2 && reported >= 2 {
-        if let Ok(mut queue) = target.open_overlapped_writer(overlapped_depth) {
-            // From the disk's reported depth, as many in flight as the
-            // measured throughput rewards, never more than the slots leased.
-            let mut depth = n2r_win32::io_profile::DepthTuner::new(reported, queue.slots());
-            queue.set_limit(depth.depth());
-            let mut writes = 0u64;
-            while let Ok(item) =
-                n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || staged.recv())
-            {
-                let Stage {
-                    offset,
-                    length,
-                    bytes,
-                    first,
-                    last,
-                } = match item {
-                    Staged::Hold => {
-                        queue
-                            .drain()
-                            .context("apply: draining overlapped writes before lab hold")?;
-                        n2r_win32::lab_hold::reached("apply-mid-ranges");
-                        continue;
-                    }
-                    Staged::Write(stage) => stage,
-                };
-                let context = || {
-                    format!(
-                        "apply: writing {length} bytes at source offset {offset} (changed ranges {first} to {last})"
-                    )
-                };
+        match target.open_overlapped_writer(overlapped_depth) {
+            Ok(mut queue) => {
+                // From the disk's reported depth, as many in flight as the
+                // measured throughput rewards, never more than the slots leased.
+                let mut depth = n2r_win32::io_profile::DepthTuner::new(reported, queue.slots());
+                queue.set_limit(depth.depth());
+                let mut writes = 0u64;
+                while let Ok(item) = n2r_win32::perf::waited(
+                    n2r_win32::perf::Point::ApplyWriterWait,
+                    || staged.recv(),
+                ) {
+                    let Stage {
+                        offset,
+                        length,
+                        bytes,
+                        first,
+                        last,
+                    } = match item {
+                        Staged::Hold => {
+                            queue
+                                .drain()
+                                .context("apply: draining overlapped writes before lab hold")?;
+                            n2r_win32::lab_hold::reached("apply-mid-ranges");
+                            continue;
+                        }
+                        Staged::Write(stage) => stage,
+                    };
+                    let context = || {
+                        format!(
+                            "apply: writing {length} bytes at source offset {offset} (changed ranges {first} to {last})"
+                        )
+                    };
+                    queue
+                        .submit(offset, &bytes[..length])
+                        .with_context(context)?;
+                    writes += 1;
+                    queue.set_limit(depth.moved(length as u64));
+                    let _ = recycle.send(bytes);
+                }
                 queue
-                    .submit(offset, &bytes[..length])
-                    .with_context(context)?;
-                writes += 1;
-                queue.set_limit(depth.moved(length as u64));
-                let _ = recycle.send(bytes);
+                    .drain()
+                    .context("apply: draining overlapped writes at end of pass")?;
+                eprintln!(
+                    "apply-write-depth: {} writes in flight at the end, from {reported}, at most {}",
+                    depth.depth(),
+                    queue.slots()
+                );
+                return Ok(writes);
             }
-            queue
-                .drain()
-                .context("apply: draining overlapped writes at end of pass")?;
-            eprintln!(
-                "apply-write-depth: {} writes in flight at the end, from {reported}, at most {}",
-                depth.depth(),
-                queue.slots()
-            );
-            return Ok(writes);
+            Err(error) => {
+                eprintln!(
+                    "apply-write-depth: overlapped writer unavailable ({error}); using synchronous writes"
+                );
+            }
         }
     }
     let mut writes = 0u64;

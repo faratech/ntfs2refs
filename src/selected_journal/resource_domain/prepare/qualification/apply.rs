@@ -483,20 +483,33 @@ impl<'journal, 'domain, 'capture, 'proof, 'scope, 'expected>
         // worker while they are read, where the worker's second buffer can
         // be paid for as spare memory. `--verify thorough` and
         // `--recheck-everything` hash them on the reading thread, as before.
-        let hashed_behind = if n2r_win32::verify_policy::verifies_once() {
-            self.prepared
+        let (hashed_behind, two_lanes) = if n2r_win32::verify_policy::verifies_once() {
+            if let Ok(lease) = self
+                .prepared
                 .closure
                 .arena()
-                .reserve_spare_ram(n2r_win32::SELECTED_DIGEST_BEHIND_BYTES)
-                .ok()
+                .reserve_spare_ram(n2r_win32::SELECTED_DIGEST_TWO_LANES_BYTES)
+            {
+                (Some(lease), true)
+            } else {
+                (
+                    self.prepared
+                        .closure
+                        .arena()
+                        .reserve_spare_ram(n2r_win32::SELECTED_DIGEST_BEHIND_BYTES)
+                        .ok(),
+                    false,
+                )
+            }
         } else {
-            None
+            (None, false)
         };
         let mut target = prepared.inner._journal.begin_sealed_fresh_apply(
             source,
             index.policy(),
             &pins,
             hashed_behind.is_some(),
+            two_lanes,
             events,
         )?;
         drop(hashed_behind);

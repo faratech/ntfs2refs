@@ -298,6 +298,10 @@ fn selected_digest<R: Read + Seek>(
 /// holds anyway, to have the selected digest computed on a worker thread
 /// (`hashed_behind`): the worker's second buffer.
 pub const SELECTED_DIGEST_BEHIND_BYTES: u64 = MAX_IO as u64;
+/// Spare RAM needed for two-lane OLD verification (`selected_digest_two_lanes`):
+/// 1 extra read lane (4 MiB) + 4 ahead buffers (16 MiB) + 2 `HashedBehind`
+/// buffers (8 MiB) = 7 * `MAX_IO` (28 MiB).
+pub const SELECTED_DIGEST_TWO_LANES_BYTES: u64 = 7 * MAX_IO as u64;
 
 /// [`selected_digest`] for a source that reads ahead: `reach(source, end)`
 /// is told, at the first of each group of ranges that lie close together,
@@ -507,9 +511,12 @@ fn selected_digest_two_lanes(
                 drain_one(pending, hash, consumed)?;
             }
             let side = usize::from(*submitted % 2 == 1);
-            jobs[side]
-                .send((span.start, span.length))
-                .map_err(|_| io::Error::other("OLD verification reader thread stopped"))?;
+            if jobs[side].send((span.start, span.length)).is_err() {
+                while !pending.is_empty() {
+                    drain_one(pending, hash, consumed)?;
+                }
+                return Err(io::Error::other("OLD verification reader thread stopped"));
+            }
             pending.push_back(span);
             *submitted += 1;
             Ok(())
@@ -729,11 +736,10 @@ impl Drop for OverlappedSlot {
     }
 }
 
-/// Bounded asynchronous write queue over an exclusively held offline writable
+/// Bounded asynchronous write queue over the exclusively held offline writable
 /// disk handle (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`).
 pub struct OverlappedPagedWriter<'w, 's> {
     writer: &'w mut BorrowedPagedWriter<'s>,
-    file: File,
     slots: Vec<OverlappedSlot>,
     free: Vec<usize>,
     in_flight: std::collections::VecDeque<usize>,
@@ -744,18 +750,11 @@ pub struct OverlappedPagedWriter<'w, 's> {
 
 impl<'w, 's> OverlappedPagedWriter<'w, 's> {
     fn open(writer: &'w mut BorrowedPagedWriter<'s>, depth: usize) -> io::Result<Self> {
-        if writer.poisoned || depth < 2 {
+        if writer.poisoned || depth < 2 || !writer.source.file_overlapped {
             return Err(invalid(
-                "overlapped paged writer requires an unpoisoned writer and depth >= 2",
+                "overlapped paged writer requires an unpoisoned overlapped writer and depth >= 2",
             ));
         }
-        let path = format!("\\\\.\\PhysicalDrive{}", writer.source.binding.disk_number);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(3)
-            .custom_flags(0x6000_0000) // FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED
-            .open(&path)?;
         let mut slots = Vec::with_capacity(depth);
         let mut free = Vec::with_capacity(depth);
         for index in 0..depth {
@@ -786,7 +785,6 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
         }
         Ok(Self {
             writer,
-            file,
             slots,
             free,
             in_flight: std::collections::VecDeque::with_capacity(depth),
@@ -816,7 +814,7 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
         // pinned in heap allocations and have not moved since `WriteFile`.
         let ok = unsafe {
             windows_sys::Win32::System::IO::GetOverlappedResult(
-                self.file.as_raw_handle(),
+                self.writer.source.file.as_raw_handle(),
                 slot.overlapped.as_mut(),
                 &mut transferred,
                 1,
@@ -856,7 +854,7 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
             // SAFETY: must wait for every pending IRP before dropping its OVERLAPPED/buffer.
             unsafe {
                 windows_sys::Win32::System::IO::GetOverlappedResult(
-                    self.file.as_raw_handle(),
+                    self.writer.source.file.as_raw_handle(),
                     slot.overlapped.as_mut(),
                     &mut transferred,
                     1,
@@ -934,19 +932,37 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
         slot.overlapped.Anonymous.Anonymous.OffsetHigh = (disk_offset >> 32) as u32;
         slot.overlapped.hEvent = slot.event;
         self.writer.requested = attempted;
-        let mut written_now = 0u32;
-        // SAFETY: `self.file` is opened with FILE_FLAG_OVERLAPPED; `slot.buffer`
-        // is 4 KiB-aligned and heap-pinned; `slot.overlapped` is heap-pinned.
+        // SAFETY: `self.writer.source.file` is opened with FILE_FLAG_OVERLAPPED;
+        // `slot.buffer` and `slot.overlapped` are heap-pinned; `lpNumberOfBytesWritten`
+        // is NULL per Win32 overlapped WriteFile contract.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::WriteFile(
-                self.file.as_raw_handle(),
+                self.writer.source.file.as_raw_handle(),
                 slot.buffer.bytes_mut().as_ptr(),
                 input.len() as u32,
-                &mut written_now,
+                std::ptr::null_mut(),
                 slot.overlapped.as_mut(),
             )
         };
         if ok != 0 {
+            let mut written_now = 0u32;
+            // SAFETY: synchronous completion on overlapped handle; query transferred count.
+            let done = unsafe {
+                windows_sys::Win32::System::IO::GetOverlappedResult(
+                    self.writer.source.file.as_raw_handle(),
+                    slot.overlapped.as_mut(),
+                    &mut written_now,
+                    0,
+                )
+            };
+            if done == 0 {
+                let err = io::Error::last_os_error();
+                self.writer.poisoned = true;
+                self.writer.source.ahead.clear();
+                self.free.push(slot_idx);
+                self.drain_ignoring_errors();
+                return Err(err);
+            }
             if written_now as usize != input.len() {
                 self.writer.poisoned = true;
                 self.writer.source.ahead.clear();
@@ -1053,11 +1069,20 @@ impl Write for BorrowedPagedWriter<'_> {
         crate::perf::add_bytes(crate::perf::Point::DeviceWrite, input.len() as u64);
         self.source.buffer.bytes_mut()[..input.len()].copy_from_slice(input);
         self.requested = attempted;
-        match std::os::windows::fs::FileExt::seek_write(
-            &self.source.file,
-            &self.source.buffer.bytes_mut()[..input.len()],
-            offset,
-        ) {
+        let write_result = if self.source.file_overlapped {
+            super::overlapped_write_at(
+                &self.source.file,
+                &self.source.buffer.bytes_mut()[..input.len()],
+                offset,
+            )
+        } else {
+            std::os::windows::fs::FileExt::seek_write(
+                &self.source.file,
+                &self.source.buffer.bytes_mut()[..input.len()],
+                offset,
+            )
+        };
+        match write_result {
             Ok(count) if count == input.len() => {
                 self.written += count as u64;
                 let at = self.source.position;
@@ -1992,8 +2017,10 @@ impl GeneralFrozenPartition {
         }
         let mut expected = before;
         expected.disk_attributes = OFFLINE | READ_ONLY;
-        set_attributes(&self.file, OFFLINE | READ_ONLY, events)?;
-        if general_disk_state(&self.file, &self.binding, events)? != expected {
+        super::set_attributes_mode(&self.file, OFFLINE | READ_ONLY, self.file_overlapped, events)?;
+        if super::general_disk_state_mode(&self.file, &self.binding, self.file_overlapped, events)?
+            != expected
+        {
             return Err(invalid(
                 "handoff read-only reseal identity or attributes differ",
             ));
@@ -2008,6 +2035,7 @@ impl GeneralFrozenPartition {
             return Err(invalid("handoff readonly source handle route differs"));
         }
         self.file = readonly;
+        self.file_overlapped = false;
         self.frozen_state = expected;
         self.freeze_observation = None;
         Ok(())
@@ -2042,8 +2070,10 @@ impl GeneralFrozenPartition {
         }
         let mut expected = before;
         expected.disk_attributes = OFFLINE | READ_ONLY;
-        set_attributes(&self.file, OFFLINE | READ_ONLY, events)?;
-        if general_disk_state(&self.file, &self.binding, events)? != expected {
+        super::set_attributes_mode(&self.file, OFFLINE | READ_ONLY, self.file_overlapped, events)?;
+        if super::general_disk_state_mode(&self.file, &self.binding, self.file_overlapped, events)?
+            != expected
+        {
             return Err(invalid(
                 "before the handoff: read-only reseal identity or attributes differ",
             ));
@@ -2056,6 +2086,7 @@ impl GeneralFrozenPartition {
             ));
         }
         self.file = readonly;
+        self.file_overlapped = false;
         self.frozen_state = expected;
         self.freeze_observation = None;
         Ok(())
@@ -2311,6 +2342,7 @@ impl GeneralFrozenPartition {
         journal: &mut File,
         pins: &PagedRecoveryPins<'_>,
         hashed_behind: bool,
+        two_lanes: bool,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<BorrowedPagedWriter<'a>> {
         pins.journal_binding.validate()?;
@@ -2342,7 +2374,7 @@ impl GeneralFrozenPartition {
         check_clear_lifecycle(journal)?;
         // Open a second read lane before the parallel scope if the disk
         // supports concurrent reads so OLD verification runs at QD=2.
-        let mut extra_lane = if hashed_behind && self.io_profile().queue_depth >= 2 {
+        let mut extra_lane = if two_lanes && self.io_profile().queue_depth >= 2 {
             self.read_lanes_if_available(1, events)?
                 .and_then(|mut lanes| lanes.pop())
         } else {
@@ -2452,13 +2484,14 @@ impl GeneralFrozenPartition {
         // read back or any marker follows. A write-through write waited for
         // the disk each time: 309,578 of them, 50 s on the full Windows
         // volume (owner's decision, 2026-11-21, #249).
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
         let gate = OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(1)
-            .custom_flags(super::UNBUFFERED_WRITER_FLAGS)
+            .custom_flags(super::UNBUFFERED_WRITER_FLAGS | FILE_FLAG_OVERLAPPED)
             .open(&path)?;
-        if general_disk_state(&gate, &self.binding, events)? != before {
+        if super::general_disk_state_mode(&gate, &self.binding, true, events)? != before {
             return Err(invalid(
                 "fresh exclusive source gate differs from the frozen source",
             ));
@@ -2500,26 +2533,28 @@ impl GeneralFrozenPartition {
             native_error: None,
             output: b"AP flushed and read back before source writable transition".to_vec(),
         });
-        if general_disk_state(&gate, &self.binding, events)? != before {
+        if super::general_disk_state_mode(&gate, &self.binding, true, events)? != before {
             return Err(invalid(
                 "source changed after durable AP; reopen protected recovery",
             ));
         }
         let mut expected = before.clone();
         expected.disk_attributes = OFFLINE;
-        let transition = set_attributes(&gate, OFFLINE, events).and_then(|()| {
-            if general_disk_state(&gate, &self.binding, events)? != expected {
+        let transition = super::set_attributes_mode(&gate, OFFLINE, true, events).and_then(|()| {
+            if super::general_disk_state_mode(&gate, &self.binding, true, events)? != expected {
                 return Err(invalid("fresh paged activation lost offline exclusion"));
             }
             Ok(())
         });
         if let Err(error) = transition {
-            let restored = set_attributes(&gate, OFFLINE | READ_ONLY, events).and_then(|()| {
-                if general_disk_state(&gate, &self.binding, events)? != before {
-                    return Err(invalid("fresh paged activation protection restore differs"));
-                }
-                Ok(())
-            });
+            let restored = super::set_attributes_mode(&gate, OFFLINE | READ_ONLY, true, events)
+                .and_then(|()| {
+                    if super::general_disk_state_mode(&gate, &self.binding, true, events)? != before
+                    {
+                        return Err(invalid("fresh paged activation protection restore differs"));
+                    }
+                    Ok(())
+                });
             return match restored {
                 Ok(()) => Err(io::Error::new(
                     error.kind(),
@@ -2536,6 +2571,7 @@ impl GeneralFrozenPartition {
             };
         }
         self.file = gate;
+        self.file_overlapped = true;
         self.frozen_state = expected;
         Ok(BorrowedPagedWriter {
             source: self,

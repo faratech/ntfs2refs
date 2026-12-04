@@ -708,23 +708,30 @@ fn mark_on_disk_gpt(
 /// is what every way out of the offline state does.
 fn read_only_on_disk_only(disk_number: u32, source_offset: u64, read_only: bool) -> io::Result<()> {
     let disk = device_file(&format!("\\\\.\\PhysicalDrive{disk_number}"), true, false)?;
-    read_only_on_disk_through(&disk, source_offset, read_only)
+    read_only_on_disk_through_mode(&disk, source_offset, read_only, false)
 }
 
 /// [`read_only_on_disk_only`] through an open handle of the disk: the run's
 /// own, which holds the disk exclusively while it writes it, so that a
 /// second writer is refused (lab ns35: os error 32). The handle may be
-/// unbuffered: every transfer is whole sectors from sector-aligned memory.
-fn read_only_on_disk_through(disk: &File, source_offset: u64, read_only: bool) -> io::Result<()> {
+/// unbuffered or overlapped: every transfer is whole sectors from
+/// sector-aligned memory.
+fn read_only_on_disk_through_mode(
+    disk: &File,
+    source_offset: u64,
+    read_only: bool,
+    overlapped: bool,
+) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut events = Vec::new();
     // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: BytesPerSector at byte 20.
-    let geometry = control(
+    let geometry = super::control_mode(
         disk,
         "same-disk-geometry",
         0x0007_00A0,
         &[],
         256,
+        overlapped,
         &mut events,
     )?;
     let sector = u64::from(layout::u32_at(&geometry, 20)?);
@@ -753,14 +760,22 @@ fn read_only_on_disk_through(disk: &File, source_offset: u64, read_only: bool) -
     }
     let read = |offset: u64, length: usize| -> io::Result<Aligned> {
         let mut buffer = Aligned::new(length);
-        let got = disk.seek_read(buffer.bytes(), offset)?;
+        let got = if overlapped {
+            super::overlapped_read_at(disk, buffer.bytes(), offset)?
+        } else {
+            disk.seek_read(buffer.bytes(), offset)?
+        };
         if got != length {
             return Err(invalid("short read of the GPT"));
         }
         Ok(buffer)
     };
     let write = |buffer: &mut Aligned, offset: u64| -> io::Result<()> {
-        let put = disk.seek_write(buffer.bytes(), offset)?;
+        let put = if overlapped {
+            super::overlapped_write_at(disk, buffer.bytes(), offset)?
+        } else {
+            disk.seek_write(buffer.bytes(), offset)?
+        };
         if put != buffer.length {
             return Err(invalid("short write of the GPT"));
         }
@@ -976,8 +991,20 @@ pub fn is_same_disk(disk_number: u32) -> bool {
 }
 
 /// The disk number of an open disk handle.
-fn disk_number_of(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u32> {
-    let device = control(file, "same-disk-device-number", DEVICE, &[], 12, events)?;
+fn disk_number_of_mode(
+    file: &File,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<u32> {
+    let device = super::control_mode(
+        file,
+        "same-disk-device-number",
+        DEVICE,
+        &[],
+        12,
+        overlapped,
+        events,
+    )?;
     if device.len() != 12 {
         return Err(invalid("storage device number differs"));
     }
@@ -986,8 +1013,16 @@ fn disk_number_of(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u32>
 
 /// The source's attributes where `file` is the disk of the active exclusion.
 pub(super) fn attributes_of(file: &File, events: &mut Vec<NativeEvent>) -> Option<io::Result<u64>> {
+    attributes_of_mode(file, false, events)
+}
+
+pub(super) fn attributes_of_mode(
+    file: &File,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> Option<io::Result<u64>> {
     let exclusion = active()?;
-    match disk_number_of(file, events) {
+    match disk_number_of_mode(file, overlapped, events) {
         Ok(number) if number == exclusion.disk_number => Some(exclusion.read()),
         Ok(_) => None,
         Err(error) => Some(Err(error)),
@@ -996,19 +1031,20 @@ pub(super) fn attributes_of(file: &File, events: &mut Vec<NativeEvent>) -> Optio
 
 /// The transition of the source's attributes where `file` is the disk of
 /// the active exclusion: the source's volume, then the record.
-pub(super) fn set_attributes_of(
+pub(super) fn set_attributes_of_mode(
     file: &File,
     value: u64,
+    overlapped: bool,
     events: &mut Vec<NativeEvent>,
 ) -> Option<io::Result<()>> {
     let exclusion = active()?;
-    match disk_number_of(file, events) {
+    match disk_number_of_mode(file, overlapped, events) {
         Ok(number) if number == exclusion.disk_number => {}
         Ok(_) => return None,
         Err(error) => return Some(Err(error)),
     }
     Some((|| {
-        let real = attributes_raw(file, events)?;
+        let real = super::attributes_raw_mode(file, overlapped, events)?;
         if real != 0 {
             return Err(invalid(&format!(
                 "the disk of a same-disk run has to stay online and writable; it has attributes {real:#x}"
@@ -1040,7 +1076,7 @@ pub(super) fn set_attributes_of(
             // read-only, Windows wrote it to the disk itself, and the run may
             // hold the disk exclusively by then (ns34: os error 32).
             if !read_only {
-                read_only_on_disk_through(file, exclusion.source_offset, true)?;
+                read_only_on_disk_through_mode(file, exclusion.source_offset, true, overlapped)?;
             }
         } else {
             // Through the lock while it is held: the volume is not opened,

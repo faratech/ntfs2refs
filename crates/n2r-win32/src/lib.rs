@@ -173,6 +173,7 @@ pub use native::{
     MountPathObservation, NativeEvent, NativeSourceObservationOrigin, OfflinePartition,
     PagedPolicyIndexBuilder, PagedPolicyIndexFacts, PagedPolicyIndexRow, PagedRecoveryDirection,
     PagedRecoveryPins, PartitionSnapshot, ReadOnlyDiskAllowed, SELECTED_DIGEST_BEHIND_BYTES,
+    SELECTED_DIGEST_TWO_LANES_BYTES,
     SourceCacheContinuity, SourceCacheFingerprintDomain, SourceCacheFingerprintMismatch,
     SourceCacheRefreshDomain, SourceCacheRefreshRow, WritePolicy, allow_read_only_disk,
     capture_mount_paths_for_journal, capture_mount_paths_general, current_windows_directory,

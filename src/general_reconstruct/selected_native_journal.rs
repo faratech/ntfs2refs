@@ -479,13 +479,19 @@ impl NativeSelectedJournal {
         policy: n2r_win32::HeldPagedWritePolicy,
         pins: &n2r_win32::PagedRecoveryPins<'_>,
         hashed_behind: bool,
+        two_lanes: bool,
         events: &mut Vec<n2r_win32::NativeEvent>,
     ) -> Result<n2r_win32::BorrowedPagedWriter<'a>> {
         self.require_prepared_body_seal()?;
         match &mut self.storage {
-            Storage::Buffered(file) => {
-                Ok(source.begin_paged_fresh_apply(policy, file, pins, hashed_behind, events)?)
-            }
+            Storage::Buffered(file) => Ok(source.begin_paged_fresh_apply(
+                policy,
+                file,
+                pins,
+                hashed_behind,
+                two_lanes,
+                events,
+            )?),
             _ => anyhow::bail!("sealed markerless journal owner absent"),
         }
     }

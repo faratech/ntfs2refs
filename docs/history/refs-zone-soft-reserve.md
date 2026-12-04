@@ -325,3 +325,16 @@ rest caches it gives back when memory is short. Its working files on C:
 took 0.9 GB. Not shown by it: a 10 TB running Windows volume (the
 running-Windows route has been converted at 62 GB), or 10 TB of written
 data (the allocated files read as zeros).
+
+## A 10 TB running Windows C:, 2026-12-03
+
+The reference Windows' disk merged into a standalone thin disk, grown to
+10 TB, its recovery partition moved to the end and C: extended to
+10,237.69 GB (VM ntfs2refs-big-c, checkpoint N2R-Qualification-NTFS-big-c-10tb).
+Converted on its own disk with no second disk (ns49-c-10tb, build
+0935766e): 30.3 GB in 191,425 objects; the recovery environment staged at
+19:33:58, Windows back at 20:02:47 with C: ReFS and Healthy, the working
+partition given back and C: its full size again; listing comparison PASSED.
+The first try (ns48) was refused before anything changed because the C:
+extended to its maximum less 2 GB was not whole 4 KiB units long (#361); C:
+was aligned to 64 MiB for the second.

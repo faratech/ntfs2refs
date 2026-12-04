@@ -247,7 +247,7 @@ pub(crate) fn refuse_frozen_source(raw: &PagedInspection, ram_bytes: u64) -> Res
     let have =
         n2r_win32::resource_native::memory_limit().map_or(ram_bytes, |limit| limit.max(ram_bytes));
     if needed > have {
-        match short_of_memory(free_memory_for(needed), free_memory_for(have)) {
+        match short_of_memory(free_memory_for(needed), free_memory_for(ram_bytes)) {
             Short::GoesOn(note) => println!("Note: {note}"),
             Short::Refused(refusal) => bail!(
                 "the volume has {files} file(s), {directories} directories and {streams} data stream(s): {refusal}. Nothing on it was changed"

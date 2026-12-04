@@ -883,11 +883,21 @@ pub struct SourceRamLease {
 impl SourceRamLease {
     /// How much working memory this lease holds.
     pub(crate) fn held_bytes(&self) -> u64 {
+        if self.bytes == 0
+            && let Some(lease) = self._arena_ram.as_ref()
+        {
+            return lease.held_bytes();
+        }
         self.bytes
     }
     /// Return only verified unused RAM while retaining the same local/global
     /// owner. The source ledger and shared arena receive exactly one credit.
     pub fn shrink_to(&mut self, bytes: u64) -> Result<()> {
+        if self.bytes == 0
+            && let Some(lease) = self._arena_ram.as_mut()
+        {
+            return lease.shrink_to(bytes);
+        }
         ensure!(
             bytes <= self.bytes,
             "source RAM lease cannot grow by shrinking"
@@ -1731,6 +1741,11 @@ impl PagedMetadataRange {
             return Ok(());
         }
         let scratch = self._ram.scratch.clone();
+        // When all chunks are already kept, drop them before requesting the
+        // full resident cache so we do not temporarily double-hold `logical_bytes`.
+        if all_kept {
+            self.decoded.borrow_mut().kept.clear();
+        }
         let Some(mut cache) =
             ResidentMetadataCache::try_new(self.pin.purpose, self.pin.logical_bytes, &scratch)
         else {

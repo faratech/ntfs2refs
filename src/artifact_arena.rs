@@ -2457,7 +2457,16 @@ impl ArtifactArena {
             self.speed_budget()
         };
         ensure!(!state.ram_poisoned, "RAM ledger poisoned");
-        if !state.spare.asked_with_caches(ceiling, held, caches, bytes) {
+        let granted = if temporary {
+            let non_cache = held.saturating_sub(caches);
+            let within_budget = held
+                .checked_add(bytes)
+                .is_some_and(|total| total <= ceiling);
+            within_budget && spare_fits(ceiling, non_cache, bytes, state.spare.beside())
+        } else {
+            state.spare.asked_with_caches(ceiling, held, caches, bytes)
+        };
+        if !granted {
             if temporary {
                 n2r_win32::perf::add_call(n2r_win32::perf::Point::TemporaryRefusal);
             }
@@ -2476,7 +2485,7 @@ impl ArtifactArena {
             bytes,
             optional: false,
             cache: false,
-            spare: true,
+            spare: !temporary,
             site,
         })
     }

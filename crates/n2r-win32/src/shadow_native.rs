@@ -4679,7 +4679,7 @@ pub(crate) fn observe_general_layout_residuals_readonly_domain(
             let count = expected.length as usize;
             file.read_exact(&mut buffer[..count])?;
             if file.read(&mut buffer[..1])? != 0
-                || hex::encode(Sha256::digest(&buffer[..count])) != expected.sha256
+                || hex::encode(crate::content_digest::sha256(&buffer[..count])?) != expected.sha256
                 || repeat_snapshot(&file, after_stream) != *after_stream
             {
                 return Err(invalid(

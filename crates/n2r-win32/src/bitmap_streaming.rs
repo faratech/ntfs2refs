@@ -4,10 +4,10 @@
 use crate::{
     attestation::IoctlQuery,
     bitmap_paging::{MORE_DATA, PageProof, page_input},
+    sha256_native::{Sha256, digest as sha256_digest},
     stream_layout::GET_BITMAP,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::io;
 
 pub const PAGE_DATA_BYTES: usize = 1024 * 1024;
@@ -261,9 +261,10 @@ pub struct Collector {
     limits: Limits,
     previous_start: u64,
     previous: Vec<u8>,
-    data_hash: Sha256,
-    canonical_hash: Sha256,
-    transcript: Sha256,
+    data_hash: Option<Sha256>,
+    canonical_hash: Option<Sha256>,
+    transcript: Option<Sha256>,
+    finalized: Option<([u8; 32], [u8; 32], [u8; 32])>,
     pages: u64,
     returned: u64,
     allocated: u64,
@@ -293,9 +294,10 @@ impl Collector {
             limits,
             previous_start: 0,
             previous: Vec::new(),
-            data_hash: Sha256::new(),
-            canonical_hash: Sha256::new(),
-            transcript: Sha256::new(),
+            data_hash: Some(Sha256::new()?),
+            canonical_hash: Some(Sha256::new()?),
+            transcript: Some(Sha256::new()?),
+            finalized: None,
             pages: 0,
             returned: 0,
             allocated: 0,
@@ -424,14 +426,17 @@ impl Collector {
         if self.poisoned || !self.complete || self.pages == 0 {
             return Err(bad("streaming bitmap observation is incomplete"));
         }
+        let (data_sha, canonical_sha, transcript_sha) = self
+            .finalized
+            .ok_or_else(|| bad("streaming bitmap digests absent"))?;
         Ok(Summary {
             encoding: "streamed-volume-bitmap-v1".into(),
             cluster_count: self.expected,
             declared_clusters: self.declared.ok_or_else(|| bad("bitmap domain absent"))?,
             bitmap_bytes: self.expected.div_ceil(8),
-            bitmap_data_sha256: hex::encode(self.data_hash.clone().finalize()),
-            canonical_bitmap_sha256: hex::encode(self.canonical_hash.clone().finalize()),
-            page_transcript_sha256: hex::encode(self.transcript.clone().finalize()),
+            bitmap_data_sha256: hex::encode(data_sha),
+            canonical_bitmap_sha256: hex::encode(canonical_sha),
+            page_transcript_sha256: hex::encode(transcript_sha),
             pages: self.pages,
             returned_bytes: self.returned,
             allocated_clusters: self.allocated,
@@ -629,30 +634,39 @@ impl Collector {
             .bytes
             .get(16 + overlap..16 + count)
             .ok_or_else(|| bad("truncated bitmap coverage"))?;
+        let data_hash = self
+            .data_hash
+            .as_mut()
+            .ok_or_else(|| bad("streaming bitmap already finalized"))?;
+        let canonical_hash = self
+            .canonical_hash
+            .as_mut()
+            .ok_or_else(|| bad("streaming bitmap already finalized"))?;
+        let transcript = self
+            .transcript
+            .as_mut()
+            .ok_or_else(|| bad("streaming bitmap already finalized"))?;
         if self.declared.is_none() {
-            self.canonical_hash.update([0; 8]);
-            self.canonical_hash.update(end.to_le_bytes());
+            canonical_hash.update(&[0; 8])?;
+            canonical_hash.update(&end.to_le_bytes())?;
             self.declared = Some(end);
         }
-        self.data_hash.update(new_bytes);
-        self.canonical_hash.update(new_bytes);
-        self.consume_bits(new_bytes, self.covered)?;
+        data_hash.update(new_bytes)?;
+        canonical_hash.update(new_bytes)?;
         let proof = PageProof {
             input: query.input.clone(),
             response_header: query.bytes[..16].try_into().unwrap(),
             response_bytes: query.bytes.len(),
             native_error: query.native_error,
-            response_sha256: hex::encode(Sha256::digest(&query.bytes)),
+            response_sha256: hex::encode(sha256_digest(&query.bytes)?),
         };
         // Fixed binary framing of actual request/response observations.
-        self.transcript
-            .update((query.input.len() as u64).to_le_bytes());
-        self.transcript.update(&query.input);
-        self.transcript
-            .update((query.bytes.len() as u64).to_le_bytes());
-        self.transcript
-            .update(query.native_error.unwrap_or(0).to_le_bytes());
-        self.transcript.update(&query.bytes);
+        transcript.update(&(query.input.len() as u64).to_le_bytes())?;
+        transcript.update(&query.input)?;
+        transcript.update(&(query.bytes.len() as u64).to_le_bytes())?;
+        transcript.update(&query.native_error.unwrap_or(0).to_le_bytes())?;
+        transcript.update(&query.bytes)?;
+        self.consume_bits(new_bytes, self.covered)?;
         on_page(&proof)?;
         self.previous.clear();
         self.previous
@@ -662,20 +676,41 @@ impl Collector {
         self.returned += query.bytes.len() as u64;
         self.pages += 1;
         self.complete = covered_end == end;
+        if self.complete {
+            let data_sha = self
+                .data_hash
+                .take()
+                .ok_or_else(|| bad("streaming bitmap data hash absent"))?
+                .finish()?;
+            let canonical_sha = self
+                .canonical_hash
+                .take()
+                .ok_or_else(|| bad("streaming bitmap canonical hash absent"))?
+                .finish()?;
+            let transcript_sha = self
+                .transcript
+                .take()
+                .ok_or_else(|| bad("streaming bitmap transcript hash absent"))?
+                .finish()?;
+            self.finalized = Some((data_sha, canonical_sha, transcript_sha));
+        }
         Ok(self.complete)
     }
     pub fn finish(self) -> io::Result<Summary> {
         if self.poisoned || !self.complete || self.pages == 0 {
             return Err(bad("streaming bitmap observation is incomplete"));
         }
+        let (data_sha, canonical_sha, transcript_sha) = self
+            .finalized
+            .ok_or_else(|| bad("streaming bitmap digests absent"))?;
         Ok(Summary {
             encoding: "streamed-volume-bitmap-v1".into(),
             cluster_count: self.expected,
             declared_clusters: self.declared.unwrap(),
             bitmap_bytes: self.expected.div_ceil(8),
-            bitmap_data_sha256: hex::encode(self.data_hash.finalize()),
-            canonical_bitmap_sha256: hex::encode(self.canonical_hash.finalize()),
-            page_transcript_sha256: hex::encode(self.transcript.finalize()),
+            bitmap_data_sha256: hex::encode(data_sha),
+            canonical_bitmap_sha256: hex::encode(canonical_sha),
+            page_transcript_sha256: hex::encode(transcript_sha),
             pages: self.pages,
             returned_bytes: self.returned,
             allocated_clusters: self.allocated,

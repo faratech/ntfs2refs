@@ -19,7 +19,6 @@
 //! finalized, cancelled or rolled back. A store that is dropped is left on
 //! the disk, so a run cut short keeps its working files for the way back.
 use crate::shadow_native::report_memory::{ReportMemoryAccountant, ReportMemoryLease};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -105,14 +104,14 @@ fn invalid(message: String) -> io::Error {
 
 /// SHA-256 and length of what `reader` holds from where it is.
 fn digest(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<(u64, String)> {
-    let mut hash = Sha256::new();
+    let mut hash = crate::sha256_native::Sha256::new()?;
     let mut bytes = 0u64;
     loop {
         let count = reader.read(buffer)?;
         if count == 0 {
-            return Ok((bytes, hex::encode(hash.finalize())));
+            return Ok((bytes, hex::encode(hash.finish()?)));
         }
-        hash.update(&buffer[..count]);
+        hash.update(&buffer[..count])?;
         bytes += count as u64;
     }
 }
@@ -222,7 +221,7 @@ impl PlainCopyStore {
         }
         let written = (|| {
             file.seek(SeekFrom::Start(offset))?;
-            let mut hash = Sha256::new();
+            let mut hash = crate::sha256_native::Sha256::new()?;
             let mut content = crate::content_digest::Hasher::new();
             let mut bytes = 0u64;
             loop {
@@ -239,7 +238,7 @@ impl PlainCopyStore {
                         key.record_number
                     )));
                 }
-                hash.update(&buffer[..count]);
+                hash.update(&buffer[..count])?;
                 content.update(&buffer[..count]);
                 file.write_all(&buffer[..count])?;
             }
@@ -250,7 +249,7 @@ impl PlainCopyStore {
                 )));
             }
             file.sync_all()?;
-            let sha256 = hex::encode(hash.finalize());
+            let sha256 = hex::encode(hash.finish()?);
             // Read back once, through the handle it was written with.
             file.seek(SeekFrom::Start(offset))?;
             let (read, read_sha256) = digest(&mut Read::by_ref(file).take(expected), buffer)?;
@@ -844,6 +843,7 @@ pub fn open_plain(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn key(record: u64, stream: &str) -> PlainCopyKey {
         PlainCopyKey {

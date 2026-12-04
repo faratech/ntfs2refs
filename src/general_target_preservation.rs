@@ -601,10 +601,9 @@ impl RawConsumptionHash {
             digest
         } else {
             // Every nonzero chunk, and the first actually observed zero chunk
-            // of each exact length, is hashed over all of its actual bytes.
-            let mut chunk_hash = n2r_win32::sha256_native::Sha256::new()?;
-            chunk_hash.update(bytes)?;
-            let digest = chunk_hash.finish()?;
+            // of each exact length, is hashed over all of its actual bytes,
+            // reusing the thread-local CNG SHA-256 handle.
+            let digest = n2r_win32::sha256_native::digest(bytes)?;
             self.counts.bytes_processed_by_inner_sha256 = self
                 .counts
                 .bytes_processed_by_inner_sha256

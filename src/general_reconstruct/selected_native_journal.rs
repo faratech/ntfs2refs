@@ -1149,23 +1149,22 @@ impl Read for NativeSelectedJournal {
 }
 impl Write for NativeSelectedJournal {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.prepared_body_sealed {
+        if self.prepared_body_sealed || self.fixed_length.is_some() {
             let position = self.stream_position()?;
-            if !position
-                .checked_add(bytes.len() as u64)
-                .is_some_and(|end| end <= 8192)
+            if self.prepared_body_sealed
+                && !position
+                    .checked_add(bytes.len() as u64)
+                    .is_some_and(|end| end <= 8192)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "sealed prepared journal permits marker writes only",
                 ));
             }
-        }
-        if let Some(length) = self.fixed_length {
-            let position = self.stream_position()?;
-            if !position
-                .checked_add(bytes.len() as u64)
-                .is_some_and(|end| end <= length)
+            if let Some(length) = self.fixed_length
+                && !position
+                    .checked_add(bytes.len() as u64)
+                    .is_some_and(|end| end <= length)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

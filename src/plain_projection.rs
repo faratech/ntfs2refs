@@ -1440,7 +1440,7 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
     // row; nothing is left out by inference afterwards.
     let left_out = crate::plain_consent::left_out_paths();
     for ordinal in 0..files.file_count() {
-        let file = files.file(ordinal)?;
+        let file = files.file_shared(ordinal)?;
         if ntfs_admission::paged::internal_role(files, &file)?.is_some() {
             continue;
         }

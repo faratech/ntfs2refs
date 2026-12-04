@@ -54,7 +54,7 @@ pub struct DescriptorRecord {
     pub ntfs_hash: Option<u32>,
     pub descriptor: Descriptor,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Descriptor {
     pub sha256: String,
     pub relative_hex: String,
@@ -73,7 +73,7 @@ pub enum AclState {
     Null,
     Present,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Acl {
     pub state: AclState,
     pub offset: usize,
@@ -81,7 +81,7 @@ pub struct Acl {
     pub revision: Option<u8>,
     pub aces: Vec<Ace>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ace {
     pub ace_type: u8,
     pub flags: u8,
@@ -168,7 +168,7 @@ impl PagedReconciliation {
             let raw = hex::decode(&record.descriptor.relative_hex)?;
             let parsed = parse_descriptor_with_limit(&raw, scratch.budget().record_bytes)?;
             ensure!(
-                serde_json::to_vec(&parsed)? == serde_json::to_vec(&record.descriptor)?,
+                parsed == record.descriptor,
                 "cached security descriptor parsed facts differ"
             );
             if ordinal < value.central.len() {
@@ -403,6 +403,8 @@ pub fn reconcile_paged(
                 central,
             )
         } else {
+            let mut central_headers: std::collections::HashMap<u32, (Header, String)> =
+                std::collections::HashMap::new();
             let mut previous: Option<Header> = None;
             let sii = ntfs_index::paged::walk_ranges(
                 capture.index(IndexKind::Id)?,
@@ -431,6 +433,9 @@ pub fn reconcile_paged(
                                 as u64,
                         )
                         .context("security ACE count overflow")?;
+                    if central_headers.len() < 65_536 {
+                        central_headers.insert(h.id, (h, record.descriptor.sha256.clone()));
+                    }
                     central_writer.push(identity_key(u64::from(h.id)), &record)?;
                     previous = Some(h);
                     Ok(())
@@ -463,13 +468,15 @@ pub fn reconcile_paged(
                                 .is_none_or(|prior| (prior.hash, prior.id) < (h.hash, h.id)),
                         "SDH keys duplicate, unordered or differ from their values"
                     );
-                    let record: DescriptorRecord = central
-                        .find(identity_key(u64::from(h.id)))?
-                        .context("SDH descriptor is absent from SII")?;
-                    ensure!(
-                        descriptor_header(&record)? == h,
-                        "SDH/SII/SDS header differs"
-                    );
+                    let found_header = if let Some((cached, _)) = central_headers.get(&h.id) {
+                        *cached
+                    } else {
+                        let record: DescriptorRecord = central
+                            .find(identity_key(u64::from(h.id)))?
+                            .context("SDH descriptor is absent from SII")?;
+                        descriptor_header(&record)?
+                    };
+                    ensure!(found_header == h, "SDH/SII/SDS header differs");
                     previous = Some(h);
                     Ok(())
                 },
@@ -479,11 +486,16 @@ pub fn reconcile_paged(
                 "complete SDH/SII descriptor sets differ"
             );
             let sds = scan_sds_range(capture.sds()?, budget, |h, _bytes| {
-                let record: DescriptorRecord = central
-                    .find(identity_key(u64::from(h.id)))?
-                    .context("unindexed primary SDS descriptor")?;
+                let found_header = if let Some((cached, _)) = central_headers.get(&h.id) {
+                    *cached
+                } else {
+                    let record: DescriptorRecord = central
+                        .find(identity_key(u64::from(h.id)))?
+                        .context("unindexed primary SDS descriptor")?;
+                    descriptor_header(&record)?
+                };
                 ensure!(
-                    descriptor_header(&record)? == h,
+                    found_header == h,
                     "SDS primary ID/header is duplicated or differs from SII/SDH"
                 );
                 Ok(())

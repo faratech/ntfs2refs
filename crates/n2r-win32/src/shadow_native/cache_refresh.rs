@@ -2028,12 +2028,16 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // The objects of one depth are set beside one another (`change_objects`):
     // none of them is another's parent, and every depth is finished before
     // the one above it begins.
+    let skip_linked = !recovering
+        && crate::verify_policy::checks_once()
+        && crate::verify_policy::verifies_once();
     super::change_objects(
         input,
         change_payer,
         ordered
             .iter()
             .rev()
+            .filter(|&(_, _, flags)| !(skip_linked && flags & LINKED != 0))
             .enumerate()
             .map(|(ordinal, (index, depth, _))| (ordinal, index, depth)),
         // The basic information read and set.

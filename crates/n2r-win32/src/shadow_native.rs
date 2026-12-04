@@ -3505,7 +3505,29 @@ pub(crate) fn open_child(
     if component.is_empty() || component.contains(['\\', '/', ':']) {
         return Err(invalid("a relative open names one plain component"));
     }
-    let name: Vec<u16> = component.encode_utf16().collect();
+    let mut stack_name = [0u16; 256];
+    let mut heap_name = Vec::new();
+    let name: &[u16] = {
+        let mut len = 0usize;
+        let mut overflowed = false;
+        for unit in component.encode_utf16() {
+            if len < stack_name.len() {
+                stack_name[len] = unit;
+                len += 1;
+            } else {
+                if !overflowed {
+                    heap_name.extend_from_slice(&stack_name[..len]);
+                    overflowed = true;
+                }
+                heap_name.push(unit);
+            }
+        }
+        if overflowed {
+            &heap_name
+        } else {
+            &stack_name[..len]
+        }
+    };
     let bytes = name
         .len()
         .checked_mul(2)

@@ -1177,12 +1177,16 @@ impl PreparedArenaClosure {
             512 * 1024,
         )?;
         let _ram = self.arena.reserve_ram(hash_bytes)?;
-        let pins: Vec<&FilePin> = self
-            .ordinary
-            .iter()
-            .flat_map(|seal| &seal.pins.pins)
-            .map(|pin| &**pin)
-            .collect();
+        let mut identity_only: Vec<&FilePin> = Vec::new();
+        let mut pins: Vec<&FilePin> = Vec::new();
+        let skip_capture_rehash = n2r_win32::verify_policy::verifies_once();
+        for seal in &self.ordinary {
+            if skip_capture_rehash && seal.permit.group == ArtifactGroup::Capture {
+                identity_only.extend(seal.pins.pins.iter().map(|pin| &**pin));
+            } else {
+                pins.extend(seal.pins.pins.iter().map(|pin| &**pin));
+            }
+        }
         // When the files are about to be read in full (the gate before the
         // first write to the source; every time with --recheck-everything)
         // several are read and hashed at once: one file after another was
@@ -1215,6 +1219,13 @@ impl PreparedArenaClosure {
             true,
         )?;
         drop(state);
+        // Under `--verify fast`, `ArtifactGroup::Capture` (`literal.bin` and
+        // its indexes) has already been superseded by the sealed journal and
+        // is never read again; verify its held handle identity/size/mtime
+        // without re-reading gigabytes of unused capture literals.
+        for pin in identity_only {
+            pin.revalidate_identity()?;
+        }
         revalidate_pins(&pins, lanes)
     }
 

@@ -2083,6 +2083,21 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
                 None => [0u8; 32],
             },
         ),
+        None if n2r_win32::verify_policy::verifies_once() => {
+            n2r_win32::perf::step("read journal back: hash sealed body");
+            let body_len = f
+                .journal_length
+                .checked_sub(f.body_offset)
+                .context("journal body length underflow")?;
+            let immutable =
+                n2r_win32::bulk_digest::hash_range(algorithm, file, f.body_offset, body_len)?;
+            let whole = if need_whole {
+                n2r_win32::bulk_digest::hash_range(algorithm, file, 0, f.journal_length)?
+            } else {
+                [0u8; 32]
+            };
+            (immutable, whole)
+        }
         None => validate_readback(domain, file, &ticket, &mut buffer, &mut compare)?,
     };
     ticket.immutable_sha256 = immutable;

@@ -8,9 +8,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_WRITE_PROTECT, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetLogicalDriveStringsW,
-        GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-        GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
+        GetLogicalDriveStringsW, GetLogicalDrives, GetVolumeInformationW,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetVolumePathNamesForVolumeNameW,
+        QueryDosDeviceW,
     },
     System::{
         IO::DeviceIoControl, Ioctl::IOCTL_DISK_IS_WRITABLE, SystemInformation::GetWindowsDirectoryW,
@@ -614,6 +615,15 @@ fn windows_volume() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     text(&guid)
+}
+
+pub(super) fn logical_drives_mask() -> io::Result<u32> {
+    // SAFETY: GetLogicalDrives takes no parameters and returns a bitmask (0 on failure).
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mask)
 }
 
 pub(super) fn inventory() -> io::Result<DriveInventory> {

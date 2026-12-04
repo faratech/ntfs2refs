@@ -251,12 +251,35 @@ fn diskpart(script: &str) -> Result<String> {
     result
 }
 
-/// A drive letter no volume has.
-fn free_letter(after: char) -> Result<char> {
+/// A drive letter no volume, optical drive, or raw partition has.
+fn free_letter_from_mask(after: char, mask: u32) -> Result<char> {
     ('D'..='Z')
         .filter(|letter| *letter > after)
-        .find(|letter| !Path::new(&format!("{letter}:\\")).exists())
+        .find(|letter| (mask & (1u32 << (*letter as u8 - b'A'))) == 0)
         .context("no free drive letter for the run's partitions")
+}
+
+/// A drive letter no volume has.
+fn free_letter(after: char) -> Result<char> {
+    let mask = n2r_win32::drive_inventory::logical_drives_mask()
+        .context("reading assigned drive letters")?;
+    free_letter_from_mask(after, mask)
+}
+
+/// Captures `(disk_number, partition_numbers)` for the disk holding `letter:`
+/// so a partial `create partition` failure can remove an unlettered partition.
+fn disk_partitions_of(letter: char) -> Option<(u32, Vec<u32>)> {
+    let root = format!("{letter}:\\");
+    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
+    let disk = inventory.disks.iter().find(|disk| {
+        disk.partitions.iter().any(|p| {
+            p.mount_paths
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&root))
+        })
+    })?;
+    let numbers = disk.partitions.iter().map(|p| p.partition_number).collect();
+    Some((disk.disk_number, numbers))
 }
 
 /// The volume GUID path of a drive letter, as Windows lists it.
@@ -288,6 +311,7 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf
     );
     let working_mb = working.div_ceil(1 << 20);
     let working_letter = free_letter('C')?;
+    let before_partitions = disk_partitions_of(letter);
     diskpart(&format!(
         "select volume {letter}\r\nshrink desired={working_mb} minimum={working_mb}\r\n"
     ))
@@ -296,43 +320,53 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf
         "select volume {letter}\r\ncreate partition primary\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\n"
     ));
     if let Err(error) = made {
-        // Whatever of it was made goes, and the volume grows back.
-        let _ = remove(&[working_letter], letter);
+        // Whatever of it was made goes (even if formatting or drive-letter
+        // assignment failed, leaving an unlettered partition), and the volume
+        // grows back.
+        let _ = remove_partial(working_letter, letter, before_partitions.as_ref());
         return Err(error.context("making the working partition; the volume was grown back"));
     }
-    let run_directory = PathBuf::from(format!("{working_letter}:\\ntfs2refs-runs"));
-    fs::create_dir_all(&run_directory)?;
-    let record = CarveRecord {
-        schema_version: 1,
-        kind: RECORD_KIND.to_owned(),
-        windows_letter: letter,
-        working_volume: volume_of(working_letter)?,
-        boot_volume: None,
-        run_directory: run_directory.clone(),
-    };
-    fs::create_dir_all(&home)?;
-    fs::write(home.join("carve.json"), serde_json::to_vec_pretty(&record)?)?;
-    let exe = home.join("ntfs2refs.exe");
-    fs::copy(std::env::current_exe()?, &exe)?;
-    crate::running_windows::tool(
-        "schtasks.exe",
-        &[
-            "/create",
-            "/tn",
-            TASK,
-            "/sc",
-            "onstart",
-            "/ru",
-            "SYSTEM",
-            "/rl",
-            "HIGHEST",
-            "/f",
-            "/tr",
-            &format!("\"{}\" --give-back-working-storage", exe.display()),
-        ],
-    )
-    .context("scheduling the return of the working storage")?;
-    Ok(run_directory)
+    let finish = (|| -> Result<PathBuf> {
+        let run_directory = PathBuf::from(format!("{working_letter}:\\ntfs2refs-runs"));
+        fs::create_dir_all(&run_directory)?;
+        let record = CarveRecord {
+            schema_version: 1,
+            kind: RECORD_KIND.to_owned(),
+            windows_letter: letter,
+            working_volume: volume_of(working_letter)?,
+            boot_volume: None,
+            run_directory: run_directory.clone(),
+        };
+        fs::create_dir_all(&home)?;
+        fs::write(home.join("carve.json"), serde_json::to_vec_pretty(&record)?)?;
+        let exe = home.join("ntfs2refs.exe");
+        fs::copy(std::env::current_exe()?, &exe)?;
+        crate::running_windows::tool(
+            "schtasks.exe",
+            &[
+                "/create",
+                "/tn",
+                TASK,
+                "/sc",
+                "onstart",
+                "/ru",
+                "SYSTEM",
+                "/rl",
+                "HIGHEST",
+                "/f",
+                "/tr",
+                &format!("\"{}\" --give-back-working-storage", exe.display()),
+            ],
+        )
+        .context("scheduling the return of the working storage")?;
+        Ok(run_directory)
+    })();
+    if let Err(error) = finish {
+        let _ = fs::remove_file(home.join("carve.json"));
+        let _ = remove(&[working_letter], letter);
+        return Err(error);
+    }
+    finish
 }
 
 /// Whether a run's partitions are on this machine's Windows disk now.
@@ -344,6 +378,34 @@ pub(crate) fn is_carved() -> bool {
             Some(home(&root).join("carve.json").exists())
         })
         .unwrap_or(true)
+}
+
+/// Cleans up after a partial `create partition` / `format` / `assign` failure:
+/// if `working_letter` was not assigned yet, deletes any newly created
+/// partition on the same disk by partition number before extending `windows`.
+fn remove_partial(
+    working_letter: char,
+    windows: char,
+    before: Option<&(u32, Vec<u32>)>,
+) -> Result<()> {
+    if Path::new(&format!("{working_letter}:\\")).exists() {
+        return remove(&[working_letter], windows);
+    }
+    let mut script = String::new();
+    if let Some((disk_number, old_numbers)) = before
+        && let Some((after_disk, new_numbers)) = disk_partitions_of(windows)
+        && after_disk == *disk_number
+    {
+        for number in new_numbers {
+            if !old_numbers.contains(&number) {
+                script.push_str(&format!(
+                    "select disk {disk_number}\r\nselect partition {number}\r\ndelete partition override\r\n"
+                ));
+            }
+        }
+    }
+    script.push_str(&format!("select volume {windows}\r\nextend\r\n"));
+    diskpart(&script).map(|_| ())
 }
 
 /// Removes the partitions under these letters and grows `windows` over
@@ -635,5 +697,16 @@ The maximum number of reclaimable bytes is: 5070 MB
         )
         .unwrap();
         assert!(now.boot_volume.is_none());
+    }
+
+    #[test]
+    fn free_letter_from_mask_skips_assigned_bits_including_empty_drives() {
+        // C: (bit 2), D: (bit 3, e.g. empty DVD), E: (bit 4) are assigned.
+        let mask = (1u32 << 2) | (1u32 << 3) | (1u32 << 4);
+        assert_eq!(super::free_letter_from_mask('C', mask).unwrap(), 'F');
+        assert_eq!(super::free_letter_from_mask('F', mask).unwrap(), 'G');
+        // All D..=Z assigned -> error.
+        let full = 0x03FF_FFFCu32;
+        assert!(super::free_letter_from_mask('C', full).is_err());
     }
 }

@@ -312,3 +312,16 @@ case at a time, 262 minutes): 22 of 22 as expected.
 - The zone spikes: data deleted from the zone, and every metadata-view-only
   cluster overwritten with random bytes: Healthy, files unchanged, no ReFS
   error or warning events.
+
+## 10 TB, 2026-12-03
+
+`lab/spikes/Test-TenTerabyteVolume.ps1` (ns47-data-10tb, build 0935766e): a
+10,240 GiB NTFS data volume at 5.00% free (512 GiB), 2,000 written files of
+64 KiB and 1,216 allocated, unwritten files of 9,727 GiB on a thin disk.
+Converted in 246 s (exit 0): ReFS, 441.7 GiB free (4.31%), the 2,000 written
+files hashed as written, the 1,216 files of 9,727 GiB still there. The run
+could not do without 1,886 MiB; its reservations peaked at 11,733 MiB, the
+rest caches it gives back when memory is short. Its working files on C:
+took 0.9 GB. Not shown by it: a 10 TB running Windows volume (the
+running-Windows route has been converted at 62 GB), or 10 TB of written
+data (the allocated files read as zeros).

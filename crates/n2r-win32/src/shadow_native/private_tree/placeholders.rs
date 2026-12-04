@@ -105,10 +105,16 @@ struct Log {
     leases: Vec<Lease>,
     reserved: u64,
 }
+const FILE_LOG_BUFFER: usize = 64 * 1024;
+const READ_RECORD_PROBE: usize = 512;
+
 struct FileLog {
     file: File,
     spill: Option<Box<dyn SpillFile>>,
     end: u64,
+    /// Bytes flushed to `file`; `[flushed..end]` live in `buffer`.
+    flushed: u64,
+    buffer: Vec<u8>,
     // The storage refused more room: later records go to memory.
     refused: bool,
 }
@@ -246,6 +252,8 @@ fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
         file,
         spill: Some(spill),
         end: 0,
+        flushed: 0,
+        buffer: Vec::with_capacity(FILE_LOG_BUFFER),
         refused: false,
     }))
 }
@@ -283,7 +291,17 @@ fn write_record(
                 {
                     return Err(invalid("placeholder record file exceeds its address space"));
                 }
-                write_at(&file.file, offset, &record)?;
+                if !file.buffer.is_empty() && file.buffer.len() + record.len() > FILE_LOG_BUFFER {
+                    write_at(&file.file, file.flushed, &file.buffer)?;
+                    file.flushed += file.buffer.len() as u64;
+                    file.buffer.clear();
+                }
+                if record.len() >= FILE_LOG_BUFFER {
+                    write_at(&file.file, offset, &record)?;
+                    file.flushed = offset + record.len() as u64;
+                } else {
+                    file.buffer.extend_from_slice(&record);
+                }
                 file.end += record.len() as u64;
                 return Ok(offset);
             }
@@ -336,20 +354,52 @@ fn read_record(
         return PlaceholderState::decode(body, payer);
     } else {
         let file = log.file.as_ref().ok_or_else(damaged)?;
-        let mut length = [0u8; 4];
-        if offset.checked_add(4).is_none_or(|n| n > file.end) {
+        if offset >= file.flushed {
+            let start = usize::try_from(offset - file.flushed).map_err(|_| damaged())?;
+            let length = file
+                .buffer
+                .get(start..start + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                .ok_or_else(damaged)?;
+            let body = file
+                .buffer
+                .get(start + 4..start + 4 + length)
+                .ok_or_else(damaged)?;
+            let sum = file
+                .buffer
+                .get(start + 4 + length..start + 12 + length)
+                .ok_or_else(damaged)?;
+            if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+                return Err(damaged());
+            }
+            return PlaceholderState::decode(body, payer);
+        }
+        if offset.checked_add(4).is_none_or(|n| n > file.flushed) {
             return Err(damaged());
         }
-        read_at(&file.file, offset, &mut length)?;
-        let length = u32::from_le_bytes(length) as u64;
-        if (offset + 12)
+        let probe = (file.flushed - offset).min(READ_RECORD_PROBE as u64) as usize;
+        let mut head = [0u8; READ_RECORD_PROBE];
+        read_at(&file.file, offset, &mut head[..probe])?;
+        let length = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
+        let total = 12u64
             .checked_add(length)
-            .is_none_or(|n| n > file.end)
-        {
+            .ok_or_else(damaged)?;
+        if offset.checked_add(total).is_none_or(|n| n > file.flushed) {
             return Err(damaged());
+        }
+        let total = total as usize;
+        if total <= probe {
+            let body = &head[4..total - 8];
+            let sum = &head[total - 8..total];
+            if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+                return Err(damaged());
+            }
+            return PlaceholderState::decode(body, payer);
         }
         let mut body = vec![0u8; length as usize + 8];
-        read_at(&file.file, offset + 4, &mut body)?;
+        let have = probe - 4;
+        body[..have].copy_from_slice(&head[4..probe]);
+        read_at(&file.file, offset + probe as u64, &mut body[have..])?;
         body
     };
     let (body, sum) = body.split_at(body.len() - 8);
@@ -1114,6 +1164,30 @@ impl Placeholders {
             observe(&key, &file)?;
         }
         Ok(())
+    }
+
+    /// `observe` for the state of a single placeholder by slot index, without
+    /// opening a closed placeholder.
+    pub(super) fn with_state_by_slot<R>(
+        &self,
+        slot_index: usize,
+        observe: impl FnOnce(&PlaceholderState) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let (parts, window) = self.locked()?;
+        if let Some(message) = &window.failed {
+            return Err(unusable(message));
+        }
+        let raw_key = *parts
+            .keys
+            .get(slot_index)
+            .ok_or_else(|| invalid("placeholder slot index out of range"))?;
+        let key = parts.key_of(raw_key);
+        if let Some(slot) = window.open.get(&key) {
+            observe(&slot.file)
+        } else {
+            let state = read_record(&window.log, parts.payer, window.records[slot_index])?;
+            observe(&state)
+        }
     }
 
     /// `observe` for the state of every placeholder in key order, without

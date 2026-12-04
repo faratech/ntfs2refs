@@ -142,7 +142,7 @@ impl DesiredRuns {
                 let mut runs = Vec::new();
                 for entry in index {
                     bytes.clear();
-                    file.read_direct(entry.first, entry.count as usize, &mut bytes)?;
+                    file.read(entry.first, entry.count as usize, &mut bytes)?;
                     runs.clear();
                     runs.extend(bytes.chunks_exact(DESIRED_RECORD).map(decode_run));
                     visit(entry.slot as usize, &runs)?;
@@ -195,34 +195,47 @@ impl AvoidRanges {
             Self::Paged { file, first_ends } => {
                 let per_page = file.page_records();
                 let count = file.len();
-                let entry = |at: u64| -> io::Result<AvoidEntry> {
-                    let mut bytes = Vec::with_capacity(AVOID_RECORD);
-                    file.read(at, 1, &mut bytes)?;
-                    Ok(AvoidEntry::decode(&bytes))
-                };
-                // Pages whose first run ends at or before `offset`: the
-                // first run that ends after it is in the last of them, or
-                // is the first of the next. Found by halving within that
-                // page, a record at a time through the cached page.
+                if count == 0 {
+                    return Ok(false);
+                }
+                let limit = offset.saturating_add(length);
                 let pages = first_ends.partition_point(|&end| end <= offset) as u64;
-                let mut first = 0;
-                if pages > 0 {
-                    let (mut low, mut high) =
-                        ((pages - 1) * per_page, (pages * per_page).min(count));
+                if pages == 0 {
+                    return file.with_page(0, |bytes, _, _| {
+                        AvoidEntry::decode(&bytes[..AVOID_RECORD]).physical < limit
+                    });
+                }
+                let page_idx = pages - 1;
+                let in_page = file.with_page(page_idx, |bytes, page_first, page_end| {
+                    let mut low = 0usize;
+                    let mut high = (page_end - page_first) as usize;
                     while low < high {
                         let middle = low + (high - low) / 2;
-                        if entry(middle)?.end() <= offset {
+                        let start = middle * AVOID_RECORD;
+                        let entry = AvoidEntry::decode(&bytes[start..start + AVOID_RECORD]);
+                        if entry.end() <= offset {
                             low = middle + 1;
                         } else {
                             high = middle;
                         }
                     }
-                    first = low;
+                    if low < (page_end - page_first) as usize {
+                        let start = low * AVOID_RECORD;
+                        Some(AvoidEntry::decode(&bytes[start..start + AVOID_RECORD]).physical < limit)
+                    } else {
+                        None
+                    }
+                })?;
+                if let Some(hit) = in_page {
+                    return Ok(hit);
                 }
-                if first >= count {
+                let next_first = pages * per_page;
+                if next_first >= count {
                     return Ok(false);
                 }
-                Ok(entry(first)?.physical < offset.saturating_add(length))
+                file.with_page(pages, |bytes, _, _| {
+                    AvoidEntry::decode(&bytes[..AVOID_RECORD]).physical < limit
+                })
             }
         }
     }

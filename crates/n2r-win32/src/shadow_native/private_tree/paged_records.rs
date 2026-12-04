@@ -236,6 +236,42 @@ impl RecordFile {
         Ok(())
     }
 
+    /// Visits all records in page `number` (bounded to `[page_first, page_end)`)
+    /// under a single cache lock with zero per-record heap allocations.
+    pub(super) fn with_page<R>(
+        &self,
+        number: u64,
+        visit: impl FnOnce(&[u8], u64, u64) -> R,
+    ) -> io::Result<R> {
+        let page_records = self.page_records();
+        let page_first = number * page_records;
+        let page_end = (page_first + page_records).min(self.len());
+        if page_first >= self.flushed {
+            let from = ((page_first - self.flushed) as usize) * self.record;
+            let to = ((page_end - self.flushed) as usize) * self.record;
+            return Ok(visit(&self.buffer[from..to], page_first, page_end));
+        }
+        let in_file_end = page_end.min(self.flushed);
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| invalid("paged store file absent"))?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| invalid("paged store cache lock poisoned"))?;
+        let page = self.page_of(&mut cache, file, number, page_first, in_file_end)?;
+        if page_end == in_file_end {
+            Ok(visit(page, page_first, page_end))
+        } else {
+            let tail = ((page_end - self.flushed) as usize) * self.record;
+            let mut combined = Vec::with_capacity(page.len() + tail);
+            combined.extend_from_slice(page);
+            combined.extend_from_slice(&self.buffer[..tail]);
+            Ok(visit(&combined, page_first, page_end))
+        }
+    }
+
     fn page_of<'c>(
         &self,
         cache: &'c mut Cache,
@@ -250,9 +286,10 @@ impl RecordFile {
             cache.pages[at].used = clock;
             return Ok(&cache.pages[at].bytes);
         }
-        let mut bytes = vec![0u8; ((end - first) as usize) * self.record];
-        read_at(file, first * self.record as u64, &mut bytes)?;
+        let want = ((end - first) as usize) * self.record;
         let slot = if cache.pages.len() < CACHED_PAGES {
+            let mut bytes = vec![0u8; want];
+            read_at(file, first * self.record as u64, &mut bytes)?;
             cache.pages.push(CachedPage {
                 number,
                 used: clock,
@@ -267,6 +304,12 @@ impl RecordFile {
                 .min_by_key(|(_, page)| page.used)
                 .map(|(at, _)| at)
                 .unwrap_or(0);
+            let mut bytes = std::mem::take(&mut cache.pages[oldest].bytes);
+            bytes.resize(want, 0);
+            if let Err(err) = read_at(file, first * self.record as u64, &mut bytes) {
+                cache.pages[oldest].bytes = bytes;
+                return Err(err);
+            }
             cache.pages[oldest] = CachedPage {
                 number,
                 used: clock,

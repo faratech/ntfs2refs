@@ -3334,8 +3334,58 @@ fn run_domain_inner(
             )?),
             _ => None,
         };
+        let skip_reopen_for_evacuation = counters.evacuation_drift_replans == 0
+            && deferred_after_evacuation
+            && crate::verify_policy::verifies_once()
+            && recovered.is_none();
         let mut eligible = Vec::new();
         for index in &indexes {
+            if skip_reopen_for_evacuation {
+                tree.files.with_state_by_slot(*index, |state| {
+                    let mut logical_end = 0;
+                    for &(v, l, n) in state.tracked_mappings() {
+                        let extent = shadow_evacuation::Extent {
+                            file_index: u32::try_from(*index)
+                                .map_err(|_| invalid("placement slot exceeds planner identity"))?,
+                            logical_offset: cluster_span(v, n)?.0,
+                            physical_offset: cluster_span(l, n)?.0,
+                            length: u64::from(n) * cluster(),
+                        };
+                        match owned_sorter.as_mut() {
+                            Some(sorter) => {
+                                if extent.logical_offset < logical_end {
+                                    return Err(invalid(&format!(
+                                        "tracked placement logical order differs for stream slot {index}, {}",
+                                        state.path
+                                    )));
+                                }
+                                logical_end = extent.logical_offset + extent.length;
+                                sorter.push(paged_runs::AvoidEntry {
+                                    physical: extent.physical_offset,
+                                    length: extent.length,
+                                    logical: extent.logical_offset,
+                                    slot: *index as u64,
+                                })?;
+                            }
+                            None => owned.push(extent),
+                        }
+                    }
+                    Ok(())
+                })?;
+                if paged {
+                    continue;
+                }
+                for run in desired.get(*index)?.iter() {
+                    eligible.push(shadow_evacuation::Extent {
+                        file_index: u32::try_from(*index)
+                            .map_err(|_| invalid("placement slot exceeds planner identity"))?,
+                        logical_offset: run.logical_offset,
+                        physical_offset: run.physical_offset.unwrap(),
+                        length: run.length,
+                    });
+                }
+                continue;
+            }
             let file = tree.file_by_slot(*index)?;
             if counters.evacuation_drift_replans != 0
                 || !(deferred_after_evacuation && crate::verify_policy::verifies_once())
@@ -4369,8 +4419,11 @@ fn run_domain_inner(
         let mut pieces = avoid.len();
         let mut name_units = 0usize;
         for &index in &indexes {
+            let tracked_len = tree
+                .files
+                .with_state_by_slot(index, |state| Ok(state.tracked_mappings().len()))?;
             pieces = pieces
-                .checked_add(tree.file_by_slot(index)?.tracked_mappings().len())
+                .checked_add(tracked_len)
                 .ok_or_else(|| invalid("coordinate piece count overflow"))?;
             name_units = name_units
                 .checked_add(tree.slot_key(index).map_or(0, |key| key.name_utf16.len()))

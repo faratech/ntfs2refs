@@ -419,26 +419,26 @@ impl Write for Counter {
         Ok(())
     }
 }
-struct HashWriter<'a> {
-    file: &'a mut File,
+struct HashWriter<W> {
+    inner: W,
     hash: Sha256,
     bytes: u64,
     maximum: u64,
 }
-impl Write for HashWriter<'_> {
+impl<W: Write> Write for HashWriter<W> {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         let end = self
             .bytes
             .checked_add(input.len() as u64)
             .filter(|n| *n <= self.maximum)
             .ok_or_else(|| io::Error::other("source metadata changed during serialization"))?;
-        self.file.write_all(input)?;
+        self.inner.write_all(input)?;
         self.hash.update(input);
         self.bytes = end;
         Ok(input.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.inner.flush()
     }
 }
 fn save(
@@ -466,19 +466,21 @@ fn save(
     } else {
         scratch.reserve_temporary(counter.bytes, 0)?
     };
+    let _io_ram = scratch.lease_ram(65536)?;
     let mut file = OpenOptions::new()
         .create_new(true)
         .read(true)
         .write(true)
         .open(&path)?;
     let mut writer = HashWriter {
-        file: &mut file,
+        inner: std::io::BufWriter::with_capacity(65536, &mut file),
         hash: Sha256::new(),
         bytes: 0,
         maximum: counter.bytes,
     };
     serde_json::to_writer_pretty(&mut writer, value)?;
     writer.write_all(b"\n")?;
+    writer.flush()?;
     ensure!(
         writer.bytes == counter.bytes,
         "source artifact byte count changed"
@@ -505,7 +507,6 @@ fn save(
             && n2r_win32::file_storage::file_id_info(&held)? == identity,
         "source artifact handle identity changed"
     );
-    let _readback_ram = scratch.lease_ram(65536)?;
     let mut digest = Sha256::new();
     let mut window = [0u8; 65536];
     let mut left = counter.bytes;

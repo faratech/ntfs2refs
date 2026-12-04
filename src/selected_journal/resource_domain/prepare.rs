@@ -2188,8 +2188,8 @@ impl OldZero {
     }
 }
 
-fn read_stored<J: ReadSeek>(
-    file: &mut J,
+fn read_stored<R: Read>(
+    file: &mut R,
     length: u64,
     stored: bool,
     expected: &[u8],
@@ -2277,6 +2277,61 @@ fn read_prior_old<J: Read + Seek>(
 /// exists. This validates descriptors, stored payloads, COPY resolution, both
 /// aggregates, markers, and both whole-file and immutable hashes in bounded
 /// memory, with no `Vec<JournalRecord>` or count cap beyond the ticket format.
+struct SeqBufReader<'a, J> {
+    inner: &'a mut J,
+    buf: &'a mut [u8],
+    pos: usize,
+    len: usize,
+    offset: u64,
+}
+impl<'a, J: Read> SeqBufReader<'a, J> {
+    fn new(inner: &'a mut J, buf: &'a mut [u8]) -> Self {
+        Self {
+            inner,
+            buf,
+            pos: 0,
+            len: 0,
+            offset: 0,
+        }
+    }
+    fn position(&self) -> u64 {
+        self.offset
+    }
+}
+impl<J: Read> Read for SeqBufReader<'_, J> {
+    fn read(&mut self, mut out: &mut [u8]) -> std::io::Result<usize> {
+        let mut total = 0;
+        while !out.is_empty() {
+            if self.pos < self.len {
+                let take = (self.len - self.pos).min(out.len());
+                out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                self.offset += take as u64;
+                out = &mut out[take..];
+                total += take;
+                continue;
+            }
+            if out.len() >= self.buf.len() || self.buf.is_empty() {
+                let n = self.inner.read(out)?;
+                self.offset += n as u64;
+                total += n;
+                if n == 0 {
+                    break;
+                }
+                out = &mut out[n..];
+                continue;
+            }
+            let n = self.inner.read(self.buf)?;
+            self.pos = 0;
+            self.len = n;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(total)
+    }
+}
+
 fn validate_readback<J: ReadSeek>(
     domain: &ResourceJournalDomain<'_>,
     file: &mut J,
@@ -2300,9 +2355,10 @@ fn validate_readback<J: ReadSeek>(
     );
     let algorithm = ticket.digest_algorithm();
     file.seek(SeekFrom::Start(0))?;
+    let mut reader = SeqBufReader::new(file, compare);
     let mut whole = aggregate_pin_hash(algorithm)?;
     let mut marker_bytes = vec![0u8; usize::try_from(f.body_offset)?];
-    file.read_exact(&mut marker_bytes)?;
+    reader.read_exact(&mut marker_bytes)?;
     ensure!(
         marker_bytes.iter().all(|&b| b == 0),
         "diagnostic journal markers are not clear"
@@ -2310,7 +2366,7 @@ fn validate_readback<J: ReadSeek>(
     whole.update(&marker_bytes)?;
     let mut immutable = aggregate_pin_hash(algorithm)?;
     let mut hdr = [0u8; HEADER];
-    file.read_exact(&mut hdr)?;
+    reader.read_exact(&mut hdr)?;
     whole.update(&hdr)?;
     immutable.update(&hdr)?;
     let (magic, footer_magic, version, hashes) = kind(f);
@@ -2336,11 +2392,11 @@ fn validate_readback<J: ReadSeek>(
     for ordinal in 0..u64::from(f.range_count) {
         let row = domain.row(ordinal)?;
         ensure!(
-            file.stream_position()? == row.descriptor_offset,
+            reader.position() == row.descriptor_offset,
             "diagnostic descriptor position differs"
         );
         let mut descriptor = [0u8; OLD_ZERO_RECORD];
-        file.read_exact(&mut descriptor[..f.record_size])?;
+        reader.read_exact(&mut descriptor[..f.record_size])?;
         immutable.update(&descriptor[..f.record_size])?;
         whole.update(&descriptor[..f.record_size])?;
         let old_hash: [u8; 32] = descriptor[hashes..hashes + 32].try_into()?;
@@ -2356,7 +2412,7 @@ fn validate_readback<J: ReadSeek>(
         if row.capture.old_is_source_free {
             let table_length = old_stored(row.capture)?;
             read_stored(
-                file,
+                &mut reader,
                 table_length,
                 true,
                 &old_hash,
@@ -2368,7 +2424,7 @@ fn validate_readback<J: ReadSeek>(
             )?;
         } else {
             read_stored(
-                file,
+                &mut reader,
                 range.length,
                 !row.capture.old_is_zero,
                 &old_hash,
@@ -2380,12 +2436,12 @@ fn validate_readback<J: ReadSeek>(
             )?;
         }
         ensure!(
-            file.stream_position()? == row.new_storage_offset,
+            reader.position() == row.new_storage_offset,
             "diagnostic OLD readback position differs"
         );
         if row.capture.copy_source_offset.is_none() {
             read_stored(
-                file,
+                &mut reader,
                 range.length,
                 !row.capture.new_is_zero,
                 &new_hash,
@@ -2397,14 +2453,16 @@ fn validate_readback<J: ReadSeek>(
             )?;
         }
         ensure!(
-            file.stream_position()? == row.next_offset,
+            reader.position() == row.next_offset,
             "diagnostic NEW readback position differs"
         );
     }
     let mut footer = [0u8; FOOTER];
-    file.read_exact(&mut footer)?;
+    reader.read_exact(&mut footer)?;
     immutable.update(&footer)?;
     whole.update(&footer)?;
+    let end_position = reader.position();
+    drop(reader);
     ensure!(
         &footer[..8] == footer_magic
             && footer[8..40] == ticket.old_selected_sha256
@@ -2414,7 +2472,7 @@ fn validate_readback<J: ReadSeek>(
                 == ticket
                     .old_restored_selected_sha256
                     .unwrap_or(ticket.old_selected_sha256)
-            && file.stream_position()? == f.journal_length,
+            && end_position == f.journal_length,
         "diagnostic footer or OLD aggregate differs"
     );
     if let Some(new) = new {

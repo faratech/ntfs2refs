@@ -182,6 +182,9 @@ pub(crate) struct OwnedCaptureIndex {
     owner: [u8; 24],
     image: u64,
     rows: u64,
+    /// Rows already written to `file`; `[flushed_rows..rows]` live in `write_buf`.
+    flushed_rows: u64,
+    write_buf: Vec<u8>,
     changed: u64,
     packed: u64,
     old_zero: u64,
@@ -501,6 +504,8 @@ impl OwnedCaptureIndex {
             owner,
             image,
             rows: 0,
+            flushed_rows: 0,
+            write_buf: Vec::with_capacity(64 * 1024),
             changed: 0,
             packed: 0,
             old_zero: 0,
@@ -676,26 +681,39 @@ impl OwnedCaptureIndex {
             projected,
         })
     }
+    fn flush_write_buf(&mut self) -> Result<()> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        let offset = self
+            .flushed_rows
+            .checked_mul(ROW)
+            .and_then(|n| n.checked_add(HEADER))
+            .context("capture index append overflow")?;
+        ensure!(
+            self.file.metadata()?.len() == offset,
+            "capture index append prefix changed"
+        );
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(&self.write_buf)?;
+        self.flushed_rows = self.rows;
+        self.write_buf.clear();
+        Ok(())
+    }
     fn flush_tail(&mut self) -> Result<()> {
+        const WRITE_BUF_FLUSH: usize = 64 * 1024;
         if let Some(tail) = self.tail.take() {
             let bytes = encode(tail, self.rows, self.image);
-            let offset = self
-                .rows
-                .checked_mul(ROW)
-                .and_then(|n| n.checked_add(HEADER))
-                .context("capture index append overflow")?;
-            ensure!(
-                self.file.metadata()?.len() == offset,
-                "capture index append prefix changed"
-            );
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.write_all(&bytes)?;
+            self.write_buf.extend_from_slice(&bytes);
             self.hash.update(bytes);
             self.resident.push(&bytes);
             self.rows = self
                 .rows
                 .checked_add(1)
                 .context("capture index count overflow")?;
+            if self.write_buf.len() >= WRITE_BUF_FLUSH {
+                self.flush_write_buf()?;
+            }
         }
         Ok(())
     }
@@ -776,6 +794,7 @@ impl OwnedCaptureIndex {
         } else if let Some(row) = self.resident.get(ordinal, self.image) {
             row
         } else {
+            self.flush_write_buf()?;
             read_row(&mut self.file, ordinal, self.image)
         }
     }
@@ -808,6 +827,7 @@ impl OwnedCaptureIndex {
         );
         self.poisoned = true;
         self.flush_tail()?;
+        self.flush_write_buf()?;
         let mut footer = [0; FOOTER as usize];
         footer[..8].copy_from_slice(&END);
         footer[8..16].copy_from_slice(&self.rows.to_le_bytes());
@@ -985,47 +1005,99 @@ impl ClosedCaptureIndex {
         hash.update(head);
         let (mut end, mut changed, mut packed, mut old_zero, mut source_free) =
             (0u64, 0u64, 0u64, 0u64, 0u64);
-        for ordinal in 0..self.pin.ranges {
-            let mut bytes = [0; ROW as usize];
-            file.read_exact(&mut bytes)?;
-            let range = decode(&bytes, ordinal, self.pin.image_length)?;
-            ensure!(
-                range.offset >= end && range.packed_offset == packed,
-                "closed capture ordering or packed prefix differs"
-            );
-            if let Some(source) = range.copy_source_offset {
-                let position = file.stream_position()?;
+        // Read rows in buffered chunks instead of one 80-byte ReadFile per row.
+        // When `self.resident` holds the rows written by this process, verify
+        // every freshly-read on-disk row against `self.resident` so COPY
+        // `covers_prefix` lookups over `0..ordinal` avoid random disk seeks.
+        const CHUNK_ROWS: usize = 800; // 64,000 bytes
+        let _chunk_lease = self
+            .artifact
+            .arena()
+            .reserve_spare_ram((CHUNK_ROWS * ROW as usize) as u64)
+            .ok();
+        let mut chunk_buf = if _chunk_lease.is_some() {
+            vec![0u8; CHUNK_ROWS * ROW as usize]
+        } else {
+            vec![0u8; 64 * ROW as usize]
+        };
+        let chunk_capacity_rows = (chunk_buf.len() / ROW as usize) as u64;
+        let mut resident_verified = self.resident.get(0, self.pin.image_length).is_some();
+        let mut ordinal = 0u64;
+        while ordinal < self.pin.ranges {
+            let batch_rows = (self.pin.ranges - ordinal).min(chunk_capacity_rows);
+            let batch_bytes = (batch_rows as usize) * ROW as usize;
+            file.read_exact(&mut chunk_buf[..batch_bytes])?;
+            for local in 0..batch_rows {
+                let row_ordinal = ordinal + local;
+                let start = (local as usize) * ROW as usize;
+                let bytes = &chunk_buf[start..start + ROW as usize];
+                let row_bytes: &[u8; ROW as usize] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("capture index row {row_ordinal} truncated"))?;
+                let range = decode(row_bytes, row_ordinal, self.pin.image_length)?;
+                if resident_verified {
+                    match self.resident.get(row_ordinal, self.pin.image_length) {
+                        Some(Ok(res)) if res == range => {}
+                        _ => resident_verified = false,
+                    }
+                }
                 ensure!(
-                    covers_prefix(
-                        ordinal,
-                        source,
-                        range.length,
-                        range.offset,
-                        self.pin.image_length,
-                        |prior| read_row(&mut file, prior, self.pin.image_length)
-                    )?,
-                    "closed COPY source is not completely inside earlier accepted ranges"
+                    range.offset >= end && range.packed_offset == packed,
+                    "closed capture ordering or packed prefix differs"
                 );
-                file.seek(SeekFrom::Start(position))?;
+                if let Some(source) = range.copy_source_offset {
+                    if resident_verified {
+                        ensure!(
+                            covers_prefix(
+                                row_ordinal,
+                                source,
+                                range.length,
+                                range.offset,
+                                self.pin.image_length,
+                                |prior| {
+                                    self.resident
+                                        .get(prior, self.pin.image_length)
+                                        .context("verified resident capture row absent")?
+                                }
+                            )?,
+                            "closed COPY source is not completely inside earlier accepted ranges"
+                        );
+                    } else {
+                        let position = file.stream_position()?;
+                        ensure!(
+                            covers_prefix(
+                                row_ordinal,
+                                source,
+                                range.length,
+                                range.offset,
+                                self.pin.image_length,
+                                |prior| read_row(&mut file, prior, self.pin.image_length)
+                            )?,
+                            "closed COPY source is not completely inside earlier accepted ranges"
+                        );
+                        file.seek(SeekFrom::Start(position))?;
+                    }
+                }
+                end = range.end()?;
+                changed = changed
+                    .checked_add(range.length)
+                    .context("closed changed count overflow")?;
+                packed = packed
+                    .checked_add(range.literal_bytes())
+                    .context("closed packed count overflow")?;
+                old_zero = old_zero
+                    .checked_add(if range.old_is_zero { range.length } else { 0 })
+                    .context("closed OLD-zero count overflow")?;
+                source_free = source_free
+                    .checked_add(if range.old_is_source_free {
+                        range.length
+                    } else {
+                        0
+                    })
+                    .context("closed source-free count overflow")?;
+                hash.update(bytes);
             }
-            end = range.end()?;
-            changed = changed
-                .checked_add(range.length)
-                .context("closed changed count overflow")?;
-            packed = packed
-                .checked_add(range.literal_bytes())
-                .context("closed packed count overflow")?;
-            old_zero = old_zero
-                .checked_add(if range.old_is_zero { range.length } else { 0 })
-                .context("closed OLD-zero count overflow")?;
-            source_free = source_free
-                .checked_add(if range.old_is_source_free {
-                    range.length
-                } else {
-                    0
-                })
-                .context("closed source-free count overflow")?;
-            hash.update(bytes);
+            ordinal += batch_rows;
         }
         let body: [u8; 32] = hash.clone().finalize().into();
         let mut footer = [0; FOOTER as usize];

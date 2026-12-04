@@ -126,8 +126,13 @@ pub struct DriveArgs {
     /// records, after the check and the question have said how many there
     /// are; or `refuse` the volume, with the commands that remove them. A
     /// program that stored a path in its short form no longer finds it.
-    #[arg(long, requires = "drive", value_parser = ["refuse", "drop"], conflicts_with_all = ["windows_boot_volume", "recover", "list"])]
+    #[arg(long, requires = "drive", value_parser = ["refuse", "drop"], conflicts_with_all = ["windows_boot_volume", "recover", "list", "no_short_names"])]
     pub short_names: Option<String>,
+    /// Shorthand for `--short-names drop` on a data volume: convert every
+    /// object under its long name and leave 8.3 short names out of the ReFS
+    /// volume (already the default for data volumes).
+    #[arg(long, requires = "drive", conflicts_with_all = ["short_names", "windows_boot_volume", "recover", "list"])]
+    pub no_short_names: bool,
     /// With --yes: agree to convert to plain files the objects of the list
     /// that `--check` (or the run itself) wrote, named by its SHA-256. A
     /// data volume's files with a feature ReFS does not have (here the
@@ -953,8 +958,8 @@ mod windows {
             "--review is for a data volume on a disk of its own; the running Windows is not stopped for a review. Nothing was changed."
         );
         ensure!(
-            args.short_names.is_none(),
-            "--short-names is for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
+            args.short_names.is_none() && !args.no_short_names,
+            "--short-names and --no-short-names are for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
         );
         // A data partition of the Windows disk is converted there as a data
         // volume; the Windows volume as Windows.
@@ -1388,8 +1393,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // volume's short names are left behind (said before the question)
         // unless the run is asked to refuse them; a volume converted through
         // a restart keeps the refusal.
+        let short_names = if args.no_short_names {
+            Some("drop")
+        } else {
+            args.short_names.as_deref()
+        };
         crate::short_name_disposition::choose_for_this_run(
-            args.short_names.as_deref(),
+            short_names,
             !args.windows_boot_volume && args.offline_recovery_media.is_none(),
         );
         if let Some(mib) = args.memory_limit {
@@ -3661,6 +3671,10 @@ mod tests {
         // A check takes it, to say what a run with it would do.
         assert!(parse(&["--short-names", "drop", "--check"]).is_ok());
         assert!(parse(&["--short-names", "refuse", "--check"]).is_ok());
+        assert!(parse(&["--no-short-names"]).unwrap().no_short_names);
+        assert!(parse(&["--no-short-names", "--check"]).is_ok());
+        assert!(parse(&["--no-short-names", "--short-names", "refuse"]).is_err());
+        assert!(parse(&["--no-short-names", "--windows-boot-volume"]).is_err());
     }
 
     #[test]

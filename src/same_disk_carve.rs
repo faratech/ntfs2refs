@@ -189,6 +189,13 @@ pub(crate) fn room_for_refs(volume: u64, records: u64) -> u64 {
         .saturating_add(3 << 30)
 }
 
+/// The length, in whole 64 MiB units, a partition of `size` bytes is shrunk
+/// to when it is not a whole number of 4 KiB units (#361); none where it is.
+pub(crate) fn aligned_length(size: u64) -> Option<u64> {
+    const UNIT: u64 = 64 << 20;
+    (!size.is_multiple_of(4096) && size >= UNIT).then_some(size / UNIT * UNIT)
+}
+
 /// How much the Windows volume would be shrunk for a run with `working`
 /// bytes of working storage: that and nothing more. (A boot partition of
 /// 1 GiB was carved beside it until the recovery environment was started
@@ -524,6 +531,18 @@ pub(crate) fn require_room(letter: char, carve: u64, free: u64, source: Source) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_partition_not_whole_4_kib_units_is_shrunk_to_whole_64_mib_units() {
+        // Lab ns48-c-10tb: C: extended to its maximum less 2 GB.
+        let size = 10_992_637_427_200u64;
+        let aligned = super::aligned_length(size).unwrap();
+        assert_eq!(aligned, 10_992_633_249_792);
+        assert!(aligned.is_multiple_of(64 << 20) && size - aligned < 64 << 20);
+        // Whole 4 KiB units already: nothing.
+        assert_eq!(super::aligned_length(61_689_000_000 / 4096 * 4096), None);
+        assert_eq!(super::aligned_length(512), None);
+    }
+
     #[test]
     fn diskpart_says_how_far_a_volume_shrinks() {
         let text = "Volume 2 is the selected volume.

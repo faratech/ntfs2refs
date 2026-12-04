@@ -1043,6 +1043,37 @@ mod windows {
             );
             println!("Hibernation is off; {} is gone.", hibernation.display());
         }
+        // A partition that is not a whole number of 4 KiB units long (C:
+        // extended to its maximum can be) is refused in the recovery
+        // environment, before the conversion's own geometry shrink (#361,
+        // lab ns48-c-10tb): it is shrunk here to whole 64 MiB units, at most
+        // 64 MiB, after a question of its own. The carve shrinks by whole
+        // megabytes, which keeps the remainder.
+        if let Some(aligned) = selected
+            .partition
+            .size_bytes
+            .and_then(crate::same_disk_carve::aligned_length)
+        {
+            let size = selected.partition.size_bytes.unwrap_or(aligned);
+            println!(
+                "{letter}: is {size} bytes long, which is not a whole number of 4 KiB units; the conversion needs whole units. The run shrinks {letter}: by {} bytes (under 64 MiB) to {aligned} bytes with Windows' Resize-Partition.",
+                size - aligned
+            );
+            if !confirm(&format!("Shrink {letter}: to whole units? [y/N]"))? {
+                println!("Nothing was changed.");
+                return Ok(0);
+            }
+            crate::running_windows::tool(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("Resize-Partition -DriveLetter {letter} -Size {aligned}"),
+                ],
+            )
+            .with_context(|| format!("shrinking {letter}: to whole 64 MiB units"))?;
+        }
         // Working storage, measured in the lab on a volume with 19.6 GiB in
         // use: the shadow and its capture take about twice that, and the run
         // keeps a quarter of what is free (at most 16 GiB) untouched besides.

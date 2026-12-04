@@ -479,6 +479,7 @@ fn write_staged(
                                 .drain()
                                 .context("apply: draining overlapped writes before lab hold")?;
                             n2r_win32::lab_hold::reached("apply-mid-ranges");
+                            depth.reset_window();
                             continue;
                         }
                         Staged::Write(stage) => stage,

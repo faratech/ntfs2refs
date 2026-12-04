@@ -2091,11 +2091,11 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     crate::perf::step(if check_listings_again {
         "metadata: flush and check directory listings again"
     } else {
-        "metadata: flush"
+        "metadata: prepare read-back"
     });
     input.before_mutation(0)?;
-    crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
     if check_listings_again {
+        crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
         namespace(true, aliases.as_deref())?;
     }
     crate::perf::step("metadata: read restored metadata back");

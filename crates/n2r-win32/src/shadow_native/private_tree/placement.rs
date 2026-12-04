@@ -2003,7 +2003,11 @@ fn allocate_deferred(
                 rest.extend_from_slice(&deferred[next_step..]);
                 let remaining = remaining_holes(&rest);
                 drop(rest);
-                crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                // Refresh views first on a single drift; only pay for a full
+                // volume flush if consecutive drifts persist.
+                if drifts_since_progress > 1 {
+                    crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                }
                 (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
                 // Every move made was recorded: the budget used is the
@@ -2093,8 +2097,11 @@ fn allocate_deferred(
                 drifts_since_progress += 1;
                 let remaining = remaining_holes(&deferred[next_step..]);
                 // ReFS frees and allocates its own metadata at checkpoints:
-                // let the next views see the volume as it is now.
-                crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                // refresh views first on a single drift, and flush on
+                // consecutive drifts so the next views see the volume as it is now.
+                if drifts_since_progress > 1 {
+                    crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                }
                 (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
                 let planned = match replan_holes(
@@ -3769,7 +3776,9 @@ fn run_domain_inner(
                         // their verified mappings and choose destinations from both fresh views.
                         counters.evacuation_drift_replans += 1;
                         evacuation_stalls += 1;
-                        crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                        if evacuation_stalls > 1 {
+                            crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                        }
                         continue 'evacuation;
                     }
                     result => result?,
@@ -4238,7 +4247,9 @@ fn run_domain_inner(
                 cursor = run;
             }
             drop(planner);
-            crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+            if final_stalls > 1 {
+                crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+            }
             (legacy, metadata) = views(tree, limits)?;
             planner = resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
             counters.phase_bitmap_snapshots += 1;
@@ -4392,7 +4403,9 @@ fn run_domain_inner(
                         counters.final_drift_replans += 1;
                         final_stalls += 1;
                         drop(planner);
-                        crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                        if final_stalls > 1 {
+                            crate::perf::flush(crate::perf::Point::VolumeFlush, &tree.volume)?;
+                        }
                         (legacy, metadata) = views(tree, limits)?;
                         planner = resource::planner(
                             &legacy,

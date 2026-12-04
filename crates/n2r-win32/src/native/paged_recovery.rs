@@ -913,7 +913,10 @@ impl<'w, 's> OverlappedPagedWriter<'w, 's> {
             if self.in_flight.is_empty() {
                 break;
             }
-            self.wait_oldest()?;
+            {
+                let _timed = crate::perf::scope(crate::perf::Point::DeviceWrite);
+                self.wait_oldest()?;
+            }
         }
         let slot_idx = self
             .free

@@ -1270,6 +1270,7 @@ pub(crate) fn attach_copies(rows: &mut [LedgerRow]) -> Result<()> {
     for row in rows.iter_mut().filter(|row| {
         row.kind == PlainKind::WofExpanded
             || row.kind == PlainKind::SisExpanded
+            || row.kind == PlainKind::DedupRehydrated
             || (row.kind == PlainKind::EfsDecrypted && row.efs.is_some())
             || (row.kind.family().is_some()
                 && !row.kind.is_left_out()
@@ -1282,8 +1283,8 @@ pub(crate) fn attach_copies(rows: &mut [LedgerRow]) -> Result<()> {
         })
         .with_context(|| {
             format!(
-                "MFT record {} is made plain from its WOF copy, which was not taken",
-                row.record_number
+                "MFT record {} is made plain ({:?}) from its plain copy, which was not taken",
+                row.record_number, row.kind
             )
         })?;
         row.plain_copy = Some(n2r_win32::plain_ledger::LedgerCopy {
@@ -1626,6 +1627,8 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
                     ", its placeholder's reparse point"
                 } else if sis.is_some() {
                     ", its Single Instance Storage reparse point and hole-only unnamed stream, the common store file it names, and its plain copy read from that file"
+                } else if dedup.is_some() {
+                    ", its Data Deduplication reparse point and its plain copy read through the deduplication filter"
                 } else {
                     ""
                 }

@@ -4460,12 +4460,17 @@ fn run_domain_inner(
                     })
                     .collect();
                 let mut first = None;
+                let mut panic = None;
                 for handle in handles {
-                    if let Ok(Some(err)) = handle.join()
-                        && first.is_none()
-                    {
-                        first = Some(err);
+                    match handle.join() {
+                        Ok(Some(err)) if first.is_none() => first = Some(err),
+                        Ok(_) => {}
+                        Err(payload) if panic.is_none() => panic = Some(payload),
+                        Err(_) => {}
                     }
+                }
+                if let Some(payload) = panic {
+                    std::panic::resume_unwind(payload);
                 }
                 first
             });

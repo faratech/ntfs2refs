@@ -292,3 +292,23 @@ shadow, an intermittent stop before publication): set through every name
 since 0935766e. Lab ns44 and ns45 on that build: C: plain, C: filled with
 10 GiB and C: cut mid-apply, each twice, 6 of 6 as expected (the cut
 recovered to ReFS both times).
+
+## The whole round on one build, 2026-12-03
+
+Every case of `lab/Invoke-NoScratchRound.ps1` on 0935766e (round ns46, one
+case at a time, 262 minutes): 22 of 22 as expected.
+
+- C: on one disk: plain, filled with 10 GiB, 100,000 files more, the zone
+  kept clear, and with a second disk PASSED; filled with 14, 17 and 20 GiB
+  refused in Windows before anything changed; cut in preparation back to
+  NTFS; cut mid-apply recovered to ReFS.
+- Data partition on the Windows disk: plenty free PASSED with hashes
+  unchanged; 5% and 1% of 10 GB free refused in Windows; cut in preparation
+  back to NTFS; cut mid-apply recovered to ReFS, hashes unchanged.
+- Data volumes: 13.8 GiB written (40 s), the same with placement held to
+  300 runs (43 s), 30,000 small files with placement held to 300 (223 s),
+  1 TB at 1.17% free (65 s), and stale zone bytes (26 s): every hash
+  unchanged.
+- The zone spikes: data deleted from the zone, and every metadata-view-only
+  cluster overwritten with random bytes: Healthy, files unchanged, no ReFS
+  error or warning events.

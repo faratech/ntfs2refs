@@ -41,8 +41,7 @@ pub mod recovery_image;
 pub use paged_recovery::{
     BorrowedPagedWriter, GeneralLiveConvertedObservation, PagedRecoveryDirection,
     PagedRecoveryPins, SELECTED_DIGEST_BEHIND_BYTES, SELECTED_DIGEST_TWO_LANES_BYTES,
-    note_selected_new_bytes_verified,
-    selected_new_bytes_verified,
+    note_selected_new_bytes_verified, selected_new_bytes_verified,
 };
 pub use paged_recovery::{
     PartitionClosedJournalObservation, PartitionHandoffWitness, PartitionTerminalKind,
@@ -931,12 +930,7 @@ pub(crate) fn overlapped_read_at(file: &File, output: &mut [u8], offset: u64) ->
     let mut read = 0u32;
     // SAFETY: wait for completion before returning so `output` and `ov` are no longer referenced by OS.
     let done = unsafe {
-        windows_sys::Win32::System::IO::GetOverlappedResult(
-            file.as_raw_handle(),
-            &ov,
-            &mut read,
-            1,
-        )
+        windows_sys::Win32::System::IO::GetOverlappedResult(file.as_raw_handle(), &ov, &mut read, 1)
     };
     if done == 0 {
         return Err(io::Error::last_os_error());
@@ -1215,7 +1209,11 @@ fn attributes(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u64> {
     attributes_mode(file, false, events)
 }
 
-fn attributes_mode(file: &File, overlapped: bool, events: &mut Vec<NativeEvent>) -> io::Result<u64> {
+fn attributes_mode(
+    file: &File,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<u64> {
     if let Some(found) = same_disk::attributes_of_mode(file, overlapped, events) {
         return found;
     }

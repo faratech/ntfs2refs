@@ -272,11 +272,9 @@ fn disk_partitions_of(letter: char) -> Option<(u32, Vec<u32>)> {
     let root = format!("{letter}:\\");
     let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
     let disk = inventory.disks.iter().find(|disk| {
-        disk.partitions.iter().any(|p| {
-            p.mount_paths
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&root))
-        })
+        disk.partitions
+            .iter()
+            .any(|p| p.mount_paths.iter().any(|m| m.eq_ignore_ascii_case(&root)))
     })?;
     let numbers = disk.partitions.iter().map(|p| p.partition_number).collect();
     Some((disk.disk_number, numbers))

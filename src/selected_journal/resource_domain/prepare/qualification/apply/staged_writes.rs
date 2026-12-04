@@ -462,10 +462,11 @@ fn write_staged(
                 let mut depth = n2r_win32::io_profile::DepthTuner::new(reported, queue.slots());
                 queue.set_limit(depth.depth());
                 let mut writes = 0u64;
-                while let Ok(item) = n2r_win32::perf::waited(
-                    n2r_win32::perf::Point::ApplyWriterWait,
-                    || staged.recv(),
-                ) {
+                while let Ok(item) =
+                    n2r_win32::perf::waited(n2r_win32::perf::Point::ApplyWriterWait, || {
+                        staged.recv()
+                    })
+                {
                     let Stage {
                         offset,
                         length,

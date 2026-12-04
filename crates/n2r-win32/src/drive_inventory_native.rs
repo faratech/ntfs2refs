@@ -8,10 +8,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_WRITE_PROTECT, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
-        GetLogicalDriveStringsW, GetLogicalDrives, GetVolumeInformationW,
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetVolumePathNamesForVolumeNameW,
-        QueryDosDeviceW,
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetLogicalDriveStringsW,
+        GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+        GetVolumePathNameW, GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
     },
     System::{
         IO::DeviceIoControl, Ioctl::IOCTL_DISK_IS_WRITABLE, SystemInformation::GetWindowsDirectoryW,

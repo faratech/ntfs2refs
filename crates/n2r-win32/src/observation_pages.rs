@@ -1170,9 +1170,7 @@ impl PagedNativeObservation {
                 let bytes = reader.borrow().resident_page_bytes()?;
                 match crate::evict::pay_for_cache(bytes) {
                     crate::evict::CachePayment::Paid(lease) => {
-                        reader
-                            .borrow_mut()
-                            .install_resident_pages_paid(lease)?;
+                        reader.borrow_mut().install_resident_pages_paid(lease)?;
                     }
                     crate::evict::CachePayment::Refused => break,
                     crate::evict::CachePayment::NoLedger => {

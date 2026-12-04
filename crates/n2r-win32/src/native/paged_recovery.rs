@@ -2017,7 +2017,12 @@ impl GeneralFrozenPartition {
         }
         let mut expected = before;
         expected.disk_attributes = OFFLINE | READ_ONLY;
-        super::set_attributes_mode(&self.file, OFFLINE | READ_ONLY, self.file_overlapped, events)?;
+        super::set_attributes_mode(
+            &self.file,
+            OFFLINE | READ_ONLY,
+            self.file_overlapped,
+            events,
+        )?;
         if super::general_disk_state_mode(&self.file, &self.binding, self.file_overlapped, events)?
             != expected
         {
@@ -2070,7 +2075,12 @@ impl GeneralFrozenPartition {
         }
         let mut expected = before;
         expected.disk_attributes = OFFLINE | READ_ONLY;
-        super::set_attributes_mode(&self.file, OFFLINE | READ_ONLY, self.file_overlapped, events)?;
+        super::set_attributes_mode(
+            &self.file,
+            OFFLINE | READ_ONLY,
+            self.file_overlapped,
+            events,
+        )?;
         if super::general_disk_state_mode(&self.file, &self.binding, self.file_overlapped, events)?
             != expected
         {

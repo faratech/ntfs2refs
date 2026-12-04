@@ -1484,7 +1484,8 @@ impl Reader {
                 resident.downgrade(),
             );
         });
-        self.others.retain(|slot| !matches!(slot, Slot::Leased { .. }));
+        self.others
+            .retain(|slot| !matches!(slot, Slot::Leased { .. }));
         self.index_entries = None;
         self.resident = Some(resident);
         Ok(())
@@ -1767,7 +1768,8 @@ impl Reader {
                 // Drop our own leased page slots first so we do not evict
                 // other readers' caches for pages that are about to become
                 // redundant once the whole file is resident.
-                self.others.retain(|slot| !matches!(slot, Slot::Leased { .. }));
+                self.others
+                    .retain(|slot| !matches!(slot, Slot::Leased { .. }));
                 // The run's ledger pays for it, and gets it back when memory
                 // is short. A ledger with no room is asked again only after
                 // as many misses again.

@@ -221,7 +221,10 @@ impl AvoidRanges {
                     }
                     if low < (page_end - page_first) as usize {
                         let start = low * AVOID_RECORD;
-                        Some(AvoidEntry::decode(&bytes[start..start + AVOID_RECORD]).physical < limit)
+                        Some(
+                            AvoidEntry::decode(&bytes[start..start + AVOID_RECORD]).physical
+                                < limit,
+                        )
                     } else {
                         None
                     }

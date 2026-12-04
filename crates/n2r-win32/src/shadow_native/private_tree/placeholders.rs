@@ -381,9 +381,7 @@ fn read_record(
         let mut head = [0u8; READ_RECORD_PROBE];
         read_at(&file.file, offset, &mut head[..probe])?;
         let length = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
-        let total = 12u64
-            .checked_add(length)
-            .ok_or_else(damaged)?;
+        let total = 12u64.checked_add(length).ok_or_else(damaged)?;
         if offset.checked_add(total).is_none_or(|n| n > file.flushed) {
             return Err(damaged());
         }

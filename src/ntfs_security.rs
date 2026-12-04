@@ -95,7 +95,7 @@ pub struct Ace {
     pub application_data_offset: Option<usize>,
     pub application_data_length: usize,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Header {
     pub hash: u32,
     pub id: u32,

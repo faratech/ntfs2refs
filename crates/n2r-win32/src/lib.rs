@@ -173,14 +173,13 @@ pub use native::{
     MountPathObservation, NativeEvent, NativeSourceObservationOrigin, OfflinePartition,
     PagedPolicyIndexBuilder, PagedPolicyIndexFacts, PagedPolicyIndexRow, PagedRecoveryDirection,
     PagedRecoveryPins, PartitionSnapshot, ReadOnlyDiskAllowed, SELECTED_DIGEST_BEHIND_BYTES,
-    SELECTED_DIGEST_TWO_LANES_BYTES,
-    SourceCacheContinuity, SourceCacheFingerprintDomain, SourceCacheFingerprintMismatch,
-    SourceCacheRefreshDomain, SourceCacheRefreshRow, WritePolicy, allow_read_only_disk,
-    capture_mount_paths_for_journal, capture_mount_paths_general, current_windows_directory,
-    examine_shared_disk, mounted_filesystem_general, note_selected_new_bytes_verified,
-    observe_general_disk_state_readonly, probe_general, rediscover_general_volume,
-    rediscover_general_volume_wait, restore_drive_letter_general, restore_drive_letter_general_on,
-    selected_new_bytes_verified, write_out_volume_cache,
+    SELECTED_DIGEST_TWO_LANES_BYTES, SourceCacheContinuity, SourceCacheFingerprintDomain,
+    SourceCacheFingerprintMismatch, SourceCacheRefreshDomain, SourceCacheRefreshRow, WritePolicy,
+    allow_read_only_disk, capture_mount_paths_for_journal, capture_mount_paths_general,
+    current_windows_directory, examine_shared_disk, mounted_filesystem_general,
+    note_selected_new_bytes_verified, observe_general_disk_state_readonly, probe_general,
+    rediscover_general_volume, rediscover_general_volume_wait, restore_drive_letter_general,
+    restore_drive_letter_general_on, selected_new_bytes_verified, write_out_volume_cache,
 };
 #[cfg(windows)]
 pub use native::{

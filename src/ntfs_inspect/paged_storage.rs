@@ -886,7 +886,7 @@ impl SourceRamLease {
         if self.bytes == 0
             && let Some(lease) = self._arena_ram.as_ref()
         {
-            return lease.held_bytes();
+            return lease.bytes();
         }
         self.bytes
     }
@@ -1741,9 +1741,16 @@ impl PagedMetadataRange {
             return Ok(());
         }
         let scratch = self._ram.scratch.clone();
-        // When all chunks are already kept, drop them before requesting the
+        // When all chunks are already kept and the store itself fits within
+        // `ResidentMetadataCache`'s size cap, drop them before requesting the
         // full resident cache so we do not temporarily double-hold `logical_bytes`.
-        if all_kept {
+        let fits_resident_cap = self.pin.logical_bytes > 0
+            && self
+                .pin
+                .logical_bytes
+                .checked_add(std::mem::size_of::<ResidentMetadataCache>() as u64)
+                .is_some_and(|charge| charge <= scratch.budget().ram_bytes / 2);
+        if all_kept && fits_resident_cap {
             self.decoded.borrow_mut().kept.clear();
         }
         let Some(mut cache) =

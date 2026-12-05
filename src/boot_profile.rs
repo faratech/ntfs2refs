@@ -16,13 +16,16 @@ pub struct BootProfile {
     /// The Windows build (major, minor, build) the profile was qualified on,
     /// as the installed Windows reports it (RtlGetVersion, `CurrentBuild`).
     pub windows_build: (u16, u16, u16),
-    /// The build stamped in the file versions of that Windows' loader and
-    /// ReFS driver. It is not the Windows build: build 26300 stamps its
-    /// system files 10.0.26100, as 24H2 and Server 2025 do, so the files
-    /// alone cannot tell those Windows apart. A monthly update changes both
-    /// files' revisions and hashes but not this stamp: such a source matches
-    /// too where its Windows build is known ([`matching_build`]).
-    pub file_build: (u16, u16, u16),
+    /// The build number stamped in the file versions of that Windows'
+    /// loader and ReFS driver. It is not the Windows build: build 26300
+    /// stamps its system files 26100, as 24H2 and Server 2025 do, so the
+    /// files alone cannot tell those Windows apart. Only the build number is
+    /// compared: the major.minor read back is 10.0 or, to a process without
+    /// a Windows 10 compatibility manifest (this one), 6.2. A monthly update
+    /// changes both files' revisions and hashes but not this stamp: such a
+    /// source matches too where its Windows build is known
+    /// ([`matching_build`]).
+    pub file_build: u16,
     /// How the source's kernel must relate to the Windows running the converter.
     pub kernel_rule: &'static str,
     pub target_format: &'static str,
@@ -42,7 +45,7 @@ pub const QUALIFIED: &[BootProfile] = &[BootProfile {
     winload_efi_sha256: "1c1a978448b8e0fc2284c13d6e55fde8bf9827dca432cdc8a9be66c2e729adda",
     refs_sys_sha256: "3aa5d90958fc582c5f6567d2b970a3a37b3d4d80a4b58b5a8676943b7860d3c4",
     windows_build: (10, 0, 26300),
-    file_build: (10, 0, 26100),
+    file_build: 26100,
     kernel_rule: "The source and converting Windows have identical ntoskrnl.exe files or ReFS drivers of the same Windows build.",
     target_format: "dev-drive",
     refs_major_version: 3,
@@ -61,12 +64,14 @@ pub fn matching(winload_efi_sha256: &str, refs_sys_sha256: &str) -> Option<&'sta
     })
 }
 
-/// The qualified profile of this Windows build whose stamp both the loader
-/// and the ReFS driver carry, whatever their revisions: the same Windows
-/// after its monthly updates. `windows` is the installed Windows' own build
-/// (major, minor, build), which the file stamps do not say. The ReFS
-/// version, the format and the converting Windows' own driver are checked
-/// as for an exact match.
+/// The qualified profile of this Windows build whose stamped build number
+/// both the loader and the ReFS driver carry, whatever their revisions: the
+/// same Windows after its monthly updates. `windows` is the installed
+/// Windows' own build (major, minor, build), which the file stamps do not
+/// say. The stamps' major.minor is not compared: Windows reports 6.2 for it
+/// to a process without a Windows 10 manifest, as it does to this one. The
+/// ReFS version, the format and the converting Windows' own driver are
+/// checked as for an exact match.
 pub fn matching_build(
     windows: [u32; 3],
     winload: (u16, u16, u16),
@@ -75,8 +80,8 @@ pub fn matching_build(
     QUALIFIED.iter().find(|profile| {
         let (major, minor, build) = profile.windows_build;
         windows == [u32::from(major), u32::from(minor), u32::from(build)]
-            && profile.file_build == winload
-            && profile.file_build == refs
+            && profile.file_build == winload.2
+            && profile.file_build == refs.2
     })
 }
 
@@ -144,7 +149,7 @@ mod tests {
     fn a_later_revision_of_the_same_build_matches_and_another_build_does_not() {
         let profile = &QUALIFIED[0];
         let windows = windows_of(profile);
-        let stamp = profile.file_build;
+        let stamp = (10, 0, profile.file_build);
         assert_eq!(matching_build(windows, stamp, stamp), Some(profile));
         let (major, minor, build) = stamp;
         assert_eq!(
@@ -173,6 +178,27 @@ mod tests {
         // The Windows build is what the stamp leaves open.
         assert_eq!(
             matching_build([10, 0, 26300], (10, 0, 26300), (10, 0, 26300)),
+            None
+        );
+    }
+
+    /// The same files read by this executable, which has no Windows 10
+    /// compatibility manifest: Windows reports their versions as 6.2.26100
+    /// (6.2.26100.9974 for winload.efi on 26300.9974, where a manifested
+    /// reader gets 10.0.26100.9974). The build number is what is compared.
+    #[test]
+    fn the_stamps_major_minor_as_reported_without_a_manifest_is_not_compared() {
+        let profile = &QUALIFIED[0];
+        assert_eq!(
+            matching_build([10, 0, 26300], (6, 2, 26100), (6, 2, 26100)),
+            Some(profile)
+        );
+        assert_eq!(
+            matching_build([10, 0, 26300], (6, 2, 26100), (10, 0, 26100)),
+            Some(profile)
+        );
+        assert_eq!(
+            matching_build([10, 0, 26100], (6, 2, 26100), (6, 2, 26100)),
             None
         );
     }

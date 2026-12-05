@@ -846,7 +846,8 @@ This is admitted for one profile, which `ntfs2refs capabilities` lists: the
 Windows 11 build 26300 whose `winload.efi` and `refs.sys` have the listed
 checksums. After later monthly updates the running Windows on build 26300
 (`--drive C`) is admitted too where both files carry the profile's file
-stamp, 10.0.26100: build 26300 stamps its system files with that build, as
+stamp, build 26100 (Windows reports its major.minor as 10.0 or as 6.2,
+which is not compared): build 26300 stamps its system files with that build, as
 Windows 11 24H2 and Server 2025 do, so the Windows build itself is what
 tells them apart. An offline installation (`--windows-boot-volume`) has to
 match the checksums. The converting Windows must have an identical kernel or a ReFS

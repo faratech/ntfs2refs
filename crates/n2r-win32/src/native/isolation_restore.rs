@@ -278,6 +278,10 @@ impl GeneralFrozenPartition {
                 0,
                 events,
             )?;
+            super::same_disk::lend_lock(
+                binding.disk_number,
+                volume.as_ref().expect("volume owner"),
+            )?;
             set_attributes(&management, OFFLINE | READ_ONLY, events)?;
             let frozen = general_disk_state(&management, &binding, events)?;
             if frozen.disk_attributes != OFFLINE | READ_ONLY || !same_layout(&frozen, &pre_lock) {
@@ -363,17 +367,20 @@ impl GeneralFrozenPartition {
         // The guarded volume and management handles remain alive until the
         // exact frozen readonly route is verified. If either close fails,
         // leave the already excluded device offline rather than guessing.
-        close_file(
-            volume.take().expect("locked volume owner"),
-            "close-general-volume-lock",
-            events,
-        )?;
+        // A same-disk run keeps the lock for as long as the source is
+        // offline: its disk stays online, and nothing may mount the volume.
+        if let Some(volume) =
+            super::same_disk::hold_lock(volume.take().expect("locked volume owner"))
+        {
+            close_file(volume, "close-general-volume-lock", events)?;
+        }
         for file in sibling_locks.drain(..) {
             close_file(file, "close-frozen-windows-sibling-volume", events)?;
         }
         close_file(management, "close-general-management", events)?;
         Ok(Self {
             file,
+            file_overlapped: false,
             binding,
             frozen_state: frozen_state.clone(),
             position: 0,
@@ -387,6 +394,7 @@ impl GeneralFrozenPartition {
             }),
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         })
     }
 }

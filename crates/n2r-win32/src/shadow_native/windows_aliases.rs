@@ -356,7 +356,16 @@ fn probe_aliases(
         )
     };
     let (at_once, in_turn) = numbered.split_at(workspaces.len());
-    let mut natives = super::observe_read_back(at_once, &probe_one)?;
+    // Group probes by parent directory so helper threads observe distinct
+    // directories concurrently instead of contending on one parent directory's
+    // lock in GetSecurityInfo (#140).
+    let (natives_res, ()) = super::observe_read_back_grouped_while(
+        at_once,
+        |(_, probe)| &probe.components[..probe.components.len().saturating_sub(1)],
+        &probe_one,
+        || (),
+    );
+    let mut natives = natives_res?;
     drop(workspaces);
     for native in super::observe_in_turn(in_turn, &probe_one) {
         natives.push(native?);
@@ -792,7 +801,19 @@ impl VerifiedWindowsAliases {
             false,
             false,
         )?;
-        match ctl(&physical, 0x00070024, &[], 0) {
+        // The source of a same-disk run is write-protected as a volume,
+        // its disk stays writable (`same_disk::source_attributes`).
+        let same_disk = crate::same_disk::source_attributes(
+            binding.disk_number,
+            binding.identity.partition_offset,
+        )
+        .is_some();
+        match ctl(
+            if same_disk { volume } else { &physical },
+            0x00070024,
+            &[],
+            0,
+        ) {
             Err(error) if error.raw_os_error() == Some(19) => {}
             Err(error) => return Err(error),
             Ok(_) => {

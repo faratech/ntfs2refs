@@ -2392,7 +2392,7 @@ impl<'a> SourceBackedShadow<'a> {
                 NATIVE_CAPTURE_BYTES,
             )?)
         };
-        let mut packed_digest = Sha256::new();
+        let mut packed_digest = n2r_win32::sha256_native::Sha256::new()?;
         let mut changed = 0u64;
         // Whole-record credit, updated only after an accepted run. Extending
         // a zero record with nonzero bytes revokes its entire prior credit;
@@ -2642,7 +2642,7 @@ impl<'a> SourceBackedShadow<'a> {
                     let range_packed_offset = packed;
                     if !new_is_zero && copy_source_offset.is_none() {
                         file.write_all(&candidate[offset..offset + bytes])?;
-                        packed_digest.update(&candidate[offset..offset + bytes]);
+                        packed_digest.update(&candidate[offset..offset + bytes])?;
                         packed = packed
                             .checked_add(bytes as u64)
                             .context("delta packed byte count overflow")?;
@@ -2709,7 +2709,7 @@ impl<'a> SourceBackedShadow<'a> {
             },
             source_selected_sha256: hex::encode(source_digest.finish()?),
             candidate_selected_sha256: hex::encode(candidate_digest.finish()?),
-            packed_sha256: hex::encode(packed_digest.finalize()),
+            packed_sha256: hex::encode(packed_digest.finish()?),
             input_plan_sha256,
             conversion_qualified: false,
             changed_classes: classes.map(|c| c.counters),

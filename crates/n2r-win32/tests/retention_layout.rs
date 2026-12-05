@@ -19,6 +19,8 @@ fn source() -> SourceRun {
 
 #[test]
 fn splits_natural_run_at_union_of_metadata_and_legacy_collisions() {
+    // The rule of earlier releases: the zone kept clear.
+    n2r_win32::zone_policy::rule_for_this_thread(Some(false));
     let legacy = bitmap(64, &[10, 20]);
     let metadata = bitmap(64, &[12, 13, 20]);
     let plan = plan_free_subruns(&legacy, &metadata, source(), 64 * C, 16).unwrap();
@@ -41,6 +43,8 @@ fn splits_natural_run_at_union_of_metadata_and_legacy_collisions() {
 
 #[test]
 fn preserves_maximal_full_run_and_empty_result_without_dummy_candidates() {
+    // The rule of earlier releases: the zone kept clear.
+    n2r_win32::zone_policy::rule_for_this_thread(Some(false));
     let clear = bitmap(64, &[]);
     let full = plan_free_subruns(&clear, &clear, source(), 64 * C, 1).unwrap();
     assert_eq!(full.subruns.len(), 1);
@@ -54,6 +58,8 @@ fn preserves_maximal_full_run_and_empty_result_without_dummy_candidates() {
 
 #[test]
 fn incomplete_or_conflicting_domains_never_supply_partial_retention() {
+    // The rule of earlier releases: the zone kept clear.
+    n2r_win32::zone_policy::rule_for_this_thread(Some(false));
     let clear = bitmap(64, &[]);
     for bad in [
         bitmap(63, &[]),
@@ -77,6 +83,8 @@ fn incomplete_or_conflicting_domains_never_supply_partial_retention() {
 
 #[test]
 fn rejects_overflow_unaligned_ranges_u32_counts_and_exhausted_budget() {
+    // The rule of earlier releases: the zone kept clear.
+    n2r_win32::zone_policy::rule_for_this_thread(Some(false));
     let clear = bitmap(64, &[]);
     let occupied = bitmap(64, &[10, 12, 13, 20]);
     assert!(plan_free_subruns(&clear, &occupied, source(), 64 * C, 3).is_err());
@@ -133,6 +141,8 @@ fn rejects_overflow_unaligned_ranges_u32_counts_and_exhausted_budget() {
 
 #[test]
 fn a_64_kib_target_is_planned_in_its_own_clusters() {
+    // The rule of earlier releases: the zone kept clear.
+    n2r_win32::zone_policy::rule_for_this_thread(Some(false));
     const K: u64 = 65536;
     n2r_win32::target_cluster::with(K, || {
         let legacy = bitmap(64, &[10]);

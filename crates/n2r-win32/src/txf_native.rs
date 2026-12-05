@@ -438,7 +438,7 @@ fn observe_volume_scoped(
         .read(true)
         .share_mode(3)
         .open(format!("\\\\.\\PhysicalDrive{}", binding.disk_number))?;
-    let disk_read_only = read_only_disk(&disk)?;
+    let disk_read_only = read_only_disk(&disk, &volume, &binding)?;
     let partition_read_only = if let Some(phase) = partition.as_deref_mut() {
         require_partition_volume(phase, &volume, events)?;
         true
@@ -493,7 +493,7 @@ fn observe_volume_scoped(
             .as_ref()
             .zip(after.as_ref())
             .is_some_and(|(a, b)| a.rm_state == b.rm_state && matches!(a.rm_state, 0 | 2));
-    if read_only_disk(&disk)? != disk_read_only {
+    if read_only_disk(&disk, &volume, &binding)? != disk_read_only {
         return Err(io::Error::other(
             "disk protection changed during NTFS observation",
         ));
@@ -543,9 +543,23 @@ fn observe_volume_scoped(
 /// A protected root must not request WRITE_ATTRIBUTES merely to suppress
 /// access-time updates. Require both the disk attribute and storage driver's
 /// write-protection response; never infer protection from a failed root open.
-fn read_only_disk(disk: &File) -> io::Result<bool> {
-    let attributes =
-        control(disk, 0x0007_00f0).map_err(|code| io::Error::from_raw_os_error(code as i32))?;
+/// The source of a same-disk run answers by its recorded attributes and its
+/// volume's write protection (`same_disk::source_attributes`).
+fn read_only_disk(disk: &File, volume: &File, binding: &DiskBinding) -> io::Result<bool> {
+    let same_disk =
+        crate::same_disk::source_attributes(binding.disk_number, binding.identity.partition_offset);
+    let disk = if same_disk.is_some() { volume } else { disk };
+    let attributes = match same_disk {
+        Some(attributes) => {
+            let mut reply = vec![0u8; 16];
+            reply[..4].copy_from_slice(&16u32.to_le_bytes());
+            reply[8..].copy_from_slice(&attributes?.to_le_bytes());
+            reply
+        }
+        None => {
+            control(disk, 0x0007_00f0).map_err(|code| io::Error::from_raw_os_error(code as i32))?
+        }
+    };
     if attributes.len() != 16 || attributes[..4] != 16u32.to_le_bytes() {
         return Err(io::Error::other("invalid disk-attribute response"));
     }

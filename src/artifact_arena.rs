@@ -104,7 +104,7 @@ impl std::error::Error for OwnScratchShortfall {}
 /// The bytes of every file under `folder`, at any depth: what a run folder
 /// holds, its shadow disk among them. Errors count as nothing; only asked
 /// when a reservation is already short.
-fn folder_bytes(folder: &Path) -> u64 {
+pub(crate) fn folder_bytes(folder: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(folder) else {
         return 0;
     };
@@ -1177,12 +1177,16 @@ impl PreparedArenaClosure {
             512 * 1024,
         )?;
         let _ram = self.arena.reserve_ram(hash_bytes)?;
-        let pins: Vec<&FilePin> = self
-            .ordinary
-            .iter()
-            .flat_map(|seal| &seal.pins.pins)
-            .map(|pin| &**pin)
-            .collect();
+        let mut identity_only: Vec<&FilePin> = Vec::new();
+        let mut pins: Vec<&FilePin> = Vec::new();
+        let skip_capture_rehash = n2r_win32::verify_policy::verifies_once();
+        for seal in &self.ordinary {
+            if skip_capture_rehash && seal.permit.group == ArtifactGroup::Capture {
+                identity_only.extend(seal.pins.pins.iter().map(|pin| &**pin));
+            } else {
+                pins.extend(seal.pins.pins.iter().map(|pin| &**pin));
+            }
+        }
         // When the files are about to be read in full (the gate before the
         // first write to the source; every time with --recheck-everything)
         // several are read and hashed at once: one file after another was
@@ -1215,6 +1219,13 @@ impl PreparedArenaClosure {
             true,
         )?;
         drop(state);
+        // Under `--verify fast`, `ArtifactGroup::Capture` (`literal.bin` and
+        // its indexes) has already been superseded by the sealed journal and
+        // is never read again; verify its held handle identity/size/mtime
+        // without re-reading gigabytes of unused capture literals.
+        for pin in identity_only {
+            pin.revalidate_identity()?;
+        }
         revalidate_pins(&pins, lanes)
     }
 
@@ -2013,6 +2024,15 @@ impl ArtifactArena {
         if let Some(granted) = self.give_up_caches_for(bytes, site, &mut refused) {
             return Ok(granted);
         }
+        // Under an explicit --memory-limit, grow within the user's cap before
+        // spilling last-resort walk rows to disk.
+        let explicit_limit = n2r_win32::resource_native::memory_limit().is_some();
+        if explicit_limit && self.grow_required_within_cap(bytes) {
+            match self.reserve_ram_at(bytes, site, true) {
+                Ok(granted) => return Ok(granted),
+                Err(again) => refused = again,
+            }
+        }
         // The last thing tried: what the run holds in memory and can keep
         // in working storage instead (the rows of a walk) is asked to go
         // there.
@@ -2029,7 +2049,6 @@ impl ArtifactArena {
         // this thread even if dropping them alone could not cover `bytes`: a
         // cache held in the page file makes nothing faster.
         let fit_machine = n2r_win32::resource_native::memory_fits_the_machine();
-        let explicit_limit = n2r_win32::resource_native::memory_limit().is_some();
         if fit_machine || explicit_limit {
             while n2r_win32::evict::evict_oldest() {
                 match self.reserve_ram_at(bytes, site, true) {
@@ -2290,29 +2309,68 @@ impl ArtifactArena {
         ideal: usize,
         floor: usize,
     ) -> Option<(ArenaRamLease, usize)> {
+        let site = RamSite::here();
         let floor = floor.max(1);
-        let mut units = ideal.max(floor);
+        let ideal = ideal.max(floor);
+        let ideal_bytes = (ideal as u64).checked_mul(unit)?.checked_add(fixed)?;
+        self.sample_machine(false);
+        // Inside a batching pass, evict caches unused since the pass began if
+        // needed for the ideal batch before taking the state lock once.
+        if !self.would_grant_spare_unsampled(ideal_bytes) {
+            self.give_up_stale_caches_for_spare(ideal_bytes);
+        }
+        let mut state = self.0.state.lock().ok()?;
+        if state.ram_poisoned {
+            return None;
+        }
+        let held = add(state.leased_ram_bytes, state.index_bytes).ok()?;
+        let caches = state.optional_ram_bytes;
+        let budget = self.speed_budget();
+        let non_cache = held.saturating_sub(caches);
+        let beside = state.spare.beside();
+        let mut units = ideal;
+        let mut chosen = None;
         loop {
             let bytes = (units as u64).checked_mul(unit)?.checked_add(fixed)?;
-            // Inside a batching pass, caches the pass has not used are
-            // given up for the larger batch before a smaller one is tried.
-            if !self.would_grant_spare(bytes) {
-                self.give_up_stale_caches_for_spare(bytes);
-            }
-            if self.would_grant_spare(bytes) {
-                if let Ok(lease) = self.reserve_spare_ram(bytes) {
-                    return Some((lease, units));
-                }
+            let within_budget = held.checked_add(bytes).is_some_and(|total| total <= budget);
+            if within_budget && spare_fits(budget, non_cache, bytes, beside) {
+                chosen = Some((units, bytes));
+                break;
             }
             if units <= floor {
-                // Asked once, counted once, as before.
-                return self
-                    .reserve_spare_ram((floor as u64).checked_mul(unit)?.checked_add(fixed)?)
-                    .ok()
-                    .map(|lease| (lease, floor));
+                break;
             }
             units = (units / 2).max(floor);
         }
+        let (units, bytes) = match chosen {
+            Some(pair) => pair,
+            None => {
+                let floor_bytes = (floor as u64).checked_mul(unit)?.checked_add(fixed)?;
+                // Record one refusal (and clear stale `largest_since`) at the floor.
+                let _ = state
+                    .spare
+                    .asked_with_caches(budget, held, caches, floor_bytes);
+                return None;
+            }
+        };
+        if !state.spare.asked_with_caches(budget, held, caches, bytes) {
+            return None;
+        }
+        let leased = add(state.leased_ram_bytes, bytes).ok()?;
+        state.leased_ram_bytes = leased;
+        *state.ram_by_site.entry(site).or_default() += bytes;
+        note_ledger(&state, self.0.budget.ram_bytes);
+        Some((
+            ArenaRamLease {
+                arena: LeaseArena::of(self),
+                bytes,
+                optional: false,
+                cache: false,
+                spare: true,
+                site,
+            },
+            units,
+        ))
     }
     /// Opens a batching pass: a pass that works through its objects in
     /// batches paid for with spare memory, and that cannot do without at
@@ -2347,10 +2405,9 @@ impl ArtifactArena {
             id,
         }
     }
-    /// Whether a spare request of `bytes` would be granted now, with nothing
-    /// reserved or counted.
-    fn would_grant_spare(&self, bytes: u64) -> bool {
-        self.sample_machine(false);
+    /// Whether a spare request of `bytes` would be granted now, without
+    /// resampling the machine or counting.
+    fn would_grant_spare_unsampled(&self, bytes: u64) -> bool {
         self.0.state.lock().is_ok_and(|state| {
             let Ok(held) = add(state.leased_ram_bytes, state.index_bytes) else {
                 return false;
@@ -2411,7 +2468,16 @@ impl ArtifactArena {
             self.speed_budget()
         };
         ensure!(!state.ram_poisoned, "RAM ledger poisoned");
-        if !state.spare.asked_with_caches(ceiling, held, caches, bytes) {
+        let granted = if temporary {
+            let non_cache = held.saturating_sub(caches);
+            let within_budget = held
+                .checked_add(bytes)
+                .is_some_and(|total| total <= ceiling);
+            within_budget && spare_fits(ceiling, non_cache, bytes, state.spare.beside())
+        } else {
+            state.spare.asked_with_caches(ceiling, held, caches, bytes)
+        };
+        if !granted {
             if temporary {
                 n2r_win32::perf::add_call(n2r_win32::perf::Point::TemporaryRefusal);
             }
@@ -2430,7 +2496,7 @@ impl ArtifactArena {
             bytes,
             optional: false,
             cache: false,
-            spare: true,
+            spare: !temporary,
             site,
         })
     }
@@ -2582,6 +2648,10 @@ impl ArtifactArena {
     /// the budget, and no more than seven eighths of two thirds of the
     /// memory that was free when the ledger was made. A budget made larger
     /// than that for the volume's sake is for what the run cannot do
+    /// Live cache ceiling exposed to `SourceScratch::lease_cache_ram`.
+    pub(crate) fn cache_ceiling_bytes(&self) -> u64 {
+        self.cache_ceiling()
+    }
     /// without; a cache held in the page file would make nothing faster.
     fn cache_ceiling(&self) -> u64 {
         match self
@@ -2593,15 +2663,14 @@ impl ArtifactArena {
                 let basis = self.0.budget.ram_bytes.min(self.0.cache_basis_bytes);
                 basis - basis / 8
             }
-            // Under an explicit limit the machine's sample can allow the
-            // whole cap: caches then filled it and every batch's spare
-            // request was refused. An eighth stays free of caches, as it
-            // does before the first sample.
+            // Keep an eighth of the sampled ceiling free of caches in both
+            // adaptive and explicit-limit modes so caches never fill 100% of
+            // `speed_budget()` and trigger `SpareBudgetRefusal`.
             fitted if n2r_win32::resource_native::memory_limit().is_some() => {
                 let cap = self.0.capped_ram;
-                fitted.min(cap - cap / 8)
+                (fitted - fitted / 8).min(cap - cap / 8)
             }
-            fitted => fitted,
+            fitted => fitted - fitted / 8,
         }
     }
     /// What the ledger may hold with memory for doing more at once: the
@@ -4154,6 +4223,7 @@ impl ArtifactLease {
                 .into_inner()
                 .map_err(|_| anyhow::anyhow!("artifact file lock poisoned"))?,
         );
+        n2r_win32::metadata_pages::forget_known_path(&path);
         let mut file = OpenOptions::new()
             .access_mode(0x80000000 | 0x10000)
             .share_mode(0)

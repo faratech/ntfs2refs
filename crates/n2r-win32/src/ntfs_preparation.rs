@@ -247,6 +247,21 @@ fn filesystem_is_writable_ntfs(volume: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// The file records in the MFT of the NTFS volume under `letter`, in use or
+/// not: what its valid length holds. A query of the mounted volume; nothing
+/// is locked or changed.
+pub fn file_records(letter: char) -> io::Result<u64> {
+    let volume = OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(format!("\\\\.\\{letter}:"))?;
+    let bytes = control(&volume, GET_NTFS_VOLUME_DATA, &[], 128)?;
+    require(bytes.len() >= 64, "short NTFS volume data")?;
+    let record = u64::from(u32_at(&bytes, 48)?);
+    require(record != 0, "NTFS volume data has no file record size")?;
+    Ok(u64_at(&bytes, 56)? / record)
+}
+
 fn geometry(volume: &File, binding: &GeneralDiskBinding) -> io::Result<VolumeGeometry> {
     let bytes = control(volume, GET_NTFS_VOLUME_DATA, &[], 128)?;
     require(bytes.len() >= 96, "short NTFS volume data")?;

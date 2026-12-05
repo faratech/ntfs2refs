@@ -32,10 +32,16 @@ impl SelectedCapacityPolicy {
 
     /// Whole-disk data conversion can move files through NTFS to avoid target
     /// collisions. Offline Windows uses its fresh frozen allocation proof
-    /// directly and leaves extent placement untouched before the freeze.
+    /// directly and leaves extent placement untouched before the freeze,
+    /// except where its working storage is on its own disk: there the files
+    /// in the new file system's way are moved by NTFS (in the recovery
+    /// environment, where nothing else uses the volume), so that their old
+    /// bytes need no journal and their data no copy.
     #[cfg(windows)]
     pub(crate) fn uses_live_prealignment(&self, layout: GeneralDiskLayoutProfile) -> bool {
-        self.allows_source_free() && layout != GeneralDiskLayoutProfile::OfflineWindows
+        self.allows_source_free()
+            && (layout != GeneralDiskLayoutProfile::OfflineWindows
+                || n2r_win32::same_disk::active().is_some())
     }
 
     /// Preserve exact zero runs so the journal can recreate them without

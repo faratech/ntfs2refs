@@ -1888,7 +1888,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         # brought back. The volume is then listed again: the listing before
         # the run is of the volume as the run gets it.
         try {
-            $rawJson = Invoke-Command -Session $session -ArgumentList $guestRoot, $sourceDisk, $sourceOffset, $lfs2, $ntfs30, $unlock, $ntfs30Headers, $Ntfs30HeaderLayout, $Ntfs30HeaderFrom, $ntfs12, $ntfs12Version, [bool]$Ntfs12Chkdsk -ScriptBlock {
+            $rawJson = Invoke-Command -Session $session -ArgumentList $guestRoot, $sourceDisk, $sourceOffset, $lfs2, $ntfs30, $unlock, $ntfs30Headers, $Ntfs30HeaderLayout, $Ntfs30HeaderFrom, $ntfs12, $ntfs12Version, ([bool]$Ntfs12Chkdsk) -ScriptBlock {
                 param($root, $number, $offset, $lfs2, $ntfs30, $unlock, $ntfs30Headers, $layout, $fromRecord, $ntfs12, $ntfs12Version, $chkdsk)
                 $tool = [scriptblock]::Create((Get-Content -LiteralPath "$root\rawntfs.ps1" -Raw))
                 $last = { param($lines) (@($lines) | Select-Object -Last 1) | ConvertFrom-Json }

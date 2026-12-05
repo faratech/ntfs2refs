@@ -108,8 +108,21 @@ pub(crate) type Route = (Vec<u8>, Vec<u8>, Vec<u8>, i32);
 fn route(volume: &File, disk: &File, r: &Request) -> io::Result<Route> {
     let ext = control(volume, 0x00560000, 32)?;
     let data = control(volume, 0x00090064, 128)?;
-    let attrs = control(disk, 0x000700f0, 16)?;
-    let e = match control(disk, 0x00070024, 0) {
+    // The source of a same-disk run: its recorded attributes, and its
+    // volume's write protection, stand for its disk's (`same_disk`).
+    let same_disk = crate::same_disk::source_attributes(r.disk_number, r.partition_offset);
+    let attrs = match &same_disk {
+        Some(Ok(attributes)) => {
+            let mut reply = vec![0u8; 16];
+            reply[..4].copy_from_slice(&16u32.to_le_bytes());
+            reply[8..].copy_from_slice(&attributes.to_le_bytes());
+            reply
+        }
+        Some(Err(error)) => return Err(io::Error::new(error.kind(), error.to_string())),
+        None => control(disk, 0x000700f0, 16)?,
+    };
+    let protection = if same_disk.is_some() { volume } else { disk };
+    let e = match control(protection, 0x00070024, 0) {
         Ok(_) => return Err(invalid("disk reports writable")),
         Err(e) => e.raw_os_error().ok_or(e)?,
     };

@@ -482,8 +482,9 @@ impl ResourceRecoverySourceScope {
         match self {
             // The legacy dedicated inequality is unchanged and cannot be
             // weakened by a missing partition tag or by different GUID syntax.
+            // A same-disk run's journal is on its own working partition.
             Self::Dedicated => ensure!(
-                !same_number && !same_guid,
+                !same_number && !same_guid || n2r_win32::same_disk::apart(source, &journal.disk)?,
                 "legacy journal must remain on a different disk"
             ),
             Self::Partition(scope) => {

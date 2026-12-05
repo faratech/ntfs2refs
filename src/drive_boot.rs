@@ -169,7 +169,7 @@ pub(super) fn normalize_geometry(
     // Any working disk other than the source may hold these records; it need
     // not be the disk the maintenance Windows booted from.
     ensure!(
-        journal.binding.disk_number != before.binding.disk_number,
+        n2r_win32::same_disk::apart(&before.binding, &journal.binding)?,
         "resize recovery records must be on a disk other than the source: records on disk {}, source disk {}",
         journal.binding.disk_number,
         before.binding.disk_number
@@ -573,8 +573,14 @@ try{
 
 /// Read the installed loader and ReFS driver before admitting a boot profile.
 /// Conversion still validates the offline installation and its control OS.
+///
+/// `windows` is the installed Windows' own build (major, minor, build) where
+/// it is known: the running Windows' (RtlGetVersion). The file stamps of a
+/// Windows do not say its build (26300 stamps its files 26100, as 24H2 and
+/// Server 2025 do), so without it only an exact match of both files admits.
 pub(super) fn require_qualified_profile(
     root: &Path,
+    windows: Option<[u32; 3]>,
 ) -> Result<&'static crate::boot_profile::BootProfile> {
     let component_hash = |relative| {
         let path = root.join(relative);
@@ -583,13 +589,42 @@ pub(super) fn require_qualified_profile(
     };
     let winload = component_hash("System32\\winload.efi")?;
     let refs = component_hash("System32\\drivers\\refs.sys")?;
-    crate::boot_profile::matching(&winload, &refs).with_context(|| {
-        format!(
-            "Windows at {} is outside every qualified boot profile. System32\\winload.efi SHA-256 is {winload}. System32\\drivers\\refs.sys SHA-256 is {refs}. Qualified profiles are {}.",
-            root.display(),
-            crate::boot_profile::qualified_ids()
+    if let Some(profile) = crate::boot_profile::matching(&winload, &refs) {
+        return Ok(profile);
+    }
+    // The same build after its monthly updates: both files' revisions and
+    // hashes change, their stamped build and the Windows build do not.
+    let stamp = |relative| {
+        n2r_win32::file_version::file_version(&root.join(relative))
+            .map(|version| (version.0, version.1, version.2))
+            .ok()
+    };
+    let winload_stamp = stamp("System32\\winload.efi");
+    let refs_stamp = stamp("System32\\drivers\\refs.sys");
+    if let (Some(windows), Some(winload_stamp), Some(refs_stamp)) =
+        (windows, winload_stamp, refs_stamp)
+        && let Some(profile) =
+            crate::boot_profile::matching_build(windows, winload_stamp, refs_stamp)
+    {
+        return Ok(profile);
+    }
+    let shown = |stamp: Option<(u16, u16, u16)>| {
+        stamp.map_or_else(
+            || "unreadable".to_owned(),
+            |(major, minor, build)| format!("{major}.{minor}.{build}"),
         )
-    })
+    };
+    let windows = windows.map_or_else(
+        || "not known (an offline Windows is matched by its checksums alone)".to_owned(),
+        |[major, minor, build]| format!("{major}.{minor}.{build}"),
+    );
+    anyhow::bail!(
+        "Windows at {} is outside every qualified boot profile. Its Windows build is {windows}. System32\\winload.efi SHA-256 is {winload}, stamped {}. System32\\drivers\\refs.sys SHA-256 is {refs}, stamped {}. Qualified profiles are {}, of their Windows builds.",
+        root.display(),
+        shown(winload_stamp),
+        shown(refs_stamp),
+        crate::boot_profile::qualified_ids()
+    )
 }
 
 pub(super) fn validate(
@@ -616,7 +651,9 @@ pub(super) fn validate(
         );
         held.push(file);
     }
-    let profile = require_qualified_profile(&root)?;
+    // An offline Windows: its own build is not read, so its loader and
+    // driver must match a profile exactly.
+    let profile = require_qualified_profile(&root, None)?;
     ensure!(
         profile.geometry_unit_bytes == REFS_GEOMETRY_UNIT,
         "boot profile {} expects a different ReFS geometry unit",
@@ -746,9 +783,12 @@ mod tests {
         std::fs::write(system.join("winload.efi"), loader).unwrap();
         std::fs::write(drivers.join("refs.sys"), refs).unwrap();
 
-        let error = require_qualified_profile(windows.path())
+        let error = require_qualified_profile(windows.path(), Some([10, 0, 26300]))
             .unwrap_err()
             .to_string();
+        assert!(error.contains("Windows build is 10.0.26300"), "{error}");
+        // Not version resources: their stamps cannot be read.
+        assert!(error.contains("stamped unreadable"), "{error}");
         assert!(
             error.contains("outside every qualified boot profile"),
             "{error}"

@@ -511,12 +511,17 @@ fn change_objects<D: InputDomain, A: Send>(
         }
         return Ok(());
     };
+    // Four times a walk's batch: each batch starts its writing threads and
+    // waits for them (about a millisecond), and the metadata passes make
+    // that for every object of the volume a dozen times over; an object's
+    // decoded row is a few KiB. A batch still ends where the depth changes.
+    const CHANGE_BATCH: usize = 4 * PARALLEL_BATCH;
     let mut objects = objects.peekable();
-    let mut batch: Vec<(usize, usize)> = Vec::with_capacity(PARALLEL_BATCH);
+    let mut batch: Vec<(usize, usize)> = Vec::with_capacity(CHANGE_BATCH);
     loop {
         batch.clear();
         while let Some(&(ordinal, index, group)) = objects.peek() {
-            if batch.len() == PARALLEL_BATCH || batch.first().is_some_and(|&(_, g)| g != group) {
+            if batch.len() == CHANGE_BATCH || batch.first().is_some_and(|&(_, g)| g != group) {
                 break;
             }
             if batch.is_empty() {
@@ -715,40 +720,32 @@ fn observe_read_back_while<T: Sync, U: Send, M>(
     }
     let threads = helpers.min(items.len().div_ceil(RUN));
     let claimed = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
-    let done = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let _sampled = crate::stack_sampler::helper();
-                    let mut seen = Vec::new();
-                    loop {
-                        let start = claimed.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
-                        if start >= items.len() {
-                            break;
-                        }
-                        for (index, item) in items.iter().enumerate().skip(start).take(RUN) {
-                            let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
-                            seen.push((index, observe(item)));
-                        }
-                    }
-                    seen
-                })
-            })
-            .collect();
-        let done = meanwhile();
-        for handle in handles {
-            match handle.join() {
-                Ok(seen) => {
-                    for (index, result) in seen {
-                        results[index] = Some(result);
-                    }
+    let chunks: std::sync::Mutex<Vec<Vec<(usize, io::Result<U>)>>> =
+        std::sync::Mutex::new(Vec::with_capacity(threads));
+    let done = crate::ordered_observation::run_scoped(
+        threads,
+        &|| {
+            let mut seen = Vec::new();
+            loop {
+                let start = claimed.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
+                if start >= items.len() {
+                    break;
                 }
-                Err(panic) => std::panic::resume_unwind(panic),
+                for (index, item) in items.iter().enumerate().skip(start).take(RUN) {
+                    let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                    seen.push((index, observe(item)));
+                }
             }
+            chunks.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
+        },
+        meanwhile,
+    );
+    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
+    for seen in chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (index, result) in seen {
+            results[index] = Some(result);
         }
-        done
-    });
+    }
     let observed = results
         .into_iter()
         .map(|result| {
@@ -817,40 +814,32 @@ fn observe_read_back_grouped_while<T: Sync, U: Send, M, K: PartialEq + ?Sized>(
     }
     let threads = helpers.min(units.len());
     let claimed = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
-    let done = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let _sampled = crate::stack_sampler::helper();
-                    let mut seen = Vec::new();
-                    loop {
-                        let unit = claimed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(range) = units.get(unit) else {
-                            break;
-                        };
-                        for index in range.clone() {
-                            let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
-                            seen.push((index, observe(&items[index])));
-                        }
-                    }
-                    seen
-                })
-            })
-            .collect();
-        let done = meanwhile();
-        for handle in handles {
-            match handle.join() {
-                Ok(seen) => {
-                    for (index, result) in seen {
-                        results[index] = Some(result);
-                    }
+    let chunks: std::sync::Mutex<Vec<Vec<(usize, io::Result<U>)>>> =
+        std::sync::Mutex::new(Vec::with_capacity(threads));
+    let done = crate::ordered_observation::run_scoped(
+        threads,
+        &|| {
+            let mut seen = Vec::new();
+            loop {
+                let unit = claimed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(range) = units.get(unit) else {
+                    break;
+                };
+                for index in range.clone() {
+                    let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                    seen.push((index, observe(&items[index])));
                 }
-                Err(panic) => std::panic::resume_unwind(panic),
             }
+            chunks.lock().unwrap_or_else(|e| e.into_inner()).push(seen);
+        },
+        meanwhile,
+    );
+    let mut results: Vec<Option<io::Result<U>>> = items.iter().map(|_| None).collect();
+    for seen in chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (index, result) in seen {
+            results[index] = Some(result);
         }
-        done
-    });
+    }
     let observed = results
         .into_iter()
         .map(|result| {
@@ -2488,11 +2477,16 @@ impl ExpectedNamespaceChild {
         }
     }
 
+    /// Holds a listed entry to the child it names. `child_components` is the
+    /// child's first name (its row's path); `listed_components` the name
+    /// that was listed, which for a file with other names (hard links) may
+    /// be another of them: an error names both.
     fn observe(
         &mut self,
         actual_attributes: u32,
         identity_matches: bool,
         child_components: impl FnOnce() -> io::Result<Vec<String>>,
+        listed_components: impl FnOnce() -> io::Result<Vec<String>>,
     ) -> io::Result<()> {
         let duplicate = self.tagged_index & Self::OBSERVED != 0;
         // Windows lists a file with no attributes as NORMAL (0x80).
@@ -2501,6 +2495,7 @@ impl ExpectedNamespaceChild {
         if duplicate || !attributes_match || !identity_matches {
             let context = serde_json::json!({
                 "path": child_components()?,
+                "listed_path": listed_components()?,
                 "duplicate": duplicate,
                 "actual_attributes": actual_attributes,
                 "expected_attributes": self.attributes,
@@ -2513,6 +2508,13 @@ impl ExpectedNamespaceChild {
         self.tagged_index |= Self::OBSERVED;
         Ok(())
     }
+}
+
+/// The path of a listed entry: its directory's and its own name.
+fn listed_path(directory: &[String], name_utf16: &[u16]) -> Vec<String> {
+    let mut path = directory.to_vec();
+    path.push(String::from_utf16_lossy(name_utf16));
+    path
 }
 
 /// A separate identity pass keeps the checker's temporary array out of the
@@ -3074,11 +3076,16 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                     // The child's identity as its row has it: what the map
                     // of identities holds under the child's path.
                     let identity = report.objects.identity(child_index)?;
-                    child.observe(entry.attributes, identity[8..] == entry.file_id[..], || {
-                        report
-                            .objects
-                            .with(child_index, |child| Ok(child.components.clone()))
-                    })?;
+                    child.observe(
+                        entry.attributes,
+                        identity[8..] == entry.file_id[..],
+                        || {
+                            report
+                                .objects
+                                .with(child_index, |child| Ok(child.components.clone()))
+                        },
+                        || Ok(listed_path(components, &entry.name_utf16)),
+                    )?;
                 }
                 NamespaceChild::Alias(alias_index) => {
                     let alias = aliases
@@ -3088,6 +3095,7 @@ fn validate_existing_content_domain_with_memory_and_windows_aliases(
                         entry.attributes,
                         alias.file_id_info[8..] == entry.file_id,
                         || Ok(alias.components.clone()),
+                        || Ok(listed_path(components, &entry.name_utf16)),
                     )?;
                 }
             }
@@ -3481,7 +3489,29 @@ pub(crate) fn open_child(
     if component.is_empty() || component.contains(['\\', '/', ':']) {
         return Err(invalid("a relative open names one plain component"));
     }
-    let name: Vec<u16> = component.encode_utf16().collect();
+    let mut stack_name = [0u16; 256];
+    let mut heap_name = Vec::new();
+    let name: &[u16] = {
+        let mut len = 0usize;
+        let mut overflowed = false;
+        for unit in component.encode_utf16() {
+            if len < stack_name.len() {
+                stack_name[len] = unit;
+                len += 1;
+            } else {
+                if !overflowed {
+                    heap_name.extend_from_slice(&stack_name[..len]);
+                    overflowed = true;
+                }
+                heap_name.push(unit);
+            }
+        }
+        if overflowed {
+            &heap_name
+        } else {
+            &stack_name[..len]
+        }
+    };
     let bytes = name
         .len()
         .checked_mul(2)
@@ -4649,7 +4679,7 @@ pub(crate) fn observe_general_layout_residuals_readonly_domain(
             let count = expected.length as usize;
             file.read_exact(&mut buffer[..count])?;
             if file.read(&mut buffer[..1])? != 0
-                || hex::encode(Sha256::digest(&buffer[..count])) != expected.sha256
+                || hex::encode(crate::content_digest::sha256(&buffer[..count])?) != expected.sha256
                 || repeat_snapshot(&file, after_stream) != *after_stream
             {
                 return Err(invalid(
@@ -7124,8 +7154,18 @@ fn run_role_content_domain_accounted(
                 "layout allocation requires the protected read-only lease",
             ));
         }
+        // What the capture compares with the source, zeros included: with
+        // the zone rule on (`zone_policy`), what the new file system has
+        // allocated (the ordinary view); without it, the whole zone too
+        // (the view that also marks the reserve).
         let mut input = [0u8; 16];
-        input[8] = 1; // Same existing metadata-inclusive bitmap request.
+        let input_bytes = if crate::zone_policy::data_in_zone() {
+            8
+        } else {
+            input[8] = 1; // The metadata-inclusive bitmap request.
+            16
+        };
+        let input = &input[..input_bytes];
         Some(
             if let (Some(admission), Some(payer), Some(memory)) =
                 (resource_admission, memory_accountant, &mut retained_memory)
@@ -7139,14 +7179,14 @@ fn run_role_content_domain_accounted(
                 )?;
                 crate::bitmap_observation::Observation::capture_with_bounded_ranges(
                     volume,
-                    &input,
+                    input,
                     binding.identity.partition_bytes,
                     limits,
                 )?
             } else {
                 crate::bitmap_observation::Observation::capture(
                     volume,
-                    &input,
+                    input,
                     binding.identity.partition_bytes,
                     resource_profile.is_some(),
                 )?
@@ -7903,20 +7943,28 @@ mod tests {
     #[test]
     fn expected_namespace_children_mark_only_successful_observations() {
         let path = || Ok(vec!["wide".to_owned(), "child".to_owned()]);
+        let listed = || Ok(vec!["other".to_owned(), "link".to_owned()]);
         let mut source = ExpectedNamespaceChild::new(NamespaceChild::Source(23), 0).unwrap();
-        let error = source.observe(0x80, false, path).unwrap_err();
+        let error = source.observe(0x80, false, path, listed).unwrap_err();
         assert!(error.to_string().contains("\"identity_matches\":false"));
-        let error = source.observe(0x20, true, path).unwrap_err();
+        let error = source.observe(0x20, true, path, listed).unwrap_err();
         assert!(error.to_string().contains("\"actual_attributes\":32"));
-        source.observe(0x80, true, path).unwrap();
+        // The name that was listed is named beside the child's first name.
+        assert!(
+            error
+                .to_string()
+                .contains("\"listed_path\":[\"other\",\"link\"]")
+        );
+        assert!(error.to_string().contains("\"path\":[\"wide\",\"child\"]"));
+        source.observe(0x80, true, path, listed).unwrap();
         assert!(matches!(source.child(), NamespaceChild::Source(23)));
-        let error = source.observe(0, true, path).unwrap_err();
+        let error = source.observe(0, true, path, listed).unwrap_err();
         assert!(error.to_string().contains("\"duplicate\":true"));
 
         let mut alias = ExpectedNamespaceChild::new(NamespaceChild::Alias(23), 0x410).unwrap();
-        alias.observe(0x410, true, path).unwrap();
+        alias.observe(0x410, true, path, listed).unwrap();
         assert!(matches!(alias.child(), NamespaceChild::Alias(23)));
-        assert!(alias.observe(0x410, true, path).is_err());
+        assert!(alias.observe(0x410, true, path, listed).is_err());
         assert!(ExpectedNamespaceChild::new(NamespaceChild::Source(usize::MAX), 0).is_err());
     }
 

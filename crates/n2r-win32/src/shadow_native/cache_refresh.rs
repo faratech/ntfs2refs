@@ -57,6 +57,15 @@ fn reads_metadata_back(recovering: bool, verifies_once: bool) -> bool {
     recovering || !verifies_once
 }
 
+/// The names of a file with other names (hard links) that its basic
+/// information is set through, so that every name's directory entry lists
+/// it: every name, the first included. The handle the basic restoration is
+/// made through reaches the entry of one name only, and not necessarily the
+/// first (#360).
+fn listing_refresh_names<'a>(item: &'a Input<'_>) -> impl Iterator<Item = &'a [String]> {
+    super::hard_links::paths(item)
+}
+
 /// The file identity recorded for an object when its handle was first read:
 /// what its held handle answers, or what a window recorded when it took it
 /// (`object_handles::HandleSource::recorded_identity`). A map of every
@@ -1957,19 +1966,31 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     };
     // ReFS keeps a copy of a file's attributes in the directory entry of each
     // of its names and updates only the entry of the name a change is made
-    // through. The basic metadata below is set through the handle held on the
-    // first name, so every other name would go on listing the attributes the
-    // file had when that link was created: on the full Windows volume a
-    // read-only file was listed as not read-only under its System32 name.
-    // (Measured on ReFS 3.14: not corrected by time, by flushing the handle or
-    // by closing it; corrected at once by setting the same information
-    // through the other name, which needs only attribute access and so no
-    // sharing with the held handle.) Set it once through each other name,
-    // before any directory's own times are finalized below.
+    // through. The basic metadata below is set through the handle held for
+    // the file, so a name that change does not reach would go on listing the
+    // attributes the file had when that name was made: on the full Windows
+    // volume a read-only file was listed as not read-only under its System32
+    // name. (Measured on ReFS 3.14: not corrected by time, by flushing the
+    // handle or by closing it; corrected at once by setting the same
+    // information through the other name, which needs only attribute access
+    // and so no sharing with the held handle.)
     //
-    // Each file's other names are opened and set by themselves: the files
-    // are taken beside one another (`change_objects`), a file's names one
-    // after another.
+    // Nor is the entry a change through the held handle reaches always the
+    // first name's: the handle may have been opened again by its file ID
+    // (the window of `object_handles`, the placeholders'), and which name
+    // such a change is listed under depends on how Windows came to have the
+    // file open. Measured on ReFS (host, 2026-12-03): a file made at A with
+    // a link B, every handle closed for a few seconds, B opened and closed
+    // (as this pass does), then a handle opened by file ID setting 0x23:
+    // A was listed at 0x20 and B at 0x23. #360 is that case: the first name
+    // `Windows\WindowsShell.Manifest` listed ARCHIVE alone. So the same
+    // information is set through every name, the first included, before
+    // any directory's own times are finalized below; whatever entry the
+    // basic restoration then reaches is given the same information again.
+    //
+    // Each file's names are opened and set by themselves: the files are
+    // taken beside one another (`change_objects`), a file's names one after
+    // another.
     super::change_objects(
         input,
         change_payer,
@@ -1980,9 +2001,9 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         // One name's path at a time, and the basic information set.
         1024 * 1024,
         |_| {},
-        |item| item.additional_names.len(),
+        |item| item.additional_names.len() + 1,
         |index, view, before_mutation| -> io::Result<()> {
-            for name in view.additional_names {
+            for name in listing_refresh_names(view) {
                 before_mutation()?;
                 // SYNCHRONIZE | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES;
                 // BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
@@ -2007,12 +2028,15 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // The objects of one depth are set beside one another (`change_objects`):
     // none of them is another's parent, and every depth is finished before
     // the one above it begins.
+    let skip_linked =
+        !recovering && crate::verify_policy::checks_once() && crate::verify_policy::verifies_once();
     super::change_objects(
         input,
         change_payer,
         ordered
             .iter()
             .rev()
+            .filter(|&(_, _, flags)| !(skip_linked && flags & LINKED != 0))
             .enumerate()
             .map(|(ordinal, (index, depth, _))| (ordinal, index, depth)),
         // The basic information read and set.
@@ -2067,11 +2091,11 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     crate::perf::step(if check_listings_again {
         "metadata: flush and check directory listings again"
     } else {
-        "metadata: flush"
+        "metadata: prepare read-back"
     });
     input.before_mutation(0)?;
-    crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
     if check_listings_again {
+        crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
         namespace(true, aliases.as_deref())?;
     }
     crate::perf::step("metadata: read restored metadata back");
@@ -2710,6 +2734,40 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_refresh_sets_every_name_of_a_linked_file() {
+        // #360: a handle opened again by file ID set the attributes on the
+        // entry of the other name, and the first name went on listing
+        // ARCHIVE alone. Every name, the first included, is set by path.
+        let first = ["Windows".to_owned(), "WindowsShell.Manifest".to_owned()];
+        let others = [vec![
+            "Windows".to_owned(),
+            "WinSxS".to_owned(),
+            "WindowsShell.Manifest".to_owned(),
+        ]];
+        let item = Input {
+            components: &first,
+            additional_names: &others,
+            directory: false,
+            times: [1; 4],
+            attributes: 0x23,
+            security: &[1],
+            expected_api_security: None,
+            extended_attributes: None,
+            reparse: None,
+            case_sensitive: None,
+            payload: &[],
+            expected_length: None,
+            expected_sha256: None,
+            source_offset: None,
+            source_runs: vec![],
+            named_streams: Vec::new(),
+            sparse: None,
+        };
+        let names: Vec<&[String]> = listing_refresh_names(&item).collect();
+        assert_eq!(names, vec![&first[..], &others[0][..]]);
+    }
 
     #[test]
     fn owned_directory_checks_exact_names_in_each_pass() {

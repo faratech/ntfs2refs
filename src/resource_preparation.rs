@@ -188,7 +188,15 @@ pub(crate) struct ResourcePreparationRequest {
     pub minimum_free_bytes: u64,
     pub marker_profile: Option<SelectedMarkerProfile>,
     pub marker_use: MarkerStorageUse,
+    /// Detaches and deletes the shadow's image, from the owner of its
+    /// attachment; called once, when the capture has ended (`--verify fast`
+    /// conversions that are not resumed). `None`: the image stays to the end.
+    pub release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
 }
+
+/// The record, in a run's `conversion` folder, that its shadow was given up
+/// after the capture: such a run cannot be resumed, only cancelled.
+pub(crate) const SHADOW_RELEASED_FILE: &str = "shadow-released.json";
 
 /// Immutable cached inputs describe facts. Fresh source continuity and native
 /// cold-shadow adoption below must issue this invocation's actual owners.
@@ -235,9 +243,7 @@ impl ResourcePreparationRequest {
         );
         for disk in [a, b] {
             ensure!(
-                disk.disk_number != self.journal.disk.disk_number
-                    && n2r_win32::layout::guid_bytes(&disk.identity.disk_guid)?
-                        != n2r_win32::layout::guid_bytes(&self.journal.disk.identity.disk_guid)?,
+                n2r_win32::same_disk::apart(disk, &self.journal.disk)?,
                 "resource journal must be independent of both data disks"
             );
         }
@@ -312,6 +318,8 @@ pub(crate) trait PreparationObserver {
     ) -> Option<std::sync::Arc<n2r_win32::managed_shadow::BackingResourceGuard>> {
         None
     }
+    /// The shadow is given up after its capture: let go of its backing.
+    fn shadow_released(&mut self) {}
     fn progress_reporter(&self) -> n2r_win32::progress::Reporter {
         n2r_win32::progress::Reporter::default()
     }
@@ -1624,6 +1632,23 @@ where
             selected_capacity_policy: request.selected_capacity_policy,
         };
         let journal_root = format!("{}\\", request.journal.disk.volume_path()?);
+        // What giving the shadow up will return to the working volume before
+        // the journal is laid down (below, when the capture has ended): its
+        // frozen image's size, less an eighth. The capture's free-space
+        // checks count the coming journal against it (lab nz38-carve16
+        // stopped 6.7 MB short of a journal the image's 10 GB were about to
+        // make room for).
+        let release_credit = if resume.is_none()
+            && n2r_win32::verify_policy::verifies_once()
+            && request.release_shadow.is_some()
+        {
+            output
+                .parent()
+                .and_then(|run| std::fs::metadata(run.join("shadow.vhdx")).ok())
+                .map_or(0, |image| image.len() - image.len() / 8)
+        } else {
+            0
+        };
         events.phase("protected-target-capture");
         let capture_progress = events.observer.progress_reporter();
         let proof = crate::general_composite_target::paged::observe_and_select_paged_optional_windows_aliases_with_tails(
@@ -1653,14 +1678,25 @@ where
                             // part of every later free-space check of the
                             // run's ledger, so that the two never count
                             // the same free space twice.
+                            // Less what the shadow's image gives back
+                            // before the journal is laid down, where this
+                            // run gives it up when the capture has ended.
                             arena.note_capture_demand(
                                 p.projected_journal_bytes
+                                    .saturating_sub(release_credit)
                                     .saturating_add(arena.allocation_slack_bytes()),
                                 p.literal_backing_bytes,
                             );
                             let space = n2r_win32::discovery::observe_volume_space(&journal_root)?;
                             // A shortage the run's own files explain is not waited for.
-                            p.require_available(&journal_root, space.available_bytes_to_caller, arena.allocation_slack_bytes())
+                            // No more of it than the journal it stands
+                            // for: the next append and the floor are held
+                            // against what is free now.
+                            let credit = release_credit.min(
+                                p.projected_journal_bytes
+                                    .saturating_add(arena.allocation_slack_bytes()),
+                            );
+                            p.require_available(&journal_root, space.available_bytes_to_caller.saturating_add(credit), arena.allocation_slack_bytes())
                                 .map_err(|error| arena.reclassify_shortfall(error))?;
                             capture_progress.report(n2r_win32::progress::Update::new(
                                 n2r_win32::progress::Phase::TargetCapture,
@@ -1690,6 +1726,41 @@ where
                 "capture-ready",
                 &proof.captured().summary(),
             )?;
+        }
+        // Nothing reads the shadow's content after its capture: the journal's
+        // new bytes come from the capture's files, the source and zero-fill.
+        // A `--verify fast` conversion gives the shadow up here, so that its
+        // image and the journal are not on the working volume together. The
+        // later re-checks of the shadow's device are answered by the state
+        // it had here (`GeneralFrozenPartition::release`), and a read of it
+        // is refused; what was read from it is in the capture's files, which
+        // stay hashed and held. A run cut off from here to its publication
+        // is cancelled, not resumed: the record says so, and is written
+        // before anything is given up.
+        if resume.is_none() && n2r_win32::verify_policy::verifies_once() {
+            if let Some(release) = request.release_shadow.take() {
+                events.phase("shadow-release");
+                let record = serde_json::to_vec_pretty(&serde_json::json!({
+                    "schema_version":1,"kind":"shadow-released-after-capture-v1",
+                    "shadow":request.pair.shadow,"capture":proof.captured().summary(),
+                    "resumable":false,"source_write_authority":false}))?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(output.join(SHADOW_RELEASED_FILE))
+                    .context("recording that the shadow is given up")?;
+                file.write_all(&record)?;
+                file.sync_all()?;
+                drop(file);
+                shadow
+                    .release(&mut events)
+                    .context("giving up the shadow's device after its capture")?;
+                events.observer.shadow_released();
+                n2r_win32::perf::note_shadow_released();
+                release().context("removing the shadow's image after its capture")?;
+                events.checkpoint()?;
+                n2r_win32::lab_hold::reached("preparation-shadow-released");
+            }
         }
         let capture_scratch =
             SourceScratch::new_auxiliary_in_arena(source_budget, capture_group.clone())?;
@@ -1800,6 +1871,19 @@ where
         accounting["capture_index_allocation_basis"] =
             serde_json::json!("current retained readonly file metadata; telemetry only");
         events.observer.note(&accounting)?;
+        // What the journal holds, by class, beside the timing lines: where a
+        // conversion's working storage goes.
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        n2r_win32::perf::print_line(&format!(
+            "journal-classes: selected {:.2} GB | old zero {:.2} GB | source free {:.2} GB | new zero {:.2} GB | copy {:.2} GB | literal {:.2} GB | encoded journal {:.2} GB",
+            gb(journal.selected_bytes),
+            gb(journal.old_zero_bytes),
+            gb(journal.source_free_bytes),
+            gb(journal.new_zero_bytes),
+            gb(journal.copy_bytes),
+            gb(journal.literal_bytes),
+            gb(journal.journal_length)
+        ));
         events.phase("recovery-map-publication");
         let map_group = if prepared.recovery_maps_required(&expected)? {
             Some(arena.reserve_group(ArtifactGroup::Map, 0)?)

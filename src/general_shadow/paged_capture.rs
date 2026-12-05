@@ -785,7 +785,14 @@ fn capture_selected_inner(
     let mut index = OwnedCaptureIndex::create(index_path, image, &scratch, &capture_group)?;
     let mut literal_permit = capture_group.reserve_preparation_metadata(literal_path, 0)?;
     let literal_path = literal_permit.path().to_path_buf();
-    let mut literal = literal_file(&literal_path, index_path, budget.max_literal_backing_bytes)?;
+    let literal_raw = literal_file(&literal_path, index_path, budget.max_literal_backing_bytes)?;
+    let _literal_buf_ram = capture_group.arena().reserve_spare_ram(256 * 1024).ok();
+    let literal_buf_cap = if _literal_buf_ram.is_some() {
+        256 * 1024
+    } else {
+        16 * 1024
+    };
+    let mut literal = std::io::BufWriter::with_capacity(literal_buf_cap, literal_raw);
     let prefix_limit =
         (capture_group.arena().budget().ram_bytes / 64).min(budget.max_literal_backing_bytes);
     let prefix_limit = usize::try_from(prefix_limit / GRANULE as u64 * GRANULE as u64)?;
@@ -1332,6 +1339,8 @@ fn capture_selected_inner(
             "raw literal length differs"
         );
     }
+    let literal = literal.into_inner().map_err(|e| e.into_error())?;
+    drop(_literal_buf_ram);
     literal.sync_all()?;
     let literal_hash = hex::encode(packed_digest.finish()?);
     // NTFS can keep speculative growth allocation on the writable FILE_OBJECT

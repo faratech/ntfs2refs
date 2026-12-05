@@ -270,7 +270,7 @@ pub(super) fn range_bound(
     maximum: u64,
 ) -> io::Result<(usize, u64)> {
     let sparse = tree.sparse_targets.get(key);
-    let references = tree.original_coordinates.get(key).map_or(0, <[_]>::len);
+    let references = tree.original_coordinates.count(key);
     let maximum_ranges = references
         .checked_mul(2)
         .and_then(|n| n.checked_add(sparse.map_or(0, |t| t.islands.len())))

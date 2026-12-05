@@ -17,13 +17,20 @@ and the [recovery matrix](recovery-matrix.md).
    (Windows Server 2025) and 26300 (Windows 11). On another build, or when
    Windows formats a ReFS other than 3.14,
    the run says before it starts that the lab has not tried that.
-3. **Working storage on another disk**, given with `--scratch-directory`.
-   The run builds the new file system there, on a virtual disk as large as the
-   volume that takes only the space its contents need, and keeps there the
-   old content of every sector it changes. Spare RAM can hold some of the
-   temporary capture payload, which reduces its writes to working storage.
-   The recovery journal is still durable on the working disk. Leave it
-   alone until the conversion has finished and you have looked at the result.
+3. **Working storage on another disk than the volume's.** Given with
+   `--scratch-directory`, or chosen by the run: the Windows volume where it
+   has room for what the run needs (which follows the volume's number of
+   files, not its bytes; `--check` says how much), else the volume of
+   another disk with the most room. For the Windows volume itself no second
+   disk is needed ([below](#the-windows-this-machine-runs)). The run builds
+   the new file system there, on a virtual disk as large as the volume that
+   takes only the space its contents need, and gives that up as soon as what
+   it holds has been captured (with `--verify fast`). It keeps there the old
+   content of every sector it changes that NTFS uses; of space NTFS has free
+   it keeps a hash. Spare RAM can hold some of the temporary capture payload,
+   which reduces its writes to working storage. The recovery journal is
+   durable on the working disk. Leave it alone until the conversion has
+   finished and you have looked at the result.
 4. **The volume's layout.** A data volume has to be on a disk that is not
    the disk of the running Windows. The disk may be GPT or MBR (on MBR, a
    primary partition) and may hold other partitions; they
@@ -124,7 +131,8 @@ Decided only when the volume is frozen for a conversion: that the NTFS log close
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Working storage: planning estimate 4102 MiB (4 GiB for metadata plus copied data twice); 117.1 GiB are free there.
+  Room on the volume for the new file system: planning estimate 4.5 GiB; 112.4 GiB are free on it.
+  Working storage: planning estimate 11.0 GiB (for 23552 file records, plus copied data twice); 117.1 GiB are free there.
   Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
   Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```
@@ -359,7 +367,7 @@ Refusal before journal application gives the finding and the next step:
 | An OFFLINE file with a reparse point (a storage manager's) that could not be recalled before the freeze, unless you agreed to leave it out; a folder with a storage manager's tag; any on a Windows boot volume | Start the storage manager, or recall the file by opening it; or agree to leave it out (`--leave-out-cloud`) |
 | Data Deduplication on a boot volume, with an unsupported stream layout, or with the Data Deduplication filter unavailable | Rehydrate the files on Windows Server with `Start-DedupJob -Type Unoptimization -Volume <drive>:`. An admitted data volume can convert the files to plain data with the filter and explicit consent |
 | A `compact /exe` file on a Windows boot volume or backed by a WIM image | The run reports the record number. Use `compact /u /exe <file>` to expand it before conversion |
-| Cloud placeholders (OneDrive and other Cloud Files API providers) not wholly on this device that could not be downloaded before the freeze (each is named; a provider serves only the account that runs it), or a folder its provider has not listed in full, that you did not agree to leave out; one the Cloud Files API cannot report on; any on a Windows boot volume | Each is named. Start the provider, or make the files always available on this device; or agree to leave them out (`--leave-out-cloud`) |
+| Cloud placeholders (OneDrive and other Cloud Files API providers) not wholly on this device that could not be downloaded before the freeze (each is named; a provider serves only the account that runs it), or a folder its provider has not listed in full, that you did not agree to leave out; one the Cloud Files API cannot report on; any on a Windows boot volume | Each is named. Start the provider, or make the files always available on this device; or agree to leave them out (`--leave-out-cloud`). On a Windows volume, move the folder off the volume: the running Windows' route names its sync folders before it restarts |
 | A named data stream on the root directory or on a reparse-point directory, or one on a directory that is encrypted, compressed or sparse | Remove the stream. A plain named stream on any other directory is carried over as the same directory's named stream on ReFS (shown in the lab by `ds3-dirstream-minimal` and `ds3-dirstream-lived-in`: identical listings, acceptance passed) |
 | Two names in one directory that differ only by case (both are given) | Rename one of them, then `fsutil file setCaseSensitiveInfo <directory> disable` |
 | A dirty volume, an NTFS log that was not closed, an open transaction | `chkdsk E: /f`, or dismount cleanly |
@@ -573,6 +581,25 @@ as it lasts, and only with your agreement:
 Defender already excludes the executable, and what `--defender-exclusion add`
 would do; it changes nothing.
 
+### How full a volume can be
+
+ReFS keeps a zone at the start of a volume for its own metadata: about a
+tenth of a volume of 44 GB or more formatted with 4 KiB clusters. The zone is
+a reserve, not a wall: file data may lie in it, and ReFS uses it itself as the
+volume fills. A conversion leaves the files that NTFS already placed there
+where they are, and writes zeros only to what the new file system allocates
+to itself. So a volume needs free space for ReFS's own structures alone:
+about 1 GiB, plus half a percent of the volume, plus 8 KiB for each file
+record, plus 3 GiB of margin. `--check` states the figure for the volume, and
+a run with less free is refused before anything is changed.
+
+In the lab a 1 TB volume with 1.17% free converted, and so did a 44 GB volume
+of written data with every file's hash unchanged.
+
+`--keep-zone-clear` restores the rule of earlier releases: every file is moved
+out of the zone and all of the zone is zeroed. The volume then needs a tenth
+of itself free, and more.
+
 ### How large a volume can be
 
 There is no fixed limit. Memory and working storage decide how many files,
@@ -768,9 +795,40 @@ leaves the boot order and the machine starts the converted Windows.
 - **If the volume needs a person:** the environment keeps its entry first and
   stops at a command prompt that says so.
 - **`--diagnose`:** works the same way and leaves the volume NTFS.
+- **Hibernation:** a volume with a hibernation file (which Fast Startup keeps)
+  is not converted. Before it changes anything the run says so and asks to
+  turn hibernation off (`powercfg /hibernate off`, which deletes the file);
+  `powercfg /hibernate on` turns it on again afterwards.
 - **Refused:** a Windows Recovery Environment that is turned off, a BitLocker
   volume, a working directory on the Windows volume, and a boot partition that
   is not FAT32 or that is on the Windows disk.
+
+#### With no second disk
+
+```powershell
+.\ntfs2refs.exe --drive C
+```
+
+Without `--scratch-directory` the run works on the Windows disk itself. Before
+anything changes it says how much it needs and asks:
+
+- It shrinks `C:` and makes one working partition (`N2R_WORK`) in the space.
+  Its size follows the number of file records of `C:` (44 KiB each and
+  10 GiB; about 17 GiB for a volume of 150,000 files with `--verify fast`), not
+  the bytes in use. `C:` must keep free besides what the new file system needs
+  on it (`--check` of a data volume shows the rule).
+- It starts the recovery environment from the machine's own EFI partition:
+  two entries in Windows' boot store (the environment's image on the working
+  partition, and a loader for it as the boot manager's default, with no
+  wait). Windows' boot files are not touched. When the run ends, and if the
+  converter fails, the store is put back; the report names the commands.
+- When Windows is back, a task it scheduled removes the working partition and
+  grows `C:` over the space again; its records are kept in
+  `C:\ProgramData\ntfs2refs\runs`. A run that ends before its restart gives
+  the partition back at once.
+
+A power cut while it prepares, or while it writes `C:`, is recovered by the
+run itself at the next start, back to NTFS or on to ReFS.
 
 Shown in the lab on a Windows 11 build 26300 VM (`runc-convert3`: C: ReFS and
 healthy afterwards, `sfc` and DISM clean; `runc-convert1`: power cut during
@@ -786,7 +844,12 @@ it, and `S:` is working storage on a third place.
 
 This is admitted for one profile, which `ntfs2refs capabilities` lists: the
 Windows 11 build 26300 whose `winload.efi` and `refs.sys` have the listed
-checksums. The converting Windows must have an identical kernel or a ReFS
+checksums. After later monthly updates the running Windows on build 26300
+(`--drive C`) is admitted too where both files carry the profile's file
+stamp, 10.0.26100: build 26300 stamps its system files with that build, as
+Windows 11 24H2 and Server 2025 do, so the Windows build itself is what
+tells them apart. An offline installation (`--windows-boot-volume`) has to
+match the checksums. The converting Windows must have an identical kernel or a ReFS
 driver from the same Windows build. The target is a Dev Drive with 4 KiB
 clusters. Any other installation is refused before
 anything is written. In the lab that installation was converted, started from
@@ -982,6 +1045,7 @@ differences it accepts.
 | `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. See the route's handoff policy below |
 | `--recheck-everything` | Repeats the full re-reads at every checkpoint |
 | `--minimize-scratch` | Experimental: less working storage; see below |
+| `--keep-zone-clear` | Moves every file out of the zone ReFS keeps for its metadata and zeros all of it, as earlier releases did; see "How full a volume can be" |
 
 ### Without the prompt
 
@@ -1060,6 +1124,14 @@ plain").
     new contents. It is not read again immediately before it is written.
   - **Short names.** The short-name links of a converted Windows volume are
     probed once.
+  - **The new volume's image.** Once what the image holds has been captured,
+    the run detaches and deletes it, so that the image and the journal are
+    not on the working volume together. The later re-checks that the image's
+    disk is still the frozen one are answered by the state it had at that
+    moment. Nothing reads the image again (a read is refused), and the
+    captured files, which hold everything that was read from it, stay hashed
+    and held as before. A run cut off between that moment and its
+    publication is cancelled, not resumed.
 
   The converted volume is verified in full after the changes are written, in
   both modes. A diagnosis (`--diagnose`) leaves nothing out: it stops before
@@ -1221,10 +1293,11 @@ after any run:
 ### Experimental and older options
 
 `--minimize-scratch` reduces working storage by omitting the rollback payload
-for ranges proven free on frozen NTFS. Rollback restores allocated files and
-metadata, and the contents of unused space may change. A whole-disk data
-conversion can also move files through NTFS before the freeze. Those moves
-survive cancellation and rollback. An offline Windows conversion uses the
+for ranges proven free on frozen NTFS. Every `--verify fast` run now does so
+without being asked; the option is kept for the runs that name it. Rollback
+restores allocated files and metadata, and the contents of unused space may
+change. A whole-disk data conversion can also move files through NTFS before
+the freeze. Those moves survive cancellation and rollback. An offline Windows conversion uses the
 frozen allocation proof directly. Temporary capture can pack zero-filled
 regions before writing the journal. The journal receives the original bytes
 it needs for recovery. The option requires fast verification and

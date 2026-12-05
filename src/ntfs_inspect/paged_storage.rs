@@ -496,24 +496,26 @@ impl SourceScratch {
     /// take this ledger to seven eighths of its budget.
     #[track_caller]
     pub fn lease_cache_ram(&self, bytes: u64) -> Result<SourceRamLease> {
-        // Neither ledger is borrowed while the run's is asked: it may give
-        // up older caches for this one, and those return what they hold to
-        // both.
-        let permit = {
-            let ledger = self.0.borrow();
-            ensure!(!ledger.poisoned, "source scratch is poisoned");
-            let budget = ledger.budget.ram_bytes;
-            ensure!(
-                ledger
-                    .ram
-                    .checked_add(bytes)
-                    .is_some_and(|used| used <= budget - budget / 8),
-                "source metadata cache refused: active={}, requested={}, limit={}",
-                ledger.ram,
-                bytes,
-                budget
-            );
-            ledger.arena.clone()
+        // Neither ledger is borrowed while caches are given up or while the
+        // run's ledger is asked: eviction returns what caches hold to both.
+        let permit = loop {
+            let (poisoned, used, limit, permit) = {
+                let ledger = self.0.borrow();
+                let limit = ledger.arena.as_ref().map_or_else(
+                    || ledger.budget.ram_bytes - ledger.budget.ram_bytes / 8,
+                    |permit| permit.arena().cache_ceiling_bytes(),
+                );
+                (ledger.poisoned, ledger.ram, limit, ledger.arena.clone())
+            };
+            ensure!(!poisoned, "source scratch is poisoned");
+            if used.checked_add(bytes).is_some_and(|total| total <= limit) {
+                break permit;
+            }
+            if !n2r_win32::evict::evict_oldest() {
+                anyhow::bail!(
+                    "source metadata cache refused: active={used}, requested={bytes}, limit={limit}"
+                );
+            }
         };
         let arena_ram = match permit {
             Some(permit) => Some(permit.arena().reserve_cache_ram(bytes)?),
@@ -672,6 +674,7 @@ impl SourceScratch {
     /// Spare memory for the largest batch, of up to `ideal` units and no
     /// fewer than `floor`, that the run's ledger grants now
     /// (`ArtifactArena::reserve_spare_units`), and how many units it is.
+    #[track_caller]
     pub fn lease_spare_units(
         &self,
         fixed: u64,
@@ -880,11 +883,21 @@ pub struct SourceRamLease {
 impl SourceRamLease {
     /// How much working memory this lease holds.
     pub(crate) fn held_bytes(&self) -> u64 {
+        if self.bytes == 0
+            && let Some(lease) = self._arena_ram.as_ref()
+        {
+            return lease.bytes();
+        }
         self.bytes
     }
     /// Return only verified unused RAM while retaining the same local/global
     /// owner. The source ledger and shared arena receive exactly one credit.
     pub fn shrink_to(&mut self, bytes: u64) -> Result<()> {
+        if self.bytes == 0
+            && let Some(lease) = self._arena_ram.as_mut()
+        {
+            return lease.shrink_to(bytes);
+        }
         ensure!(
             bytes <= self.bytes,
             "source RAM lease cannot grow by shrinking"
@@ -1728,6 +1741,18 @@ impl PagedMetadataRange {
             return Ok(());
         }
         let scratch = self._ram.scratch.clone();
+        // When all chunks are already kept and the store itself fits within
+        // `ResidentMetadataCache`'s size cap, drop them before requesting the
+        // full resident cache so we do not temporarily double-hold `logical_bytes`.
+        let fits_resident_cap = self.pin.logical_bytes > 0
+            && self
+                .pin
+                .logical_bytes
+                .checked_add(std::mem::size_of::<ResidentMetadataCache>() as u64)
+                .is_some_and(|charge| charge <= scratch.budget().ram_bytes / 2);
+        if all_kept && fits_resident_cap {
+            self.decoded.borrow_mut().kept.clear();
+        }
         let Some(mut cache) =
             ResidentMetadataCache::try_new(self.pin.purpose, self.pin.logical_bytes, &scratch)
         else {

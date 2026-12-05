@@ -371,7 +371,14 @@ pub fn verify_frozen_layout_residuals_allocation_closed(
     let length = target.byte_len();
     let witness = target.observe_refs_allocation_readonly(resources.native_profile(), events)?;
     target.validate_readonly_allocation_witness(&witness, events)?;
-    let premap = witness.snapshot().metadata_inclusive();
+    // The same view the layout observation takes (`shadow_native`): with the
+    // zone rule on, what the new file system has allocated; else the whole
+    // zone too.
+    let premap = if n2r_win32::zone_policy::data_in_zone() {
+        witness.snapshot().legacy()
+    } else {
+        witness.snapshot().metadata_inclusive()
+    };
     let opening: Vec<_> = premap
         .ranges
         .iter()
@@ -594,10 +601,9 @@ impl RawConsumptionHash {
             digest
         } else {
             // Every nonzero chunk, and the first actually observed zero chunk
-            // of each exact length, is hashed over all of its actual bytes.
-            let mut chunk_hash = n2r_win32::sha256_native::Sha256::new()?;
-            chunk_hash.update(bytes)?;
-            let digest = chunk_hash.finish()?;
+            // of each exact length, is hashed over all of its actual bytes,
+            // reusing the thread-local CNG SHA-256 handle.
+            let digest = n2r_win32::sha256_native::digest(bytes)?;
             self.counts.bytes_processed_by_inner_sha256 = self
                 .counts
                 .bytes_processed_by_inner_sha256

@@ -58,6 +58,13 @@ pub fn helper() -> Helper {
     Helper(imp::helper())
 }
 
+/// Like [`helper`], for a reused worker thread from a pool: registers the
+/// thread with the stack sampler for the duration of one work unit without
+/// counting a new OS thread start.
+pub fn helper_work() -> Helper {
+    Helper(imp::helper())
+}
+
 /// See [`helper`].
 pub struct Helper(#[allow(dead_code)] Option<imp::Helper>);
 

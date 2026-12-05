@@ -58,9 +58,7 @@ pub(crate) fn discover(
     );
     for data in [&pair.source, &pair.shadow] {
         ensure!(
-            current.binding.disk_number != data.disk_number
-                && n2r_win32::layout::guid_bytes(&current.binding.identity.disk_guid)?
-                    != n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?
+            n2r_win32::same_disk::apart(data, &current.binding)?
                 && n2r_win32::layout::guid_bytes(&current.binding.volume_guid)?
                     != n2r_win32::layout::guid_bytes(&data.volume_guid)?,
             "resume workspace aliases the original source or shadow"

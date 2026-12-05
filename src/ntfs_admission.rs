@@ -821,6 +821,9 @@ pub(crate) struct TreeCounts {
     pub(crate) directories: u64,
     pub(crate) streams: u64,
     pub(crate) logical_bytes: u64,
+    /// The runs of the streams' data on the volume (extents with a place):
+    /// placement holds a slot for each (`run_memory::ledger_needed`).
+    pub(crate) runs: u64,
 }
 
 impl TreeCounts {
@@ -844,6 +847,19 @@ impl TreeCounts {
                 .logical_bytes
                 .checked_add(stream.logical_size)
                 .context("logical total overflow")?;
+            // Placement places the whole clusters of a stream (its length
+            // rounded down to the target's 4 KiB): the runs that start
+            // there. A file under a cluster has none.
+            let prefix = stream.logical_size / 4096 * 4096;
+            let placed = stream
+                .extents
+                .iter()
+                .filter(|extent| extent.physical_offset.is_some() && extent.logical_offset < prefix)
+                .count();
+            self.runs = self
+                .runs
+                .checked_add(u64::try_from(placed)?)
+                .context("run count overflow")?;
         }
         Ok(())
     }
@@ -1556,6 +1572,7 @@ mod refusal_tests {
                 directories: 3,
                 streams: 3,
                 logical_bytes: 1_115_200 + 5 + 100_000,
+                runs: counts.runs,
             }
         );
     }

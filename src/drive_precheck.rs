@@ -74,6 +74,13 @@ pub(super) struct Estimate {
     /// Free working storage a conversion needs at least, and what is free.
     pub working_needed_bytes: u64,
     pub working_free_bytes: u64,
+    /// The volume's file records, its size, its free space, and the free
+    /// space the new file system needs on it (`same_disk_carve::room_for_refs`
+    /// where file data may stay in the zone; a tenth of it and more without).
+    pub records: u64,
+    pub volume_bytes: u64,
+    pub volume_free_bytes: u64,
+    pub room_needed_bytes: u64,
 }
 
 impl Estimate {
@@ -140,10 +147,32 @@ pub(super) enum Outcome {
     ScratchLimited { reason: String },
 }
 
-/// Planning estimate for metadata and two copies of the replaced data.
-/// Exact space is checked against the actual staging and recovery files.
-fn working_needed(copied_bytes: u64) -> u64 {
-    (4u64 << 30).saturating_add(copied_bytes.saturating_mul(2))
+/// Planning estimate: what a run holds for the volume's file records (the
+/// image of the new file system and the run's records,
+/// `same_disk_carve::working_bytes`) and two copies of the data it writes
+/// anew. Exact space is checked against the actual staging and recovery
+/// files.
+fn working_needed(records: u64, copied_bytes: u64) -> u64 {
+    crate::same_disk_carve::working_bytes(
+        crate::same_disk_carve::Source {
+            in_use: 0,
+            volume: 0,
+            records,
+        },
+        crate::same_disk_carve::Working::ImageReleased,
+    )
+    .saturating_add(copied_bytes.saturating_mul(2))
+}
+
+/// The free space the new file system needs on a volume of `volume` bytes
+/// with `records` file records.
+fn room_needed(volume: u64, records: u64) -> u64 {
+    if n2r_win32::zone_policy::data_in_zone() {
+        crate::same_disk_carve::room_for_refs(volume, records)
+    } else {
+        // Everything in the zone it keeps for its metadata moves out.
+        (volume / 100 * 11).saturating_add(6 << 30)
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, text: &str) {
@@ -605,6 +634,7 @@ fn read(
         directories,
         streams,
         logical_bytes,
+        runs,
     } = counts;
     // Two names that differ only by case would have stopped the reading.
     // Whether the mark alone is set on the new volume depends on the
@@ -640,14 +670,20 @@ fn read(
         stays_bytes: 0,
         copied_bytes: logical_bytes,
         object_ids: object_ids.as_ref().map_or(0, |ids| ids.len()),
-        memory_needed_bytes: memory_needed(raw.file_count(), files, directories, streams),
+        memory_needed_bytes: memory_needed(raw.file_count(), files, directories, streams, runs),
         memory_free_bytes: available.available_physical_bytes,
         physical_available_bytes: n2r_win32::resource_native::physical_memory_now()
             .ok()
             .map(|(free, _)| free),
         commit_available_bytes: n2r_win32::resource_native::committable_bytes().ok(),
-        working_needed_bytes: working_needed(logical_bytes),
+        working_needed_bytes: working_needed(raw.file_count(), logical_bytes),
         working_free_bytes: available.scratch_available_bytes,
+        records: raw.file_count(),
+        volume_bytes: binding.identity.partition_bytes,
+        volume_free_bytes: n2r_win32::discovery::observe_volume_space(&root)
+            .map(|space| space.total_free_bytes)
+            .unwrap_or(0),
+        room_needed_bytes: room_needed(binding.identity.partition_bytes, raw.file_count()),
     };
     if files == 0 {
         report.refusals.push(
@@ -672,6 +708,7 @@ fn read(
             files,
             directories,
             streams,
+            runs,
         ));
         super::resource::budget(available, resources.scratch_bytes, 0)?
     } else {
@@ -910,7 +947,8 @@ fn read(
                 sis.iter()
                     .fold(0u64, |sum, link| sum.saturating_add(link.plain_bytes)),
             );
-            estimate.working_needed_bytes = working_needed(copied).saturating_add(copies);
+            estimate.working_needed_bytes =
+                working_needed(estimate.records, copied).saturating_add(copies);
         }
     }
 
@@ -1008,8 +1046,14 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             }
         ),
         format!(
-            "Working storage: planning estimate {} (4 GiB for metadata plus copied data twice); {} are free there.",
+            "Room on the volume for the new file system: planning estimate {}; {} are free on it.",
+            mib(estimate.room_needed_bytes),
+            mib(estimate.volume_free_bytes)
+        ),
+        format!(
+            "Working storage: planning estimate {} (for {} file records, plus copied data twice); {} are free there.",
             mib(estimate.working_needed_bytes),
+            estimate.records,
             mib(estimate.working_free_bytes)
         ),
         format!(
@@ -1105,12 +1149,22 @@ mod tests {
             stays_bytes: logical_bytes,
             copied_bytes: 0,
             object_ids: 0,
-            memory_needed_bytes: memory_needed(files + directories + 30, files, directories, files),
+            memory_needed_bytes: memory_needed(
+                files + directories + 30,
+                files,
+                directories,
+                files,
+                files,
+            ),
             memory_free_bytes: 8 << 30,
             physical_available_bytes: Some(8 << 30),
             commit_available_bytes: Some(12 << 30),
-            working_needed_bytes: working_needed(0),
+            working_needed_bytes: working_needed(0, 0),
             working_free_bytes: 100 << 30,
+            records: 0,
+            volume_bytes: 64 << 30,
+            volume_free_bytes: 20 << 30,
+            room_needed_bytes: room_needed(64 << 30, 0),
         }
     }
 
@@ -1140,9 +1194,9 @@ mod tests {
         // that two million files are asked about what a 2 GiB machine has
         // free.
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        let half_million = gib(memory_needed(500_511, 500_003, 508, 500_003));
-        let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003));
-        let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000));
+        let half_million = gib(memory_needed(500_511, 500_003, 508, 500_003, 0));
+        let hundred_thousand = gib(memory_needed(100_107, 100_003, 104, 100_003, 0));
+        let two_million = gib(memory_needed(2_000_030, 2_000_000, 100_000, 2_000_000, 0));
         assert!(hundred_thousand < half_million && half_million < two_million);
         assert!(
             (0.38..0.6).contains(&hundred_thousand),
@@ -1150,11 +1204,18 @@ mod tests {
         );
         assert!(two_million < 1.5, "{two_million}");
         // A volume of a hundred files: what a run holds whatever it converts.
-        let small = memory_needed(130, 100, 10, 100);
+        let small = memory_needed(130, 100, 10, 100, 0);
         assert!((384 << 20..400 << 20).contains(&small), "{small}");
-        // Use the planning allowance for metadata and two copies of relocated data.
-        assert_eq!(working_needed(0), 4 << 30);
-        assert_eq!(working_needed(10 << 30), 24 << 30);
+        // Use the planning allowance for metadata and two copies of relocated
+        // data; with file data in the zone (the default) the image is 4 GiB
+        // larger.
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        assert_eq!(working_needed(0, 0), 14 << 30);
+        assert_eq!(working_needed(0, 10 << 30), 34 << 30);
+        assert_eq!(working_needed(1 << 18, 0), (14 << 30) + (11 << 30));
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
+        assert_eq!(working_needed(0, 0), 10 << 30);
+        n2r_win32::zone_policy::rule_for_this_thread(None);
     }
 
     #[test]
@@ -1313,6 +1374,7 @@ mod tests {
 
     #[test]
     fn a_report_says_what_is_refused_what_is_left_and_what_it_takes() {
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
         let clean = Outcome::Read(Report {
             estimate: Some(estimate(20_000, 400, 300 << 20)),
             ..Report::default()
@@ -1332,7 +1394,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Working storage: planning estimate 4096 MiB"),
+            text.contains("Working storage: planning estimate 14.0 GiB (for 0 file records"),
             "{text}"
         );
 

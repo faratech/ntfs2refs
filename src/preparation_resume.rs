@@ -374,9 +374,7 @@ impl ResumeIntent {
             ordinary_path(prior_arena_root)?;
             for data in [&self.pair.source, &self.pair.shadow] {
                 ensure!(
-                    prior_working.disk.disk_number != data.disk_number
-                        && n2r_win32::layout::guid_bytes(&prior_working.disk.identity.disk_guid)?
-                            != n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?,
+                    n2r_win32::same_disk::apart(data, &prior_working.disk)?,
                     "historical workspace aliases source or shadow storage"
                 );
             }
@@ -388,10 +386,8 @@ impl ResumeIntent {
         );
         for data in [&self.pair.source, &self.pair.shadow] {
             ensure!(
-                data.disk_number != self.working.disk.disk_number
-                    && n2r_win32::layout::guid_bytes(&data.volume_guid)? != working
-                    && n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?
-                        != n2r_win32::layout::guid_bytes(&self.working.disk.identity.disk_guid)?,
+                n2r_win32::same_disk::apart(data, &self.working.disk)?
+                    && n2r_win32::layout::guid_bytes(&data.volume_guid)? != working,
                 "working storage aliases data disk"
             );
         }

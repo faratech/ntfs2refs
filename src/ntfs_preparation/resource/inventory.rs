@@ -139,14 +139,37 @@ impl PreparationInventory {
             SourceMetadataBudget::from_resource_budget(resources)?,
             group,
         )?;
+        // The inventory reads the volume's records and bitmap raw while
+        // NTFS has it mounted: what NTFS still holds in memory is written
+        // out first, so that the bitmap read agrees with the records (a
+        // Windows volume in its recovery environment, just mounted, showed
+        // "claimed-free or allocated-unowned" clusters at LCN 614 without
+        // it).
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(3)
+            .open(source.volume_path()?)?
+            .sync_all()
+            .context("flushing the volume before its inventory")?;
         let mut reader = GeneralPartitionReader::open(source.clone(), events)?;
-        let raw = PagedInspection::inspect_preparation_with_scratch(
-            &mut reader,
-            source.identity.partition_bytes,
-            resources,
-            &output.join("raw"),
-            &scratch,
-        )?;
+        let raw = if source.layout_profile == GeneralDiskLayoutProfile::OfflineWindows {
+            PagedInspection::inspect_windows_preparation_with_scratch(
+                &mut reader,
+                source.identity.partition_bytes,
+                resources,
+                &output.join("raw"),
+                &scratch,
+            )?
+        } else {
+            PagedInspection::inspect_preparation_with_scratch(
+                &mut reader,
+                source.identity.partition_bytes,
+                resources,
+                &output.join("raw"),
+                &scratch,
+            )?
+        };
         ensure!(
             raw.header().inventory_complete
                 && raw.header().stream_hash_bytes == 0

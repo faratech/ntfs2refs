@@ -45,6 +45,11 @@ pub trait Evict {
     /// When the cache was last used, on the thread's clock ([`now`]): the
     /// one used longest ago is given up first.
     fn last_used(&self) -> u64;
+    /// Whether this entry still holds evictable data. Returning `false` lets
+    /// the registry prune already-evicted slots without scanning them again.
+    fn is_held(&self) -> bool {
+        true
+    }
 }
 
 /// The thread's clock of cache uses: a number that only grows. A cache
@@ -179,12 +184,43 @@ fn by_last_use() -> Vec<Rc<dyn Evict>> {
     caches
 }
 
-/// Give up the cache of this thread that was used longest ago, among those
-/// that hold something and are not in use at this moment. Returns whether
-/// one was given up.
-pub fn evict_oldest() -> bool {
-    for cache in by_last_use() {
-        if cache.evict() {
+/// Finds and evicts the single oldest held cache on this thread (optionally
+/// strictly older than `before`) in O(N) without allocating or sorting a Vec.
+fn evict_oldest_matching(before: Option<u64>) -> bool {
+    let candidate: Option<Rc<dyn Evict>> = CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+        let mut best: Option<(u64, Rc<dyn Evict>)> = None;
+        caches.retain(|weak| {
+            let Some(rc) = weak.upgrade() else {
+                return false;
+            };
+            if !rc.is_held() {
+                return false;
+            }
+            let used = rc.last_used();
+            if before.is_none_or(|tick| used < tick)
+                && best.as_ref().is_none_or(|(best_used, _)| used < *best_used)
+            {
+                best = Some((used, rc));
+            }
+            true
+        });
+        best.map(|(_, rc)| rc)
+    });
+    let Some(cache) = candidate else {
+        return false;
+    };
+    if cache.evict() {
+        GIVEN_UP.fetch_add(1, Relaxed);
+        return true;
+    }
+    // The oldest candidate was currently borrowed (in use); fall back to
+    // sorted scan to skip borrowed entries.
+    for other in by_last_use() {
+        if before.is_some_and(|tick| other.last_used() >= tick) {
+            break;
+        }
+        if other.evict() {
             GIVEN_UP.fetch_add(1, Relaxed);
             return true;
         }
@@ -192,22 +228,19 @@ pub fn evict_oldest() -> bool {
     false
 }
 
+/// Give up the cache of this thread that was used longest ago, among those
+/// that hold something and are not in use at this moment. Returns whether
+/// one was given up.
+pub fn evict_oldest() -> bool {
+    evict_oldest_matching(None)
+}
+
 /// As [`evict_oldest`], among only the caches last used before `tick` on
 /// this thread's clock ([`now`]): those not used since a batching pass
 /// began. A cache used since then is the pass's own and stays. Returns
 /// whether one was given up.
 pub fn evict_oldest_unused_since(tick: u64) -> bool {
-    for cache in by_last_use() {
-        if cache.last_used() >= tick {
-            // The rest were used later still.
-            break;
-        }
-        if cache.evict() {
-            GIVEN_UP.fetch_add(1, Relaxed);
-            return true;
-        }
-    }
-    false
+    evict_oldest_matching(Some(tick))
 }
 
 /// Give up every cache of this thread that is not in use at this moment.
@@ -245,6 +278,9 @@ impl<T> Evict for Slot<T> {
     }
     fn last_used(&self) -> u64 {
         self.used.get()
+    }
+    fn is_held(&self) -> bool {
+        self.value.try_borrow().map_or(true, |slot| slot.is_some())
     }
 }
 

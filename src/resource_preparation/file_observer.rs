@@ -159,9 +159,7 @@ impl FilePreparationObserver {
         journal.validate()?;
         for binding in [&pair.source, &pair.shadow] {
             ensure!(
-                binding.disk_number != journal.disk.disk_number
-                    && n2r_win32::layout::guid_bytes(&binding.identity.disk_guid)?
-                        != n2r_win32::layout::guid_bytes(&journal.disk.identity.disk_guid)?,
+                n2r_win32::same_disk::apart(binding, &journal.disk)?,
                 "event ledger must be independent of both data disks"
             );
         }
@@ -480,6 +478,15 @@ impl PreparationObserver for FilePreparationObserver {
         &self,
     ) -> Option<std::sync::Arc<n2r_win32::managed_shadow::BackingResourceGuard>> {
         FilePreparationObserver::backing_resource_guard(self)
+    }
+
+    fn shadow_released(&mut self) {
+        // Every handle on the image's file: while one is open, deleting the
+        // file does not give its space back.
+        self.staging_meter = None;
+        if let Some(guard) = self.backing_guard.take() {
+            guard.release();
+        }
     }
 
     fn restore_source_on_pre_ap_failure(&self) -> bool {

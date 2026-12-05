@@ -104,6 +104,16 @@ pub struct DriveArgs {
     /// Admitted for the boot profiles `ntfs2refs capabilities` lists.
     #[arg(long, requires = "drive", conflicts_with = "offline_recovery_media")]
     pub windows_boot_volume: bool,
+    /// Set by the running-Windows route in its recovery environment, where
+    /// the working directory is on the Windows volume's own disk: the record
+    /// of the source's exclusion there (`n2r_win32::native::same_disk`).
+    #[arg(long, hide = true, value_name = "RECORD")]
+    pub same_disk_record: Option<PathBuf>,
+    /// Run by the task a same-disk run schedules: once the run has ended,
+    /// keeps its records on the Windows volume, removes its working and boot
+    /// partitions and grows the Windows volume back over them.
+    #[arg(long, hide = true, conflicts_with_all = ["drive", "recover", "list"])]
+    pub give_back_working_storage: bool,
     /// How Windows formats the new file system: dev-drive or standard. The
     /// default is standard on Windows Server and dev-drive elsewhere.
     /// Standard works only where Windows itself formats ordinary ReFS
@@ -116,8 +126,13 @@ pub struct DriveArgs {
     /// records, after the check and the question have said how many there
     /// are; or `refuse` the volume, with the commands that remove them. A
     /// program that stored a path in its short form no longer finds it.
-    #[arg(long, requires = "drive", value_parser = ["refuse", "drop"], conflicts_with_all = ["windows_boot_volume", "recover", "list"])]
+    #[arg(long, requires = "drive", value_parser = ["refuse", "drop"], conflicts_with_all = ["windows_boot_volume", "recover", "list", "no_short_names"])]
     pub short_names: Option<String>,
+    /// Shorthand for `--short-names drop` on a data volume: convert every
+    /// object under its long name and leave 8.3 short names out of the ReFS
+    /// volume (already the default for data volumes).
+    #[arg(long, requires = "drive", conflicts_with_all = ["short_names", "windows_boot_volume", "recover", "list"])]
+    pub no_short_names: bool,
     /// With --yes: agree to convert to plain files the objects of the list
     /// that `--check` (or the run itself) wrote, named by its SHA-256. A
     /// data volume's files with a feature ReFS does not have (here the
@@ -165,6 +180,10 @@ pub struct DriveArgs {
     /// restarts into: runs that conversion from its session file.
     #[arg(long, hide = true, conflicts_with_all = ["list", "drive", "recover"])]
     pub running_windows_session: Option<PathBuf>,
+    /// Used by that recovery environment before it starts its own services:
+    /// makes the converted volume read-only on its own disk.
+    #[arg(long, hide = true, conflicts_with_all = ["list", "drive", "recover", "running_windows_session"])]
+    pub running_windows_guard: Option<PathBuf>,
     /// The checksum printed with that directory (the SHA-256 of its
     /// recovery-envelope.json), or the preparation SHA-256 printed at the
     /// start of a run that had not yet written to the volume.
@@ -307,6 +326,22 @@ pub struct DriveArgs {
     #[arg(long, hide = true, requires = "drive",
         conflicts_with_all = ["list", "recover", "rollback", "diagnose", "check", "offline_recovery_media"])]
     pub lab_write_tails_singly: bool,
+    /// Laboratory: the rule that is now the default (file data may stay in
+    /// the zone the new file system keeps for its metadata); kept so that
+    /// lab commands that name it still run.
+    #[arg(
+        long,
+        hide = true,
+        requires = "drive",
+        conflicts_with = "keep_zone_clear"
+    )]
+    pub lab_data_in_zone: bool,
+    /// Keep every file's data out of the zone the new file system keeps for
+    /// its metadata, and write zeros over all of it, as releases before
+    /// 2026-12-02 did: such a volume needs a tenth of itself free and more
+    /// to convert.
+    #[arg(long, requires = "drive")]
+    pub keep_zone_clear: bool,
     /// Laboratory: make a run that restarts the machine fail at a named
     /// point, so that each way back from there can be exercised.
     #[arg(long, hide = true, value_name = "POINT",
@@ -406,6 +441,7 @@ impl DriveArgs {
             || self.drive.is_some()
             || self.recover.is_some()
             || self.running_windows_session.is_some()
+            || self.running_windows_guard.is_some()
     }
 
     /// What `--diagnose` cannot be combined with, and why. Diagnose never
@@ -555,6 +591,19 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         }
         crate::panic_report::install();
         crate::explain::set(args.explain);
+        if args.give_back_working_storage {
+            return crate::same_disk_carve::give_back();
+        }
+        if let Some(record) = &args.same_disk_record {
+            n2r_win32::same_disk::resume(record)
+                .and_then(|_| n2r_win32::same_disk::settle())
+                .with_context(|| {
+                    format!(
+                        "taking up the source's exclusion recorded in {}",
+                        record.display()
+                    )
+                })?;
+        }
         n2r_win32::console::set_mode(match args.progress.unwrap_or(ProgressMode::Auto) {
             ProgressMode::Auto => None,
             ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
@@ -848,6 +897,51 @@ mod windows {
         selected: &drive_inventory::PartitionSelection,
         mode: crate::execution_mode::ExecutionMode,
     ) -> Result<u8> {
+        // From the carve to the restart: a run that ends in between gives
+        // its partitions back at once (#354).
+        let mut carved = false;
+        let result = running_windows_prepared(args, inventory, selected, mode, &mut carved);
+        if !carved {
+            return result;
+        }
+        println!("The run ends before its restart, so the partitions it made are given back.");
+        let given_back = match crate::same_disk_carve::give_back() {
+            Ok(_) if !crate::same_disk_carve::is_carved() => {
+                return match result {
+                    Ok(code) => {
+                        println!("Nothing else was changed.");
+                        Ok(code)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            Ok(_) => "they are kept for now (see above)".to_owned(),
+            Err(error) => format!("they could not be given back now ({error:#})"),
+        };
+        let still = format!(
+            "The run's partitions are still on the disk: {given_back}. Windows gives them back at its next start; `ntfs2refs --give-back-working-storage` does it at once. Nothing else was changed."
+        );
+        match result {
+            Ok(code) => {
+                println!("{still}");
+                Ok(code)
+            }
+            Err(error) => Err(anyhow::anyhow!(
+                "{}",
+                format!("{error:#}").replace("Nothing was changed.", &still)
+            )),
+        }
+    }
+
+    /// `running_windows_route`, with `carved` set while the run's own
+    /// partitions are on the disk and the machine has not restarted.
+    fn running_windows_prepared(
+        args: &DriveArgs,
+        inventory: &drive_inventory::DriveInventory,
+        selected: &drive_inventory::PartitionSelection,
+        mode: crate::execution_mode::ExecutionMode,
+        carved: &mut bool,
+    ) -> Result<u8> {
         ensure!(
             !args.check,
             "--check reads a volume that stays online; the running Windows is checked in its recovery environment, with --diagnose. Nothing was changed."
@@ -864,11 +958,16 @@ mod windows {
             "--review is for a data volume on a disk of its own; the running Windows is not stopped for a review. Nothing was changed."
         );
         ensure!(
-            args.short_names.is_none(),
-            "--short-names is for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
+            args.short_names.is_none() && !args.no_short_names,
+            "--short-names and --no-short-names are for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
         );
+        // A data partition of the Windows disk is converted there as a data
+        // volume; the Windows volume as Windows.
+        let data_volume = selected.partition.contains_running_windows != Some(true);
         // Not a data volume: its short names are not dropped in this process.
-        crate::short_name_disposition::choose_for_this_run(None, false);
+        if !data_volume {
+            crate::short_name_disposition::choose_for_this_run(None, false);
+        }
         ensure!(
             args.accept_plain.is_none() && args.leave_out_cloud.is_none(),
             "--accept-plain and --leave-out-cloud are for a data volume; the running Windows is converted without plain conversions. Nothing was changed."
@@ -887,9 +986,13 @@ mod windows {
         );
         let policy = args.verification_policy()?;
         let thorough = policy.is_full_content();
-        let scratch = args.scratch_directory.as_deref().context(
-            "the running Windows converts through a restart, and the run needs --scratch-directory on a volume of another disk that stays connected until Windows is back. Nothing was changed.",
-        )?;
+        let working_kind = if thorough {
+            crate::same_disk_carve::Working::Thorough
+        } else if args.recheck_everything {
+            crate::same_disk_carve::Working::ImageKept
+        } else {
+            crate::same_disk_carve::Working::ImageReleased
+        };
         let letter = selected
             .partition
             .mount_paths
@@ -906,8 +1009,80 @@ mod windows {
             .map(crate::confirmation::format_volume_serial)
             .context("the volume's serial number could not be read")?;
         let windows = n2r_win32::current_windows_directory()?;
-        super::boot::require_qualified_profile(&windows)
-            .context("The running Windows boot profile check failed. Nothing was changed.")?;
+        if !data_volume {
+            // The source is the running Windows: its build is the one
+            // Windows reports for itself.
+            let build = n2r_win32::run_environment::windows_version()
+                .context("The running Windows boot profile check failed. Nothing was changed.")?;
+            super::boot::require_qualified_profile(&windows, Some(build))
+                .context("The running Windows boot profile check failed. Nothing was changed.")?;
+        }
+        // Cloud placeholders are refused on a Windows volume; found here,
+        // before a restart, not in the recovery environment after one.
+        if !data_volume {
+            let found = crate::cloud_roots::placeholders_on(letter)?;
+            ensure!(
+                found.is_empty(),
+                "{}",
+                crate::cloud_roots::refusal(letter, &found)
+            );
+        }
+        // A hibernation file (Windows keeps one for Fast Startup) is a state
+        // the conversion cannot prove closed, and it refuses the volume in
+        // the recovery environment, after the restart. Here, before anything
+        // is changed, the run offers to turn hibernation off, which deletes
+        // the file; `powercfg /hibernate on` turns it on again afterwards.
+        let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
+        if let (false, Ok(file)) = (data_volume, std::fs::metadata(&hibernation)) {
+            println!(
+                "Hibernation is on: {} holds {:.1} GiB, and the conversion cannot take a volume with a hibernation file. The run can turn hibernation (and Fast Startup with it) off with `powercfg /hibernate off`, which deletes the file; `powercfg /hibernate on` turns it on again after the conversion.",
+                hibernation.display(),
+                file.len() as f64 / (1u64 << 30) as f64
+            );
+            ensure!(
+                confirm("Turn hibernation off? [y/N]")?,
+                "hibernation stays on, and a volume with a hibernation file is not converted. Nothing was changed."
+            );
+            crate::running_windows::tool("powercfg.exe", &["/hibernate", "off"])
+                .context("turning hibernation off")?;
+            ensure!(
+                !hibernation.exists(),
+                "hibernation was turned off, but {} is still there. Nothing else was changed.",
+                hibernation.display()
+            );
+            println!("Hibernation is off; {} is gone.", hibernation.display());
+        }
+        // A partition that is not a whole number of 4 KiB units long (C:
+        // extended to its maximum can be) is refused in the recovery
+        // environment, before the conversion's own geometry shrink (#361,
+        // lab ns48-c-10tb): it is shrunk here to whole 64 MiB units, at most
+        // 64 MiB, after a question of its own. The carve shrinks by whole
+        // megabytes, which keeps the remainder.
+        if let Some(aligned) = selected
+            .partition
+            .size_bytes
+            .and_then(crate::same_disk_carve::aligned_length)
+        {
+            let size = selected.partition.size_bytes.unwrap_or(aligned);
+            println!(
+                "{letter}: is {size} bytes long, which is not a whole number of 4 KiB units; the conversion needs whole units. The run shrinks {letter}: by {} bytes (under 64 MiB) to {aligned} bytes with Windows' Resize-Partition.",
+                size - aligned
+            );
+            if !confirm(&format!("Shrink {letter}: to whole units? [y/N]"))? {
+                println!("Nothing was changed.");
+                return Ok(0);
+            }
+            crate::running_windows::tool(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("Resize-Partition -DriveLetter {letter} -Size {aligned}"),
+                ],
+            )
+            .with_context(|| format!("shrinking {letter}: to whole 64 MiB units"))?;
+        }
         // Working storage, measured in the lab on a volume with 19.6 GiB in
         // use: the shadow and its capture take about twice that, and the run
         // keeps a quarter of what is free (at most 16 GiB) untouched besides.
@@ -919,6 +1094,88 @@ mod windows {
         let in_use = windows_space
             .total_bytes_available_to_caller
             .saturating_sub(windows_space.total_free_bytes);
+        let carve_source = crate::same_disk_carve::Source {
+            in_use,
+            volume: windows_space.total_bytes_available_to_caller,
+            records: n2r_win32::ntfs_preparation::file_records(letter)
+                .with_context(|| format!("counting the file records of {letter}:"))?,
+        };
+        // A data partition must have room for the new file system itself on
+        // it: found out here, not in the recovery environment after the
+        // restart.
+        if data_volume {
+            let need = crate::same_disk_carve::room_for_refs(
+                windows_space.total_bytes_available_to_caller,
+                carve_source.records,
+            );
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            ensure!(
+                windows_space.total_free_bytes >= need,
+                "{letter}: has {:.1} GiB free; the new file system needs about {:.1} GiB of it for itself ({} file records). Free space on {letter}:. Nothing was changed.",
+                gib(windows_space.total_free_bytes),
+                gib(need),
+                carve_source.records
+            );
+        }
+        // No --scratch-directory: no second disk is needed. The run's working
+        // storage is carved out of free space on this disk, after a question
+        // of its own, and given back when Windows is back (`same_disk_carve`):
+        // out of the Windows volume's own, or, for a data partition of its
+        // disk, out of the running Windows' volume, which this run does not
+        // convert.
+        let donor = if data_volume {
+            windows
+                .to_string_lossy()
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase())
+                .context("the running Windows has no drive letter")?
+        } else {
+            letter
+        };
+        let carved_scratch;
+        let fresh_inventory;
+        let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
+            Some(scratch) => (scratch, inventory, args.boot_partition),
+            None => {
+                let working = crate::same_disk_carve::working_bytes(carve_source, working_kind);
+                let carve = crate::same_disk_carve::carve_bytes(working);
+                let (donor_free, donor_source) = if donor == letter {
+                    (windows_space.total_free_bytes, carve_source)
+                } else {
+                    let space = n2r_win32::discovery::observe_volume_space(&format!("{donor}:\\"))?;
+                    (
+                        space.total_free_bytes,
+                        crate::same_disk_carve::Source {
+                            in_use: space
+                                .total_bytes_available_to_caller
+                                .saturating_sub(space.total_free_bytes),
+                            volume: space.total_bytes_available_to_caller,
+                            records: carve_source.records,
+                        },
+                    )
+                };
+                crate::same_disk_carve::require_room(donor, carve, donor_free, donor_source)?;
+                let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                println!(
+                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
+                    carve_source.records,
+                    gib(carve),
+                    crate::same_disk_carve::WORKING_LABEL,
+                );
+                if !confirm(&format!("Shrink {donor}: for the run? [y/N]"))? {
+                    println!("Nothing was changed.");
+                    return Ok(0);
+                }
+                let os_root = format!("{donor}:\\");
+                let directory = crate::same_disk_carve::carve(donor, working, &os_root)?;
+                *carved = true;
+                carved_scratch = directory;
+                fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+                (carved_scratch.as_path(), &fresh_inventory, None)
+            }
+        };
         let scratch_text = scratch.to_string_lossy();
         let scratch_root = match scratch_text.as_bytes() {
             [l, b':', ..] if l.is_ascii_alphabetic() => format!("{}:\\", *l as char),
@@ -926,11 +1183,16 @@ mod windows {
         };
         let scratch_space = n2r_win32::discovery::observe_volume_space(&scratch_root)
             .with_context(|| format!("the free space of {scratch_root} could not be read"))?;
-        let twice = in_use.saturating_mul(2);
-        let wanted = twice.saturating_add((twice / 3).min(16 << 30));
+        // Working storage on any disk: what the run holds follows the
+        // source's file records and its verification, not where the working
+        // files are (`same_disk_carve::working_bytes`).
+        let wanted = crate::same_disk_carve::working_bytes(carve_source, working_kind);
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        // A partition the run made for itself was sized for the run; what
+        // its own file system takes of it is not a shortfall (the lab's
+        // first run: 28.0 GiB wanted, 28.0 GiB free, refused).
         ensure!(
-            scratch_space.available_bytes_to_caller >= wanted,
+            args.scratch_directory.is_none() || scratch_space.available_bytes_to_caller >= wanted,
             "{scratch_root} has {:.1} GiB free; converting this Windows ({:.1} GiB in use) takes about {:.1} GiB of working storage there. Free space on it or give another volume with --scratch-directory. Nothing was changed.",
             gib(scratch_space.available_bytes_to_caller),
             gib(in_use),
@@ -960,31 +1222,41 @@ mod windows {
                 })
             })
             .collect();
-        let boot = match (args.boot_partition, on_scratch_disk.as_slice()) {
-            (Some(boot), _) => boot,
+        // A run that carved its working partition from this volume starts
+        // the recovery environment from the machine's own EFI partition, by
+        // entries in Windows' boot store that the run takes out again.
+        let from_own_efi = args.scratch_directory.is_none() && boot_partition.is_none();
+        let boot = match (boot_partition, on_scratch_disk.as_slice()) {
+            (Some(boot), _) => Some(boot),
+            (None, _) if from_own_efi => None,
             (None, [only]) => {
                 println!(
                     "Boot partition: {only}: (the FAT32 partition on the working directory's disk)."
                 );
-                *only
+                Some(*only)
             }
             (None, _) => anyhow::bail!(
                 "the running Windows converts through its recovery environment, which the machine starts from a FAT32 partition on another disk: format one (a USB stick will do, 100 MB or more; on the working directory's disk it is found by itself) and give its letter with --boot-partition. Nothing was changed."
             ),
         };
-        let root = format!("{}:\\", boot.to_ascii_uppercase());
-        let boot_disk = inventory
-            .disks
-            .iter()
-            .find(|disk| {
-                disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&root))
-                })
-            })
-            .map(|disk| disk.disk_number)
-            .with_context(|| format!("--boot-partition {boot}: is not a partition of a disk this machine lists. Nothing was changed."))?;
+        let root = boot.map(|boot| format!("{}:\\", boot.to_ascii_uppercase()));
+        let boot_disk = match (&root, boot) {
+            (Some(root), Some(boot)) => Some(
+                inventory
+                    .disks
+                    .iter()
+                    .find(|disk| {
+                        disk.partitions.iter().any(|part| {
+                            part.mount_paths
+                                .iter()
+                                .any(|path| path.eq_ignore_ascii_case(root))
+                        })
+                    })
+                    .map(|disk| disk.disk_number)
+                    .with_context(|| format!("--boot-partition {boot}: is not a partition of a disk this machine lists. Nothing was changed."))?,
+            ),
+            _ => None,
+        };
         // The working disk and the Windows disk by their identity: the
         // environment starts with every disk offline and brings these online.
         let identity_of = |number: u32| {
@@ -1014,13 +1286,41 @@ mod windows {
         let windows_disk_id = identity_of(selected.disk_number).context(
             "the Windows disk has neither a GPT GUID nor an MBR signature. Nothing was changed.",
         )?;
-        ensure!(
-            boot_disk != selected.disk_number,
-            "--boot-partition {boot}: is on disk {boot_disk}, the Windows disk; it has to be on another disk, which can stay online while the Windows disk is offline. Nothing was changed."
-        );
+        // Working storage on the Windows disk itself (no second disk): the
+        // disk stays online in the environment and only the Windows volume
+        // is excluded; a boot partition there is one of the run's own.
+        let same_disk = scratch_disk == selected.disk_number;
+        if let (Some(boot), Some(boot_disk)) = (boot, boot_disk) {
+            ensure!(
+                boot_disk != selected.disk_number || same_disk,
+                "--boot-partition {boot}: is on disk {boot_disk}, the Windows disk; it has to be on another disk, which can stay online while the Windows disk is offline. Nothing was changed."
+            );
+        }
+        let same_disk = same_disk.then(|| {
+            let boot_partitions = inventory
+                .disks
+                .iter()
+                .filter(|disk| disk.disk_number == selected.disk_number)
+                .flat_map(|disk| disk.partitions.iter())
+                .filter(|part| {
+                    root.as_ref().is_some_and(|root| {
+                        part.mount_paths
+                            .iter()
+                            .any(|path| path.eq_ignore_ascii_case(root))
+                    })
+                })
+                .filter_map(|part| Some((part.offset_bytes?, part.size_bytes?)))
+                .collect();
+            crate::running_windows::SameDisk { boot_partitions }
+        });
         let diagnose = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose);
+        if data_volume {
+            println!(
+                "{letter}: is a data partition of the disk this Windows runs from. It is converted in Windows' own recovery environment, where nothing else uses that disk."
+            );
+        }
         println!(
-            "{letter}: is the Windows this machine runs. It is converted in its own Windows Recovery Environment: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
+            "{letter}: is converted in the Windows Recovery Environment of the Windows this machine runs: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
 The machine restarts, possibly more than once. Do not switch it off while the conversion runs; keep {} connected.",
             scratch.display()
         );
@@ -1033,11 +1333,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             "Restart now to convert this Windows? [y/N]"
         };
         if !confirm(prompt)? {
-            println!("Nothing was changed.");
+            if !*carved {
+                println!("Nothing was changed.");
+            }
             return Ok(0);
         }
         crate::running_windows::stage_and_restart(&crate::running_windows::Request {
             windows_drive: letter,
+            os_windows_directory: &windows,
             volume_serial: serial,
             scratch_directory: scratch,
             diagnose,
@@ -1048,8 +1351,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             boot_volume: boot,
             scratch_disk_id,
             windows_disk_id,
+            same_disk,
+            data_volume,
             windows_partition_offset: selected.partition.offset_bytes,
         })?;
+        *carved = false;
         Ok(0)
     }
     /// Administrator rights, asked before a disk is opened. Without them the
@@ -1078,6 +1384,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         if let Some(session) = &args.running_windows_session {
             return crate::running_windows::run_session(session);
         }
+        if let Some(session) = &args.running_windows_guard {
+            return crate::running_windows::guard_session(session);
+        }
         let mode = args.execution_mode()?;
         // Refuses contradictory verification options before anything is opened.
         args.verification_policy()?;
@@ -1088,8 +1397,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // volume's short names are left behind (said before the question)
         // unless the run is asked to refuse them; a volume converted through
         // a restart keeps the refusal.
+        let short_names = if args.no_short_names {
+            Some("drop")
+        } else {
+            args.short_names.as_deref()
+        };
         crate::short_name_disposition::choose_for_this_run(
-            args.short_names.as_deref(),
+            short_names,
             !args.windows_boot_volume && args.offline_recovery_media.is_none(),
         );
         if let Some(mib) = args.memory_limit {
@@ -1110,6 +1424,17 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             // disk's offline or read-only state is changed at all.
             n2r_win32::forbid_raw_write_activation();
             n2r_win32::forbid_disk_state_changes();
+        }
+        if args.keep_zone_clear || std::env::var_os("N2R_LAB_KEEP_ZONE_CLEAR").is_some() {
+            n2r_win32::zone_policy::keep_zone_clear();
+            println!(
+                "The zone the new file system keeps for its metadata is kept clear of file data ({}).",
+                if args.keep_zone_clear {
+                    "--keep-zone-clear"
+                } else {
+                    "N2R_LAB_KEEP_ZONE_CLEAR"
+                }
+            );
         }
         if let Some(point) = &args.lab_hold_at {
             ensure!(
@@ -1146,6 +1471,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             // Whatever the recovery finds: the Defender exclusion an
             // interrupted run added goes now, before anything can stop it.
             crate::defender_exclusion::settle_interrupted(&named);
+            n2r_win32::zone_policy::follow_run(&named);
             if let Some(run) = crate::resource_partition_alpha::recognise_run(&named)? {
                 ensure!(
                     args.recovery_sha256.is_none() && args.resume_workspace.is_none(),
@@ -1350,7 +1676,17 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         } else {
             None
         };
-        if selected.partition.contains_running_windows == Some(true) {
+        // The running Windows, and a data partition of its disk without
+        // restart media: both are converted in Windows' own recovery
+        // environment.
+        if selected.partition.contains_running_windows == Some(true)
+            || !args.windows_boot_volume
+                && args.offline_recovery_media.is_none()
+                && inventory.disks.iter().any(|disk| {
+                    disk.disk_number == selected.disk_number
+                        && disk.contains_running_windows == Some(true)
+                })
+        {
             not_on_a_restart_route(args.defender_exclusion);
             return running_windows_route(&args, &inventory, &selected, mode);
         }
@@ -1897,7 +2233,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 root.to_ascii_uppercase()
             }
-            None => os_root.clone(),
+            None => choose_work_root(&os_root, source),
         };
         let journal = discovery::discover(
             &work_root,
@@ -1906,10 +2242,84 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
         )?;
         ensure!(
-            journal.binding.disk_number != source.binding.disk_number,
+            journal.binding.disk_number != source.binding.disk_number
+                || n2r_win32::same_disk::independent_working_partition(
+                    journal.binding.disk_number,
+                    journal.binding.identity.partition_offset,
+                    journal.binding.identity.partition_bytes,
+                ),
             "working storage must be independent of the source disk"
         );
         Ok((os_root, work_root, journal))
+    }
+
+    /// Where a run's working files go when no `--scratch-directory` is given:
+    /// the Windows volume where it holds what the run will need, else the
+    /// volume of another disk than the source's with the most free space
+    /// that does. What it will need follows the source's file records
+    /// (`same_disk_carve::working_bytes`); where no volume holds it, the
+    /// Windows volume, and the run's own checks say what is short.
+    fn choose_work_root(os_root: &str, source: &discovery::VolumeDiscovery) -> String {
+        let records = source
+            .resolved_root
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_alphabetic())
+            .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
+            .unwrap_or(0);
+        let need = crate::same_disk_carve::working_bytes(
+            crate::same_disk_carve::Source {
+                in_use: 0,
+                volume: 0,
+                records,
+            },
+            crate::same_disk_carve::Working::ImageReleased,
+        );
+        let free = |root: &str| {
+            n2r_win32::discovery::observe_volume_space(root)
+                .map(|space| space.total_free_bytes)
+                .unwrap_or(0)
+        };
+        let Ok(inventory) = n2r_win32::drive_inventory::inventory_drives_readonly() else {
+            return os_root.to_owned();
+        };
+        let source_disk = source.binding.disk_number;
+        let mut candidates: Vec<(u64, String)> = inventory
+            .volumes
+            .iter()
+            .filter(|volume| {
+                matches!(volume.filesystem.as_deref(), Some("NTFS" | "ReFS"))
+                    && volume.filesystem_read_only != Some(true)
+                    && !volume.extents.is_empty()
+                    && volume
+                        .extents
+                        .iter()
+                        .all(|extent| extent.disk_number != source_disk)
+            })
+            .flat_map(|volume| volume.mount_paths.iter())
+            .filter(|path| {
+                path.len() == 3 && path.as_bytes()[0].is_ascii_alphabetic() && path.ends_with(":\\")
+            })
+            .map(|path| (free(path), path.to_ascii_uppercase()))
+            .collect();
+        let os = os_root.to_ascii_uppercase();
+        if let Some((room, _)) = candidates.iter().find(|(_, root)| *root == os)
+            && *room >= need
+        {
+            return os;
+        }
+        candidates.sort();
+        match candidates.last() {
+            Some((room, root)) if *room >= need => {
+                println!(
+                    "Working files: {root} ({:.1} GiB free), the volume of another disk with the most room; the run needs about {:.1} GiB there for {records} file records. --scratch-directory names another.",
+                    *room as f64 / (1u64 << 30) as f64,
+                    need as f64 / (1u64 << 30) as f64
+                );
+                root.clone()
+            }
+            _ => os,
+        }
     }
 
     /// The working directory itself, made if it is not there: an ordinary
@@ -1919,8 +2329,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         os_root: &str,
         work_root: &str,
     ) -> Result<PathBuf> {
-        let parent = scratch
-            .unwrap_or_else(|| PathBuf::from(format!("{}ProgramData\\ntfs2refs\\runs", os_root)));
+        let parent = scratch.unwrap_or_else(|| {
+            if work_root.eq_ignore_ascii_case(os_root) {
+                PathBuf::from(format!("{}ProgramData\\ntfs2refs\\runs", os_root))
+            } else {
+                PathBuf::from(format!("{work_root}ntfs2refs-runs"))
+            }
+        });
         let text = parent.to_str().context("Unicode scratch path required")?;
         ensure!(
             parent.is_absolute()
@@ -2330,6 +2745,33 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         defender: Option<crate::defender_exclusion::Offer>,
         exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
     ) -> Result<u8> {
+        // Room on the volume for the new file system itself, before anything
+        // is made: a volume short of it was found out only while the new
+        // file system was built (lab ns4-data-written: 64 GB, 1.0 GiB free,
+        // "There is not enough space on the disk"). The measured rule holds
+        // where file data may stay in the zone (`zone_policy`).
+        if n2r_win32::zone_policy::data_in_zone() {
+            let records = before
+                .resolved_root
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
+                .unwrap_or(0);
+            let free = discovery::observe_volume_space(&before.volume_guid_path)?.total_free_bytes;
+            let need = crate::same_disk_carve::room_for_refs(
+                before.binding.identity.partition_bytes,
+                records,
+            );
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            ensure!(
+                free >= need,
+                "{} has {:.1} GiB free, and the new file system needs about {:.1} GiB of it for itself on a volume of this size with {records} file records. Free space on it. Nothing was changed.",
+                before.resolved_root,
+                gib(free),
+                gib(need)
+            );
+        }
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
         let journal_bytes = super::resource::bootstrap_journal_budget(
@@ -2476,12 +2918,44 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         })();
         let (before, provider_commitment) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => return Err(retire_failed_preparation(staged, &run, error)),
+            Err(error) => return Err(retire_failed_preparation(Some(staged), &run, error)),
         };
+        let shadow_binding = staged.binding().clone();
+        let staging_meter = staged.staging_allocation_meter();
+        // The shadow's owner, here and with the preparation: a run on the
+        // source's own disk gives the image up when its capture has ended
+        // (`ResourcePreparationRequest::release_shadow`), and what is left of
+        // the owner afterwards is retired below as before.
+        let staged = std::rc::Rc::new(std::cell::RefCell::new(Some(staged)));
+        // On every route: whether the image is given up is decided where the
+        // capture ends (a fast run, not resumed, not rechecking everything).
+        let release_shadow = Some({
+            let staged = staged.clone();
+            let run = run.clone();
+            Box::new(move || -> Result<()> {
+                let owner = staged
+                    .borrow_mut()
+                    .take()
+                    .context("the working volume was already given up")?;
+                let retirement = owner.retire_after_capture();
+                if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
+                    eprintln!(
+                        "The record of the working volume's removal could not be saved: {error:#}"
+                    );
+                }
+                ensure!(
+                    retirement.success(),
+                    "the working volume could not be removed after its capture: stopped at {}: {}",
+                    retirement.phase(),
+                    retirement.error().unwrap_or("cleanup incomplete")
+                );
+                Ok(())
+            }) as Box<dyn FnOnce() -> Result<()>>
+        });
         let result = super::resource::convert_owned_with_provider_commitment(
             n2r_win32::general_layout::GeneralSourceShadowBinding {
                 source: before.binding.clone(),
-                shadow: staged.binding().clone(),
+                shadow: shadow_binding,
             },
             n2r_win32::journal_file::GeneralJournalStorageBinding {
                 disk: journal.binding.clone(),
@@ -2492,23 +2966,34 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             },
             &run,
             verification_policy,
-            if minimize_scratch {
+            // Working storage is as little as the run can do with: the old
+            // contents of unused NTFS space are not kept in the journal
+            // (their 4 KiB hashes are), as with --minimize-scratch, on every
+            // route a fast run takes. A rollback restores every file and all
+            // metadata; what unused space held may change. Not with thorough
+            // verification, which keeps every old byte.
+            if minimize_scratch || !verification_policy.is_full_content() {
                 crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
             } else {
                 crate::selected_capacity::SelectedCapacityPolicy::OldZeroActualBytesV1
             },
             provider_commitment,
             0,
-            staged.staging_allocation_meter(),
+            staging_meter,
             mode,
             observed_handles,
+            release_shadow,
         );
+        // `None`: the image was given up when the capture ended.
+        let staged = staged.borrow_mut().take();
         let output = run.join("conversion");
         match result {
             Ok(super::resource::ConversionOutcome::Diagnosed(outcome)) => {
                 // The shadow was built only to be examined; nothing was
                 // published from it, so it is detached and removed.
-                let retirement = staged.retire_unpublished();
+                let retirement = staged
+                    .context("a diagnosis keeps its working volume to its end")?
+                    .retire_unpublished();
                 remove_plain_copies(&run);
                 if !retirement.success() {
                     eprintln!(
@@ -2542,20 +3027,23 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 // This live Ok comes only after V4 HND/native finalization
                 // returned and all construction/raw owners were released.
                 // Its replay is self-contained.
-                let retirement = staged.retire_after_successful_v4();
+                // Retired already where the image was given up after capture.
+                if let Some(staged) = staged {
+                    let retirement = staged.retire_after_successful_v4();
+                    if !retirement.success() {
+                        eprintln!(
+                            "Conversion completed; temporary shadow cleanup stopped at {}: {}. Preserve any remaining staging files. Raw rollback remains closed.",
+                            retirement.phase(),
+                            retirement.error().unwrap_or("cleanup incomplete")
+                        );
+                    }
+                    if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
+                        eprintln!(
+                            "Conversion completed; its temporary-shadow cleanup receipt could not be saved: {error}"
+                        );
+                    }
+                }
                 remove_plain_copies(&run);
-                if !retirement.success() {
-                    eprintln!(
-                        "Conversion completed; temporary shadow cleanup stopped at {}: {}. Preserve any remaining staging files. Raw rollback remains closed.",
-                        retirement.phase(),
-                        retirement.error().unwrap_or("cleanup incomplete")
-                    );
-                }
-                if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
-                    eprintln!(
-                        "Conversion completed; its temporary-shadow cleanup receipt could not be saved: {error}"
-                    );
-                }
                 // The source's actual post-handoff policy is independent of the
                 // temporary shadow's trust. Observation/report errors cannot
                 // reopen raw replay or invalidate an already closed handoff.
@@ -2719,11 +3207,31 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     }
 
     fn retire_failed_preparation(
-        staged: super::staging::StageOwner,
+        staged: Option<super::staging::StageOwner>,
         run: &std::path::Path,
         error: anyhow::Error,
     ) -> anyhow::Error {
         let shadow = run.join("shadow.vhdx");
+        let Some(staged) = staged else {
+            // Given up when the capture ended; its removal is on record.
+            remove_plain_copies(run);
+            if let Some(note) = crate::drive_plain_prefreeze::note(run) {
+                eprintln!("{note}");
+            }
+            if shadow.try_exists().unwrap_or(true) {
+                eprintln!(
+                    "The working volume was given up when its capture ended, but its file {} is still there (shadow-retirement.json beside it says where its removal stopped). To detach it: {}; then the file can be deleted.",
+                    shadow.display(),
+                    detach_by_hand(&shadow)
+                );
+            } else {
+                eprintln!(
+                    "The working volume had been detached and removed when its capture ended. The folder {} can be deleted after collecting any logs you want to keep.",
+                    run.display()
+                );
+            }
+            return error;
+        };
         let retirement = staged.retire_unpublished();
         remove_plain_copies(run);
         if let Some(note) = crate::drive_plain_prefreeze::note(run) {
@@ -3167,6 +3675,10 @@ mod tests {
         // A check takes it, to say what a run with it would do.
         assert!(parse(&["--short-names", "drop", "--check"]).is_ok());
         assert!(parse(&["--short-names", "refuse", "--check"]).is_ok());
+        assert!(parse(&["--no-short-names"]).unwrap().no_short_names);
+        assert!(parse(&["--no-short-names", "--check"]).is_ok());
+        assert!(parse(&["--no-short-names", "--short-names", "refuse"]).is_err());
+        assert!(parse(&["--no-short-names", "--windows-boot-volume"]).is_err());
     }
 
     #[test]

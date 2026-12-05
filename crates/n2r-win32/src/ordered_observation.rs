@@ -14,9 +14,191 @@
 //! what observing the object then would have given, and observes it again if
 //! it is not; this module only keeps the order.
 
+use std::any::Any;
+use std::cell::Cell;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
+
+thread_local! {
+    static IN_HELPER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PoolJob {
+    generation: u64,
+    active_workers: usize,
+    remaining: usize,
+    // Raw pointer to the caller's `&(dyn Fn() + Sync)` valid strictly while
+    // `remaining > 0`; `ScopeGuard` blocks the caller until `remaining == 0`.
+    work: Option<*const (dyn Fn() + Sync)>,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+// SAFETY: `work` points to a `Sync` closure and is only dereferenced while the
+// caller's `ScopeGuard` blocks until `remaining == 0`.
+unsafe impl Send for PoolJob {}
+
+struct PoolShared {
+    job: Mutex<PoolJob>,
+    start_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct HelperPool {
+    dispatch: Mutex<()>,
+    shared: Arc<PoolShared>,
+    worker_count: usize,
+}
+
+fn helper_pool() -> &'static HelperPool {
+    static POOL: OnceLock<HelperPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let worker_count = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get())
+            .max(1);
+        let shared = Arc::new(PoolShared {
+            job: Mutex::new(PoolJob {
+                generation: 0,
+                active_workers: 0,
+                remaining: 0,
+                work: None,
+                panic: None,
+            }),
+            start_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        for id in 0..worker_count {
+            let shared = Arc::clone(&shared);
+            crate::perf::add_call(crate::perf::Point::ThreadStarts);
+            std::thread::Builder::new()
+                .name(format!("n2r-helper-{id}"))
+                .spawn(move || {
+                    IN_HELPER.with(|flag| flag.set(true));
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let work_ptr = {
+                            let mut job = shared.job.lock().unwrap_or_else(|e| e.into_inner());
+                            while job.generation == seen_gen || id >= job.active_workers {
+                                job = shared.start_cv.wait(job).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_gen = job.generation;
+                            job.work
+                        };
+                        let outcome = catch_unwind(AssertUnwindSafe(|| {
+                            let _sampled = crate::stack_sampler::helper_work();
+                            if let Some(ptr) = work_ptr {
+                                // SAFETY: `ptr` is valid until we decrement `remaining` to 0.
+                                let f: &(dyn Fn() + Sync) = unsafe { &*ptr };
+                                f();
+                            }
+                        }));
+                        // No parent directory a walk opened relative to stays open
+                        // past the batch.
+                        crate::shadow_native::relative_open::release_thread();
+                        let mut job = shared.job.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(panic) = outcome
+                            && job.panic.is_none()
+                        {
+                            job.panic = Some(panic);
+                        }
+                        job.remaining -= 1;
+                        if job.remaining == 0 {
+                            job.work = None;
+                            shared.done_cv.notify_one();
+                        }
+                    }
+                })
+                .expect("spawn helper pool worker");
+        }
+        HelperPool {
+            dispatch: Mutex::new(()),
+            shared,
+            worker_count,
+        }
+    })
+}
+
+struct ScopeGuard<'a> {
+    shared: &'a PoolShared,
+    done: bool,
+}
+
+impl ScopeGuard<'_> {
+    fn wait(&mut self) -> Option<Box<dyn Any + Send>> {
+        if self.done {
+            return None;
+        }
+        let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+        while job.remaining > 0 {
+            job = self
+                .shared
+                .done_cv
+                .wait(job)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        job.work = None;
+        self.done = true;
+        job.panic.take()
+    }
+}
+
+impl Drop for ScopeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.wait();
+        }
+    }
+}
+
+/// Runs `work` concurrently on up to `threads` reused pool workers while the
+/// calling thread executes `meanwhile`. Blocks until all workers finish before
+/// returning (even if `meanwhile` panics), propagating any worker panic.
+pub(crate) fn run_scoped<M>(
+    threads: usize,
+    work: &(dyn Fn() + Sync),
+    meanwhile: impl FnOnce() -> M,
+) -> M {
+    if threads == 0 {
+        return meanwhile();
+    }
+    if IN_HELPER.with(Cell::get) {
+        for _ in 0..threads {
+            work();
+        }
+        return meanwhile();
+    }
+    let pool = helper_pool();
+    let active = threads.min(pool.worker_count).max(1);
+    let _dispatch = pool.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `ScopeGuard` blocks (even on panic/unwind) until every active
+    // worker finishes and clears `job.work`, so `work` stays live for the
+    // entire duration any worker can dereference `work_ptr`.
+    let work_ptr: *const (dyn Fn() + Sync + 'static) =
+        unsafe { std::mem::transmute::<*const (dyn Fn() + Sync + '_), _>(work as *const _) };
+    {
+        let mut job = pool.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+        job.generation = job.generation.wrapping_add(1);
+        job.active_workers = active;
+        job.remaining = active;
+        job.work = Some(work_ptr);
+        job.panic = None;
+        pool.shared.start_cv.notify_all();
+    }
+    let mut guard = ScopeGuard {
+        shared: &pool.shared,
+        done: false,
+    };
+    let result = meanwhile();
+    let panic = guard.wait();
+    drop(guard);
+    drop(_dispatch);
+    if let Some(panic) = panic {
+        resume_unwind(panic);
+    }
+    result
+}
 
 /// How many objects each helper is given in one batch, on average. A batch
 /// starts its helpers and waits for the last of them to finish, which costs
@@ -131,29 +313,59 @@ pub(crate) fn in_order<S, R: Sync, O: Send>(
         loop {
             let after = current.0 + current.1.len();
             let mut taking = std::time::Duration::ZERO;
-            let (observed, ahead, taken) = std::thread::scope(|scope| {
-                let observing = spawn_batch(scope, &current.1, helpers, &observe);
-                let mut ahead = Vec::new();
-                let taken = (|| {
-                    if let Some(waiting) = waiting.take() {
-                        let at = Instant::now();
-                        let result = take_all(state, waiting);
-                        taking = at.elapsed();
-                        result?;
-                    }
-                    let end = after.saturating_add(batch).min(count);
-                    for index in after..end {
-                        match gather(state, index, false) {
-                            Ok(Some(object)) => ahead.push(object),
-                            // Gathered again once the batches before it
-                            // are taken, as the first of its batch.
-                            Ok(None) | Err(_) => break,
+            let (observed, ahead, taken) = {
+                let threads = helpers.min(current.1.len().div_ceil(RUN)).max(1);
+                let next_idx = AtomicUsize::new(0);
+                let chunks: Mutex<Vec<HelperResults<O>>> = Mutex::new(Vec::with_capacity(threads));
+                let (ahead, taken) = run_scoped(
+                    threads,
+                    &|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let start = next_idx.fetch_add(RUN, Ordering::Relaxed);
+                            if start >= current.1.len() {
+                                break;
+                            }
+                            for (index, object) in
+                                current.1.iter().enumerate().skip(start).take(RUN)
+                            {
+                                let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                                done.push((index, observe(object)));
+                            }
                         }
+                        chunks.lock().unwrap_or_else(|e| e.into_inner()).push(done);
+                    },
+                    || {
+                        let mut ahead = Vec::new();
+                        let taken = (|| {
+                            if let Some(waiting) = waiting.take() {
+                                let at = Instant::now();
+                                let result = take_all(state, waiting);
+                                taking = at.elapsed();
+                                result?;
+                            }
+                            let end = after.saturating_add(batch).min(count);
+                            for index in after..end {
+                                match gather(state, index, false) {
+                                    Ok(Some(object)) => ahead.push(object),
+                                    // Gathered again once the batches before it
+                                    // are taken, as the first of its batch.
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                            Ok::<(), io::Error>(())
+                        })();
+                        (ahead, taken)
+                    },
+                );
+                let mut results: Vec<Option<O>> = (0..current.1.len()).map(|_| None).collect();
+                for done in chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    for (index, observed) in done {
+                        results[index] = observed;
                     }
-                    Ok::<(), io::Error>(())
-                })();
-                (join_batch(observing, current.1.len()), ahead, taken)
-            });
+                }
+                (results, ahead, taken)
+            };
             // What the helpers did, and gathering ahead, in the pass's wall
             // time; taking was timed object by object.
             crate::perf::add_time(point, started.elapsed().saturating_sub(taking));
@@ -177,59 +389,6 @@ pub(crate) fn in_order<S, R: Sync, O: Send>(
 
 /// What one helper saw: each object's index in its batch and its result.
 type HelperResults<O> = Vec<(usize, Option<O>)>;
-/// The helpers observing one batch.
-type Helpers<'scope, O> = Vec<std::thread::ScopedJoinHandle<'scope, HelperResults<O>>>;
-
-/// Starts `observe` for every object of `objects` on up to `helpers` scoped
-/// threads that take runs of [`RUN`] neighbouring objects.
-fn spawn_batch<'scope, 'env, R: Sync, O: Send + 'scope>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    objects: &'scope [R],
-    helpers: usize,
-    observe: &'scope (impl Fn(&R) -> Option<O> + Sync),
-) -> Helpers<'scope, O> {
-    let threads = helpers.min(objects.len().div_ceil(RUN)).max(1);
-    let next = std::sync::Arc::new(AtomicUsize::new(0));
-    (0..threads)
-        .map(|_| {
-            let next = std::sync::Arc::clone(&next);
-            scope.spawn(move || {
-                let _sampled = crate::stack_sampler::helper();
-                let mut done = Vec::new();
-                loop {
-                    let start = next.fetch_add(RUN, Ordering::Relaxed);
-                    if start >= objects.len() {
-                        break;
-                    }
-                    for (index, object) in objects.iter().enumerate().skip(start).take(RUN) {
-                        let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
-                        done.push((index, observe(object)));
-                    }
-                }
-                // No parent directory a walk opened relative to stays open
-                // past the batch.
-                crate::shadow_native::relative_open::release_thread();
-                done
-            })
-        })
-        .collect()
-}
-
-/// What [`spawn_batch`]'s threads saw, in the objects' order.
-fn join_batch<O>(handles: Helpers<'_, O>, len: usize) -> Vec<Option<O>> {
-    let mut results: Vec<Option<O>> = (0..len).map(|_| None).collect();
-    for handle in handles {
-        match handle.join() {
-            Ok(done) => {
-                for (index, observed) in done {
-                    results[index] = observed;
-                }
-            }
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-    results
-}
 
 /// `observe` for every object, on up to `helpers` threads that take runs of
 /// [`RUN`] neighbouring objects; the results in the objects' order.
@@ -239,42 +398,43 @@ pub(crate) fn observe_batch<R: Sync, O: Send>(
     observe: &(impl Fn(&R) -> Option<O> + Sync),
 ) -> Vec<Option<O>> {
     let threads = helpers.min(objects.len().div_ceil(RUN)).max(1);
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<O>> = objects.iter().map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let _sampled = crate::stack_sampler::helper();
-                    let mut done = Vec::new();
-                    loop {
-                        let start = next.fetch_add(RUN, Ordering::Relaxed);
-                        if start >= objects.len() {
-                            break;
-                        }
-                        for (index, object) in objects.iter().enumerate().skip(start).take(RUN) {
-                            let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
-                            done.push((index, observe(object)));
-                        }
-                    }
-                    // No parent directory a walk opened relative to stays
-                    // open past the batch.
-                    crate::shadow_native::relative_open::release_thread();
-                    done
-                })
+    if threads <= 1 {
+        let results = objects
+            .iter()
+            .map(|object| {
+                let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                observe(object)
             })
             .collect();
-        for handle in handles {
-            match handle.join() {
-                Ok(done) => {
-                    for (index, observed) in done {
-                        results[index] = observed;
-                    }
+        crate::shadow_native::relative_open::release_thread();
+        return results;
+    }
+    let next = AtomicUsize::new(0);
+    let chunks: Mutex<Vec<HelperResults<O>>> = Mutex::new(Vec::with_capacity(threads));
+    run_scoped(
+        threads,
+        &|| {
+            let mut done = Vec::new();
+            loop {
+                let start = next.fetch_add(RUN, Ordering::Relaxed);
+                if start >= objects.len() {
+                    break;
                 }
-                Err(panic) => std::panic::resume_unwind(panic),
+                for (index, object) in objects.iter().enumerate().skip(start).take(RUN) {
+                    let _timed = crate::perf::scope(crate::perf::Point::AtOnce);
+                    done.push((index, observe(object)));
+                }
             }
+            chunks.lock().unwrap_or_else(|e| e.into_inner()).push(done);
+        },
+        || (),
+    );
+    let mut results: Vec<Option<O>> = objects.iter().map(|_| None).collect();
+    for done in chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for (index, observed) in done {
+            results[index] = observed;
         }
-    });
+    }
     results
 }
 
@@ -586,5 +746,53 @@ mod tests {
             observed,
             (0..1000).map(|index| Some(index * 2)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn helper_pool_propagates_worker_panic_and_waits_when_meanwhile_panics() {
+        let worker_panicked = catch_unwind(AssertUnwindSafe(|| {
+            run_scoped(
+                2,
+                &|| {
+                    panic!("worker boom");
+                },
+                || (),
+            );
+        }));
+        assert!(worker_panicked.is_err());
+
+        let finished = AtomicUsize::new(0);
+        let meanwhile_panicked = catch_unwind(AssertUnwindSafe(|| {
+            run_scoped(
+                2,
+                &|| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    finished.fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    panic!("meanwhile boom");
+                },
+            );
+        }));
+        assert!(meanwhile_panicked.is_err());
+        // ScopeGuard must have waited for every active worker before unwinding.
+        assert!(finished.load(Ordering::Relaxed) >= 1);
+
+        // Pool remains healthy and supports nested re-entrant calls afterwards.
+        let nested = AtomicUsize::new(0);
+        run_scoped(
+            2,
+            &|| {
+                run_scoped(
+                    2,
+                    &|| {
+                        nested.fetch_add(1, Ordering::Relaxed);
+                    },
+                    || (),
+                );
+            },
+            || (),
+        );
+        assert!(nested.load(Ordering::Relaxed) >= 2);
     }
 }

@@ -157,9 +157,7 @@ impl Request {
         );
         for disk in [&self.pair.source, &self.pair.shadow] {
             ensure!(
-                disk.disk_number != self.journal.disk.disk_number
-                    && guid_bytes(&disk.identity.disk_guid)?
-                        != guid_bytes(&self.journal.disk.identity.disk_guid)?
+                n2r_win32::same_disk::apart(disk, &self.journal.disk)?
                     && guid_bytes(&disk.identity.partition_guid)?
                         != guid_bytes(&self.journal.disk.identity.partition_guid)?
                     && guid_bytes(&disk.volume_guid)?

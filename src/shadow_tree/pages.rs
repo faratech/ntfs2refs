@@ -694,8 +694,8 @@ impl ChunkWriter<'_> {
         self.buffer.clear();
         Ok(())
     }
-    /// The payloads written, where they were kept.
-    fn finish(mut self) -> io::Result<Option<Vec<Vec<u8>>>> {
+    /// The payloads written (where kept) and the reusable chunk buffer.
+    fn finish_keeping_buffer(mut self) -> io::Result<(Option<Vec<Vec<u8>>>, Vec<u8>)> {
         self.flush_chunk()?;
         if self.chunks == 0 {
             return Err(io::Error::other("empty object JSON"));
@@ -703,7 +703,7 @@ impl ChunkWriter<'_> {
         if let Some(digest) = self.semantic.as_mut() {
             digest.update([0]);
         }
-        Ok(self.kept.take())
+        Ok((self.kept.take(), self.buffer))
     }
 }
 impl Write for ChunkWriter<'_> {
@@ -1478,27 +1478,46 @@ struct WrittenObject {
     object: Arc<Object>,
     payloads: Vec<Vec<u8>>,
     bytes: u64,
+    object_memory: u64,
 }
 impl WrittenObject {
     fn decode(&self, maximum_chunk: usize, row_limit: Option<u64>) -> Result<Object> {
         (|| -> Result<Object> {
             let length =
                 usize::try_from(self.bytes).context("compact object exceeds address space")?;
-            let mut compact = Vec::new();
-            compact.try_reserve_exact(length)?;
-            for payload in &self.payloads {
-                let raw = decode_chunk(payload, maximum_chunk)?;
+            let decoded = if self.payloads.len() == 1 && self.payloads[0].first() == Some(&0) {
+                let raw = &self.payloads[0][1..];
                 ensure!(
-                    compact.len() + raw.len() <= length,
-                    "object chunk bytes exceed directory"
+                    raw.len() <= maximum_chunk && raw.len() == length,
+                    "complete object chunk byte count differs"
                 );
-                compact.extend_from_slice(&raw);
-            }
-            ensure!(
-                compact.len() == length,
-                "complete object chunk byte count differs"
-            );
-            let decoded = decode_compact_object(&compact, row_limit)?;
+                decode_compact_object(raw, row_limit)?
+            } else {
+                let mut compact = Vec::new();
+                compact.try_reserve_exact(length)?;
+                for payload in &self.payloads {
+                    if payload.first() == Some(&0) {
+                        let raw = &payload[1..];
+                        ensure!(
+                            raw.len() <= maximum_chunk && compact.len() + raw.len() <= length,
+                            "object chunk bytes exceed directory"
+                        );
+                        compact.extend_from_slice(raw);
+                    } else {
+                        let raw = decode_chunk(payload, maximum_chunk)?;
+                        ensure!(
+                            compact.len() + raw.len() <= length,
+                            "object chunk bytes exceed directory"
+                        );
+                        compact.extend_from_slice(&raw);
+                    }
+                }
+                ensure!(
+                    compact.len() == length,
+                    "complete object chunk byte count differs"
+                );
+                decode_compact_object(&compact, row_limit)?
+            };
             ensure!(
                 decoded == *self.object,
                 "the object decoded from its chunks differs from the object written"
@@ -1532,16 +1551,12 @@ impl<'c> DecodeBack<'c> {
     /// The workspace to decode `written` back: what an opening reserves
     /// to decode it from its pages, less the page buffers it reads them
     /// through, and the object, held until it is decoded.
-    fn workspace(written: &WrittenObject, row_limit: Option<u64>) -> Result<u64> {
+    fn workspace(written: &WrittenObject) -> Result<u64> {
         written
             .bytes
             .checked_mul(8)
             .and_then(|n| n.checked_add(DECODED_OBJECT_ALLOWANCE))
-            .and_then(|n| {
-                n.checked_add(
-                    object_memory_bytes(&written.object, 0, row_limit.unwrap_or(u64::MAX)).ok()?,
-                )
-            })
+            .and_then(|n| n.checked_add(written.object_memory))
             .context("expected decode-back workspace overflow")
     }
     /// Takes `written` to be decoded back, now or with its batch.
@@ -1552,7 +1567,7 @@ impl<'c> DecodeBack<'c> {
         row_limit: Option<u64>,
     ) -> Result<()> {
         let queued = (|| -> Result<_> {
-            let workspace = Self::workspace(&written, row_limit)?;
+            let workspace = Self::workspace(&written)?;
             self.pending.try_reserve(1)?;
             self.leases.try_reserve(1)?;
             Ok((workspace, self.to.arena.reserve_spare_ram(workspace).ok()))
@@ -1658,6 +1673,8 @@ struct CompactObjects<'c> {
     // The row budget of a resource admission: the decoded object is held
     // to it as well.
     row_limit: Option<u64>,
+    /// Reusable buffer passed into `ChunkWriter` to avoid per-object allocations.
+    chunk_buffer: Vec<u8>,
     // Every object written decoded back from its chunks (see `DecodeBack`).
     decode_back: Option<DecodeBack<'c>>,
 }
@@ -1706,6 +1723,7 @@ impl<'c> CompactObjects<'c> {
             maximum_chunk,
             maximum_bytes,
             row_limit,
+            chunk_buffer: Vec::new(),
             decode_back: decode_back.map(DecodeBack::new),
         })
     }
@@ -1719,7 +1737,7 @@ impl<'c> CompactObjects<'c> {
         let Some(decode_back) = self.decode_back.as_mut() else {
             return written.map(|_| ());
         };
-        let (payloads, bytes) = match written {
+        let (payloads, bytes, object_memory) = match written {
             Ok(kept) => kept.context("the chunks to decode back are absent")?,
             Err(error) => {
                 decode_back.flush(self.maximum_chunk, self.row_limit)?;
@@ -1732,22 +1750,29 @@ impl<'c> CompactObjects<'c> {
                 object: Arc::new(object.into_owned()),
                 payloads,
                 bytes,
+                object_memory,
             },
             self.maximum_chunk,
             self.row_limit,
         )
     }
-    /// The chunks of object `ordinal`; their payloads and compact bytes
-    /// where the object is to be decoded back from them.
+    /// The chunks of object `ordinal`; their payloads, compact bytes, and
+    /// precomputed `object_memory_bytes` where the object is decoded back.
     fn write_chunks(
         &mut self,
         ordinal: usize,
         object: &Object,
-    ) -> Result<Option<(Vec<Vec<u8>>, u64)>> {
+    ) -> Result<Option<(Vec<Vec<u8>>, u64, u64)>> {
         self.counts.include(object)?;
-        if let Some(limit) = self.row_limit {
-            check_object_memory(object, 0, limit)?;
-        }
+        let base_memory = if let Some(limit) = self.row_limit {
+            object_memory_bytes(object, 0, limit)?
+        } else if self.decode_back.is_some() {
+            object_memory_bytes(object, 0, u64::MAX)?
+        } else {
+            0
+        };
+        let mut buffer = std::mem::take(&mut self.chunk_buffer);
+        buffer.clear();
         let mut chunks = ChunkWriter {
             writer: &mut self.writer,
             semantic: self.semantic.as_mut(),
@@ -1755,21 +1780,32 @@ impl<'c> CompactObjects<'c> {
             chunks: 0,
             bytes: 0,
             maximum: self.maximum_bytes,
-            buffer: Vec::new(),
+            buffer,
             chunk_bytes: self.maximum_chunk,
             kept: self.decode_back.is_some().then(Vec::new),
         };
-        serde_json::to_writer(&mut chunks, object).with_context(|| {
+        let wrote = serde_json::to_writer(&mut chunks, object).with_context(|| {
             format!(
                 "writing expected-tree object {ordinal} (FILE {}, path {:?})",
                 object.record_number, object.path
             )
-        })?;
+        });
+        if let Err(error) = wrote {
+            self.chunk_buffer = chunks.buffer;
+            return Err(error);
+        }
         if let Some(limit) = self.row_limit {
-            check_object_memory(object, chunks.bytes, limit)?;
+            ensure!(
+                base_memory
+                    .checked_add(chunks.bytes)
+                    .is_some_and(|total| total <= limit),
+                "expected-tree object exceeds resource memory budget"
+            );
         }
         let bytes = chunks.bytes;
-        Ok(chunks.finish()?.map(|payloads| (payloads, bytes)))
+        let finished = chunks.finish_keeping_buffer()?;
+        self.chunk_buffer = finished.1;
+        Ok(finished.0.map(|payloads| (payloads, bytes, base_memory)))
     }
     /// Decodes back what is still pending (see `DecodeBack`).
     fn finish_decoding_back(&mut self) -> Result<()> {
@@ -4010,6 +4046,7 @@ mod created_tests {
     /// at most `chunk` bytes.
     fn written(ordinal: usize, object: Object, chunk: usize) -> WrittenObject {
         let compact = serde_json::to_vec(&object).unwrap();
+        let object_memory = object_memory_bytes(&object, 0, u64::MAX).unwrap();
         WrittenObject {
             ordinal,
             payloads: compact
@@ -4017,6 +4054,7 @@ mod created_tests {
                 .map(|part| crate::ntfs_inspect::paged_storage::encode_raw_chunk(part).unwrap())
                 .collect(),
             bytes: compact.len() as u64,
+            object_memory,
             object: Arc::new(object),
         }
     }

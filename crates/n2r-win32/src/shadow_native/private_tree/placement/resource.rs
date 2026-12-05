@@ -63,7 +63,13 @@ impl ResourcePlacementReport {
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
+    /// The desired runs held in memory at once: up to this many are held
+    /// as they always were; a volume of more keeps them in working storage
+    /// (`paged_runs`) and reads them a page at a time.
     pub desired: usize,
+    /// The placement slots the run's memory admits, whatever `desired` was
+    /// held to ([`lab_placement_slots`]).
+    pub slots: usize,
     pub tracked: usize,
     pub owned: usize,
     pub scratch_intervals: usize,
@@ -77,6 +83,7 @@ impl Limits {
     pub(super) fn legacy(partition: u64, moves: usize) -> io::Result<Self> {
         Ok(Self {
             desired: MAX_ADMITTED_RANGES,
+            slots: MAX_ADMITTED_RANGES,
             tracked: MAX_TRACKED_EXTENTS,
             owned: MAX_OWNED_RANGES,
             scratch_intervals: MAX_SCRATCH_INTERVALS,
@@ -134,7 +141,8 @@ impl Limits {
             ));
         }
         Ok(Self {
-            desired: slots,
+            desired: lab_placement_slots().map_or(slots, |held| slots.min(held)),
+            slots,
             tracked: slots,
             owned: slots,
             scratch_intervals,
@@ -144,6 +152,43 @@ impl Limits {
             bitmap,
             resource: true,
         })
+    }
+}
+
+/// The lab's hold on the placement ceiling: `N2R_LAB_PLACEMENT_SLOTS=<n>`
+/// keeps no more than `n` desired runs in memory, so that a small volume
+/// takes the path of one with more runs than its memory holds (runs in
+/// working storage, the evacuation planner reading them a page at a time).
+/// It changes where the runs are kept, never what is planned. Read once;
+/// said once on the error stream.
+fn lab_placement_slots() -> Option<usize> {
+    static HELD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| {
+        let held =
+            parse_lab_placement_slots(std::env::var("N2R_LAB_PLACEMENT_SLOTS").ok().as_deref());
+        if let Some(n) = held {
+            eprintln!("lab: placement ceiling held to {n}");
+        }
+        held
+    })
+}
+
+/// A positive whole number, or nothing.
+fn parse_lab_placement_slots(value: Option<&str>) -> Option<usize> {
+    value
+        .map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn the_lab_placement_ceiling_is_a_positive_whole_number() {
+    assert_eq!(parse_lab_placement_slots(None), None);
+    assert_eq!(parse_lab_placement_slots(Some("2000")), Some(2000));
+    assert_eq!(parse_lab_placement_slots(Some(" 7 ")), Some(7));
+    for wrong in ["", "0", "-3", "two", "1.5"] {
+        assert_eq!(parse_lab_placement_slots(Some(wrong)), None, "{wrong}");
     }
 }
 
@@ -356,6 +401,70 @@ impl std::ops::Deref for Evacuation {
         }
     }
 }
+/// What a streamed evacuation plan found, and the maps it was made from.
+pub(super) struct StreamedEvacuation {
+    pub plan: shadow_evacuation::StreamedPlan,
+    pub legacy_bitmap_sha256: String,
+    pub metadata_bitmap_sha256: String,
+}
+
+/// [`evacuation`] for desired runs or tracked mappings beyond the ceiling:
+/// both read as streams, each move handed to `emit`
+/// (`shadow_evacuation::plan_streamed`).
+pub(super) fn evacuation_streamed(
+    legacy: &Observation,
+    metadata: &Observation,
+    eligible: &dyn shadow_evacuation::SourceStream,
+    owned: &dyn shadow_evacuation::SourceStream,
+    partition: u64,
+    remaining: usize,
+    limits: Limits,
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    emit: &mut dyn FnMut(shadow_evacuation::Move) -> io::Result<()>,
+) -> io::Result<StreamedEvacuation> {
+    let count = |view: &Observation| match view {
+        Observation::Streamed { summary, .. } => Ok(summary.allocated_ranges.len()),
+        _ => Err(invalid("resource evacuation needs complete streamed views")),
+    };
+    let rows = count(legacy)?
+        .checked_add(count(metadata)?)
+        .ok_or_else(|| invalid("evacuation map count overflow"))?;
+    // Both maps, as the listed plan charges them, and the source extents
+    // that may still meet the owned extent being read and the streams'
+    // pages, within a fixed allowance.
+    let _maps = payer.reserve(
+        (rows as u64)
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(4 * 1024 * 1024))
+            .ok_or_else(|| invalid("evacuation map RAM overflow"))?,
+    )?;
+    let a = legacy.allocation_map(partition)?;
+    let b = metadata.allocation_map(partition)?;
+    let bounds = shadow_evacuation::RangeLimits {
+        max_source_extents: limits.desired,
+        max_shadow_extents: limits.tracked,
+        max_blocked: limits.owned,
+        max_moves: limits.moves,
+        margin: MARGIN,
+    };
+    let plan = shadow_evacuation::plan_streamed(
+        &a,
+        &b,
+        eligible,
+        owned,
+        partition,
+        remaining,
+        bounds,
+        limits.bitmap.max_allocated_ranges,
+        emit,
+    )?;
+    Ok(StreamedEvacuation {
+        plan,
+        legacy_bitmap_sha256: a.bitmap_sha256.clone(),
+        metadata_bitmap_sha256: b.bitmap_sha256.clone(),
+    })
+}
+
 pub(super) fn evacuation(
     legacy: &Observation,
     metadata: &Observation,

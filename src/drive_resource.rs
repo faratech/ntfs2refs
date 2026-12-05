@@ -47,8 +47,10 @@ pub(super) fn fund_observed_handles(budget: ResourceBudget, demand: Option<u64>)
     }
     budget
 }
+/// What a run leaves free on its working volume, of `bytes` free there
+/// (`same_disk::working_floor`, which the shadow's floors follow too).
 pub(super) fn reserve(bytes: u64) -> u64 {
-    (bytes / 4).min(16 * 1024 * 1024 * 1024)
+    n2r_win32::same_disk::working_floor(bytes)
 }
 
 /// Prove that the working volume can at least admit the journal format.
@@ -155,6 +157,7 @@ pub(crate) fn convert_owned(
         Ok(None),
         crate::execution_mode::ExecutionMode::Convert,
         None,
+        None,
     )
     .map(|_| ())
 }
@@ -172,7 +175,15 @@ pub(crate) fn convert_owned_with_provider_commitment(
     staging_meter: std::io::Result<Option<n2r_win32::managed_shadow::StagingAllocationMeter>>,
     mode: crate::execution_mode::ExecutionMode,
     observed_handles: Option<u64>,
+    release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
 ) -> Result<ConversionOutcome> {
+    // The run's rule for file data in the new file system's zone, beside its
+    // records: a recovery of this run follows it, whatever it is told.
+    std::fs::write(
+        run.join(n2r_win32::zone_policy::RECORD),
+        n2r_win32::zone_policy::record(),
+    )
+    .context("recording the run's rule for data in the zone")?;
     let first = n2r_win32::resource_native::observe_available_resources(run)?;
     let staging_meter = staging_meter.context("observe actual staging backing owner")?;
     let backing_guard = staging_meter
@@ -199,6 +210,73 @@ pub(crate) fn convert_owned_with_provider_commitment(
     } else {
         provider_commitment
     };
+    // Where the working storage goes, at every step boundary: the shadow's
+    // backing as allocated, the run's other files, and what is left free.
+    if let Some(meter) = &staging_meter {
+        let meter = std::sync::Mutex::new(Some(meter.try_clone()?));
+        let folder = run.to_path_buf();
+        let shadow_bytes = pair.shadow.identity.disk_bytes;
+        n2r_win32::perf::set_storage_probe(Box::new(move || {
+            let free = n2r_win32::resource_native::observe_available_resources(&folder)
+                .ok()?
+                .scratch_available_bytes;
+            let mut meter = meter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A released shadow has no image: the handle on its file is let
+            // go of (the file's space comes back only then), and it counts
+            // nothing from here on.
+            if n2r_win32::perf::shadow_is_released() {
+                *meter = None;
+            }
+            let Some(meter) = meter.as_ref() else {
+                return Some(n2r_win32::perf::StorageSample {
+                    shadow_tenths: None,
+                    shadow_allocated: 0,
+                    run_files: crate::artifact_arena::folder_bytes(&folder),
+                    volume_free: free,
+                });
+            };
+            let shadow = meter.observe().ok()?.backing_file;
+            Some(n2r_win32::perf::StorageSample {
+                // The whole block table (80 MB at 10 TB) is read at most
+                // every 30 seconds, not at each of a run's hundred steps.
+                shadow_tenths: match {
+                    static LAST: std::sync::Mutex<Option<std::time::Instant>> =
+                        std::sync::Mutex::new(None);
+                    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+                    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
+                        None
+                    } else {
+                        *last = Some(std::time::Instant::now());
+                        Some(n2r_win32::shadow_blocks::allocated_by_tenth(
+                            std::path::Path::new(&shadow.final_path),
+                            shadow_bytes,
+                            u64::from(
+                                n2r_win32::managed_shadow::NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES,
+                            ),
+                        ))
+                    }
+                } {
+                    None => None,
+                    Some(Ok(tenths)) => Some(tenths),
+                    Some(Err(error)) => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            n2r_win32::perf::print_line(&format!(
+                                "shadow-blocks: the shadow disk did not say where it is allocated: {error}"
+                            ))
+                        });
+                        None
+                    }
+                },
+                shadow_allocated: shadow.allocation_bytes,
+                run_files: crate::artifact_arena::folder_bytes(&folder)
+                    .saturating_sub(shadow.file_bytes),
+                volume_free: free,
+            })
+        }));
+    }
     let provider_on_working_volume = backing_guard
         .as_ref()
         .map(|guard| guard.shares_volume_with(run))
@@ -248,10 +326,19 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // Reduced-scratch capture still requires a fresh frozen allocation and
     // VSS proof. A data disk can also avoid some collisions by moving files
     // through live NTFS before that certificate exists.
-    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile) {
+    // A diagnose run changes nothing on the source: a same-disk run, which
+    // prealigns without being asked, diagnoses the volume as it lies.
+    let diagnose_same_disk = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose)
+        && n2r_win32::same_disk::active().is_some();
+    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile)
+        && !diagnose_same_disk
+    {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");
+        // Every move asks for the disk's state; its Windows roles are
+        // checked every fifteen seconds meanwhile, not at every move.
+        n2r_win32::verify_policy::roles_by_time(true);
         let prepass = (|| -> Result<()> {
             let available = n2r_win32::resource_native::observe_available_resources(run)?;
             let scratch = aligned(
@@ -277,6 +364,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 &authority,
             )
         })();
+        n2r_win32::verify_policy::roles_by_time(false);
         if let Err(error) = prepass {
             if let Ok(evidence) = observer.finish() {
                 if let Err(save_error) = save(&run.join("native-events-summary.json"), &evidence) {
@@ -334,6 +422,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
         .checked_mul(4)
         .context("placement-work byte format overflow")?;
     let request = ResourcePreparationRequest {
+        release_shadow,
         pair: pair.clone(),
         journal: journal.clone(),
         resources,
@@ -685,8 +774,18 @@ pub(super) fn recover_preparation_in_workspace(
     rollback: bool,
     workspace: Option<&Path>,
 ) -> Result<u8> {
-    if !rollback {
+    // A run that gave its shadow up after the capture has nothing to resume
+    // with; it had written nothing to the volume, and is cancelled.
+    let released = directory
+        .join(crate::resource_preparation::SHADOW_RELEASED_FILE)
+        .try_exists()?;
+    if !rollback && !released {
         return resumable::resume_preparation_in_workspace(directory, parse_sha(sha)?, workspace);
+    }
+    if !rollback {
+        println!(
+            "The run was cut off after it had given up its temporary volume and before it wrote to the volume to convert: it is cancelled, not resumed. Run the conversion again."
+        );
     }
     ensure!(
         workspace.is_none(),
@@ -748,13 +847,12 @@ pub(super) fn recover_preparation_in_workspace(
     let journal = routes.journal;
     for data in [&pair.source, &pair.shadow] {
         ensure!(
-            journal.disk.disk_number != data.disk_number
-                && n2r_win32::layout::guid_bytes(&journal.disk.identity.disk_guid)?
-                    != n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?,
+            n2r_win32::same_disk::apart(data, &journal.disk)?,
             "preparation recovery journal aliases a data disk"
         );
     }
-    let mounts = n2r_win32::capture_mount_paths_for_journal(&journal)?;
+    let mounts = n2r_win32::capture_mount_paths_for_journal(&journal)
+        .context("preparation cancellation: finding the working volume's drive letter")?;
     let root = mounts
         .paths
         .iter()
@@ -766,7 +864,13 @@ pub(super) fn recover_preparation_in_workspace(
         })
         .map(PathBuf::from)
         .context("the original preparation journal needs a mounted local drive letter")?;
-    let space = n2r_win32::resource_native::observe_available_resources(&root)?;
+    let space =
+        n2r_win32::resource_native::observe_available_resources(&root).with_context(|| {
+            format!(
+                "preparation cancellation: reading the free space of {}",
+                root.display()
+            )
+        })?;
     let mut hash = Sha256::new();
     hash.update(
         SystemTime::now()
@@ -777,34 +881,83 @@ pub(super) fn recover_preparation_in_workspace(
     hash.update(std::process::id().to_le_bytes());
     let id = hex::encode(hash.finalize());
     let output = root.join(format!("ntfs2refs-preparation-cancel-{}", &id[..32]));
-    let _ancestry = crate::resource_preparation::create_external_output(&output, &journal)?;
+    let _ancestry = crate::resource_preparation::create_external_output(&output, &journal)
+        .with_context(|| {
+            format!(
+                "preparation cancellation: creating its folder {}",
+                output.display()
+            )
+        })?;
     let log = output.join("native-events.log");
     let log_ram = FilePreparationObserver::required_ram(&log)?;
     let keep = reserve(space.scratch_available_bytes);
-    let mut observer = FilePreparationObserver::create(
+    // The log is a record of the cancellation, not a condition of it. A run
+    // that stopped because its working volume was full is cancelled on that
+    // full volume (lab nz55-records-base: no room for the log, so the volume
+    // was not given back and the machine waited for a person).
+    let mut observer = match FilePreparationObserver::create(
         &log,
         &pair,
         &journal,
         aligned(space.scratch_available_bytes / 64),
         log_ram,
         keep,
-    )?;
+    ) {
+        Ok(observer) => Some(observer),
+        Err(error) => {
+            eprintln!(
+                "The cancellation keeps no log of its own ({}: {error:#}); the volume is given back without one.",
+                log.display()
+            );
+            None
+        }
+    };
     let result = (|| -> Result<serde_json::Value> {
         let actual = n2r_win32::resource_native::observe_available_resources(&output)?;
-        let scratch = actual
-            .scratch_available_bytes
-            .checked_sub(keep)
-            .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
-            .context("preparation cancellation cannot preserve evidence and free-space reserves")?;
-        let resources = budget(actual, aligned(scratch / 2), observer.ram_bytes())?;
-        let mut events = Vec::new();
-        let cancelled = crate::resource_preparation::early_guard::cancel_preparation(
-            &intent,
-            checksum,
-            resources,
-            &mut events,
+        let scratch = match &observer {
+            Some(observer) => actual
+                .scratch_available_bytes
+                .checked_sub(keep)
+                .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
+                .context(
+                    "preparation cancellation cannot preserve evidence and free-space reserves",
+                )?,
+            // Nothing is written without the log.
+            None => actual.scratch_available_bytes.saturating_sub(keep),
+        };
+        let resources = budget(
+            actual,
+            aligned(scratch / 2),
+            observer
+                .as_ref()
+                .map_or(log_ram, |observer| observer.ram_bytes()),
         );
-        let recorded = observer.native_events("preparation-cancellation", &mut events);
+        let mut events = Vec::new();
+        // A full working volume leaves no budget a conversion could work in
+        // (lab nz60-full-partition); a cancellation writes nothing there.
+        let cancelled = match resources {
+            Ok(resources) => crate::resource_preparation::early_guard::cancel_preparation(
+                &intent,
+                checksum,
+                resources,
+                &mut events,
+            ),
+            Err(error) => {
+                eprintln!(
+                    "The cancellation works without a budget of working storage ({error:#})."
+                );
+                crate::resource_preparation::early_guard::cancel_within(
+                    &intent,
+                    checksum,
+                    1 << 20,
+                    &mut events,
+                )
+            }
+        };
+        let recorded = match observer.as_mut() {
+            Some(observer) => observer.native_events("preparation-cancellation", &mut events),
+            None => Ok(()),
+        };
         let cancelled = cancelled?;
         if let Err(error) = recorded {
             eprintln!(
@@ -813,13 +966,16 @@ pub(super) fn recover_preparation_in_workspace(
         }
         Ok(cancelled)
     })();
-    match observer.finish() {
-        Ok(evidence) => {
+    match observer.as_mut().map(FilePreparationObserver::finish) {
+        Some(Ok(evidence)) => {
             if let Err(error) = save(&output.join("native-events-summary.json"), &evidence) {
                 eprintln!("Could not save preparation cancellation evidence: {error}");
             }
         }
-        Err(error) => eprintln!("Could not close preparation cancellation evidence: {error}"),
+        Some(Err(error)) => {
+            eprintln!("Could not close preparation cancellation evidence: {error}")
+        }
+        None => {}
     }
     let cancelled = result?;
     if let Err(error) = save(&output.join("result.json"), &cancelled) {
@@ -1087,9 +1243,7 @@ pub(crate) fn recover(directory: &Path, sha: &str, rollback: bool) -> Result<u8>
     // journal device is independently disjoint from both data devices.
     for data in [&pair.source, &pair.shadow] {
         ensure!(
-            journal.disk.disk_number != data.disk_number
-                && n2r_win32::layout::guid_bytes(&journal.disk.identity.disk_guid)?
-                    != n2r_win32::layout::guid_bytes(&data.identity.disk_guid)?,
+            n2r_win32::same_disk::apart(data, &journal.disk)?,
             "journal route aliases a source or shadow disk"
         );
     }

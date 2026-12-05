@@ -107,8 +107,13 @@ fn add(value: &mut u64, increment: u64) -> Result<()> {
     Ok(())
 }
 fn missing_or_busy(error: &io::Error) -> bool {
-    // ACCESS_DENIED is deliberately not treated as a harmless busy result.
+    // ACCESS_DENIED is not a harmless busy result on a data volume. In a
+    // same-disk run's recovery environment a Windows volume has files that
+    // refuse the open even under the backup privileges (the lab's stopped at
+    // its 325th move): such a file is left where it is, its open is kept in
+    // the receipts, and its bytes go through the journal as before.
     matches!(error.raw_os_error(), Some(2 | 3 | 32 | 33))
+        || error.raw_os_error() == Some(5) && n2r_win32::same_disk::active().is_some()
 }
 fn identity(hint: &super::planner::Move) -> FileIdentity {
     FileIdentity {

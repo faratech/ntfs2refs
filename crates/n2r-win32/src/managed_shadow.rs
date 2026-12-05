@@ -60,7 +60,11 @@ pub use creation_resources::{
     NativeCreationAdmission, NativeCreationObservation, admit_fresh_native_backing,
 };
 /// This is the constructor's actual configured dynamic VHDX allocation block.
-pub const NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES: u32 = 2 << 20;
+/// 1 MiB, the smallest a VHDX takes: the shadow's backing allocates a whole
+/// block for any write into it, and a conversion writes small pieces all
+/// over the disk (the lab's Windows volume: 14 GB of 2 MiB blocks for 2.4 GB
+/// of content).
+pub const NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES: u32 = 1 << 20;
 pub use retirement::{
     ShadowRetirementReceipt, StagingAllocationMeter, StagingAllocationObservation,
 };
@@ -376,7 +380,7 @@ impl AttachedDisk {
         let physical = self.query(GET_VIRTUAL_DISK_INFO_VHD_PHYSICAL_SECTOR_SIZE)?;
         if id.get(8..24) != Some(guid_bytes(&self.created.id).as_slice())
             || layout::u64_at(&size, 8)? != self.created.size
-            || layout::u32_at(&size, 24)? != 2 << 20
+            || layout::u32_at(&size, 24)? != NATIVE_VHDX_ALLOCATION_QUANTUM_BYTES
             || layout::u32_at(&size, 28)? != self.created.logical
             || layout::u32_at(&kind, 8)? != 3
             || layout::u32_at(&physical, 8)? != self.created.physical

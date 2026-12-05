@@ -28,6 +28,7 @@ use windows_sys::Win32::System::{IO::DeviceIoControl, SystemInformation::GetWind
 mod isolation_restore;
 mod paged_recovery;
 mod paged_write_policy;
+pub mod same_disk;
 mod source_cache;
 pub use source_cache::{
     NativeSourceObservationOrigin, SourceCacheContinuity, SourceCacheFingerprintDomain,
@@ -39,8 +40,8 @@ pub mod recovery_boot;
 pub mod recovery_image;
 pub use paged_recovery::{
     BorrowedPagedWriter, GeneralLiveConvertedObservation, PagedRecoveryDirection,
-    PagedRecoveryPins, SELECTED_DIGEST_BEHIND_BYTES, note_selected_new_bytes_verified,
-    selected_new_bytes_verified,
+    PagedRecoveryPins, SELECTED_DIGEST_BEHIND_BYTES, SELECTED_DIGEST_TWO_LANES_BYTES,
+    note_selected_new_bytes_verified, selected_new_bytes_verified,
 };
 pub use paged_recovery::{
     PartitionClosedJournalObservation, PartitionHandoffWitness, PartitionTerminalKind,
@@ -167,8 +168,18 @@ impl GeneralDiskState {
             ("partition layout", &self.gpt_layout, &before.gpt_layout),
         ] {
             if now != was {
+                // Where, and from what to what: the first differing bytes.
+                let first = now.iter().zip(was.iter()).position(|(a, b)| a != b);
+                let at = first.map_or(String::new(), |at| {
+                    let end = (at + 8).min(now.len()).min(was.len());
+                    format!(
+                        ", first at byte {at}: {} were {}",
+                        hex::encode(&now[at..end]),
+                        hex::encode(&was[at..end])
+                    )
+                });
                 parts.push(format!(
-                    "{name} changed ({} bytes, were {})",
+                    "{name} changed ({} bytes, were {}{at})",
                     now.len(),
                     was.len()
                 ));
@@ -745,14 +756,46 @@ impl WritePolicy {
 enum ControlInputBudget {
     Ordinary64,
     GptPartitionInformation120,
+    /// A whole GPT partition table (DRIVE_LAYOUT_INFORMATION_EX): its
+    /// header and at most 128 entries.
+    GptDriveLayout,
 }
 impl ControlInputBudget {
     fn input_limit(self) -> usize {
         match self {
             Self::Ordinary64 => 64,
             Self::GptPartitionInformation120 => 120,
+            Self::GptDriveLayout => 48 + 128 * 144,
         }
     }
+}
+/// IOCTL_DISK_SET_DRIVE_LAYOUT_EX with a GPT table exactly as long as its
+/// count says, for the same-disk source's read-only attribute only. The
+/// caller holds the run's exclusion; this helper grants nothing.
+fn control_set_gpt_layout(
+    file: &File,
+    name: &str,
+    table: &[u8],
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<Vec<u8>> {
+    if table.len() < 48
+        || layout::u32_at(table, 0)? != 1
+        || layout::u32_at(table, 4)? > 128
+        || table.len() != 48 + layout::u32_at(table, 4)? as usize * 144
+    {
+        return Err(invalid(
+            "typed layout setter requires a GPT table exactly as long as its count",
+        ));
+    }
+    control_admitted(
+        file,
+        name,
+        windows_sys::Win32::System::Ioctl::IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+        table,
+        0,
+        events,
+        ControlInputBudget::GptDriveLayout,
+    )
 }
 fn control(
     file: &File,
@@ -762,7 +805,7 @@ fn control(
     capacity: usize,
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<Vec<u8>> {
-    control_admitted(
+    control_admitted_mode(
         file,
         name,
         code,
@@ -770,6 +813,27 @@ fn control(
         capacity,
         events,
         ControlInputBudget::Ordinary64,
+        false,
+    )
+}
+pub(crate) fn control_mode(
+    file: &File,
+    name: &str,
+    code: u32,
+    input: &[u8],
+    capacity: usize,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<Vec<u8>> {
+    control_admitted_mode(
+        file,
+        name,
+        code,
+        input,
+        capacity,
+        events,
+        ControlInputBudget::Ordinary64,
+        overlapped,
     )
 }
 /// Fixed SDK single-GPT-partition setter only. The caller must already hold
@@ -815,6 +879,115 @@ fn control_admitted(
     events: &mut Vec<NativeEvent>,
     budget: ControlInputBudget,
 ) -> io::Result<Vec<u8>> {
+    control_admitted_mode(file, name, code, input, capacity, events, budget, false)
+}
+
+struct SyncEvent(windows_sys::Win32::Foundation::HANDLE);
+impl SyncEvent {
+    fn new() -> io::Result<Self> {
+        // SAFETY: unnamed manual-reset unsignaled event.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(ptr::null(), 1, 0, ptr::null())
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+impl Drop for SyncEvent {
+    fn drop(&mut self) {
+        // SAFETY: owned handle created by CreateEventW.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+pub(crate) fn overlapped_read_at(file: &File, output: &mut [u8], offset: u64) -> io::Result<usize> {
+    let event = SyncEvent::new()?;
+    // SAFETY: zeroed OVERLAPPED is valid; Offset/OffsetHigh/hEvent are populated below.
+    let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.Anonymous.Anonymous.Offset = offset as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    ov.hEvent = event.0;
+    // SAFETY: `file` is live, `output` and `ov` stay pinned on stack until GetOverlappedResult returns.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReadFile(
+            file.as_raw_handle(),
+            output.as_mut_ptr(),
+            output.len() as u32,
+            ptr::null_mut(),
+            &mut ov,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if code != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    let mut read = 0u32;
+    // SAFETY: wait for completion before returning so `output` and `ov` are no longer referenced by OS.
+    let done = unsafe {
+        windows_sys::Win32::System::IO::GetOverlappedResult(file.as_raw_handle(), &ov, &mut read, 1)
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(read as usize)
+}
+
+pub(crate) fn overlapped_write_at(file: &File, input: &[u8], offset: u64) -> io::Result<usize> {
+    let event = SyncEvent::new()?;
+    // SAFETY: zeroed OVERLAPPED is valid; Offset/OffsetHigh/hEvent are populated below.
+    let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.Anonymous.Anonymous.Offset = offset as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    ov.hEvent = event.0;
+    // SAFETY: `file` is live, `input` and `ov` stay pinned on stack until GetOverlappedResult returns.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::WriteFile(
+            file.as_raw_handle(),
+            input.as_ptr(),
+            input.len() as u32,
+            ptr::null_mut(),
+            &mut ov,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if code != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    let mut written = 0u32;
+    // SAFETY: wait for completion before returning so `input` and `ov` are no longer referenced by OS.
+    let done = unsafe {
+        windows_sys::Win32::System::IO::GetOverlappedResult(
+            file.as_raw_handle(),
+            &ov,
+            &mut written,
+            1,
+        )
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(written as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control_admitted_mode(
+    file: &File,
+    name: &str,
+    code: u32,
+    input: &[u8],
+    capacity: usize,
+    events: &mut Vec<NativeEvent>,
+    budget: ControlInputBudget,
+    overlapped: bool,
+) -> io::Result<Vec<u8>> {
     if matches!(budget, ControlInputBudget::GptPartitionInformation120)
         && (code != windows_sys::Win32::System::Ioctl::IOCTL_DISK_SET_PARTITION_INFO_EX
             || input.len() != 120
@@ -823,6 +996,12 @@ fn control_admitted(
         return Err(invalid(
             "typed GPT setter control shape differs from fixed SDK contract",
         ));
+    }
+    if matches!(budget, ControlInputBudget::GptDriveLayout)
+        && (code != windows_sys::Win32::System::Ioctl::IOCTL_DISK_SET_DRIVE_LAYOUT_EX
+            || capacity != 0)
+    {
+        return Err(invalid("typed layout setter control shape differs"));
     }
     let limit = budget.input_limit();
     if input.len() > limit || capacity > 65536 || events.len() >= crate::MAX_BATCH_EVENTS {
@@ -836,32 +1015,90 @@ fn control_admitted(
     let mut output = vec![0; capacity];
     let mut returned = 0_u32;
     crate::perf::add_call(crate::perf::Point::Controls);
-    // SAFETY: File owns a live Windows handle; input/output are separately owned
-    // buffers of the declared sizes. Synchronous I/O retains neither pointer.
-    let success = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            code,
-            if input.is_empty() {
-                ptr::null()
+    let (success, error) = if overlapped {
+        let event = SyncEvent::new()?;
+        // SAFETY: zeroed OVERLAPPED is valid; hEvent is owned by `event` for this call.
+        let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.0;
+        // SAFETY: File owns a live overlapped Windows handle; input/output/ov stay live
+        // until GetOverlappedResult completes below.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                code,
+                if input.is_empty() {
+                    ptr::null()
+                } else {
+                    input.as_ptr().cast()
+                },
+                input.len() as u32,
+                if output.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    output.as_mut_ptr().cast()
+                },
+                capacity as u32,
+                ptr::null_mut(),
+                &mut ov,
+            )
+        };
+        let pending_or_ok = if ok != 0 {
+            Ok(())
+        } else {
+            let err_code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            if err_code == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                Ok(())
             } else {
-                input.as_ptr().cast()
-            },
-            input.len() as u32,
-            if output.is_empty() {
-                ptr::null_mut()
-            } else {
-                output.as_mut_ptr().cast()
-            },
-            capacity as u32,
-            &mut returned,
-            ptr::null_mut(),
-        )
-    } != 0;
-    let error = if success {
-        None
+                Err(io::Error::from_raw_os_error(err_code as i32))
+            }
+        };
+        match pending_or_ok {
+            Ok(()) => {
+                // SAFETY: wait for overlapped DeviceIoControl to finish before dropping buffers.
+                let done = unsafe {
+                    windows_sys::Win32::System::IO::GetOverlappedResult(
+                        file.as_raw_handle(),
+                        &ov,
+                        &mut returned,
+                        1,
+                    )
+                };
+                if done != 0 {
+                    (true, None)
+                } else {
+                    (false, Some(io::Error::last_os_error()))
+                }
+            }
+            Err(err) => (false, Some(err)),
+        }
     } else {
-        Some(io::Error::last_os_error())
+        // SAFETY: File owns a live Windows handle; input/output are separately owned
+        // buffers of the declared sizes. Synchronous I/O retains neither pointer.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                code,
+                if input.is_empty() {
+                    ptr::null()
+                } else {
+                    input.as_ptr().cast()
+                },
+                input.len() as u32,
+                if output.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    output.as_mut_ptr().cast()
+                },
+                capacity as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        } != 0;
+        if ok {
+            (true, None)
+        } else {
+            (false, Some(io::Error::last_os_error()))
+        }
     };
     if returned as usize > capacity {
         return Err(invalid(
@@ -927,6 +1164,11 @@ pub fn restore_writer_state_in_recovery_environment(disk_number: u32) -> io::Res
         .map_err(|e| io::Error::new(e.kind(), format!("opening disk {disk_number}: {e}")))?;
     let mut events = Vec::new();
     let before = attributes(&file, &mut events)?;
+    // A same-disk run keeps its source's attributes in its own record, which
+    // a restart does not change: the writer's state may already be there.
+    if before == OFFLINE && same_disk::active().is_some_and(|e| e.disk_number == disk_number) {
+        return Ok(());
+    }
     if before != OFFLINE | READ_ONLY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -958,8 +1200,45 @@ pub fn bring_disk_online_for_admission(disk_number: u32) -> io::Result<u64> {
     attributes(&file, &mut events)
 }
 
+/// A disk's attributes: offline (1) and read-only (2). Of the disk of an
+/// active same-disk run, its source's (`same_disk`).
 fn attributes(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u64> {
-    let bytes = control(file, "get-disk-attributes", GET_ATTRIBUTES, &[], 16, events)?;
+    if let Some(attributes) = same_disk::attributes_of(file, events) {
+        return attributes;
+    }
+    attributes_mode(file, false, events)
+}
+
+fn attributes_mode(
+    file: &File,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<u64> {
+    if let Some(found) = same_disk::attributes_of_mode(file, overlapped, events) {
+        return found;
+    }
+    attributes_raw_mode(file, overlapped, events)
+}
+
+/// The disk's own attributes, as Windows answers.
+fn attributes_raw(file: &File, events: &mut Vec<NativeEvent>) -> io::Result<u64> {
+    attributes_raw_mode(file, false, events)
+}
+
+fn attributes_raw_mode(
+    file: &File,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<u64> {
+    let bytes = control_mode(
+        file,
+        "get-disk-attributes",
+        GET_ATTRIBUTES,
+        &[],
+        16,
+        overlapped,
+        events,
+    )?;
     if bytes.len() != 16 || layout::u32_at(&bytes, 0)? != 16 {
         return Err(invalid("disk attributes response differs"));
     }
@@ -1025,11 +1304,23 @@ pub(crate) fn set_attributes(
     value: u64,
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<()> {
+    set_attributes_mode(file, value, false, events)
+}
+
+pub(crate) fn set_attributes_mode(
+    file: &File,
+    value: u64,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<()> {
     admit_attribute_transition(
         value,
         RAW_WRITE_ACTIVATION_FORBIDDEN.load(std::sync::atomic::Ordering::SeqCst),
         DISK_STATE_CHANGES_FORBIDDEN.load(std::sync::atomic::Ordering::SeqCst),
     )?;
+    if let Some(done) = same_disk::set_attributes_of_mode(file, value, overlapped, events) {
+        return done;
+    }
     if value & OFFLINE == 0 {
         // A disk is about to come online: the volumes a disk had when it
         // last went offline have to be gone first.
@@ -1041,15 +1332,16 @@ pub(crate) fn set_attributes(
     bytes[4] = 1; // Persist: the exclusion must survive a restart.
     bytes[8..16].copy_from_slice(&value.to_le_bytes());
     bytes[16..24].copy_from_slice(&(OFFLINE | READ_ONLY).to_le_bytes());
-    control(
+    control_mode(
         file,
         "set-persistent-disk-attributes",
         SET_ATTRIBUTES,
         &bytes,
         0,
+        overlapped,
         events,
     )?;
-    let observed = attributes(file, events)?;
+    let observed = attributes_mode(file, overlapped, events)?;
     if observed != value {
         return Err(invalid(&format!(
             "disk attribute transition did not take effect: expected {value:#x}, observed {observed:#x}",
@@ -1164,7 +1456,8 @@ pub(crate) fn snapshot(
     property[0] = 6;
     let alignment = control(file, "storage-alignment", ALIGNMENT, &property, 28, events)?;
     layout::validate_alignment(&alignment)?;
-    let layout_bytes = control(file, "gpt-layout", LAYOUT, &[], 65536, events)?;
+    let mut layout_bytes = control(file, "gpt-layout", LAYOUT, &[], 65536, events)?;
+    same_disk::normalize_layout(binding.disk_number, &mut layout_bytes);
     layout::validate_layout(&layout_bytes, binding)?;
     let disk_attributes = attributes(file, events)?;
     Ok(PartitionSnapshot {
@@ -1183,6 +1476,15 @@ pub(crate) fn general_disk_state(
     binding: &GeneralDiskBinding,
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<GeneralDiskState> {
+    general_disk_state_mode(disk, binding, false, events)
+}
+
+pub(crate) fn general_disk_state_mode(
+    disk: &File,
+    binding: &GeneralDiskBinding,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<GeneralDiskState> {
     binding.validate()?;
     if binding.layout_profile.has_sibling_volumes() {
         // Whether the running Windows keeps a page file, dump file or boot
@@ -1194,13 +1496,29 @@ pub(crate) fn general_disk_state(
         // `check_once`, on every query.
         static PACED: crate::verify_policy::Paced = crate::verify_policy::Paced::new();
         static LAST_FULL: crate::verify_policy::LastFull = crate::verify_policy::LastFull::new();
-        if PACED.due_once_per_step(15_000, &LAST_FULL) {
+        let due = if crate::verify_policy::roles_are_by_time() {
+            PACED.due_by_time(15_000)
+        } else {
+            PACED.due_once_per_step(15_000, &LAST_FULL)
+        };
+        if due {
             let _timed = crate::perf::scope(crate::perf::Point::DetachedRoles);
-            offline_windows::require_detached_roles(disk, binding, events)?;
+            if overlapped {
+                // `partition_storage_roles` uses synchronous DeviceIoControl;
+                // open a read-only synchronous handle (allowed by `share_mode(1)`).
+                let ro = device_file(
+                    &format!("\\\\.\\PhysicalDrive{}", binding.disk_number),
+                    false,
+                    true,
+                )?;
+                offline_windows::require_detached_roles(&ro, binding, events)?;
+            } else {
+                offline_windows::require_detached_roles(disk, binding, events)?;
+            }
             PACED.passed();
         }
     }
-    general_disk_state_held_geometry(disk, binding, events)
+    general_disk_state_held_geometry_mode(disk, binding, overlapped, events)
 }
 
 // Deliberately private to native and its children. Only the opaque SHADOW
@@ -1212,27 +1530,62 @@ fn general_disk_state_held_geometry(
     binding: &GeneralDiskBinding,
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<GeneralDiskState> {
+    general_disk_state_held_geometry_mode(disk, binding, false, events)
+}
+
+fn general_disk_state_held_geometry_mode(
+    disk: &File,
+    binding: &GeneralDiskBinding,
+    overlapped: bool,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<GeneralDiskState> {
     binding.validate()?;
-    let device = control(&disk, "general-storage-device", DEVICE, &[], 12, events)?;
+    let device = control_mode(
+        disk,
+        "general-storage-device",
+        DEVICE,
+        &[],
+        12,
+        overlapped,
+        events,
+    )?;
     layout::validate_device(&device, binding.disk_number)?;
-    let disk_length = control(&disk, "general-disk-length", LENGTH, &[], 8, events)?;
+    let disk_length = control_mode(
+        disk,
+        "general-disk-length",
+        LENGTH,
+        &[],
+        8,
+        overlapped,
+        events,
+    )?;
     if disk_length.len() != 8 || layout::u64_at(&disk_length, 0)? != binding.identity.disk_bytes {
         return Err(invalid("general disk length differs"));
     }
     let mut property = [0u8; 12];
     property[0] = 6;
-    let alignment = control(
-        &disk,
+    let alignment = control_mode(
+        disk,
         "general-storage-alignment",
         ALIGNMENT,
         &property,
         28,
+        overlapped,
         events,
     )?;
     binding.validate_alignment(&alignment)?;
-    let gpt_layout = control(&disk, "general-gpt-layout", LAYOUT, &[], 65536, events)?;
+    let mut gpt_layout = control_mode(
+        disk,
+        "general-gpt-layout",
+        LAYOUT,
+        &[],
+        65536,
+        overlapped,
+        events,
+    )?;
+    same_disk::normalize_layout(binding.disk_number, &mut gpt_layout);
     binding.validate_layout(&gpt_layout)?;
-    let disk_attributes = attributes(&disk, events)?;
+    let disk_attributes = attributes_mode(disk, overlapped, events)?;
     Ok(GeneralDiskState {
         device,
         disk_length,
@@ -2129,6 +2482,8 @@ impl ReadAhead {
 
 pub struct GeneralFrozenPartition {
     file: File,
+    /// True while `file` is the exclusive overlapped fresh-apply gate.
+    file_overlapped: bool,
     binding: GeneralDiskBinding,
     frozen_state: GeneralDiskState,
     position: u64,
@@ -2141,6 +2496,8 @@ pub struct GeneralFrozenPartition {
     // The storage profile, asked of Windows once (three queries) and kept:
     // the disk is frozen and its passes ask for it many times.
     io_profile: std::sync::OnceLock<crate::io_profile::IoProfile>,
+    // Set by `release`: the device is given up, and nothing reads it again.
+    released: bool,
 }
 
 /// Read-only view of an activated, persistently offline journal target. Unlike
@@ -2652,7 +3009,9 @@ impl GeneralExclusiveRecoveryTarget {
                     freeze_observation: None,
                     allocation_capture: None,
                     io_profile: Default::default(),
+                    released: false,
                     file,
+                    file_overlapped: false,
                     binding,
                     frozen_state,
                     position: 0,
@@ -2843,6 +3202,9 @@ impl GeneralFrozenPartition {
             )?;
         }
         let buffer = AlignedBuffer::new()?;
+        if let Some(volume) = &volume {
+            same_disk::lend_lock(binding.disk_number, volume)?;
+        }
         set_attributes(&management, OFFLINE | READ_ONLY, events).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -2885,6 +3247,7 @@ impl GeneralFrozenPartition {
         }
         Ok(Self {
             file,
+            file_overlapped: false,
             binding,
             frozen_state: frozen,
             position: 0,
@@ -2895,6 +3258,7 @@ impl GeneralFrozenPartition {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         })
     }
 
@@ -2916,6 +3280,7 @@ impl GeneralFrozenPartition {
         }
         Ok(Self {
             file,
+            file_overlapped: false,
             binding,
             frozen_state,
             position: 0,
@@ -2926,6 +3291,7 @@ impl GeneralFrozenPartition {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         })
     }
 
@@ -2982,6 +3348,7 @@ impl GeneralFrozenPartition {
             0,
             events,
         )?;
+        same_disk::lend_lock(binding.disk_number, &volume)?;
         set_attributes(&management, OFFLINE | READ_ONLY, events)?;
         close_file(volume, "close-general-recovery-volume", events)?;
         let mut expected = before;
@@ -3000,7 +3367,12 @@ impl GeneralFrozenPartition {
     }
 
     pub fn revalidate_route(&self, events: &mut Vec<NativeEvent>) -> io::Result<()> {
-        if general_disk_state(&self.file, &self.binding, events)? != self.frozen_state {
+        if self.released {
+            return Ok(());
+        }
+        if general_disk_state_mode(&self.file, &self.binding, self.file_overlapped, events)?
+            != self.frozen_state
+        {
             return Err(invalid("general frozen route changed"));
         }
         Ok(())
@@ -3014,8 +3386,40 @@ impl GeneralFrozenPartition {
         &self.binding
     }
 
+    /// Gives the device up for good: a frozen shadow whose capture has ended
+    /// and which nothing reads again (the journal's new bytes are in the
+    /// capture's own files). The state is observed a last time; from here on
+    /// `state` answers with it, the disk being no longer there to ask, and
+    /// every read is refused.
+    pub fn release(&mut self, events: &mut Vec<NativeEvent>) -> io::Result<()> {
+        self.state(events)?;
+        self.file = File::open("NUL")?;
+        self.file_overlapped = false;
+        self.ahead = ReadAhead::default();
+        self.released = true;
+        Ok(())
+    }
+
+    /// Whether `release` gave the device up.
+    pub fn is_released(&self) -> bool {
+        self.released
+    }
+
+    fn refuse_released(&self) -> io::Result<()> {
+        if self.released {
+            return Err(io::Error::other(
+                "the shadow was released when its capture ended; nothing may read it afterwards",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn state(&self, events: &mut Vec<NativeEvent>) -> io::Result<GeneralDiskState> {
-        let state = general_disk_state(&self.file, &self.binding, events)?;
+        if self.released {
+            return Ok(self.frozen_state.clone());
+        }
+        let state =
+            general_disk_state_mode(&self.file, &self.binding, self.file_overlapped, events)?;
         if state != self.frozen_state {
             return Err(invalid("general frozen route changed"));
         }
@@ -4267,7 +4671,9 @@ impl GeneralJournaledPartition {
                 freeze_observation: None,
                 allocation_capture: None,
                 io_profile: Default::default(),
+                released: false,
                 file,
+                file_overlapped: false,
                 binding,
                 frozen_state,
                 position: 0,
@@ -4872,6 +5278,7 @@ impl Read for GeneralFrozenPartition {
                 return Ok(wanted);
             }
         }
+        self.refuse_released()?;
         let _timed = crate::perf::scope(crate::perf::Point::DeviceRead);
         let aligned = self.position / GRANULE * GRANULE;
         let prefix = (self.position - aligned) as usize;
@@ -4911,10 +5318,18 @@ impl Read for GeneralFrozenPartition {
                 .ok_or_else(|| invalid("read-ahead window absent"))?;
             self.ahead.length = 0;
             crate::perf::add_bytes(crate::perf::Point::DeviceRead, count as u64);
-            let read = self.file.seek_read(
-                &mut window.bytes_mut()[..count],
-                self.binding.identity.partition_offset + aligned,
-            )?;
+            let read = if self.file_overlapped {
+                overlapped_read_at(
+                    &self.file,
+                    &mut window.bytes_mut()[..count],
+                    self.binding.identity.partition_offset + aligned,
+                )?
+            } else {
+                self.file.seek_read(
+                    &mut window.bytes_mut()[..count],
+                    self.binding.identity.partition_offset + aligned,
+                )?
+            };
             self.native_bytes_read += read as u64;
             if read != count {
                 return Err(io::Error::new(
@@ -4935,10 +5350,18 @@ impl Read for GeneralFrozenPartition {
         crate::perf::add_bytes(crate::perf::Point::DeviceRead, count as u64);
         crate::perf::add_bytes(crate::perf::Point::DeviceReadServed, wanted as u64);
         // One positional read: no separate call to move the file pointer.
-        let read = self.file.seek_read(
-            &mut self.buffer.bytes_mut()[..count],
-            self.binding.identity.partition_offset + aligned,
-        )?;
+        let read = if self.file_overlapped {
+            overlapped_read_at(
+                &self.file,
+                &mut self.buffer.bytes_mut()[..count],
+                self.binding.identity.partition_offset + aligned,
+            )?
+        } else {
+            self.file.seek_read(
+                &mut self.buffer.bytes_mut()[..count],
+                self.binding.identity.partition_offset + aligned,
+            )?
+        };
         self.native_bytes_read += read as u64;
         if read != count {
             return Err(io::Error::new(
@@ -5007,6 +5430,7 @@ impl GeneralFrozenPartition {
         count: usize,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<Vec<GeneralFrozenLane>> {
+        self.refuse_released()?;
         let path = format!("\\\\.\\PhysicalDrive{}", self.binding.disk_number);
         (0..count)
             .map(|_| {
@@ -5035,6 +5459,7 @@ impl GeneralFrozenPartition {
         count: usize,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<Option<Vec<GeneralFrozenLane>>> {
+        self.refuse_released()?;
         let path = format!("\\\\.\\PhysicalDrive{}", self.binding.disk_number);
         let mut lanes = Vec::with_capacity(count);
         for _ in 0..count {
@@ -5870,6 +6295,7 @@ mod tests {
         file.write_all(bytes).unwrap();
         GeneralFrozenPartition {
             file,
+            file_overlapped: false,
             binding: GeneralDiskBinding {
                 layout_profile: Default::default(),
                 disk_number: 1,
@@ -5900,6 +6326,7 @@ mod tests {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
         }
     }
 
@@ -6167,7 +6594,9 @@ mod tests {
             freeze_observation: None,
             allocation_capture: None,
             io_profile: Default::default(),
+            released: false,
             file,
+            file_overlapped: false,
             binding,
             frozen_state: GeneralDiskState {
                 device: vec![],
@@ -6206,7 +6635,9 @@ mod tests {
                 freeze_observation: None,
                 allocation_capture: None,
                 io_profile: Default::default(),
+                released: false,
                 file,
+                file_overlapped: false,
                 binding: GeneralDiskBinding {
                     layout_profile: Default::default(),
                     disk_number: binding.disk_number,

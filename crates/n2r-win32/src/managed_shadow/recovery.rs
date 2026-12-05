@@ -51,7 +51,7 @@ fn verify(handle: &RecoveryHandle, id: &[u8; 16], expected: &GeneralDiskBinding)
     let storage = query(handle, GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE)?;
     if actual_id.get(8..24) != Some(id.as_slice())
         || layout::u64_at(&size, 8)? != expected.identity.disk_bytes
-        || layout::u32_at(&size, 24)? != 2 << 20
+        || !matches!(layout::u32_at(&size, 24)?, 0x10_0000 | 0x20_0000)
         || layout::u32_at(&size, 28)? != expected.identity.logical_sector_bytes
         || layout::u32_at(&physical, 8)? != expected.identity.physical_sector_bytes
         || layout::u32_at(&kind, 8)? != 3

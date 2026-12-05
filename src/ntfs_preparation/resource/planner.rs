@@ -478,6 +478,22 @@ impl PreparationPlan {
             &mut avoid_writer,
         )?;
         let avoid = close(avoid_writer, scratch)?;
+        // What a file has to leave. Where file data may stay in the zone
+        // (`zone_policy`), only what the new file system has allocated to
+        // itself; the zone stays closed as a place to move files to, since
+        // the new file system puts its metadata there first.
+        let leave = if n2r_win32::zone_policy::data_in_zone() {
+            let mut writer = SortedRecordWriter::new(&root.join("leave"), *b"N2RPAVD1", scratch)?;
+            union(
+                vec![cursor(&hints.legacy, cluster, domain, false, true)],
+                &anchors,
+                &mut writer,
+            )?;
+            Some(close(writer, scratch)?)
+        } else {
+            None
+        };
+        let leave = leave.as_ref().unwrap_or(&avoid);
         let mut blocked_writer =
             SortedRecordWriter::new(&root.join("blocked"), *b"N2RPBLK1", scratch)?;
         let blocked_bytes = union(
@@ -496,7 +512,7 @@ impl PreparationPlan {
         for i in 0..owned.len() {
             let s = cursor(&owned, cluster, domain, true, false).at(i)?;
             source_collisions = source_collisions
-                .checked_add(intersections(&avoid, s.offset, s.end()?, |_| Ok(()))?)
+                .checked_add(intersections(leave, s.offset, s.end()?, |_| Ok(()))?)
                 .context("source collisions overflow")?;
         }
         let mut destinations = Destinations {
@@ -536,14 +552,14 @@ impl PreparationPlan {
                         .filter(|e| *e <= domain)
                         .context("source stream extent escapes reconciled domain")?;
                     collision = collision
-                        .checked_add(intersections(&avoid, physical, end, |_| Ok(()))?)
+                        .checked_add(intersections(leave, physical, end, |_| Ok(()))?)
                         .context("stream collision overflow")?;
                     if !eligible || extent.logical_offset >= whole {
                         continue;
                     }
                     let end = physical + extent.length.min(whole - extent.logical_offset);
                     movable = movable
-                        .checked_add(intersections(&avoid, physical, end, |span| {
+                        .checked_add(intersections(leave, physical, end, |span| {
                             let mut at = span.offset;
                             while at < span.end()? {
                                 let Some(destination) = destinations.take(span.end()? - at)? else {

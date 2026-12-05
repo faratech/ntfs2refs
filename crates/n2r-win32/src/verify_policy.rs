@@ -39,6 +39,22 @@ pub fn checks_once() -> bool {
     ONCE.load(SeqCst)
 }
 
+static ROLES_BY_TIME: AtomicBool = AtomicBool::new(false);
+
+/// While NTFS prealignment runs, before [`check_once`] is chosen: whether
+/// the check of the disk's Windows roles is made by time
+/// ([`Paced::due_by_time`]) instead of on every state query. Prealignment
+/// asks for the disk's state at every move, and the four WMI queries of that
+/// check took 76 ms each: 38,800 of them were 49 of the 57 minutes of a
+/// conversion of the Windows volume on its own disk (lab nz22-hold).
+pub fn roles_by_time(on: bool) {
+    ROLES_BY_TIME.store(on, SeqCst);
+}
+
+pub fn roles_are_by_time() -> bool {
+    ROLES_BY_TIME.load(SeqCst) && !ONCE.load(SeqCst)
+}
+
 static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 
 /// Selects "each thing is verified once" for the rest of the process: the
@@ -320,6 +336,14 @@ impl Paced {
             .elapsed()
             .as_millis() as u64
             + 1
+    }
+    /// Whether `interval_ms` have passed since the check last passed,
+    /// whatever else the run has chosen.
+    pub fn due_by_time(&self, interval_ms: u64) -> bool {
+        match self.0.load(SeqCst) {
+            0 => true,
+            last => Self::now().saturating_sub(last) >= interval_ms,
+        }
     }
     /// Whether the check should be made now.
     pub fn due(&self, interval_ms: u64) -> bool {

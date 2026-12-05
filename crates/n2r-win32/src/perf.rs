@@ -555,9 +555,91 @@ fn file_step_memory(
     }
 }
 
+/// What a run's working storage holds at a step boundary: the shadow's
+/// backing file as allocated, the run folder's other files, and what is
+/// free on the working volume, in bytes.
+pub struct StorageSample {
+    /// The shadow disk's allocated bytes in each tenth of it, where it says.
+    pub shadow_tenths: Option<[u64; 10]>,
+    pub shadow_allocated: u64,
+    pub run_files: u64,
+    pub volume_free: u64,
+}
+
+type StorageProbe = Box<dyn Fn() -> Option<StorageSample> + Send + Sync>;
+static STORAGE_PROBE: Mutex<Option<StorageProbe>> = Mutex::new(None);
+
+/// Has every step and phase boundary print a `working-storage:` line from
+/// `probe` (where the timing lines are printed): where a run's working
+/// storage goes, step by step.
+pub fn set_storage_probe(probe: StorageProbe) {
+    *STORAGE_PROBE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe);
+}
+
+static SHADOW_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The shadow's image is given up: whoever samples it lets go of it.
+pub fn note_shadow_released() {
+    SHADOW_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The probe lets go when it next samples: now, not at the next step
+    // (lab nz31-release: the image's file was still held when it was
+    // deleted, and its space did not come back).
+    if let Some(probe) = STORAGE_PROBE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        let _ = probe();
+    }
+}
+
+/// Whether `note_shadow_released` was called.
+pub fn shadow_is_released() -> bool {
+    SHADOW_RELEASED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// One line beside the timing lines, where they are printed.
+pub fn print_line(line: &str) {
+    if crate::console::prints_timing() {
+        timing_line!("{line}");
+    }
+}
+
+fn sample_storage(at: &str) {
+    if !crate::console::prints_timing() {
+        return;
+    }
+    let probe = STORAGE_PROBE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(sample) = probe.as_ref().and_then(|probe| probe()) else {
+        return;
+    };
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    timing_line!(
+        "working-storage: {at} | shadow {:.2} GB | run files {:.2} GB | free {:.2} GB",
+        gb(sample.shadow_allocated),
+        gb(sample.run_files),
+        gb(sample.volume_free)
+    );
+    if let Some(tenths) = sample.shadow_tenths {
+        let parts: Vec<String> = tenths
+            .iter()
+            .map(|bytes| format!("{:.2}", gb(*bytes)))
+            .collect();
+        timing_line!(
+            "shadow-blocks: {at} | GB allocated in each tenth of the disk: {}",
+            parts.join(" ")
+        );
+    }
+}
+
 /// Starts a named step inside the current phase; the previous step ends.
 /// For the handful of large steps of a phase, not for anything per object.
 pub fn step(name: &'static str) {
+    sample_storage(name);
     crate::stack_sampler::note_step(name);
     let ops = sample_os();
     let mut steps = STEPS
@@ -701,6 +783,7 @@ pub fn end_prephase() {
 
 /// Starts a named phase and prints what the previous one cost.
 pub fn phase(name: &str) {
+    sample_storage(name);
     crate::console::phase(name);
     end_prephase();
     crate::stack_sampler::note_phase(name);

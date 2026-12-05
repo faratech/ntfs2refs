@@ -18,9 +18,15 @@ pub struct BackingResourceObservation {
     pub native_metadata_amplification_bounded: bool,
 }
 
-pub struct BackingResourceGuard {
+/// The guard's handles on the backing file and its provider; gone once the
+/// shadow is released, so that the file's space can be given back.
+struct Held {
     meter: StagingAllocationMeter,
     provider: VirtualHandle,
+}
+
+pub struct BackingResourceGuard {
+    held: std::sync::Mutex<Option<Held>>,
     disk_number: u32,
     binding: GeneralDiskBinding,
     virtual_disk_id: [u8; 16],
@@ -79,8 +85,8 @@ fn require_disk(provider: &VirtualHandle, number: u32) -> io::Result<()> {
 
 impl BackingResourceGuard {
     /// Bind an actual held backing file to the currently attached native VHDX.
-    /// `minimum_free_bytes == 0` selects the existing quarter-free/16GiB policy
-    /// independently on this volume. No entire virtual disk is preallocated.
+    /// `minimum_free_bytes == 0` selects the working volume's floor
+    /// (`same_disk::working_floor`) independently on this volume. No entire virtual disk is preallocated.
     pub fn new(
         meter: StagingAllocationMeter,
         expected: &GeneralDiskBinding,
@@ -144,13 +150,12 @@ impl BackingResourceGuard {
         let root = volume_root(&before.backing_file.final_path)?;
         let available = crate::resource_native::observe_available_resources(Path::new(&root))?;
         let floor = if minimum_free_bytes == 0 {
-            (available.scratch_available_bytes / 4).min(16 << 30)
+            crate::same_disk::working_floor(available.scratch_available_bytes)
         } else {
             minimum_free_bytes
         };
         let result = Self {
-            meter,
-            provider,
+            held: std::sync::Mutex::new(Some(Held { meter, provider })),
             disk_number: expected.disk_number,
             binding: expected.clone(),
             virtual_disk_id,
@@ -180,7 +185,28 @@ impl BackingResourceGuard {
         &self.volume_root
     }
     pub fn meter(&self) -> io::Result<StagingAllocationMeter> {
-        self.meter.try_clone()
+        self.with_held(|held| held.meter.try_clone())
+    }
+
+    /// Closes the guard's handles on the backing: the shadow is released and
+    /// its file is about to be deleted. Every later observation is refused.
+    pub fn release(&self) {
+        drop(
+            self.held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+    }
+
+    fn with_held<T>(&self, body: impl FnOnce(&Held) -> io::Result<T>) -> io::Result<T> {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        body(held.as_ref().ok_or_else(|| {
+            io::Error::other("the shadow's backing was released when its capture ended")
+        })?)
     }
 
     /// Compare the actual volume GUID of a held ordinary workspace directory.
@@ -196,13 +222,15 @@ impl BackingResourceGuard {
 
     pub fn observe(&self, operation_bytes: u64) -> io::Result<BackingResourceObservation> {
         let _timed = crate::perf::scope(crate::perf::Point::BackingGuard);
-        require_disk(&self.provider, self.disk_number)?;
-        if query(&self.provider, GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?.get(8..24)
-            != Some(self.virtual_disk_id.as_slice())
-        {
-            return Err(invalid("held backing virtual disk ID changed"));
-        }
-        let backing = self.meter.observe()?;
+        let backing = self.with_held(|held| {
+            require_disk(&held.provider, self.disk_number)?;
+            if query(&held.provider, GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?.get(8..24)
+                != Some(self.virtual_disk_id.as_slice())
+            {
+                return Err(invalid("held backing virtual disk ID changed"));
+            }
+            held.meter.observe()
+        })?;
         if !volume_root(&backing.backing_file.final_path)?.eq_ignore_ascii_case(&self.volume_root) {
             return Err(invalid("held backing changed volume"));
         }

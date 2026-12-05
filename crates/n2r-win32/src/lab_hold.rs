@@ -14,6 +14,9 @@ use std::{
 pub const POINTS: &[&str] = &[
     // The shadow is built and the preparation guard is live; no publication.
     "preparation-shadow-built",
+    // A run on the source's own disk has given its shadow up after the
+    // capture; no journal yet, no publication.
+    "preparation-shadow-released",
     // The apply marker is durable and the source is writable; nothing written.
     "apply-activated",
     // Half of the changed ranges are written, none of them flushed.
@@ -122,6 +125,11 @@ pub fn armed() -> Option<&'static str> {
 /// reports the hold on standard output and never returns.
 pub fn reached(point: &'static str) {
     debug_assert!(known(point).is_some(), "undeclared hold point {point}");
+    // A run with a hold armed traces the head of a same-disk source at
+    // every point it passes (#359).
+    if ARMED.get().is_some() {
+        crate::same_disk::lab_trace_source_head(point);
+    }
     if ARMED.get().copied() != Some(point) {
         return;
     }
@@ -134,8 +142,15 @@ pub fn reached(point: &'static str) {
         );
         let _ = out.flush();
     }
+    // While parked, the head of a same-disk source is traced every five
+    // seconds: a write to it while the run is held is timed (#359).
+    let mut seconds = 0u64;
     loop {
-        std::thread::park();
+        std::thread::park_timeout(std::time::Duration::from_secs(5));
+        seconds += 5;
+        if seconds <= 1200 {
+            crate::same_disk::lab_trace_source_head(&format!("held-{seconds}s"));
+        }
     }
 }
 

@@ -20,6 +20,9 @@ use std::{
 pub const STAGING_DIRECTORY: &str = "n2r-running";
 const SESSION_FILE: &str = "session.json";
 const RESULT_FILE: &str = "session-result.txt";
+/// The record of the source's exclusion where the working directory is on
+/// the Windows disk itself (`n2r_win32::same_disk`), beside the session.
+const SAME_DISK_RECORD: &str = "same-disk-exclusion.json";
 
 /// What the recovery environment needs to know, written before the restart.
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,8 +30,19 @@ pub struct Session {
     /// The serial number of the Windows volume, as `vol` prints it.
     pub volume_serial: String,
     /// The firmware boot entry of the boot partition, first in the firmware's
-    /// order until the run ends.
+    /// order until the run ends; empty where the environment starts from the
+    /// machine's own EFI partition (`own_boot`).
     pub firmware_entry: String,
+    /// Where the environment starts from the machine's own EFI partition:
+    /// the entries the run added to Windows' boot store and what they
+    /// replaced, put back when the run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_boot: Option<OwnBoot>,
+    /// The volume converted is a data partition of the Windows disk, not the
+    /// Windows volume: it is found without a Windows on it, and converted as
+    /// a data volume.
+    #[serde(default)]
+    pub data_volume: bool,
     /// Options handed on to the converter.
     pub converter_args: Vec<String>,
     /// Older staged sessions retried recovery with automatic sizing.
@@ -48,22 +62,96 @@ pub struct Session {
     /// has none.)
     #[serde(default)]
     pub windows_partition_offset: Option<u64>,
+    /// Where the working directory is a partition of the Windows disk itself
+    /// (no second disk): the run's boot partitions on that disk, as (offset,
+    /// bytes). The disk then stays online and only the Windows volume is
+    /// excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_disk: Option<SameDisk>,
+}
+
+/// What a same-disk session knows of the run's own partitions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SameDisk {
+    pub boot_partitions: Vec<(u64, u64)>,
+}
+
+/// The run's entries in Windows' own boot store, and what they replaced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnBoot {
+    /// The boot manager's default before the run, and its timeout.
+    pub previous_default: String,
+    pub previous_timeout: Option<String>,
+    /// The run's loader and its ramdisk options.
+    pub loader: String,
+    pub options: String,
+}
+
+impl OwnBoot {
+    /// The commands that put Windows' boot store back, for the start script
+    /// and for a person.
+    fn put_back(&self) -> Vec<Vec<String>> {
+        let mut commands = vec![vec!["/default".to_owned(), self.previous_default.clone()]];
+        if let Some(timeout) = &self.previous_timeout {
+            commands.push(vec!["/timeout".to_owned(), timeout.clone()]);
+        }
+        commands.push(vec![
+            "/displayorder".to_owned(),
+            self.loader.clone(),
+            "/remove".to_owned(),
+        ]);
+        commands.push(vec!["/delete".to_owned(), self.loader.clone()]);
+        commands.push(vec!["/delete".to_owned(), self.options.clone()]);
+        commands
+    }
+
+    fn put_back_lines(&self) -> Vec<String> {
+        self.put_back()
+            .iter()
+            .map(|args| format!("bcdedit {}", args.join(" ")))
+            .collect()
+    }
+
+    /// Puts Windows' boot store back; the first error, if any.
+    fn restore(&self) -> Result<()> {
+        let mut first = None;
+        for args in self.put_back() {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(error) = tool("bcdedit.exe", &args)
+                && first.is_none()
+            {
+                first = Some(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 /// What the user asked for that the converter in the recovery environment is
 /// to be told.
 pub struct Request<'a> {
     pub windows_drive: char,
+    /// The running OS's Windows directory (e.g. `C:\Windows`), used for
+    /// `bcdboot.exe` even when converting a data partition on the same disk.
+    pub os_windows_directory: &'a Path,
     pub volume_serial: String,
     pub scratch_directory: &'a Path,
     /// A FAT32 volume on another disk than Windows', from which the machine
     /// starts the recovery environment: the disk a machine starts from cannot
     /// be taken offline, and the conversion takes the Windows disk offline.
-    pub boot_volume: char,
+    /// None: the machine's own EFI partition, by entries in Windows' boot
+    /// store (a run with its working partition on the Windows disk, which
+    /// stays online).
+    pub boot_volume: Option<char>,
     pub scratch_disk_id: String,
     pub windows_disk_id: String,
     /// Where the Windows partition starts on its disk, in bytes.
     pub windows_partition_offset: Option<u64>,
+    /// The working directory is on the Windows disk itself.
+    pub same_disk: Option<SameDisk>,
+    /// A data partition of the Windows disk, not the Windows volume.
+    pub data_volume: bool,
     pub diagnose: bool,
     pub target_format: Option<&'a str>,
     /// `--verify thorough` in either spelling: the converter in the
@@ -73,7 +161,7 @@ pub struct Request<'a> {
     pub memory_limit: Option<u64>,
 }
 
-fn tool(program: &str, args: &[&str]) -> Result<String> {
+pub(crate) fn tool(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -153,9 +241,19 @@ fn prefix(relative: &str) -> String {
     }
 }
 
-fn script(firmware_entry: &str) -> String {
+fn script(firmware_entry: &str, own_boot: Option<&OwnBoot>) -> String {
+    let give_up: Vec<String> = match own_boot {
+        Some(own) => own.put_back_lines(),
+        None => vec![format!(
+            "bcdedit /set {{fwbootmgr}} displayorder {firmware_entry} /remove"
+        )],
+    };
     [
         "@echo off".to_owned(),
+        // Before anything in the environment can open a volume: on one disk
+        // the Windows volume, half converted after a cut, is made read-only
+        // first (#359).
+        r"X:\n2r\ntfs2refs.exe --running-windows-guard X:\n2r\session.json".to_owned(),
         "wpeinit".to_owned(),
         r"if exist X:\n2r-hold.flag cmd /k".to_owned(),
         r"X:\n2r\ntfs2refs.exe --running-windows-session X:\n2r\session.json".to_owned(),
@@ -170,7 +268,7 @@ fn script(firmware_entry: &str) -> String {
         "exit /b".to_owned(),
         ":failed".to_owned(),
         "rem Whatever went wrong, the next start is Windows' own.".to_owned(),
-        format!("bcdedit /set {{fwbootmgr}} displayorder {firmware_entry} /remove"),
+        give_up.join("\r\n"),
         "echo Restarting Windows in 30 seconds.".to_owned(),
         "ping -n 31 127.0.0.1 >nul".to_owned(),
         "wpeutil reboot".to_owned(),
@@ -182,6 +280,34 @@ fn script(firmware_entry: &str) -> String {
 /// Writes a SAN policy into every control set of the mounted image's SYSTEM
 /// hive: 4 brings every disk up offline.
 fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
+    set_in_control_sets(
+        mount,
+        r"Services\partmgr\Parameters",
+        "SanPolicy",
+        "REG_DWORD",
+        policy,
+    )
+}
+
+/// Empties the Session Manager's BootExecute of every control set of the
+/// mounted image's SYSTEM hive: its `autocheck autochk *` opens every volume
+/// as the environment starts, before anything of the run, and so mounts a
+/// half-converted source whose NTFS boot sector is still in place, read and
+/// write; NTFS then rewrites its MFT mirror (#359; lab ns31: the bytes had
+/// changed before the run's guard, the first thing the start script runs).
+fn no_boot_check(mount: &Path) -> Result<()> {
+    set_in_control_sets(
+        mount,
+        r"Control\Session Manager",
+        "BootExecute",
+        "REG_MULTI_SZ",
+        "",
+    )
+}
+
+/// Writes the DWORD `name` = `data` under `key` of every control set of the
+/// mounted image's SYSTEM hive.
+fn set_in_control_sets(mount: &Path, key: &str, name: &str, kind: &str, data: &str) -> Result<()> {
     let hive = mount.join(r"Windows\System32\config\SYSTEM");
     tool(
         "reg.exe",
@@ -198,13 +324,13 @@ fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
                 "reg.exe",
                 &[
                     "add",
-                    &format!(r"{set}\Services\partmgr\Parameters"),
+                    &format!(r"{set}\{key}"),
                     "/v",
-                    "SanPolicy",
+                    name,
                     "/t",
-                    "REG_DWORD",
+                    kind,
                     "/d",
-                    policy,
+                    data,
                     "/f",
                 ],
             )?;
@@ -217,6 +343,82 @@ fn set_san_policy(mount: &Path, policy: &str) -> Result<()> {
     set?;
     unloaded?;
     Ok(())
+}
+
+/// Adds the run's ramdisk options and loader to Windows' own boot store,
+/// for an image at `\\<relative>\\n2r-running\\winre.wim` on the working
+/// volume `scratch`, and makes the loader the boot manager's default with no
+/// wait. What it replaced is answered, to be put back.
+fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
+    let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}"])?;
+    let previous_default =
+        bcd_value(&manager, "default").context("Windows' boot manager names no default entry")?;
+    let previous_timeout = bcd_value(&manager, "timeout");
+    let drive = format!("partition={scratch}:");
+    let sdi_path = format!("\\{}{STAGING_DIRECTORY}\\boot.sdi", prefix(relative));
+    let wim_path = format!("\\{}{STAGING_DIRECTORY}\\winre.wim", prefix(relative));
+    let options = identifier(&tool(
+        "bcdedit.exe",
+        &["/create", "/d", "ntfs2refs recovery ramdisk", "/device"],
+    )?)?;
+    let own = OwnBoot {
+        previous_default,
+        previous_timeout,
+        loader: String::new(),
+        options: options.clone(),
+    };
+    let made = (|| -> Result<String> {
+        tool(
+            "bcdedit.exe",
+            &["/set", &options, "ramdisksdidevice", &drive],
+        )?;
+        tool(
+            "bcdedit.exe",
+            &["/set", &options, "ramdisksdipath", &sdi_path],
+        )?;
+        let loader = identifier(&tool(
+            "bcdedit.exe",
+            &[
+                "/create",
+                "/d",
+                "ntfs2refs conversion",
+                "/application",
+                "osloader",
+            ],
+        )?)?;
+        let device = format!("ramdisk=[{scratch}:]{wim_path},{options}");
+        for (name, value) in [
+            ("device", device.as_str()),
+            ("osdevice", device.as_str()),
+            ("path", r"\windows\system32\boot\winload.efi"),
+            ("systemroot", r"\windows"),
+            ("winpe", "yes"),
+            ("detecthal", "yes"),
+        ] {
+            tool("bcdedit.exe", &["/set", &loader, name, value])?;
+        }
+        Ok(loader)
+    })();
+    let loader = match made {
+        Ok(loader) => loader,
+        Err(error) => {
+            let _ = tool("bcdedit.exe", &["/delete", &options]);
+            return Err(error);
+        }
+    };
+    let own = OwnBoot { loader, ..own };
+    // Last: the loader becomes the default, started without a menu. The boot
+    // manager starts only an entry of its display order (lab ns2-c-plain: the
+    // default alone was passed over, and Windows started), so it goes first
+    // there too.
+    let armed = tool("bcdedit.exe", &["/displayorder", &own.loader, "/addfirst"])
+        .and_then(|_| tool("bcdedit.exe", &["/default", &own.loader]))
+        .and_then(|_| tool("bcdedit.exe", &["/timeout", "0"]));
+    if let Err(error) = armed {
+        let _ = own.restore();
+        return Err(error);
+    }
+    Ok(own)
 }
 
 /// The description of the firmware entry this program makes.
@@ -295,18 +497,20 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         ),
     };
     let windows = request.windows_drive.to_ascii_uppercase();
-    let boot = request.boot_volume.to_ascii_uppercase();
+    let boot = request.boot_volume.map(|boot| boot.to_ascii_uppercase());
     ensure!(
         scratch_letter != windows,
         "the working directory is on the Windows volume that is converted; give one on another disk"
     );
-    let boot_fs = file_system_of(boot).with_context(|| {
-        format!("the file system of the boot partition {boot}: could not be read")
-    })?;
-    ensure!(
-        boot_fs == "FAT32",
-        "the boot partition {boot}: is {boot_fs}; the firmware starts only from FAT32. Format a partition of another disk (a USB stick will do, 100 MB or more) as FAT32 and give its drive letter. Nothing was changed."
-    );
+    if let Some(boot) = boot {
+        let boot_fs = file_system_of(boot).with_context(|| {
+            format!("the file system of the boot partition {boot}: could not be read")
+        })?;
+        ensure!(
+            boot_fs == "FAT32",
+            "the boot partition {boot}: is {boot_fs}; the firmware starts only from FAT32. Format a partition of another disk (a USB stick will do, 100 MB or more) and give its letter with --boot-partition"
+        );
+    }
     // Laboratory: another boot image and its index ("path|index"), such as
     // installation media's boot.wim, in place of the machine's WinRE.
     let (image, index) = match std::env::var("N2R_LAB_IMAGE") {
@@ -318,83 +522,89 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     };
     let directory = absolute.join(STAGING_DIRECTORY);
     if directory.exists() {
-        let _ = Command::new("dism.exe")
-            .args(["/Unmount-Image", "/MountDir:"])
-            .arg(directory.join("mount"))
-            .arg("/Discard")
-            .output();
+        let mount_dir = directory.join("mount");
+        let unmount_args = dism_discard_unmount_args(&mount_dir);
+        let _ = Command::new("dism.exe").args(&unmount_args).output();
         fs::remove_dir_all(&directory)
             .with_context(|| format!("clearing an earlier {}", directory.display()))?;
     }
     fs::create_dir_all(directory.join("mount"))
         .with_context(|| format!("creating {}", directory.display()))?;
 
-    // The boot files first: their firmware entry gives the start script the
-    // identifier it takes out of the boot order when anything fails. Entries
-    // an earlier run left on this partition go.
-    for stale in own_firmware_entries()? {
-        remove_firmware_entry(&stale);
-    }
-    remove_stale_system_entries()?;
-    println!("Writing boot files to {boot}: (bcdboot); Windows' own boot files are not touched");
-    tool(
-        "bcdboot.exe",
-        &[
-            &format!(r"{windows}:\Windows"),
-            "/s",
-            &format!("{boot}:"),
-            "/f",
-            "UEFI",
-            "/addlast",
-        ],
-    )?;
-    // A firmware entry of its own: a copy of the Windows Boot Manager entry
-    // that starts the boot manager on the boot partition, which reads the
-    // store beside it.
-    let firmware_entry = identifier(&tool(
-        "bcdedit.exe",
-        &["/copy", "{bootmgr}", "/d", FIRMWARE_DESCRIPTION],
-    )?)?;
-    let pointed = (|| -> Result<()> {
-        tool(
-            "bcdedit.exe",
-            &[
-                "/set",
-                &firmware_entry,
-                "device",
-                &format!("partition={boot}:"),
-            ],
-        )?;
-        tool(
-            "bcdedit.exe",
-            &[
-                "/set",
-                &firmware_entry,
-                "path",
-                r"\EFI\Microsoft\Boot\bootmgfw.efi",
-            ],
-        )?;
-        Ok(())
-    })();
-    if let Err(error) = pointed {
-        remove_firmware_entry(&firmware_entry);
-        return Err(error.context("making the firmware entry of the boot partition"));
-    }
-    // The boot manager the firmware starts looks itself up by the entry's
-    // identifier in the store beside it, so that store is an export of the
-    // system store, which holds the entry; the recovery environment is added
-    // to it below.
-    let store = format!(r"{boot}:\EFI\Microsoft\Boot\BCD");
-    let exported = (|| -> Result<()> {
-        let _ = fs::remove_file(&store);
-        let _ = fs::remove_file(format!("{store}.LOG"));
-        tool("bcdedit.exe", &["/export", &store])?;
-        Ok(())
-    })();
-    if let Err(error) = exported {
-        remove_firmware_entry(&firmware_entry);
-        return Err(error.context("writing the boot partition's store"));
-    }
+    // From a boot partition: the boot files first, their firmware entry
+    // giving the start script the identifier it takes out of the boot order
+    // when anything fails. From the machine's own EFI partition: nothing is
+    // written there; Windows' boot store gets the run's two entries below.
+    let (firmware_entry, store) = match boot {
+        Some(boot) => {
+            // The boot files first: their firmware entry gives the start script the
+            // identifier it takes out of the boot order when anything fails. Entries
+            // an earlier run left on this partition go.
+            for stale in own_firmware_entries()? {
+                remove_firmware_entry(&stale);
+            }
+            remove_stale_system_entries()?;
+            println!(
+                "Writing boot files to {boot}: (bcdboot); Windows' own boot files are not touched"
+            );
+            let bcdboot = bcdboot_args(request.os_windows_directory, boot);
+            let bcdboot_refs: Vec<&str> = bcdboot.iter().map(String::as_str).collect();
+            tool("bcdboot.exe", &bcdboot_refs)?;
+            // A firmware entry of its own: a copy of the Windows Boot Manager entry
+            // that starts the boot manager on the boot partition, which reads the
+            // store beside it.
+            let firmware_entry = identifier(&tool(
+                "bcdedit.exe",
+                &["/copy", "{bootmgr}", "/d", FIRMWARE_DESCRIPTION],
+            )?)?;
+            let pointed = (|| -> Result<()> {
+                tool(
+                    "bcdedit.exe",
+                    &[
+                        "/set",
+                        &firmware_entry,
+                        "device",
+                        &format!("partition={boot}:"),
+                    ],
+                )?;
+                tool(
+                    "bcdedit.exe",
+                    &[
+                        "/set",
+                        &firmware_entry,
+                        "path",
+                        r"\EFI\Microsoft\Boot\bootmgfw.efi",
+                    ],
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = pointed {
+                remove_firmware_entry(&firmware_entry);
+                return Err(error.context("making the firmware entry of the boot partition"));
+            }
+            // The boot manager the firmware starts looks itself up by the entry's
+            // identifier in the store beside it, so that store is an export of the
+            // system store, which holds the entry; the recovery environment is added
+            // to it below.
+            let store = format!(r"{boot}:\EFI\Microsoft\Boot\BCD");
+            let exported = (|| -> Result<()> {
+                let _ = fs::remove_file(&store);
+                let _ = fs::remove_file(format!("{store}.LOG"));
+                tool("bcdedit.exe", &["/export", &store])?;
+                Ok(())
+            })();
+            if let Err(error) = exported {
+                remove_firmware_entry(&firmware_entry);
+                return Err(error.context("writing the boot partition's store"));
+            }
+            (firmware_entry, Some(store))
+        }
+        None => {
+            remove_stale_system_entries()?;
+            (String::new(), None)
+        }
+    };
+    let mut own_boot: Option<OwnBoot> = None;
     let armed = (|| -> Result<()> {
         println!(
             "Staging the Windows Recovery Environment ({}) on {}",
@@ -407,6 +617,12 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&wim, permissions)?;
+        if store.is_none() {
+            own_boot = Some(
+                own_boot_entries(scratch_letter, &relative)
+                    .context("adding the run's entries to Windows' boot store")?,
+            );
+        }
         let mount = directory.join("mount");
         let wim_text = wim.to_string_lossy().into_owned();
         let mount_text = mount.to_string_lossy().into_owned();
@@ -429,6 +645,9 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             windows_disk_id: request.windows_disk_id.clone(),
             scratch_relative: prefix(&relative),
             windows_partition_offset: request.windows_partition_offset,
+            same_disk: request.same_disk.clone(),
+            own_boot: own_boot.clone(),
+            data_volume: request.data_volume,
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
@@ -439,6 +658,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             // after a power cut the disk came back online and its recovery
             // refused it).
             set_san_policy(&mount, "4")?;
+            no_boot_check(&mount)?;
             fs::create_dir_all(mount.join("n2r"))?;
             fs::copy(std::env::current_exe()?, mount.join(r"n2r\ntfs2refs.exe"))?;
             fs::write(mount.join(r"n2r\session.json"), &session_json)?;
@@ -446,7 +666,10 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             if std::env::var_os("N2R_LAB_HOLD_IN_IMAGE").is_some() {
                 fs::write(mount.join("n2r-hold.flag"), "hold")?;
             }
-            fs::write(mount.join("n2r-start.cmd"), script(&firmware_entry))?;
+            fs::write(
+                mount.join("n2r-start.cmd"),
+                script(&firmware_entry, own_boot.as_ref()),
+            )?;
             fs::write(
                 mount.join(r"Windows\System32\winpeshl.ini"),
                 "[LaunchApps]\r\n%SYSTEMROOT%\\System32\\cmd.exe, /c X:\\n2r-start.cmd",
@@ -488,6 +711,12 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             );
         }
 
+        // The boot partition's own store: the recovery environment first and
+        // the default, Windows second. (From the machine's own EFI partition
+        // the entries are in Windows' store already, made above.)
+        let Some(store) = &store else {
+            return Ok(());
+        };
         // The boot partition's own store: the recovery environment first and
         // the default, Windows second.
         let bcd = |args: &[&str]| -> Result<String> {
@@ -541,9 +770,12 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = armed {
-        remove_firmware_entry(&firmware_entry);
-        return Err(error
-            .context("staging the recovery environment; the firmware's boot order is as it was"));
+        if let Some(own) = &own_boot {
+            let _ = own.restore();
+        } else {
+            remove_firmware_entry(&firmware_entry);
+        }
+        return Err(error.context("staging the recovery environment; the boot order is as it was"));
     }
     // Staged here, in Windows, before anything is converted: the report opens
     // at the first logon afterwards, from the working disk.
@@ -565,11 +797,18 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     if let Err(error) = opened {
         println!("Note: the report will not open by itself at the next logon ({error:#}).");
     }
-    println!(
-        "The next start is the recovery environment, from {boot}: (firmware entry {firmware_entry}); the conversion runs there and Windows starts again. Keep {boot}: and {} connected until Windows is back. Its report is {}.",
-        directory.display(),
-        report.display()
-    );
+    match boot {
+        Some(boot) => println!(
+            "The next start is the recovery environment, from {boot}: (firmware entry {firmware_entry}); the conversion runs there and Windows starts again. Keep {boot}: and the working directory connected. Staging: {}. The report opens at the next logon: {}",
+            directory.display(),
+            report.display()
+        ),
+        None => println!(
+            "The next start is the recovery environment, from this machine's own EFI partition (Windows' boot manager starts it by default until the run ends); the conversion runs there and Windows starts again. Staging: {}. The report opens at the next logon: {}",
+            directory.display(),
+            report.display()
+        ),
+    }
     tool(
         "shutdown.exe",
         &["/r", "/t", "10", "/c", "ntfs2refs: converting this Windows"],
@@ -600,6 +839,10 @@ fn converter_args(request: &Request<'_>) -> Vec<String> {
     if let Some(mib) = request.memory_limit {
         args.push("--memory-limit".to_owned());
         args.push(mib.to_string());
+    }
+    // The rule for the new file system's zone, where it is not the default.
+    if !n2r_win32::zone_policy::data_in_zone() {
+        args.push("--keep-zone-clear".to_owned());
     }
     // Laboratory: a hold point for the converter in the environment, to cut
     // the power there and exercise the recovery after it.
@@ -662,10 +905,9 @@ fn run_converter(
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
+        .args(["--drive", &letter.to_string()])
+        .args((!session.data_volume).then_some("--windows-boot-volume"))
         .args([
-            "--drive",
-            &letter.to_string(),
-            "--windows-boot-volume",
             "--yes",
             "--volume-serial",
             &session.volume_serial,
@@ -673,6 +915,7 @@ fn run_converter(
         ])
         .arg(scratch.join("conversion"))
         .args(&session.converter_args)
+        .args(same_disk_args(directory, session))
         .stdout(Stdio::piped())
         .stderr(
             match fs::File::create(directory.join("converter-errors.txt")) {
@@ -823,6 +1066,7 @@ fn recover_from(
             &command.sha256,
             "--yes",
         ]);
+        process.args(same_disk_args(directory, session));
         if let Some(mib) = limit {
             process.args(["--memory-limit", mib]);
         }
@@ -1072,8 +1316,16 @@ fn run_or_recover(
                 Recovered::Failed => {
                     // On this start's drive letter, as the recovery itself
                     // was run: the printed one may name another.
+                    // On one disk the recovery takes up the Windows volume's
+                    // exclusion from its record (read-only until it holds
+                    // the lock), so the command names it.
+                    let same_disk = same_disk_args(directory, session)
+                        .iter()
+                        .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
+                        .collect::<String>()
+                        .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
                     note(format!(
-                        "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {} --rollback` from a command prompt in this environment.",
+                        "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
                         rebased(&command.directory, directory),
                         command.sha256
                     ));
@@ -1111,21 +1363,156 @@ pub fn disk_identity(disk: &n2r_win32::drive_inventory::DiskInventory) -> Option
         })
 }
 
-/// Brings the disk with this identity online and writable (`diskpart`).
-fn online_disk(identity: &str) -> Result<u32> {
+/// The number of the attached disk with this identity.
+fn disk_number(identity: &str) -> Result<u32> {
     let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
     let disk = inventory
         .disks
         .iter()
         .find(|disk| disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(identity)))
         .with_context(|| format!("no disk with identity {identity} is attached"))?;
-    let left = n2r_win32::bring_disk_online_for_admission(disk.disk_number)?;
+    Ok(disk.disk_number)
+}
+
+/// The first step of the recovery environment, before `wpeinit`: on one
+/// disk, the Windows volume (or data partition) the session converts gets
+/// its partition's read-only attribute, through the disk's partition table
+/// alone, before anything opens one of its volumes. The disk is found by its
+/// GPT disk GUID, not by an inventory, which opens volumes. Never fails the
+/// start: what it could not do, the session does again.
+pub fn guard_session(session_path: &Path) -> Result<u8> {
+    let session: Session = serde_json::from_slice(&fs::read(session_path)?)
+        .with_context(|| format!("reading {}", session_path.display()))?;
+    let (Some(_), Some(offset)) = (&session.same_disk, session.windows_partition_offset) else {
+        return Ok(0);
+    };
+    let lab = session
+        .converter_args
+        .iter()
+        .any(|arg| arg == "--lab-hold-at");
+    match n2r_win32::same_disk::disk_by_guid(&session.scratch_disk_id) {
+        Ok(number) => {
+            if lab {
+                let attributes = n2r_win32::same_disk::disk_attributes(number).map_or_else(
+                    |error| format!("unreadable: {error}"),
+                    |a| format!("{a:#x}"),
+                );
+                GUARD_LINES.lock().unwrap_or_else(|p| p.into_inner()).push(
+                    n2r_win32::same_disk::lab_head_of(
+                        number,
+                        offset,
+                        &format!("guard-before-wpeinit-disk-attributes-{attributes}"),
+                    ),
+                );
+            }
+            match n2r_win32::same_disk::read_only_before_online(number, offset) {
+                Ok(changed) => println!(
+                    "ntfs2refs: the converted volume is read-only until the run takes it up ({}).",
+                    if changed { "set now" } else { "already" }
+                ),
+                Err(error) => println!(
+                    "ntfs2refs: the converted volume could not be made read-only before the environment starts ({error}); the run tries again."
+                ),
+            }
+            if lab {
+                let line = n2r_win32::same_disk::lab_head_of(number, offset, "guard-read-only-set");
+                GUARD_LINES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(line);
+                // Kept beside the session file for the session to add to its
+                // trace (the working partition is not opened here).
+                let lines = GUARD_LINES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .join("\n");
+                let _ = fs::write(session_path.with_extension("guard.txt"), lines + "\n");
+            }
+        }
+        Err(error) => println!(
+            "ntfs2refs: the disk of the converted volume was not found before the environment starts ({error}); the run tries again."
+        ),
+    }
+    Ok(0)
+}
+
+static GUARD_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Brings the disk with this identity online and writable (`diskpart`).
+fn online_disk(identity: &str) -> Result<u32> {
+    let number = disk_number(identity)?;
+    let left = n2r_win32::bring_disk_online_for_admission(number)?;
     ensure!(
         left == 0,
-        "disk {} still has attributes {left:#x} after it was brought online",
-        disk.disk_number
+        "disk {number} still has attributes {left:#x} after it was brought online"
     );
-    Ok(disk.disk_number)
+    Ok(number)
+}
+
+/// The converter's and the recovery's option for a same-disk session.
+fn same_disk_args(directory: &Path, session: &Session) -> Vec<std::ffi::OsString> {
+    if session.same_disk.is_none() {
+        return Vec::new();
+    }
+    vec![
+        "--same-disk-record".into(),
+        directory.join(SAME_DISK_RECORD).into_os_string(),
+    ]
+}
+
+/// The exclusion of the Windows volume `letter` from the working volume of
+/// `scratch` on the same disk, recorded at `record`.
+fn activate_same_disk(
+    same_disk: &SameDisk,
+    letter: char,
+    scratch: &Path,
+    record: &Path,
+) -> Result<()> {
+    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+    let volume_at = |root: &str| {
+        inventory
+            .volumes
+            .iter()
+            .find(|volume| {
+                volume
+                    .mount_paths
+                    .iter()
+                    .any(|path| path.eq_ignore_ascii_case(root))
+            })
+            .filter(|volume| volume.extents.len() == 1)
+    };
+    let source = volume_at(&format!("{letter}:\\"))
+        .with_context(|| format!("the Windows volume {letter}: is not one simple volume"))?;
+    let scratch_text = scratch.to_string_lossy();
+    let scratch_root = scratch_text
+        .get(..3)
+        .with_context(|| format!("{} is not on a drive", scratch.display()))?;
+    let working = volume_at(scratch_root)
+        .with_context(|| format!("the working volume {scratch_root} is not one simple volume"))?;
+    let (s, w) = (&source.extents[0], &working.extents[0]);
+    ensure!(
+        s.disk_number == w.disk_number,
+        "the working volume is not on the Windows disk"
+    );
+    n2r_win32::same_disk::activate(n2r_win32::same_disk::SameDiskExclusion {
+        disk_number: s.disk_number,
+        source_volume: source.volume_guid_path.trim_end_matches('\\').to_owned(),
+        source_partition: inventory
+            .disks
+            .iter()
+            .filter(|disk| disk.disk_number == s.disk_number)
+            .flat_map(|disk| disk.partitions.iter())
+            .find(|part| part.offset_bytes == Some(s.offset_bytes))
+            .map(|part| part.partition_number)
+            .context("the Windows volume's partition is not listed")?,
+        source_offset: s.offset_bytes,
+        source_bytes: s.length_bytes,
+        working_offset: w.offset_bytes,
+        working_bytes: w.length_bytes,
+        boot_partitions: same_disk.boot_partitions.clone(),
+        record: record.to_path_buf(),
+    })?;
+    Ok(())
 }
 
 /// The staging directory on the working volume, once its letter is there.
@@ -1143,11 +1530,20 @@ fn find_staging(relative: &str) -> Result<PathBuf> {
 }
 
 /// The Windows volume by its serial number, once its letter is there.
-fn find_windows(serial: &str) -> Option<char> {
+/// Whether the volume under `letter` is the one the session converts: one
+/// with a Windows on it, or for a data partition any volume (its serial or
+/// its place says which).
+fn holds_target(letter: char, session: &Session) -> bool {
+    session.data_volume
+        || Path::new(&format!("{letter}:\\Windows\\System32\\ntoskrnl.exe")).exists()
+}
+
+fn find_windows(session: &Session) -> Option<char> {
+    let serial = &session.volume_serial;
     for _ in 0..30 {
         if let Some(letter) = ('C'..='Z').find(|letter| {
             volume_serial_of(*letter).is_some_and(|found| found.eq_ignore_ascii_case(serial))
-                && Path::new(&format!("{letter}:\\Windows\\System32\\ntoskrnl.exe")).exists()
+                && holds_target(*letter, session)
         }) {
             return Some(letter);
         }
@@ -1189,7 +1585,7 @@ fn windows_by_place(session: &Session) -> Option<char> {
         })
         .flat_map(|partition| partition.mount_paths.iter())
         .filter_map(|path| drive_letter_of(path))
-        .filter(|letter| Path::new(&format!("{letter}:\\Windows\\System32\\ntoskrnl.exe")).exists())
+        .filter(|letter| holds_target(*letter, session))
         .collect();
     letters.sort_unstable();
     letters.dedup();
@@ -1229,7 +1625,47 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
 fn run_session_inner(session_path: &Path) -> Result<u8> {
     let session: Session = serde_json::from_slice(&fs::read(session_path)?)
         .with_context(|| format!("reading {}", session_path.display()))?;
+    // On one disk the Windows volume arrives with the working partition, and
+    // may be half written by a run that was cut off: it arrives read-only, so
+    // that nothing that mounts it writes to it (`same_disk`).
+    // Laboratory (a run with a hold, #359): the head of the source at each
+    // step of this start, kept until the run's folder is reachable.
+    let lab_trace = session
+        .converter_args
+        .iter()
+        .any(|arg| arg == "--lab-hold-at");
+    // The guard's lines, from before `wpeinit`, come first.
+    let mut lab_lines: Vec<String> = if lab_trace {
+        fs::read_to_string(session_path.with_extension("guard.txt"))
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut lab_note = |source: Option<(u32, u64)>, at: &str| {
+        if let (true, Some((number, offset))) = (lab_trace, source) {
+            lab_lines.push(n2r_win32::same_disk::lab_head_of(number, offset, at));
+        }
+    };
+    let same_disk_source = match (&session.same_disk, session.windows_partition_offset) {
+        (Some(_), Some(offset)) => {
+            // By its GUID, not by an inventory, which opens volumes.
+            let number = n2r_win32::same_disk::disk_by_guid(&session.scratch_disk_id)
+                .context("finding the Windows disk, which is the working disk")?;
+
+            lab_note(Some((number, offset)), "session-start-disk-offline");
+            let changed = n2r_win32::same_disk::read_only_before_online(number, offset)
+                .context("making the Windows volume read-only before its disk comes online")?;
+            lab_note(
+                Some((number, offset)),
+                &format!("session-read-only-set-{changed}"),
+            );
+            Some((number, offset))
+        }
+        _ => None,
+    };
     online_disk(&session.scratch_disk_id).context("bringing the working disk online")?;
+    lab_note(same_disk_source, "session-disk-online");
     // The disks there at the start stay as the image's policy left them
     // (the Windows disk offline); a disk that arrives from now on, the run's
     // own virtual disk, comes online (runc-cut-apply-8: "The media is write
@@ -1239,6 +1675,17 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     tool("diskpart.exe", &["/s", &policy.to_string_lossy()])
         .context("letting the run's own virtual disk come online")?;
     let directory = find_staging(&session.scratch_relative)?;
+    lab_note(same_disk_source, "session-staging-found");
+    if lab_trace {
+        // Added to, not replaced: each start of the run (the first, and the
+        // one after a cut) keeps the lines of the ones before it. The
+        // processes this one starts (the converter, the recovery) add theirs.
+        let path = directory.join("lab-source-head.txt");
+        n2r_win32::same_disk::lab_trace_to(&path);
+        for line in &lab_lines {
+            n2r_win32::same_disk::lab_trace_line(line);
+        }
+    }
     let mut report = String::new();
     let mut note = |line: String| {
         println!("{line}");
@@ -1255,14 +1702,44 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
     let pending = directory.join(RECOVER_FILE).exists();
+    let record = directory.join(SAME_DISK_RECORD);
+    if session.same_disk.is_some() && pending {
+        // The Windows disk is the working disk, online already: its volume,
+        // half converted or not, is dismounted again before anything else.
+        n2r_win32::same_disk::resume(&record)
+            .and_then(|_| n2r_win32::same_disk::settle_keeping_read_only())
+            .context("taking up the exclusion of the Windows volume on its own disk")?;
+        n2r_win32::same_disk::lab_trace_source_head("session-settled");
+        // Dismounted, and read-only until the recovery has taken the lock in
+        // its own process and sets the attribute through it.
+        n2r_win32::same_disk::release_lock();
+    }
     let windows = if pending {
         // A recovery takes the Windows disk as it found it: offline.
         windows
     } else {
-        online_disk(&session.windows_disk_id)
-            .context("bringing the Windows disk online for the conversion")?;
-        find_windows(&session.volume_serial)
+        if session.same_disk.is_none() {
+            online_disk(&session.windows_disk_id)
+                .context("bringing the Windows disk online for the conversion")?;
+        }
+        let found = find_windows(&session);
+        // A new start: the volume is writable again, whether or not a
+        // Windows was found on it (where none was, Windows starts again).
+        if let Some((number, offset)) = same_disk_source {
+            let volume = found.map(|letter| format!("\\\\.\\{letter}:"));
+            n2r_win32::same_disk::writable_again(number, offset, volume.as_deref())
+                .context("making the Windows volume writable again")?;
+        }
+        found
     };
+    if let (Some(same_disk), Some(letter), false) = (&session.same_disk, windows, pending) {
+        // A conversion starts again from the volume as it is: an earlier
+        // start's record goes, as a disk the environment brings online
+        // starts again at 0.
+        let _ = fs::remove_file(&record);
+        activate_same_disk(same_disk, letter, scratch, &record)
+            .context("excluding the Windows volume on its own disk")?;
+    }
     let code = match (windows, pending) {
         (Some(letter), _) => run_or_recover(&directory, scratch, letter, &session, &mut note),
         // The letter is used only to convert, which a pending recovery
@@ -1277,12 +1754,30 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         }
     };
     if code == NEEDS_ATTENTION {
-        note(
-            "The boot partition stays first in the firmware's boot order, so the next start is this environment again. When the volume is dealt with, `bcdedit /set {fwbootmgr} displayorder <entry> /remove` and `wpeutil reboot` start Windows."
+        note(match &session.own_boot {
+            Some(own) => format!(
+                "This environment stays Windows' boot manager's default, so the next start is this environment again. When the volume is dealt with, `{}` and `wpeutil reboot` start Windows.",
+                own.put_back_lines().join("`, `")
+            ),
+            None => "The boot partition stays first in the firmware's boot order, so the next start is this environment again. When the volume is dealt with, `bcdedit /set {fwbootmgr} displayorder <entry> /remove` and `wpeutil reboot` start Windows."
                 .to_owned(),
-        );
+        });
         let _ = fs::write(directory.join(RESULT_FILE), &report);
         return Ok(code);
+    }
+    // Windows' boot store as it was, where the run's entries are in it.
+    if let Some(own) = &session.own_boot {
+        let restored = own.restore();
+        let restored_ok = restored.is_ok();
+        match restored {
+            Ok(()) => note("Windows' boot manager starts Windows by default again.".to_owned()),
+            Err(error) => note(format!(
+                "Windows' boot store could not be put back ({error:#}). From a command prompt: {}.",
+                own.put_back_lines().join("; ")
+            )),
+        }
+        let _ = fs::write(directory.join(RESULT_FILE), &report);
+        return Ok(if !restored_ok && code == 0 { 1 } else { code });
     }
     // The firmware's boot order as it was: Windows' own entry first again.
     let restored = tool(
@@ -1307,6 +1802,25 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     }
     let _ = fs::write(directory.join(RESULT_FILE), &report);
     Ok(if !restored_ok && code == 0 { 1 } else { code })
+}
+
+fn dism_discard_unmount_args(mount_dir: &Path) -> [String; 3] {
+    [
+        "/Unmount-Image".to_owned(),
+        format!("/MountDir:{}", mount_dir.to_string_lossy()),
+        "/Discard".to_owned(),
+    ]
+}
+
+fn bcdboot_args(os_windows_directory: &Path, boot: char) -> [String; 6] {
+    [
+        os_windows_directory.to_string_lossy().into_owned(),
+        "/s".to_owned(),
+        format!("{boot}:"),
+        "/f".to_owned(),
+        "UEFI".to_owned(),
+        "/addlast".to_owned(),
+    ]
 }
 
 #[cfg(test)]
@@ -1394,7 +1908,7 @@ mod tests {
 
     #[test]
     fn the_start_script_runs_the_converter_inside_the_image() {
-        let text = script("{00000000-0000-0000-0000-000000000000}");
+        let text = script("{00000000-0000-0000-0000-000000000000}", None);
         assert!(
             text.contains(r"X:\n2r\ntfs2refs.exe --running-windows-session X:\n2r\session.json")
         );
@@ -1403,6 +1917,59 @@ mod tests {
         ));
         let run = text.find("--running-windows-session").unwrap();
         assert!(run < text.find(":hold").unwrap());
+        // The guard first, before wpeinit can open a volume (#359).
+        let guard = text.find("--running-windows-guard").unwrap();
+        assert!(guard < text.find("wpeinit").unwrap() && guard < run);
         assert!(text.contains("if errorlevel 3 goto :hold"));
+    }
+
+    #[test]
+    fn from_the_own_efi_partition_a_failure_puts_windows_boot_store_back() {
+        let own = OwnBoot {
+            previous_default: "{current}".into(),
+            previous_timeout: Some("30".into()),
+            loader: "{11111111-1111-1111-1111-111111111111}".into(),
+            options: "{22222222-2222-2222-2222-222222222222}".into(),
+        };
+        let text = script("", Some(&own));
+        let failed = text.find(":failed").unwrap();
+        for line in [
+            "bcdedit /default {current}",
+            "bcdedit /timeout 30",
+            "bcdedit /displayorder {11111111-1111-1111-1111-111111111111} /remove",
+            "bcdedit /delete {11111111-1111-1111-1111-111111111111}",
+            "bcdedit /delete {22222222-2222-2222-2222-222222222222}",
+        ] {
+            let at = text
+                .find(line)
+                .unwrap_or_else(|| panic!("{line} not in {text}"));
+            assert!(at > failed, "{line}");
+        }
+        assert!(!text.contains("fwbootmgr"));
+        // A session written before the own EFI partition was used is read.
+        let earlier: Session = serde_json::from_str(
+            r#"{"volume_serial":"1234-5678","firmware_entry":"{x}","converter_args":[],
+                "scratch_disk_id":"a","windows_disk_id":"b","scratch_relative":""}"#,
+        )
+        .unwrap();
+        assert!(earlier.own_boot.is_none());
+    }
+
+    #[test]
+    fn dism_unmount_keeps_mount_dir_in_one_argument_and_bcdboot_uses_os_windows() {
+        let unmount = dism_discard_unmount_args(Path::new(r"E:\n2r-running\mount"));
+        assert_eq!(
+            unmount,
+            [
+                "/Unmount-Image",
+                r"/MountDir:E:\n2r-running\mount",
+                "/Discard",
+            ]
+        );
+        let bcdboot = bcdboot_args(Path::new(r"C:\Windows"), 'S');
+        assert_eq!(
+            bcdboot,
+            [r"C:\Windows", "/s", "S:", "/f", "UEFI", "/addlast"]
+        );
     }
 }

@@ -278,12 +278,11 @@ impl Memory {
                 _ => Ok(None),
             };
         }
-        self.accountant
-            .reserve(add(
-                add(rows, mul(u64::from(budget.pages.max_page_bytes), 6)?)?,
-                65536 + 4096,
-            )?)
-            .map(Some)
+        // `self._caches` already holds `6 * max_page_bytes + 65536 + 16384`
+        // for the lifetime of this `Memory`; only reserve the decoded row's
+        // own bytes here so post-close decodes do not double-charge 24 MiB
+        // and inflate `SpareMemory::beside()`.
+        self.accountant.reserve(rows).map(Some)
     }
 }
 #[cfg(test)]
@@ -373,10 +372,9 @@ mod window_tests {
         memory.construction = false;
         let before = payer.held();
         let lease = memory.decode(budget, 0, 27 * MIB).unwrap();
-        assert_eq!(
-            payer.held() - before,
-            2 * 27 * MIB + 6 * 4 * MIB + 65536 + 4096
-        );
+        // `self._caches` already holds the 6-page cache; post-close decode
+        // reserves only the decoded row bytes (no 24 MiB double-charge).
+        assert_eq!(payer.held() - before, 2 * 27 * MIB);
         drop(lease);
     }
 

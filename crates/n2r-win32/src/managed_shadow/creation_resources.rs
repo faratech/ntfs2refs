@@ -79,7 +79,7 @@ pub fn admit_fresh_native_backing(path: &Path) -> io::Result<NativeCreationAdmis
     let volume_root = actual_parent[..end + 2].to_owned();
     let parent_identity = crate::file_storage::file_id_info(held)?;
     let available = crate::resource_native::observe_available_resources(Path::new(&volume_root))?;
-    let floor = (available.scratch_available_bytes / 4).min(16 << 30);
+    let floor = crate::same_disk::working_floor(available.scratch_available_bytes);
     let owner = NativeCreationAdmission {
         parents,
         parent_identity,

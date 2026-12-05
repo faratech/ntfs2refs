@@ -479,13 +479,19 @@ impl NativeSelectedJournal {
         policy: n2r_win32::HeldPagedWritePolicy,
         pins: &n2r_win32::PagedRecoveryPins<'_>,
         hashed_behind: bool,
+        two_lanes: bool,
         events: &mut Vec<n2r_win32::NativeEvent>,
     ) -> Result<n2r_win32::BorrowedPagedWriter<'a>> {
         self.require_prepared_body_seal()?;
         match &mut self.storage {
-            Storage::Buffered(file) => {
-                Ok(source.begin_paged_fresh_apply(policy, file, pins, hashed_behind, events)?)
-            }
+            Storage::Buffered(file) => Ok(source.begin_paged_fresh_apply(
+                policy,
+                file,
+                pins,
+                hashed_behind,
+                two_lanes,
+                events,
+            )?),
             _ => anyhow::bail!("sealed markerless journal owner absent"),
         }
     }
@@ -869,10 +875,9 @@ impl BoundNativeCreationJournal {
         let journal_guid = n2r_win32::layout::guid_bytes(&journal_disk.identity.disk_guid)?;
         ensure!(
             source_binding.disk_number != shadow_binding.disk_number
-                && journal_disk.disk_number != source_binding.disk_number
+                && n2r_win32::same_disk::apart(&source_binding, journal_disk)?
                 && journal_disk.disk_number != shadow_binding.disk_number
                 && source_guid != shadow_guid
-                && journal_guid != source_guid
                 && journal_guid != shadow_guid,
             "native journal must be on a disk independent of frozen source and shadow"
         );
@@ -1144,23 +1149,22 @@ impl Read for NativeSelectedJournal {
 }
 impl Write for NativeSelectedJournal {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.prepared_body_sealed {
+        if self.prepared_body_sealed || self.fixed_length.is_some() {
             let position = self.stream_position()?;
-            if !position
-                .checked_add(bytes.len() as u64)
-                .is_some_and(|end| end <= 8192)
+            if self.prepared_body_sealed
+                && !position
+                    .checked_add(bytes.len() as u64)
+                    .is_some_and(|end| end <= 8192)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "sealed prepared journal permits marker writes only",
                 ));
             }
-        }
-        if let Some(length) = self.fixed_length {
-            let position = self.stream_position()?;
-            if !position
-                .checked_add(bytes.len() as u64)
-                .is_some_and(|end| end <= length)
+            if let Some(length) = self.fixed_length
+                && !position
+                    .checked_add(bytes.len() as u64)
+                    .is_some_and(|end| end <= length)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

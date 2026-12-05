@@ -1,0 +1,710 @@
+//! No second disk: the running Windows converted with its working storage
+//! carved out of its own free space.
+//!
+//! Without `--scratch-directory`, the running-Windows route shrinks the
+//! Windows volume and makes two partitions in the space it frees on the same
+//! disk: an NTFS working partition (`N2R_WORK`) for the run's folder and a
+//! FAT32 boot partition (`N2R_BOOT`) the machine starts the recovery
+//! environment from. The recovery environment then keeps the disk online and
+//! excludes the Windows volume alone (`n2r_win32::same_disk`).
+//!
+//! When Windows is back, a task that starts with Windows
+//! (`--give-back-working-storage`) keeps the run's records on the Windows
+//! volume, removes both partitions and grows the Windows volume over the
+//! space again, whether it is ReFS (converted) or NTFS (rolled back). A run
+//! that has not ended (no session result yet) is left as it is, and the task
+//! stays for the next start.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(crate) const WORKING_LABEL: &str = "N2R_WORK";
+const RECORD_KIND: &str = "same-disk-working-storage-v1";
+const TASK: &str = "ntfs2refs give back working storage";
+
+/// What was carved, kept on the Windows volume for the task that gives it
+/// back.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CarveRecord {
+    schema_version: u32,
+    kind: String,
+    /// The Windows volume's drive letter.
+    windows_letter: char,
+    /// The volumes made, by their GUID paths (`\\?\Volume{...}\`).
+    working_volume: String,
+    /// The boot partition an earlier version made beside it; none now (the
+    /// recovery environment starts from the machine's own EFI partition).
+    #[serde(default)]
+    boot_volume: Option<String>,
+    /// The run's working directory, as it was named when carved.
+    run_directory: PathBuf,
+}
+
+/// The folder of the carve record and of the copy of ntfs2refs.exe that the
+/// task runs: on the Windows volume, which outlives the partitions.
+fn home(os_root: &str) -> PathBuf {
+    PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\same-disk"))
+}
+
+/// How a run of the Windows volume on its own disk uses its working
+/// partition, which is what it is sized by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Working {
+    /// `--verify fast`: the new file system's image is given up when its
+    /// capture ends.
+    ImageReleased,
+    /// `--verify fast --recheck-everything`: the image stays to the end.
+    ImageKept,
+    /// `--verify thorough`: the image stays, files are not moved out of the
+    /// new file system's zone first, and the journal keeps every old byte.
+    Thorough,
+}
+
+/// What a run's working partition is sized from: the Windows volume as it
+/// is before the run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Source {
+    /// Bytes in use.
+    pub in_use: u64,
+    /// The volume's bytes.
+    pub volume: u64,
+    /// The file records of its MFT, in use or not
+    /// (`ntfs_preparation::file_records`).
+    pub records: u64,
+}
+
+/// The working storage a run of the Windows volume is given on its own
+/// disk.
+///
+/// What it holds follows the number of files, not the bytes in use. On the
+/// lab's volume (61.7 GiB, 148,000 file records) the peak of a run that
+/// gives its image up, the end of its capture, was 14.3 to 14.6 GB with 23,
+/// 28 and 30 GiB in use (nz40-final, nz42-fill5, nz45-fill7-keep6), and
+/// 18.0 and 18.1 GB with 100,000 files of 2 KiB more (248,000 records),
+/// under 8.3 and under long names (nz54-files100k-short,
+/// nz53-files100k-long): 36 KB a record, two thirds of it the new file
+/// system's image, and 9.2 GB that the records do not explain. A partition
+/// sized from the bytes in use was 0.2 GB short for those files
+/// (nz52-files100k-long).
+///
+/// - Image released: 44 KiB for every file record and 10 GiB. The 10 GiB
+///   stand for the 9.2 GB; they are not a share of the volume: a fresh
+///   format writes 0.35 GiB at every size from 32 GB to 1 TB
+///   (nz70-format-footprint), and the peak was no lower on a volume shrunk
+///   to 31.6 GiB than on one of 44.6 GiB (nz64-left8, nz58-records-base).
+///   What else it grows with (the names of a volume's hard links, for one)
+///   has not been measured on another volume.
+/// - Image kept: a quarter of what is in use more, for the journal beside
+///   the image: 18.0 to 19.1 GB in four conversions (nz20-builtin,
+///   nz26-reach, nz27-hold-valid, nz28-carve22).
+/// - Thorough: what a run is given on another disk, twice what is in use and
+///   a third of that (at most 16 GiB) more. Not measured on its own disk: on
+///   29 GB it stopped in its capture with the image at 19.6 GB and its
+///   other files at 4.7 GB (nz41-thorough, #357).
+pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
+    let released = source
+        .records
+        .saturating_mul(44 << 10)
+        .saturating_add(10 << 30)
+        // Laboratory trial (`zone_policy`): the image was 11.2 GB on the
+        // plain volume and 12.3 GB with 14 GiB of files more (nz81, nz80),
+        // against 10.1 to 10.3 GB with the zone kept clear.
+        .saturating_add(if n2r_win32::zone_policy::data_in_zone() {
+            4 << 30
+        } else {
+            0
+        });
+    match working {
+        Working::ImageReleased => released,
+        Working::ImageKept => released.saturating_add(source.in_use / 4),
+        Working::Thorough => {
+            let twice = source.in_use.saturating_mul(2);
+            twice.saturating_add((twice / 3).min(16 << 30))
+        }
+    }
+}
+
+/// What has to stay free on the Windows volume once it is shrunk by
+/// `carve`. The new file system keeps a zone at its start for its own
+/// metadata, where no file data may stay, and has that metadata to put
+/// somewhere besides.
+///
+/// The zone, in the view of a fresh format's allocation that marks it
+/// (lab nz70-format-footprint): none on a 32 GB volume, then 5.00 GiB of
+/// 43.9, 6.94 of 63.9, 13.38 of 127.9, 26.13 of 255.9 and 103.44 of
+/// 1023.9 GiB: a tenth of the volume and 0.6 GiB.
+///
+/// What a conversion needed beyond it, from runs with files written to the
+/// volume first or the working partition made larger; a run without it
+/// stops with "no independently free scratch span" and NTFS is restored:
+///
+/// | Shrunk volume | In use | Left free | Run | |
+/// |---:|---:|---:|---|---|
+/// | 38.6 GiB | 32.0 | 6.6 | nz44-fill9-keep6 | stopped |
+/// | 44.6 | 37.0 | 7.6 | nz63-fill14-keep | stopped |
+/// | 44.6 | 35.0 | 9.6 | nz62-fill12-keep | stopped |
+/// | 39.9 | 30.0 | 9.9 | nz45-fill7-keep6 | passed |
+/// | 44.6 | 34.0 | 10.6 | nz72-fill11-left10 | passed |
+/// | 44.6 | 32.0 | 12.6 | nz59-records-fill9 | passed |
+/// | 31.6 | 23.0 | 8.6 | nz64-left8 | passed |
+/// | 32.2 | 23.5 | 8.7 | nz53, nz54 (248,000 records) | passed |
+///
+/// With the zone taken off, the lines of 38 GiB and more put the rest
+/// between 4.5 and 5.3 GiB at 148,000 file records. The two smallest
+/// volumes are near the size where a format has no zone, and say only that
+/// 100,000 records more need little. Kept free: a tenth of the shrunk
+/// volume and half a hundredth more, 6 GiB, and 2 KiB for every file record.
+/// That refuses the four passing runs with the least to spare and admits
+/// none that stopped. nz72 was run to try the zone's reading: it predicted
+/// that pass, which a third of what is in use would have refused.
+///
+/// The rule before was a third of what is in use. It fits the same lines,
+/// and asks 267 GiB of a 1 TB volume with 800 GiB in use, where this one
+/// asks about 107. No volume of another size has been converted with it.
+pub(crate) fn keep_free(source: Source, carve: u64) -> u64 {
+    let shrunk = source.volume.saturating_sub(carve);
+    if n2r_win32::zone_policy::data_in_zone() {
+        return room_for_refs(shrunk, source.records);
+    }
+    (shrunk / 200 * 21)
+        .saturating_add(6 << 30)
+        .saturating_add(source.records.saturating_mul(2 << 10))
+}
+
+/// The free space a volume of `volume` bytes with `records` file records
+/// needs for the new file system itself, where file data may stay in the
+/// zone it keeps for its metadata (`zone_policy`): what ReFS allocates to
+/// itself at format (1 GiB and half a hundredth of the volume with 4 KiB
+/// clusters, measured from 32 GB to 10 TB, docs/history/refs-zone-soft-reserve.md),
+/// 8 KiB of metadata for every file record, and 3 GiB to rewrite it in.
+/// The last two are not yet measured; lab fills set them.
+pub(crate) fn room_for_refs(volume: u64, records: u64) -> u64 {
+    (1u64 << 30)
+        .saturating_add(volume / 200)
+        .saturating_add(records.saturating_mul(8 << 10))
+        .saturating_add(3 << 30)
+}
+
+/// The length, in whole 64 MiB units, a partition of `size` bytes is shrunk
+/// to when it is not a whole number of 4 KiB units (#361); none where it is.
+pub(crate) fn aligned_length(size: u64) -> Option<u64> {
+    const UNIT: u64 = 64 << 20;
+    (!size.is_multiple_of(4096) && size >= UNIT).then_some(size / UNIT * UNIT)
+}
+
+/// How much the Windows volume would be shrunk for a run with `working`
+/// bytes of working storage: that and nothing more. (A boot partition of
+/// 1 GiB was carved beside it until the recovery environment was started
+/// from the machine's own EFI partition.)
+pub(crate) fn carve_bytes(working: u64) -> u64 {
+    working
+}
+
+/// How far Windows can shrink the volume `letter` (`diskpart shrink
+/// querymax`), in bytes.
+pub(crate) fn shrinkable(letter: char) -> Result<u64> {
+    let text = diskpart(&format!("select volume {letter}\r\nshrink querymax\r\n"))?;
+    reclaimable(&text).with_context(|| {
+        format!(
+            "diskpart did not say how far {letter}: shrinks: {}",
+            text.trim()
+        )
+    })
+}
+
+/// The bytes in diskpart's "The maximum number of reclaimable bytes is:
+/// 38 GB (39712 MB)".
+fn reclaimable(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.contains("reclaimable"))?;
+    // "38 GB (39712 MB)", or below 10 GB "5070 MB" alone: the figure in MB
+    // where there is one, else the figure with its unit.
+    if let Some(megabytes) = line
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        return Some(megabytes << 20);
+    }
+    let after = line.rsplit_once(':')?.1;
+    let mut words = after.split_whitespace();
+    let figure: u64 = words.next()?.parse().ok()?;
+    let shift = match words.next()? {
+        "B" => 0,
+        "KB" => 10,
+        "MB" => 20,
+        "GB" => 30,
+        "TB" => 40,
+        _ => return None,
+    };
+    figure.checked_mul(1 << shift)
+}
+
+fn diskpart(script: &str) -> Result<String> {
+    let path = std::env::temp_dir().join(format!("n2r-carve-{}.txt", std::process::id()));
+    fs::write(&path, script)?;
+    let result = crate::running_windows::tool("diskpart.exe", &["/s", &path.to_string_lossy()]);
+    let _ = fs::remove_file(&path);
+    result
+}
+
+/// A drive letter no volume, optical drive, or raw partition has.
+fn free_letter_from_mask(after: char, mask: u32) -> Result<char> {
+    ('D'..='Z')
+        .filter(|letter| *letter > after)
+        .find(|letter| (mask & (1u32 << (*letter as u8 - b'A'))) == 0)
+        .context("no free drive letter for the run's partitions")
+}
+
+/// A drive letter no volume has.
+fn free_letter(after: char) -> Result<char> {
+    let mask = n2r_win32::drive_inventory::logical_drives_mask()
+        .context("reading assigned drive letters")?;
+    free_letter_from_mask(after, mask)
+}
+
+/// Captures `(disk_number, partition_numbers)` for the disk holding `letter:`
+/// so a partial `create partition` failure can remove an unlettered partition.
+fn disk_partitions_of(letter: char) -> Option<(u32, Vec<u32>)> {
+    let root = format!("{letter}:\\");
+    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
+    let disk = inventory.disks.iter().find(|disk| {
+        disk.partitions
+            .iter()
+            .any(|p| p.mount_paths.iter().any(|m| m.eq_ignore_ascii_case(&root)))
+    })?;
+    let numbers = disk.partitions.iter().map(|p| p.partition_number).collect();
+    Some((disk.disk_number, numbers))
+}
+
+/// The volume GUID path of a drive letter, as Windows lists it.
+fn volume_of(letter: char) -> Result<String> {
+    let root = format!("{letter}:\\");
+    n2r_win32::drive_inventory::inventory_drives_readonly()?
+        .volumes
+        .into_iter()
+        .find(|volume| {
+            volume
+                .mount_paths
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(&root))
+        })
+        .map(|volume| volume.volume_guid_path)
+        .with_context(|| format!("{root} is not a volume Windows lists"))
+}
+
+/// Shrinks the Windows volume `letter` by the working storage and the boot
+/// partition, makes both in the space freed, and has a task that starts with
+/// Windows give them back once the run has ended. Answers the run's working
+/// directory.
+pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf> {
+    let home = home(os_root);
+    ensure!(
+        !home.join("carve.json").exists(),
+        "an earlier run's working storage on this disk is still there ({}): restart Windows so that it is given back, or run `ntfs2refs --give-back-working-storage`. Nothing was changed.",
+        home.display()
+    );
+    let working_mb = working.div_ceil(1 << 20);
+    let working_letter = free_letter('C')?;
+    let before_partitions = disk_partitions_of(letter);
+    diskpart(&format!(
+        "select volume {letter}\r\nshrink desired={working_mb} minimum={working_mb}\r\n"
+    ))
+    .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
+    let made = diskpart(&format!(
+        "select volume {letter}\r\ncreate partition primary\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\n"
+    ));
+    if let Err(error) = made {
+        // Whatever of it was made goes (even if formatting or drive-letter
+        // assignment failed, leaving an unlettered partition), and the volume
+        // grows back.
+        let _ = remove_partial(working_letter, letter, before_partitions.as_ref());
+        return Err(error.context("making the working partition; the volume was grown back"));
+    }
+    let finish = (|| -> Result<PathBuf> {
+        let run_directory = PathBuf::from(format!("{working_letter}:\\ntfs2refs-runs"));
+        fs::create_dir_all(&run_directory)?;
+        let record = CarveRecord {
+            schema_version: 1,
+            kind: RECORD_KIND.to_owned(),
+            windows_letter: letter,
+            working_volume: volume_of(working_letter)?,
+            boot_volume: None,
+            run_directory: run_directory.clone(),
+        };
+        fs::create_dir_all(&home)?;
+        fs::write(home.join("carve.json"), serde_json::to_vec_pretty(&record)?)?;
+        let exe = home.join("ntfs2refs.exe");
+        fs::copy(std::env::current_exe()?, &exe)?;
+        crate::running_windows::tool(
+            "schtasks.exe",
+            &[
+                "/create",
+                "/tn",
+                TASK,
+                "/sc",
+                "onstart",
+                "/ru",
+                "SYSTEM",
+                "/rl",
+                "HIGHEST",
+                "/f",
+                "/tr",
+                &format!("\"{}\" --give-back-working-storage", exe.display()),
+            ],
+        )
+        .context("scheduling the return of the working storage")?;
+        Ok(run_directory)
+    })();
+    if let Err(error) = finish {
+        let _ = fs::remove_file(home.join("carve.json"));
+        let _ = remove(&[working_letter], letter);
+        return Err(error);
+    }
+    finish
+}
+
+/// Whether a run's partitions are on this machine's Windows disk now.
+pub(crate) fn is_carved() -> bool {
+    n2r_win32::current_windows_directory()
+        .ok()
+        .and_then(|windows| {
+            let root = format!("{}\\", windows.to_string_lossy().get(..2)?);
+            Some(home(&root).join("carve.json").exists())
+        })
+        .unwrap_or(true)
+}
+
+/// Cleans up after a partial `create partition` / `format` / `assign` failure:
+/// if `working_letter` was not assigned yet, deletes any newly created
+/// partition on the same disk by partition number before extending `windows`.
+fn remove_partial(
+    working_letter: char,
+    windows: char,
+    before: Option<&(u32, Vec<u32>)>,
+) -> Result<()> {
+    if Path::new(&format!("{working_letter}:\\")).exists() {
+        return remove(&[working_letter], windows);
+    }
+    let mut script = String::new();
+    if let Some((disk_number, old_numbers)) = before
+        && let Some((after_disk, new_numbers)) = disk_partitions_of(windows)
+        && after_disk == *disk_number
+    {
+        for number in new_numbers {
+            if !old_numbers.contains(&number) {
+                script.push_str(&format!(
+                    "select disk {disk_number}\r\nselect partition {number}\r\ndelete partition override\r\n"
+                ));
+            }
+        }
+    }
+    script.push_str(&format!("select volume {windows}\r\nextend\r\n"));
+    diskpart(&script).map(|_| ())
+}
+
+/// Removes the partitions under these letters and grows `windows` over
+/// what they took.
+fn remove(letters: &[char], windows: char) -> Result<()> {
+    let mut script = String::new();
+    for letter in letters {
+        if Path::new(&format!("{letter}:\\")).exists() {
+            script.push_str(&format!(
+                "select volume {letter}\r\ndelete partition override\r\n"
+            ));
+        }
+    }
+    script.push_str(&format!("select volume {windows}\r\nextend\r\n"));
+    diskpart(&script).map(|_| ())
+}
+
+/// The letter a volume has now, by its GUID path.
+fn letter_of(volume: &str) -> Option<char> {
+    n2r_win32::drive_inventory::inventory_drives_readonly()
+        .ok()?
+        .volumes
+        .into_iter()
+        .find(|found| found.volume_guid_path.eq_ignore_ascii_case(volume))?
+        .mount_paths
+        .iter()
+        .find_map(|path| {
+            let bytes = path.as_bytes();
+            (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && &path[1..] == ":\\")
+                .then(|| (bytes[0] as char).to_ascii_uppercase())
+        })
+}
+
+/// What the task that starts with Windows runs: the run's records kept on
+/// the Windows volume, the working and boot partitions removed, the Windows
+/// volume grown back. Nothing while the run has not ended.
+pub(crate) fn give_back() -> Result<u8> {
+    let windows = n2r_win32::current_windows_directory()?;
+    let os_root = format!(
+        "{}\\",
+        windows
+            .to_string_lossy()
+            .get(..2)
+            .context("no Windows drive")?
+    );
+    let home = home(&os_root);
+    let log = home.join("give-back.log");
+    let say = |line: String| {
+        println!("{line}");
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, format!("{line}\r\n").as_bytes())
+            });
+    };
+    let path = home.join("carve.json");
+    let record: CarveRecord = match fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        record.schema_version == 1 && record.kind == RECORD_KIND,
+        "{} is not a record of this version",
+        path.display()
+    );
+    let working = letter_of(&record.working_volume);
+    let boot = record.boot_volume.as_deref().and_then(letter_of);
+    // The run's folders on the working partition, whatever its letter now.
+    let runs = working.map(|letter| {
+        let relative = record
+            .run_directory
+            .to_string_lossy()
+            .get(3..)
+            .unwrap_or("")
+            .to_owned();
+        PathBuf::from(format!("{letter}:\\{relative}"))
+    });
+    if let Some(runs) = &runs {
+        // The staging folder lies in the run directory itself (the lab's
+        // first built-in run), or in a folder of it.
+        let unfinished: Vec<_> = fs::read_dir(runs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join(crate::running_windows::STAGING_DIRECTORY))
+            .chain([runs.join(crate::running_windows::STAGING_DIRECTORY)])
+            .filter(|staging| staging.exists() && !staging.join("session-result.txt").exists())
+            .collect();
+        if !unfinished.is_empty() {
+            say(format!(
+                "A run on the working partition has not ended ({}); its working storage stays until it has.",
+                unfinished[0].display()
+            ));
+            return Ok(0);
+        }
+        let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
+        copy_records(runs, &kept)?;
+        say(format!("The run's records are kept in {}.", kept.display()));
+    }
+    let letters: Vec<char> = [working, boot].into_iter().flatten().collect();
+    remove(&letters, record.windows_letter).with_context(|| {
+        format!(
+            "removing the run's partitions and growing {}:",
+            record.windows_letter
+        )
+    })?;
+    say(format!(
+        "The {} removed and {}: grown over their space.",
+        if boot.is_some() {
+            "working and boot partitions were"
+        } else {
+            "working partition was"
+        },
+        record.windows_letter
+    ));
+    fs::remove_file(&path)?;
+    let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
+    Ok(0)
+}
+
+/// The records of every run under `from` (its JSON, text and log files, not
+/// its images, journal or pages) copied under `to`.
+fn copy_records(from: &Path, to: &Path) -> Result<()> {
+    for entry in walk(from)? {
+        let keep = entry
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "txt" | "log"));
+        if !keep || fs::metadata(&entry)?.len() > 64 << 20 {
+            continue;
+        }
+        let relative = entry.strip_prefix(from)?;
+        let target = to.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&entry, &target)?;
+    }
+    Ok(())
+}
+
+fn walk(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Refuses a carve that would leave the Windows volume without room: what
+/// the shrink can reach has to cover the carve, and the volume keeps at
+/// least 4 GiB free for the new file system's own metadata.
+pub(crate) fn require_room(letter: char, carve: u64, free: u64, source: Source) -> Result<()> {
+    let reach = shrinkable(letter)?;
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let stay = keep_free(source, carve);
+    if reach < carve || free.saturating_sub(carve) < stay {
+        bail!(
+            "there is no --scratch-directory, and {letter}: cannot make room for the run on its own disk: it needs {:.1} GiB of working storage, {letter}: can shrink by {:.1} GiB and has {:.1} GiB free ({:.1} GiB of that has to stay). Free space on {letter}: (a page file, a hibernation file or shadow copies can keep it from shrinking), or give a volume of another disk with --scratch-directory. Nothing was changed.",
+            gib(carve),
+            gib(reach),
+            gib(free),
+            gib(stay)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_partition_not_whole_4_kib_units_is_shrunk_to_whole_64_mib_units() {
+        // Lab ns48-c-10tb: C: extended to its maximum less 2 GB.
+        let size = 10_992_637_427_200u64;
+        let aligned = super::aligned_length(size).unwrap();
+        assert_eq!(aligned, 10_992_633_249_792);
+        assert!(aligned.is_multiple_of(64 << 20) && size - aligned < 64 << 20);
+        // Whole 4 KiB units already: nothing.
+        assert_eq!(super::aligned_length(61_689_000_000 / 4096 * 4096), None);
+        assert_eq!(super::aligned_length(512), None);
+    }
+
+    #[test]
+    fn diskpart_says_how_far_a_volume_shrinks() {
+        let text = "Volume 2 is the selected volume.
+
+The maximum number of reclaimable bytes is:   38 GB (39712 MB)
+";
+        assert_eq!(super::reclaimable(text), Some(39712 << 20));
+        // Below 10 GB diskpart gives megabytes alone (lab ns24-d-part-plenty).
+        let small = "Volume 1 is the selected volume.
+
+The maximum number of reclaimable bytes is: 5070 MB
+";
+        assert_eq!(super::reclaimable(small), Some(5070 << 20));
+        assert_eq!(
+            super::reclaimable("The maximum number of reclaimable bytes is: 0 B"),
+            Some(0)
+        );
+        assert_eq!(super::reclaimable("There is no volume selected."), None);
+    }
+
+    #[test]
+    fn the_working_storage_follows_what_is_in_use() {
+        use super::Working::*;
+        // The rule of earlier releases (`--keep-zone-clear`); the default is
+        // in the test below.
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
+        let source = super::Source {
+            in_use: 24 << 30,
+            volume: 64 << 30,
+            records: 1 << 18,
+        };
+        // 262,144 records at 44 KiB are 11 GiB.
+        assert_eq!(super::working_bytes(source, ImageReleased), 21 << 30);
+        assert_eq!(super::working_bytes(source, ImageKept), 27 << 30);
+        assert_eq!(
+            super::working_bytes(source, Thorough),
+            (48 << 30) + (16 << 30)
+        );
+        // What stays free of the 40 GiB left after a carve of 24 GiB: 10.5%
+        // of it, 6 GiB, and half a GiB for the records.
+        assert_eq!(
+            super::keep_free(source, 24 << 30),
+            (40u64 << 30) / 200 * 21 + (6 << 30) + (1 << 29)
+        );
+        // More data in the same files asks for no more.
+        let fuller = super::Source {
+            in_use: 48 << 30,
+            ..source
+        };
+        assert_eq!(super::working_bytes(fuller, ImageReleased), 21 << 30);
+    }
+
+    #[test]
+    fn with_data_in_the_zone_the_image_is_larger_and_less_stays_free() {
+        use super::Working::*;
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        let source = super::Source {
+            in_use: 24 << 30,
+            volume: 64 << 30,
+            records: 1 << 18,
+        };
+        // 11 GiB for the records, 10, and 4 for a larger image.
+        assert_eq!(super::working_bytes(source, ImageReleased), 25 << 30);
+        assert_eq!(super::working_bytes(source, ImageKept), 31 << 30);
+        // What stays free of the 40 GiB left: room for ReFS itself.
+        assert_eq!(
+            super::keep_free(source, 24 << 30),
+            super::room_for_refs(40 << 30, 1 << 18)
+        );
+        assert!(super::keep_free(source, 24 << 30) < 7 << 30);
+    }
+
+    #[test]
+    fn a_carve_holds_the_working_storage_and_nothing_more() {
+        assert_eq!(super::carve_bytes(30 << 30), 30 << 30);
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_carve_with_a_boot_partition_is_read() {
+        let earlier: super::CarveRecord = serde_json::from_str(
+            r#"{"schema_version":1,"kind":"ntfs2refs-same-disk-carve","windows_letter":"C",
+                "working_volume":"\\\\?\\Volume{1}\\","boot_volume":"\\\\?\\Volume{2}\\",
+                "run_directory":"D:\\ntfs2refs-runs"}"#,
+        )
+        .unwrap();
+        assert!(earlier.boot_volume.is_some());
+        let now: super::CarveRecord = serde_json::from_str(
+            r#"{"schema_version":1,"kind":"ntfs2refs-same-disk-carve","windows_letter":"C",
+                "working_volume":"\\\\?\\Volume{1}\\","run_directory":"D:\\ntfs2refs-runs"}"#,
+        )
+        .unwrap();
+        assert!(now.boot_volume.is_none());
+    }
+
+    #[test]
+    fn free_letter_from_mask_skips_assigned_bits_including_empty_drives() {
+        // C: (bit 2), D: (bit 3, e.g. empty DVD), E: (bit 4) are assigned.
+        let mask = (1u32 << 2) | (1u32 << 3) | (1u32 << 4);
+        assert_eq!(super::free_letter_from_mask('C', mask).unwrap(), 'F');
+        assert_eq!(super::free_letter_from_mask('F', mask).unwrap(), 'G');
+        // All D..=Z assigned -> error.
+        let full = 0x03FF_FFFCu32;
+        assert!(super::free_letter_from_mask('C', full).is_err());
+    }
+}

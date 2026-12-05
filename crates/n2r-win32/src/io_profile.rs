@@ -61,6 +61,7 @@ pub const TUNING_WINDOW_BYTES: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct DepthTuner {
     depth: usize,
+    floor: usize,
     ceiling: usize,
     window_bytes: u64,
     moved: u64,
@@ -84,8 +85,10 @@ impl DepthTuner {
 
     pub fn with_window(start: usize, ceiling: usize, window_bytes: u64) -> Self {
         let ceiling = ceiling.max(1);
+        let floor = start.clamp(1, ceiling);
         Self {
-            depth: start.clamp(1, ceiling),
+            depth: floor,
+            floor,
             ceiling,
             window_bytes: window_bytes.max(1),
             moved: 0,
@@ -93,6 +96,13 @@ impl DepthTuner {
             last_rate: None,
             last_step: Step::Held,
         }
+    }
+
+    /// Discard the in-progress timing window (for example after a lab hold or
+    /// drain pause) so wall time spent paused is not mistaken for low I/O rate.
+    pub fn reset_window(&mut self) {
+        self.moved = 0;
+        self.started = None;
     }
 
     /// The requests to keep in flight now.
@@ -117,7 +127,7 @@ impl DepthTuner {
             let step = Self::next(self.last_step, self.last_rate, rate);
             let depth = match step {
                 Step::Up => (self.depth + 1).min(self.ceiling),
-                Step::Down => self.depth.saturating_sub(1).max(1),
+                Step::Down => self.depth.saturating_sub(1).max(self.floor),
                 Step::Held => self.depth,
             };
             self.last_step = if depth == self.depth {
@@ -372,5 +382,35 @@ mod tests {
                 assert!(start + length as u64 <= bytes.next_multiple_of(4096));
             }
         }
+    }
+
+    #[test]
+    fn depth_tuner_keeps_reported_floor_and_resets_window_across_pauses() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut tuner = DepthTuner::with_window(2, 8, 100);
+        assert_eq!(tuner.depth(), 2);
+        // First window probes upward to 3.
+        assert_eq!(tuner.moved_at(50, t0), 2);
+        assert_eq!(tuner.moved_at(50, t0 + Duration::from_secs(1)), 3);
+        // Slower window steps back down to 2.
+        assert_eq!(tuner.moved_at(100, t0 + Duration::from_secs(3)), 2);
+        // Another slow window stays at the reported floor (2), never dropping to 1.
+        assert_eq!(tuner.moved_at(100, t0 + Duration::from_secs(10)), 2);
+
+        // Resetting the window after a pause discards the elapsed pause time.
+        let mut paused = DepthTuner::with_window(2, 8, 100);
+        assert_eq!(paused.moved_at(50, t0), 2);
+        assert_eq!(paused.moved_at(50, t0 + Duration::from_secs(1)), 3);
+        assert_eq!(paused.moved_at(40, t0 + Duration::from_secs(1)), 3);
+        paused.reset_window();
+        // Even 60 seconds later, the reset window starts fresh and does not step down.
+        let t_resume = t0 + Duration::from_secs(60);
+        assert_eq!(paused.moved_at(50, t_resume), 3);
+        assert_eq!(
+            paused.moved_at(50, t_resume + Duration::from_millis(500)),
+            4
+        );
     }
 }

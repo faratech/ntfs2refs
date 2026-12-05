@@ -474,6 +474,12 @@ pub(super) fn check_namespace<I: InputDomain>(
                                 listed.attributes,
                                 alias.file_id_info[8..] == listed.file_id,
                                 || Ok(alias.components.clone()),
+                                || {
+                                    Ok(super::listed_path(
+                                        &context.components_of(directory.index)?,
+                                        &name.name,
+                                    ))
+                                },
                             )?;
                         } else {
                             let child_index = expected.index;
@@ -487,6 +493,12 @@ pub(super) fn check_namespace<I: InputDomain>(
                                     report
                                         .objects
                                         .with(child_index, |child| Ok(child.components.clone()))
+                                },
+                                || {
+                                    Ok(super::listed_path(
+                                        &context.components_of(directory.index)?,
+                                        &name.name,
+                                    ))
                                 },
                             )?;
                         }

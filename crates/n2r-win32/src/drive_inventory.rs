@@ -126,6 +126,13 @@ fn no_volume_at(inventory: &DriveInventory, root: &str) -> String {
     )
 }
 
+/// Bitmask of currently assigned Windows drive letters (bit 0 = A:, ..., bit 25 = Z:),
+/// including empty optical drives and unformatted partitions.
+#[cfg(windows)]
+pub fn logical_drives_mask() -> io::Result<u32> {
+    native::logical_drives_mask()
+}
+
 pub fn parse_drive_letter(value: &str) -> io::Result<char> {
     let bytes = value.as_bytes();
     if !matches!(bytes.len(), 1 | 2 | 3)

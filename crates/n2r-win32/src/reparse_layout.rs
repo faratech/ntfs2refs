@@ -188,7 +188,7 @@ pub fn unsupported_tag_meaning(tag: u32) -> &'static str {
         }
         // The cloud-files tags differ in their fourth hex digit only.
         tag if tag & 0xffff_0fff == 0x9000_001a => {
-            " (a cloud placeholder, such as OneDrive Files On-Demand: make the files always available on this device, or move the folder off the volume)"
+            " (a cloud placeholder, such as OneDrive Files On-Demand, even one kept on this device: on a data volume agree to its conversion to plain; on a Windows volume move the folder off the volume)"
         }
         0xc000_0004 | 0x8000_0006 => {
             " (Remote Storage or another hierarchical storage manager: recall the file through it, or agree to its conversion to plain, which recalls it before the volume is frozen)"

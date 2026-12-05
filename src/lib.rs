@@ -44,6 +44,7 @@ pub mod block_io;
 pub(crate) mod boot_alias;
 pub mod boot_profile;
 pub mod capability_evidence;
+pub(crate) mod cloud_roots;
 #[cfg(windows)]
 pub(crate) mod compact_recovery_bundle;
 pub(crate) mod confirmation;
@@ -159,6 +160,7 @@ pub mod retained_compare;
 pub(crate) mod review;
 pub(crate) mod run_memory;
 pub mod running_windows;
+pub(crate) mod same_disk_carve;
 pub(crate) mod selected_capacity;
 pub(crate) mod selected_journal;
 pub(crate) mod selected_ownership;

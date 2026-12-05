@@ -59,8 +59,15 @@ pub(crate) fn memory_needed(
     files: u64,
     directories: u64,
     streams: u64,
+    runs: u64,
 ) -> u64 {
-    free_memory_for(ledger_needed(raw_identities, files, directories, streams))
+    free_memory_for(ledger_needed(
+        raw_identities,
+        files,
+        directories,
+        streams,
+        runs,
+    ))
 }
 
 /// What a run's ledger must be allowed to hold for such a volume: two
@@ -71,11 +78,17 @@ pub(crate) fn memory_needed(
 /// directories, 107,606 streams, 112,609 such links) is asked 1,619 MiB by
 /// this, and converted and started on a machine with 4 GB of RAM, whose
 /// run was given 1,725 MiB and could not do without 1,195.
+///
+/// Placement holds in memory as many runs of the volume's data as its slots
+/// (a kilobyte of a quarter of the run's memory, `placement_slots`) and
+/// keeps the rest in working storage; what it still holds for each run is
+/// [`PLACEMENT_BYTES_A_RUN`], counted here before anything is changed.
 pub(crate) fn ledger_needed(
     raw_identities: u64,
     files: u64,
     directories: u64,
     streams: u64,
+    runs: u64,
 ) -> u64 {
     let objects = files.saturating_add(directories);
     // Leased per object (`SourceResourceAdmission::leased_index_bytes`),
@@ -99,8 +112,32 @@ pub(crate) fn ledger_needed(
         .saturating_add(objects.saturating_mul(LEDGER_BYTES_AN_OBJECT))
         / (100 - LEDGER_FIXED_PERCENT)
         * 100;
-    admitted.max(ledger).saturating_add(LEDGER_FIXED_BYTES)
+    let placement = runs.saturating_mul(PLACEMENT_BYTES_A_RUN);
+    admitted
+        .max(ledger)
+        .max(placement)
+        .saturating_add(LEDGER_FIXED_BYTES)
 }
+
+/// The run memory placement needs for a run of the volume's data beyond
+/// what its slots hold in memory.
+///
+/// It was 4 KiB, a slot (a kilobyte of the quarter of the memory kept for
+/// retained indexes), when every run was held. Beyond the slots the runs
+/// by stream and by place, the evacuation planner's source list and the
+/// kept source coordinates are in working storage (`placement::paged_runs`,
+/// `placeholders::Coordinates::paged`), read a page at a time; their index
+/// is 24 bytes a stream, counted with the streams. So are the shadow's
+/// tracked mappings, the deferred holes and the planned evacuation moves,
+/// and the deferred steps and blocked pieces are planned a batch at a time
+/// or as they are found, none of them held beyond the ceiling. What grows with the runs
+/// is the scratch planner's free spans: at worst one between every two
+/// runs, 16 bytes in the list and up to 32 in the tree of the longest above
+/// it (`free_span_bytes`), and again for the zone's reserve where data may
+/// lie in the zone: 96 bytes, paid as counted and limited by the run's
+/// memory alone. The evacuation's blocked intersections are
+/// held to the slots and so within the budget that gives them.
+pub(crate) const PLACEMENT_BYTES_A_RUN: u64 = 96;
 /// What the ledger holds for a stream beside its file: the constructor's
 /// index of its placeholder (16 bytes), its retained source coordinates
 /// and tail in their compact indexes, and its share of placement's
@@ -198,9 +235,10 @@ pub(crate) fn refuse_frozen_source(raw: &PagedInspection, ram_bytes: u64) -> Res
         files,
         directories,
         streams,
+        runs,
         ..
     } = counts;
-    let needed = ledger_needed(raw.file_count(), files, directories, streams);
+    let needed = ledger_needed(raw.file_count(), files, directories, streams, runs);
     // A run held to a limit is measured against the limit, which is what
     // the estimate asks for: the ledger's own budget is the limit less what
     // the run's records take, and a run given exactly the limit it was
@@ -209,7 +247,7 @@ pub(crate) fn refuse_frozen_source(raw: &PagedInspection, ram_bytes: u64) -> Res
     let have =
         n2r_win32::resource_native::memory_limit().map_or(ram_bytes, |limit| limit.max(ram_bytes));
     if needed > have {
-        match short_of_memory(free_memory_for(needed), free_memory_for(have)) {
+        match short_of_memory(free_memory_for(needed), free_memory_for(ram_bytes)) {
             Short::GoesOn(note) => println!("Note: {note}"),
             Short::Refused(refusal) => bail!(
                 "the volume has {files} file(s), {directories} directories and {streams} data stream(s): {refusal}. Nothing on it was changed"
@@ -238,17 +276,33 @@ mod tests {
     fn the_lab_windows_volume_fits_a_machine_with_four_gigabytes() {
         // With per-object state windowed, the estimate is the fixed part
         // and a few hundred bytes an object.
-        let needed = ledger_needed(191_101, 107_000, 36_552, 107_606) >> 20;
+        let needed = ledger_needed(191_101, 107_000, 36_552, 107_606, 0) >> 20;
         assert!((280..400).contains(&needed), "{needed}");
         // Two million files fit a machine with 2 GiB: the ledger asks
         // under 1 GiB of free memory's two thirds.
-        let two_million = ledger_needed(2_000_030, 2_000_000, 100_000, 2_000_000) >> 20;
+        let two_million = ledger_needed(2_000_030, 2_000_000, 100_000, 2_000_000, 0) >> 20;
         assert!((600..1_000).contains(&two_million), "{two_million}");
         // The check of a data volume asks the free memory that leaves a
         // run as much: half as much again.
         assert_eq!(
-            memory_needed(191_101, 107_000, 36_552, 107_606),
-            free_memory_for(ledger_needed(191_101, 107_000, 36_552, 107_606))
+            memory_needed(191_101, 107_000, 36_552, 107_606, 0),
+            free_memory_for(ledger_needed(191_101, 107_000, 36_552, 107_606, 0))
         );
+    }
+
+    #[test]
+    fn a_volume_of_many_runs_is_asked_for_placement_memory() {
+        // A thousand files of a thousand runs each: what placement holds
+        // for a run beyond its slots, 96 bytes, is asked up front. The runs
+        // themselves are in working storage, so a million of them no longer
+        // ask gigabytes (they asked 4 KiB each, 3.8 GiB).
+        let runs = 1_000_000;
+        let needed = ledger_needed(1_100, 1_000, 10, 1_000, runs);
+        assert!(needed >= runs * PLACEMENT_BYTES_A_RUN, "{needed}");
+        assert!(needed < 1 << 30, "{needed}");
+        assert!(needed >= ledger_needed(1_100, 1_000, 10, 1_000, 0));
+        // Ten million runs still ask what their spans may take.
+        let many = ledger_needed(1_100, 1_000, 10, 1_000, 10 * runs);
+        assert!(many >= 10 * runs * PLACEMENT_BYTES_A_RUN, "{many}");
     }
 }

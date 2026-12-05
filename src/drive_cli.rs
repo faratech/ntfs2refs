@@ -1010,7 +1010,11 @@ mod windows {
             .context("the volume's serial number could not be read")?;
         let windows = n2r_win32::current_windows_directory()?;
         if !data_volume {
-            super::boot::require_qualified_profile(&windows)
+            // The source is the running Windows: its build is the one
+            // Windows reports for itself.
+            let build = n2r_win32::run_environment::windows_version()
+                .context("The running Windows boot profile check failed. Nothing was changed.")?;
+            super::boot::require_qualified_profile(&windows, Some(build))
                 .context("The running Windows boot profile check failed. Nothing was changed.")?;
         }
         // Cloud placeholders are refused on a Windows volume; found here,

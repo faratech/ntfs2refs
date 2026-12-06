@@ -58,6 +58,21 @@ fn observed_trust_ace(bytes: &[u8]) -> bool {
     OBSERVED_TRUST_ACES.iter().any(|profile| bytes == profile)
 }
 const ACE_PREFIX_BYTES: usize = 8;
+/// The most process-trust ACEs one descriptor may carry. The Store's package
+/// folders carry two, one each of the observed profiles' trust SIDs: S-1-19-0-0
+/// (mask 0xffffff) and S-1-19-512-4096 (mask 0x1f01a9), both inherited
+/// (`WindowsApps\Microsoft.WindowsAppRuntime.2_2.7.0.0_x86__8wekyb3d8bbwe\
+/// microsoft.system.package.metadata\Autogen`, security ID 1954 of a
+/// Windows 11 26300 volume, 2026-12-05).
+const MAX_TRUST_ACES: usize = 2;
+
+/// One process-trust ACE of a descriptor: where it is and the mask of the
+/// audit ACE that stands in for it while the object is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustAcePlaceholder {
+    pub offset: usize,
+    pub mask: u32,
+}
 
 /// Complete descriptor identities, retained for exact matching in the frozen
 /// native table. Native creation and subsequent strict readback are separate
@@ -67,8 +82,8 @@ pub struct TrustLabelPlaceholder {
     pub original: Vec<u8>,
     pub placeholder: Vec<u8>,
     pub descriptor_hash: u32,
-    pub ace_offset: usize,
-    pub placeholder_mask: u32,
+    /// Every process-trust ACE, in SACL order.
+    pub aces: Vec<TrustAcePlaceholder>,
 }
 
 /// A checked replacement relative to the start of a SECURITY_DESCRIPTOR_RELATIVE.
@@ -111,7 +126,7 @@ impl ConstructorSecurityViews {
             if let Some(api) = api_original {
                 let api_layout = layout(api, maximum_bytes)?;
                 ensure!(
-                    original_trust_ace(api, api_layout)?.is_none(),
+                    original_trust_aces(api, api_layout)?.is_empty(),
                     "API process-trust label lacks the original stored label"
                 );
             }
@@ -120,19 +135,27 @@ impl ConstructorSecurityViews {
         let api = api_original
             .map(|original| -> Result<Vec<u8>> {
                 let original_layout = layout(original, maximum_bytes)?;
-                let at = original_trust_ace(original, original_layout)?.ok_or_else(|| {
-                    invalid("original API view lacks an observed process-trust ACE")
-                })?;
+                let offsets = original_trust_aces(original, original_layout)?;
+                ensure!(
+                    offsets.len() == stored.aces.len(),
+                    "original API view lacks an observed process-trust ACE"
+                );
+                // The API view's ACEs in SACL order take the stored view's
+                // masks, ordinal for ordinal.
                 let mut placeholder = original.to_vec();
-                placeholder[at] = AUDIT_ACE_TYPE;
-                placeholder[at + 4..at + 8].copy_from_slice(&stored.placeholder_mask.to_le_bytes());
-                let temporary_layout = validate_placeholder(
-                    &placeholder,
-                    maximum_bytes,
-                    at,
-                    stored.placeholder_mask,
-                    span(original, at, TRUST_ACE_BYTES)?,
-                )?;
+                let mut wanted = Vec::with_capacity(offsets.len());
+                let mut originals = Vec::with_capacity(offsets.len());
+                for (&at, stored_ace) in offsets.iter().zip(&stored.aces) {
+                    placeholder[at] = AUDIT_ACE_TYPE;
+                    placeholder[at + 4..at + 8].copy_from_slice(&stored_ace.mask.to_le_bytes());
+                    wanted.push(TrustAcePlaceholder {
+                        offset: at,
+                        mask: stored_ace.mask,
+                    });
+                    originals.push(span(original, at, TRUST_ACE_BYTES)?);
+                }
+                let temporary_layout =
+                    validate_placeholder(&placeholder, maximum_bytes, &wanted, &originals)?;
                 ensure!(
                     original_layout == temporary_layout,
                     "constructor API placeholder changes descriptor layout"
@@ -246,16 +269,17 @@ fn layout(bytes: &[u8], maximum_bytes: u64) -> Result<Layout> {
     Ok(layout)
 }
 
-/// Return the unique observed trust ACE, refusing every other type-20 shape or
-/// placement. Other already-validated ACE bytes remain uninterpreted and exact.
-fn original_trust_ace(bytes: &[u8], layout: Layout) -> Result<Option<usize>> {
+/// Return the observed trust ACEs in SACL order, refusing every other type-20
+/// shape or placement, more than [`MAX_TRUST_ACES`], and two of one trust
+/// SID. Other already-validated ACE bytes remain uninterpreted and exact.
+fn original_trust_aces(bytes: &[u8], layout: Layout) -> Result<Vec<usize>> {
     for (at, _) in acl_aces(bytes, layout.dacl)? {
         ensure!(
             bytes[at] != TRUST_ACE_TYPE,
             "process-trust ACE occurs in DACL"
         );
     }
-    let mut found = None;
+    let mut found: Vec<usize> = Vec::new();
     for (at, length) in acl_aces(bytes, layout.sacl)? {
         if bytes[at] == TRUST_ACE_TYPE {
             ensure!(
@@ -263,37 +287,51 @@ fn original_trust_ace(bytes: &[u8], layout: Layout) -> Result<Option<usize>> {
                 "process-trust ACE is outside the observed preservation profiles"
             );
             ensure!(
-                found.is_none(),
-                "multiple process-trust ACEs are unsupported"
+                found.len() < MAX_TRUST_ACES,
+                "more process-trust ACEs than the observed profiles carry"
             );
-            found = Some(at);
+            // Its trust SID (bytes 8..24) differs from every earlier one's.
+            for &earlier in &found {
+                ensure!(
+                    span(bytes, earlier + 8, 16)? != span(bytes, at + 8, 16)?,
+                    "two process-trust ACEs of one trust SID are unsupported"
+                );
+            }
+            found.push(at);
         }
     }
     Ok(found)
 }
 
-/// Validate the placeholder on its own, including the exact targeted audit ACE
+/// Validate the placeholder on its own, including each targeted audit ACE
 /// and the absence of any process-trust ACE that native creation could omit.
+/// `originals` are the original trust ACEs' bytes, in the order of `wanted`.
 fn validate_placeholder(
     bytes: &[u8],
     maximum_bytes: u64,
-    wanted_at: usize,
-    wanted_mask: u32,
-    original_ace: &[u8],
+    wanted: &[TrustAcePlaceholder],
+    originals: &[&[u8]],
 ) -> Result<Layout> {
     ensure!(
-        observed_trust_ace(original_ace),
-        "placeholder original ACE is outside the observed profiles"
+        !wanted.is_empty() && wanted.len() == originals.len() && wanted.len() <= MAX_TRUST_ACES,
+        "placeholder trust ACE count differs"
     );
+    for original_ace in originals {
+        ensure!(
+            observed_trust_ace(original_ace),
+            "placeholder original ACE is outside the observed profiles"
+        );
+    }
     let layout = layout(bytes, maximum_bytes)?;
-    let mut matched = false;
+    let mut matched = 0usize;
     for acl in [layout.dacl, layout.sacl] {
         for (at, length) in acl_aces(bytes, acl)? {
             ensure!(
                 bytes[at] != TRUST_ACE_TYPE,
                 "placeholder retains a process-trust ACE"
             );
-            if at == wanted_at {
+            if let Some(index) = wanted.iter().position(|ace| ace.offset == at) {
+                let original_ace = originals[index];
                 let entry = span(bytes, at, length)?;
                 ensure!(
                     acl == layout.sacl
@@ -301,14 +339,17 @@ fn validate_placeholder(
                         && entry[0] == AUDIT_ACE_TYPE
                         && entry[1..4] == original_ace[1..4]
                         && entry[8..] == original_ace[8..]
-                        && dword(entry, 4)? == wanted_mask,
+                        && dword(entry, 4)? == wanted[index].mask,
                     "placeholder audit ACE shape or placement differs"
                 );
-                matched = true;
+                matched += 1;
             }
         }
     }
-    ensure!(matched, "placeholder audit ACE is absent from SACL");
+    ensure!(
+        matched == wanted.len(),
+        "placeholder audit ACE is absent from SACL"
+    );
     Ok(layout)
 }
 
@@ -320,37 +361,41 @@ fn validate_placeholder(
 /// when addition crosses a boundary that is moved by the following rotation.
 /// Hash states become equal immediately after the ACE mask DWORD, so all suffix
 /// bytes, the total hash and the existing SecurityId can remain unchanged.
+/// With a second trust ACE, its mask is solved the same way from the state
+/// the placeholder has reached at it, which is the original's again.
 /// A descriptor without process-trust ACEs returns None after validation.
 pub fn prepare_trust_label_placeholder(
     original: &[u8],
     maximum_bytes: u64,
 ) -> Result<Option<TrustLabelPlaceholder>> {
     let original_layout = layout(original, maximum_bytes)?;
-    let Some(at) = original_trust_ace(original, original_layout)? else {
+    let offsets = original_trust_aces(original, original_layout)?;
+    if offsets.is_empty() {
         return Ok(None);
-    };
-    ensure!(
-        at.is_multiple_of(4),
-        "process-trust ACE is not DWORD aligned"
-    );
-    let prefix_hash = descriptor_hash32(&original[..at])?;
-    let original_header = dword(original, at)?;
-    let audit_header = (original_header & !0xff) | u32::from(AUDIT_ACE_TYPE);
-    let original_state = prefix_hash.rotate_left(3).wrapping_add(original_header);
-    let audit_state = prefix_hash.rotate_left(3).wrapping_add(audit_header);
-    let original_mask = dword(original, at + 4)?;
-    let matched_state = original_state.rotate_left(3).wrapping_add(original_mask);
-    let placeholder_mask = matched_state.wrapping_sub(audit_state.rotate_left(3));
+    }
     let mut placeholder = original.to_vec();
-    placeholder[at] = AUDIT_ACE_TYPE;
-    placeholder[at + 4..at + 8].copy_from_slice(&placeholder_mask.to_le_bytes());
-    let placeholder_layout = validate_placeholder(
-        &placeholder,
-        maximum_bytes,
-        at,
-        placeholder_mask,
-        span(original, at, TRUST_ACE_BYTES)?,
-    )?;
+    let mut aces = Vec::with_capacity(offsets.len());
+    let mut originals = Vec::with_capacity(offsets.len());
+    for &at in &offsets {
+        ensure!(
+            at.is_multiple_of(4),
+            "process-trust ACE is not DWORD aligned"
+        );
+        let original_prefix = descriptor_hash32(&original[..at])?;
+        let placeholder_prefix = descriptor_hash32(&placeholder[..at])?;
+        let original_header = dword(original, at)?;
+        let audit_header = (original_header & !0xff) | u32::from(AUDIT_ACE_TYPE);
+        let original_state = original_prefix.rotate_left(3).wrapping_add(original_header);
+        let audit_state = placeholder_prefix.rotate_left(3).wrapping_add(audit_header);
+        let original_mask = dword(original, at + 4)?;
+        let matched_state = original_state.rotate_left(3).wrapping_add(original_mask);
+        let mask = matched_state.wrapping_sub(audit_state.rotate_left(3));
+        placeholder[at] = AUDIT_ACE_TYPE;
+        placeholder[at + 4..at + 8].copy_from_slice(&mask.to_le_bytes());
+        aces.push(TrustAcePlaceholder { offset: at, mask });
+        originals.push(span(original, at, TRUST_ACE_BYTES)?);
+    }
+    let placeholder_layout = validate_placeholder(&placeholder, maximum_bytes, &aces, &originals)?;
     ensure!(
         original_layout == placeholder_layout,
         "SD layout changed during preparation"
@@ -361,7 +406,10 @@ pub fn prepare_trust_label_placeholder(
             .zip(&placeholder)
             .enumerate()
             .all(|(offset, (a, b))| {
-                a == b || offset == at || (at + 4..at + 8).contains(&offset)
+                a == b
+                    || aces.iter().any(|ace| {
+                        offset == ace.offset || (ace.offset + 4..ace.offset + 8).contains(&offset)
+                    })
             }),
         "placeholder changed bytes outside its ACE type and mask"
     );
@@ -374,8 +422,7 @@ pub fn prepare_trust_label_placeholder(
         original: original.to_vec(),
         placeholder,
         descriptor_hash,
-        ace_offset: at,
-        placeholder_mask,
+        aces,
     }))
 }
 
@@ -390,12 +437,16 @@ pub fn plan_trust_label_restoration(
 ) -> Result<DescriptorPatchPlan> {
     let prepared = prepare_trust_label_placeholder(original, maximum_bytes)?
         .ok_or_else(|| invalid("restoration requires an observed process-trust ACE"))?;
+    let originals = prepared
+        .aces
+        .iter()
+        .map(|ace| span(original, ace.offset, TRUST_ACE_BYTES))
+        .collect::<Result<Vec<_>>>()?;
     validate_placeholder(
         stored_placeholder,
         maximum_bytes,
-        prepared.ace_offset,
-        prepared.placeholder_mask,
-        span(original, prepared.ace_offset, TRUST_ACE_BYTES)?,
+        &prepared.aces,
+        &originals,
     )?;
     ensure!(
         stored_placeholder == prepared.placeholder,
@@ -406,17 +457,27 @@ pub fn plan_trust_label_restoration(
             && descriptor_hash32(stored_placeholder)? == prepared.descriptor_hash,
         "restoration SD length or unchanged descriptor hash differs"
     );
-    let at = prepared.ace_offset;
-    let patch = DescriptorBytePatch {
-        offset: at,
-        before: span(stored_placeholder, at, ACE_PREFIX_BYTES)?.to_vec(),
-        after: span(original, at, ACE_PREFIX_BYTES)?.to_vec(),
-    };
+    // One patch for each trust ACE: its type and mask back.
     let mut restored = stored_placeholder.to_vec();
-    restored[at..at + ACE_PREFIX_BYTES].copy_from_slice(&patch.after);
+    let mut patches = Vec::with_capacity(prepared.aces.len());
+    for ace in &prepared.aces {
+        let at = ace.offset;
+        let patch = DescriptorBytePatch {
+            offset: at,
+            before: span(stored_placeholder, at, ACE_PREFIX_BYTES)?.to_vec(),
+            after: span(original, at, ACE_PREFIX_BYTES)?.to_vec(),
+        };
+        restored[at..at + ACE_PREFIX_BYTES].copy_from_slice(&patch.after);
+        patches.push(patch);
+    }
     let restored_layout = layout(&restored, maximum_bytes)?;
     ensure!(
-        original_trust_ace(&restored, restored_layout)? == Some(at)
+        original_trust_aces(&restored, restored_layout)?
+            == prepared
+                .aces
+                .iter()
+                .map(|ace| ace.offset)
+                .collect::<Vec<_>>()
             && restored == original
             && descriptor_hash32(&restored)? == prepared.descriptor_hash,
         "restoration plan does not reproduce the complete original descriptor"
@@ -426,6 +487,123 @@ pub fn plan_trust_label_restoration(
         descriptor_hash: prepared.descriptor_hash,
         placeholder_sha256: descriptor_sha256(stored_placeholder),
         original_sha256: descriptor_sha256(original),
-        patches: vec![patch],
+        patches,
     })
+}
+
+#[cfg(test)]
+mod two_trust_ace_tests {
+    use super::*;
+
+    /// Security ID 1954 of a Windows 11 26300 volume (2026-12-05), as
+    /// stored: the Store's package folder
+    /// `WindowsApps\Microsoft.WindowsAppRuntime.2_2.7.0.0_x86__8wekyb3d8bbwe\
+    /// microsoft.system.package.metadata\Autogen`. Its SACL holds two
+    /// inherited process-trust ACEs, S-1-19-0-0 (0xffffff) and
+    /// S-1-19-512-4096 (0x1f01a9); its DACL only well-known and capability
+    /// SIDs.
+    const STORE_FOLDER: &str = "0100148c6401000070010000140000004c000000020038000200000014131800ffffff000102000000000013000000000000000014131800a9011f0001020000000000130002000000100000020018010a00000000131800a9001200010200000000000f020000000100000000131800a9001200010200000000000f020000000200000000131800a90012000102000000000005200000002102000000132800ff011f00010600000000000550000000b589fb381984c2cb5c6c236d5700776ec002648700133800a9001200010a00000000000f03000000000400008107aed8d185cf96c0176a3b1aee8470db005fe5e3c781c533949d3afc431f9500131400ff011f0001010000000000051200000000121800a90012000102000000000005200000002002000000131400a900120001010000000000051300000000131400a900120001010000000000051400000000131400a900120001010000000000050c000000010100000000000512000000010100000000000512000000";
+    const MAXIMUM: u64 = 65536;
+
+    fn original() -> Vec<u8> {
+        hex::decode(STORE_FOLDER).unwrap()
+    }
+
+    #[test]
+    fn both_trust_aces_get_placeholders_and_the_hash_is_kept() {
+        let original = original();
+        let prepared = prepare_trust_label_placeholder(&original, MAXIMUM)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.aces.len(), 2);
+        // SACL at 20, its two ACEs at 28 and 52.
+        assert_eq!(
+            prepared
+                .aces
+                .iter()
+                .map(|ace| ace.offset)
+                .collect::<Vec<_>>(),
+            [28, 52]
+        );
+        for ace in &prepared.aces {
+            assert_eq!(prepared.placeholder[ace.offset], AUDIT_ACE_TYPE);
+        }
+        assert!(
+            !prepared.placeholder.contains(&TRUST_ACE_TYPE) || {
+                // No ACE header of type 0x14 remains (other bytes may hold 0x14).
+                let layout = layout(&prepared.placeholder, MAXIMUM).unwrap();
+                original_trust_aces(&prepared.placeholder, layout)
+                    .unwrap()
+                    .is_empty()
+            }
+        );
+        assert_eq!(
+            descriptor_hash32(&prepared.placeholder).unwrap(),
+            descriptor_hash32(&original).unwrap()
+        );
+        assert_eq!(
+            prepared.descriptor_hash,
+            descriptor_hash32(&original).unwrap()
+        );
+    }
+
+    #[test]
+    fn two_patches_restore_the_exact_original() {
+        let original = original();
+        let prepared = prepare_trust_label_placeholder(&original, MAXIMUM)
+            .unwrap()
+            .unwrap();
+        let plan = plan_trust_label_restoration(&prepared.placeholder, &original, MAXIMUM).unwrap();
+        assert_eq!(plan.patches.len(), 2);
+        let mut restored = prepared.placeholder.clone();
+        for patch in &plan.patches {
+            assert_eq!(
+                &restored[patch.offset..patch.offset + 8],
+                patch.before.as_slice()
+            );
+            restored[patch.offset..patch.offset + 8].copy_from_slice(&patch.after);
+        }
+        assert_eq!(restored, original);
+        assert_eq!(plan.descriptor_length, original.len());
+    }
+
+    #[test]
+    fn the_api_view_takes_the_stored_masks() {
+        let original = original();
+        let views = ConstructorSecurityViews::prepare(&original, Some(&original), MAXIMUM)
+            .unwrap()
+            .unwrap();
+        assert_eq!(views.api.as_deref(), Some(views.stored.as_slice()));
+    }
+
+    #[test]
+    fn a_placeholder_that_differs_is_refused() {
+        let original = original();
+        let prepared = prepare_trust_label_placeholder(&original, MAXIMUM)
+            .unwrap()
+            .unwrap();
+        // The second ACE's mask off by one.
+        let mut wrong = prepared.placeholder.clone();
+        wrong[52 + 4] ^= 1;
+        assert!(plan_trust_label_restoration(&wrong, &original, MAXIMUM).is_err());
+        // The second ACE left a trust ACE.
+        let mut kept = prepared.placeholder.clone();
+        kept[52..60].copy_from_slice(&original[52..60]);
+        assert!(plan_trust_label_restoration(&kept, &original, MAXIMUM).is_err());
+    }
+
+    #[test]
+    fn two_trust_aces_of_one_trust_sid_are_refused() {
+        let mut original = original();
+        // The second ACE made a copy of the first (both S-1-19-0-0).
+        let first: Vec<u8> = original[28..52].to_vec();
+        original[52..76].copy_from_slice(&first);
+        let error = prepare_trust_label_placeholder(&original, MAXIMUM).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("two process-trust ACEs of one trust SID"),
+            "{error}"
+        );
+    }
 }

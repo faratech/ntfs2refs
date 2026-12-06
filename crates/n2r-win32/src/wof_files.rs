@@ -26,6 +26,7 @@ pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 const FSCTL_DELETE_EXTERNAL_BACKING: u32 = 0x0009_0314;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
 
 /// A file WOF keeps compressed, with its plain length.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,10 @@ pub struct WofCensus {
     /// Files that could not be asked whether WOF backs them (no access, in
     /// use by a filter that answers no one): likewise not counted.
     pub unasked_files: Vec<PathBuf>,
+    /// Files and directories marked TEMPORARY without a reparse point (a
+    /// caching hint ReFS does not keep; Windows' telemetry marks its
+    /// downloaded settings so), found by the same walk.
+    pub temporary: Vec<PathBuf>,
 }
 
 impl WofCensus {
@@ -165,6 +170,9 @@ pub fn census(root: &Path) -> WofCensus {
                 let path = directory.join(&name);
                 let directory_entry = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
                 let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                if attributes & FILE_ATTRIBUTE_TEMPORARY != 0 && !reparse {
+                    census.temporary.push(path.clone());
+                }
                 if directory_entry {
                     if !reparse {
                         pending.push(path);
@@ -305,11 +313,21 @@ pub fn expand_all(files: &[WofFile]) -> io::Result<Vec<(PathBuf, io::Error)>> {
 mod tests {
     use super::*;
 
+    /// The backup and restore privileges are the process's: a test that
+    /// enables them would change what another sees. One at a time.
+    static PRIVILEGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        PRIVILEGES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// A file `compact /c /exe` compresses is found, expanded and plain
     /// afterwards, with the same contents. Skipped where `compact.exe`
     /// cannot compress there (a file system WOF does not attach to).
     #[test]
     fn a_file_wof_keeps_compressed_is_found_and_expanded() {
+        let _held = one_at_a_time();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("compressible.txt");
         let contents = "ntfs2refs WOF expansion test line\r\n".repeat(64 * 1024);
@@ -341,6 +359,7 @@ mod tests {
     /// backup and restore privileges, and keeps that security.
     #[test]
     fn a_file_only_readable_by_the_administrator_is_expanded_with_the_privileges() {
+        let _held = one_at_a_time();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("guarded.txt");
         std::fs::write(&file, "guarded ".repeat(100_000)).unwrap();
@@ -388,6 +407,7 @@ mod tests {
     /// A read-only file is expanded too and keeps its mark.
     #[test]
     fn a_read_only_file_is_expanded_and_stays_read_only() {
+        let _held = one_at_a_time();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("read-only.txt");
         std::fs::write(&file, "read only ".repeat(100_000)).unwrap();
@@ -413,6 +433,7 @@ mod tests {
 
     #[test]
     fn a_directory_without_wof_files_has_none() {
+        let _held = one_at_a_time();
         let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir(directory.path().join("sub")).unwrap();
         std::fs::write(directory.path().join("sub").join("plain.txt"), b"plain").unwrap();
@@ -420,7 +441,28 @@ mod tests {
         assert!(census.files.is_empty());
         assert!(census.unlisted_directories.is_empty());
         assert!(census.unasked_files.is_empty());
+        assert!(census.temporary.is_empty());
         assert_eq!(census.plain_bytes(), 0);
+    }
+
+    /// The same walk lists what is marked TEMPORARY.
+    #[test]
+    fn a_file_marked_temporary_is_listed() {
+        let _held = one_at_a_time();
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let marked = directory.path().join("settings.json");
+        // FILE_ATTRIBUTE_TEMPORARY at creation.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .open(&marked)
+            .unwrap();
+        std::fs::write(directory.path().join("plain.json"), b"{}").unwrap();
+        let census = census(directory.path());
+        assert_eq!(census.temporary.len(), 1, "{census:?}");
+        assert!(census.temporary[0].ends_with("settings.json"));
     }
 
     /// WOF hides its reparse point on a mounted volume: a file it backs
@@ -428,6 +470,7 @@ mod tests {
     /// own answer finds it.
     #[test]
     fn a_wof_file_is_found_although_its_listing_looks_plain() {
+        let _held = one_at_a_time();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("hidden-backing.txt");
         std::fs::write(&file, "hidden backing ".repeat(100_000)).unwrap();

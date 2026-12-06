@@ -141,7 +141,7 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
     }
     if found.files.is_empty() {
         println!("{letter}: holds no files WOF keeps compressed.");
-        return Ok(false);
+        return offer_temporary(letter, &found.temporary, confirm);
     }
     let compact_os = crate::running_windows::tool("compact.exe", &["/compactos:query"])
         .map(|text| compact_os_on(&text))
@@ -199,13 +199,54 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
             "{}",
             leftover_refusal(letter, &left, expanded)
         );
+        offer_temporary(letter, &found.temporary, confirm)?;
         return Ok(true);
     }
     println!(
         "{} file(s) WOF kept compressed on {letter}: are expanded; none remain.",
         found.files.len()
     );
-    Ok(false)
+    offer_temporary(letter, &found.temporary, confirm)
+}
+
+/// What the run says of the objects marked TEMPORARY.
+pub(crate) fn temporary_question(letter: char, marked: &[PathBuf]) -> String {
+    let shown = marked
+        .iter()
+        .take(3)
+        .map(|path| display(path))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more = if marked.len() > 3 {
+        format!(" and {} more", marked.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "{} object(s) on {letter}: are marked TEMPORARY, a caching hint ReFS does not keep (Windows' telemetry marks its downloaded settings so): {shown}{more}. The conversion can carry them over without that mark, their contents unchanged.",
+        marked.len()
+    )
+}
+
+/// Asks to carry the objects marked TEMPORARY over without the mark: true
+/// where there are some and the user agrees. Errs, with nothing else
+/// changed, where the user declines: such objects refuse the conversion.
+#[cfg(windows)]
+fn offer_temporary(
+    letter: char,
+    marked: &[PathBuf],
+    confirm: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    if marked.is_empty() {
+        return Ok(false);
+    }
+    println!("{}", temporary_question(letter, marked));
+    ensure!(
+        confirm("Carry them over without the TEMPORARY mark? [y/N]")?,
+        "{} object(s) on {letter}: are marked TEMPORARY, which the conversion does not carry over: clear the mark (`attrib` does not; PowerShell's `(Get-Item <path>).Attributes -= 'Temporary'` does), then convert. Nothing else was changed.",
+        marked.len()
+    );
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -266,6 +307,34 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Nothing is written to them."), "{text}");
+    }
+
+    #[test]
+    fn the_temporary_question_names_what_is_marked() {
+        let marked: Vec<PathBuf> = [
+            "utc.app.json",
+            "utc.allow.json",
+            "utc.cert.json",
+            "utc.privacy.json",
+        ]
+        .iter()
+        .map(|name| {
+            PathBuf::from(format!(
+                r"\\?\C:\ProgramData\Microsoft\Diagnosis\DownloadedSettings\{name}"
+            ))
+        })
+        .collect();
+        let text = temporary_question('C', &marked);
+        assert!(
+            text.starts_with("4 object(s) on C: are marked TEMPORARY"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r"C:\ProgramData\Microsoft\Diagnosis\DownloadedSettings\utc.app.json"),
+            "{text}"
+        );
+        assert!(text.contains("and 1 more"), "{text}");
+        assert!(!text.contains(r"\\?\"), "{text}");
     }
 
     #[test]

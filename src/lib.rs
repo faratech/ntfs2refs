@@ -37,6 +37,7 @@ macro_rules! print {
     }};
 }
 
+pub(crate) mod app_control;
 #[cfg(windows)]
 pub(crate) mod artifact_arena;
 pub mod block_io;

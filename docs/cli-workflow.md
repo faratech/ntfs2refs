@@ -812,6 +812,18 @@ leaves the boot order and the machine starts the converted Windows.
   WofCompressedData stream and reparse point. Only such files are made plain
   on a Windows volume; anything else the frozen volume would make plain
   refuses it.
+- **Files marked TEMPORARY** (Windows' telemetry marks its downloaded
+  settings so): ReFS does not keep that caching hint. The run names them and
+  asks to carry them over without it, their contents unchanged.
+- **App Control's origin claims** (`$KERNEL.SMARTLOCKER.ORIGINCLAIM` and the
+  hash kept with it): why Windows trusts a program, written only by the
+  kernel, so the new volume cannot have them; Windows asks again, by the
+  program's reputation, the next time each runs. The run says whether Smart
+  App Control is off, on or evaluating, warns where it or another App Control
+  policy enforces (a program trusted only because of how it was installed may
+  then be blocked until it is allowed or installed again), and asks to leave
+  them behind. Other `$Kernel` attributes than these and code integrity's
+  purge caches still refuse the volume.
 - **Hibernation:** a volume with a hibernation file (which Fast Startup keeps)
   is not converted. Before it changes anything the run says so and asks to
   turn hibernation off (`powercfg /hibernate off`, which deletes the file);
@@ -829,7 +841,10 @@ leaves the boot order and the machine starts the converted Windows.
 Without `--scratch-directory` the run works on the Windows disk itself. Before
 anything changes it says how much it needs and asks:
 
-- It shrinks `C:` and makes one working partition (`N2R_WORK`) in the space.
+- It shrinks `C:` and makes one working partition (`N2R_WORK`) in the space,
+  shrinking by up to 63 MiB more so that `C:` is left a whole number of
+  64 MiB units long (ReFS covers whole units; the recovery environment then
+  has no geometry shrink to make, and `--diagnose` can run).
   Its size follows the number of file records of `C:` (44 KiB each and
   10 GiB; about 17 GiB for a volume of 150,000 files with `--verify fast`), not
   the bytes in use. `C:` must keep free besides what the new file system needs

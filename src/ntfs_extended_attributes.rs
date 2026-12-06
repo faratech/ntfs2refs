@@ -288,9 +288,23 @@ fn set_digest(set: &Set) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// App Control's origin claim on a file and the hash cached with it
+/// (`$KERNEL.SMARTLOCKER.ORIGINCLAIM`, `$KERNEL.SMARTLOCKER.HASH`): why it
+/// trusts the file (a managed installer wrote it, or it inherited an
+/// installer's reputation), kept so that it need not ask again. Only the
+/// kernel writes them, so a new volume cannot have them; without them
+/// Windows asks again the next time the file runs. 54,476 files of a
+/// Windows 11 26300 volume carried one (2026-12-05).
+pub(crate) fn is_origin_claim(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"$KERNEL.SMARTLOCKER.ORIGINCLAIM")
+        || name.eq_ignore_ascii_case(b"$KERNEL.SMARTLOCKER.HASH")
+}
+
 /// The caller must hold the actual Windows inspection and alias domain. These
 /// user-mode-unsettable kernel caches remain archived as source facts, while
 /// every ordinary target EA retains its exact flags, name bytes and value.
+/// App Control's origin claims are left behind likewise where the user
+/// agreed (`plain_consent::origin_claims_dropped`), and refused otherwise.
 pub(crate) fn windows_target_projection(
     file: &FileInventory,
 ) -> Result<(Set, Option<WindowsKernelPurgeEaNormalization>)> {
@@ -303,6 +317,7 @@ pub(crate) fn windows_target_projection(
     // present after the next starts). Like the purge caches it is kernel
     // state, not set from user mode, and comes back by itself.
     const CF_DO_NOT_CONVERT: &[u8] = b"$Kernel.CFDoNotConvert";
+    let origin_claims = crate::plain_consent::origin_claims_dropped();
     let raw = file_set(file)?;
     let mut omitted_count = 0usize;
     for entry in &raw.entries {
@@ -317,12 +332,18 @@ pub(crate) fn windows_target_projection(
                     .get(..PURGE.len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PURGE));
             let hive_mark = entry.name.eq_ignore_ascii_case(CF_DO_NOT_CONVERT);
+            let origin_claim = is_origin_claim(&entry.name);
             ensure!(
-                entry.flags == 0 && (purge_cache || hive_mark),
-                "Windows target EA projection refuses an unsupported $Kernel name or flags at FILE {}: {:?} (flags {:#x})",
+                entry.flags == 0 && (purge_cache || hive_mark || origin_claims && origin_claim),
+                "Windows target EA projection refuses an unsupported $Kernel name or flags at FILE {}: {:?} (flags {:#x}){}",
                 file.record_number,
                 String::from_utf8_lossy(&entry.name),
-                entry.flags
+                entry.flags,
+                if origin_claim {
+                    ": an App Control origin claim, which only the kernel writes and the conversion carries over only where the user agreed to leave such claims behind"
+                } else {
+                    ""
+                }
             );
             omitted_count += 1;
         }

@@ -121,3 +121,49 @@ fn default_scope_accounts_logs_and_refuses_user_or_deferred_transaction_state() 
     bad.files[6].streams.push(duplicate);
     assert!(ntfs_transactions::inspect_scope(&bad).is_err());
 }
+
+/// CLFS numbers the default log's containers on as the log cycles: a
+/// Windows 11 volume in use for a while had containers 4 and 9
+/// (2026-12-05), not the 1 and 2 of a new installation. Any two are the
+/// default log's; one, or a third, is not.
+#[test]
+fn the_default_log_s_containers_are_recognized_whatever_their_numbers() {
+    let mut raw = fixture();
+    for (record, number) in [(23, 4u64), (24, 9)] {
+        let file = raw
+            .files
+            .iter_mut()
+            .find(|f| f.record_number == record)
+            .unwrap();
+        file.names = vec![name(&format!("$TxfLogContainer{number:020}"), 18)];
+    }
+    let scope = ntfs_transactions::inspect_scope(&raw).unwrap();
+    assert_eq!(scope.default_log_records.len(), 4);
+    assert!(scope.default_log_records.contains(&23) && scope.default_log_records.contains(&24));
+
+    // A third container.
+    let mut three = raw.clone();
+    let mut third = three
+        .files
+        .iter()
+        .find(|f| f.record_number == 24)
+        .unwrap()
+        .clone();
+    third.record_number = 25;
+    third.names = vec![name("$TxfLogContainer00000000000000000011", 18)];
+    three.files.push(third);
+    let error = ntfs_transactions::inspect_scope(&three).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("3 container(s), not 2"),
+        "{error:#}"
+    );
+
+    // Not 20 digits: not a container, and not the default log's.
+    let mut odd = raw;
+    odd.files
+        .iter_mut()
+        .find(|f| f.record_number == 24)
+        .unwrap()
+        .names = vec![name("$TxfLogContainer9", 18)];
+    assert!(ntfs_transactions::inspect_scope(&odd).is_err());
+}

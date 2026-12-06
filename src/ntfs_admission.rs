@@ -2360,6 +2360,18 @@ pub fn internal_role(raw: &ntfs::NtfsInspection, f: &FileInventory) -> Option<St
     internal_role_with_path(f, || path(raw, f))
 }
 
+/// The prefix of a container of the default resource manager's TxF log.
+pub(crate) const TXF_LOG_CONTAINER: &str = "$Extend\\$RmMetadata\\$TxfLog\\$TxfLogContainer";
+
+/// Whether `path` names a container of the default resource manager's TxF
+/// log: its prefix and a 20-digit number. A newly installed Windows has
+/// containers 1 and 2; CLFS numbers them on as the log cycles, and a
+/// Windows 11 volume in use for a while had 4 and 9 (2026-12-05).
+pub(crate) fn is_txf_log_container(path: &str) -> bool {
+    path.strip_prefix(TXF_LOG_CONTAINER)
+        .is_some_and(|number| number.len() == 20 && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Shared exact identity/attribute rules. Only path lookup differs between the
 /// historical inline inventory and the complete paged source domain.
 fn internal_role_with_path(
@@ -2443,6 +2455,9 @@ fn internal_role_with_path(
         return None;
     }
     let joined = p.join("\\");
+    if is_txf_log_container(&joined) {
+        return (!f.is_directory).then_some(joined);
+    }
     let directory = match joined.as_str() {
         "$Extend\\$Quota"
         | "$Extend\\$ObjId"
@@ -2450,9 +2465,7 @@ fn internal_role_with_path(
         | "$Extend\\$UsnJrnl"
         | "$Extend\\$RmMetadata\\$Repair"
         | "$Extend\\$RmMetadata\\$TxfLog\\$Tops"
-        | "$Extend\\$RmMetadata\\$TxfLog\\$TxfLog.blf"
-        | "$Extend\\$RmMetadata\\$TxfLog\\$TxfLogContainer00000000000000000001"
-        | "$Extend\\$RmMetadata\\$TxfLog\\$TxfLogContainer00000000000000000002" => false,
+        | "$Extend\\$RmMetadata\\$TxfLog\\$TxfLog.blf" => false,
         "$Extend\\$RmMetadata"
         | "$Extend\\$Deleted"
         | "$Extend\\$RmMetadata\\$TxfLog"
@@ -2849,9 +2862,18 @@ pub(crate) fn user_issues_with_context_alias_scope(
             || (!f.is_directory && (f.streams.len() != 1 || f.streams[0].logical_size != 0))
             // Extended attributes beside a reparse point are what the
             // Windows Subsystem for Linux keeps owner and mode in; with any
-            // other kind of point they are not something Windows makes.
+            // other kind of point they are not something Windows makes, but
+            // for the kernel's own (code integrity's caches, App Control's
+            // origin claims on a link run as a program: rustup's), which a
+            // Windows volume's projection leaves behind as it does for any
+            // file. What is left is what counts.
             || (!n2r_win32::reparse_layout::is_wsl_tag(point.tag())
-                && crate::ntfs_extended_attributes::file_set(f).is_ok_and(|ea| !ea.is_empty()))
+                && if windows_alias_paths_preserved {
+                    crate::ntfs_extended_attributes::windows_target_projection(f)
+                        .map_or(true, |(target, _)| !target.is_empty())
+                } else {
+                    crate::ntfs_extended_attributes::file_set(f).is_ok_and(|ea| !ea.is_empty())
+                })
         {
             issues.push(
                 "its reparse point is of a kind the converter does not recreate, or comes with data or extended attributes".into(),

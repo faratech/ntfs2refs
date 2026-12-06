@@ -127,6 +127,12 @@ pub struct DriveArgs {
     /// nothing else (`plain_consent::agree_wof_only`).
     #[arg(long, hide = true, requires = "windows_boot_volume")]
     pub plain_wof_files: bool,
+    /// Set by the running-Windows route in its recovery environment: the
+    /// user agreed before the restart that App Control's origin claims,
+    /// which only the kernel writes, are left behind
+    /// (`plain_consent::agree_to_drop_origin_claims`).
+    #[arg(long, hide = true, requires = "windows_boot_volume")]
+    pub drop_origin_claims: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -615,6 +621,9 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         if args.plain_wof_files {
             crate::plain_consent::agree_wof_only();
         }
+        if args.drop_origin_claims {
+            crate::plain_consent::agree_to_drop_origin_claims();
+        }
         if let Some(record) = &args.same_disk_record {
             n2r_win32::same_disk::resume(record)
                 .and_then(|_| n2r_win32::same_disk::settle())
@@ -1066,6 +1075,13 @@ mod windows {
         } else {
             crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?
         };
+        // App Control's origin claims, which only the kernel writes: said,
+        // with a warning where something enforces them, and asked.
+        let drop_origin_claims = if data_volume {
+            false
+        } else {
+            crate::app_control::offer(letter, &mut |prompt| confirm(prompt))?
+        };
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything
@@ -1395,6 +1411,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             windows_partition_offset: selected.partition.offset_bytes,
             running_windows_build,
             plain_wof_files,
+            drop_origin_claims,
         })?;
         *carved = false;
         Ok(0)

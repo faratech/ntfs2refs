@@ -742,6 +742,20 @@ pub struct SdsRangeSummary {
     pub sha256: String,
 }
 
+/// How much of a pair's primary half holds descriptors, of the `primary`
+/// bytes the stream has there, where its mirror half has `mirror`: all of
+/// them where the mirror is whole; where the stream ends inside the mirror
+/// half (its last pair), only what the mirror covers. NTFS writes each
+/// descriptor to both halves and grows the stream to the end of the last
+/// mirror copy, so the primary past that has never been written and holds
+/// whatever its clusters held before: on a 10 TB Windows 11 volume 95% full,
+/// 126,514 nonzero bytes of it after the last descriptor, while all 2,924
+/// $SII entries ended at the mirror's extent (2026-12-05). A descriptor an
+/// index names there has no mirror and still fails (`descriptor_at`).
+fn primary_extent(primary: usize, mirror: usize) -> usize {
+    primary.min(mirror)
+}
+
 /// Visit every primary descriptor and verify its exact mirror with two fixed
 /// 256-KiB windows. Unlike the legacy slice reader, no SDS-sized allocation or
 /// aggregate descriptor collection is needed. ID/index closure is caller-owned.
@@ -776,12 +790,15 @@ pub fn scan_sds_range(
             source.read_exact_at(mirror_base, &mut mirror[..second])?;
             digest.update(&mirror[..second]);
         }
+        // Full pairs are read to the end of their primary half; the last,
+        // whose mirror is partial, only as far as its mirror goes.
+        let extent = primary_extent(first, second);
         let mut at = 0usize;
-        while at.checked_add(20).is_some_and(|end| end <= first) {
+        while at.checked_add(20).is_some_and(|end| end <= extent) {
             if primary[at..at + 20].iter().all(|byte| *byte == 0) {
                 break;
             }
-            if let Some(n) = freed_slot(&primary[at..first]) {
+            if let Some(n) = freed_slot(&primary[at..extent]) {
                 ensure!(
                     at.checked_add(n).is_some_and(|end| end <= second)
                         && primary[at..at + n] == mirror[at..at + n],
@@ -802,7 +819,7 @@ pub fn scan_sds_range(
                 .with_context(|| format!("$Secure:$SDS record at byte {}", base + at as u64))?;
             let n = usize::try_from(h.length)?;
             ensure!(
-                h.offset == base + at as u64 && n <= first - at,
+                h.offset == base + at as u64 && n <= extent - at,
                 "SDS header position/record boundary differs"
             );
             ensure!(
@@ -833,7 +850,9 @@ pub fn scan_sds_range(
                 & !15;
         }
         ensure!(
-            primary[at.min(first)..first].iter().all(|byte| *byte == 0),
+            primary[at.min(extent)..extent]
+                .iter()
+                .all(|byte| *byte == 0),
             "unparsed nonzero SDS primary tail"
         );
         ensure!(
@@ -1204,7 +1223,10 @@ fn sds_records(bytes: &[u8]) -> Result<BTreeMap<u32, (Header, &[u8])>> {
     let mut records = BTreeMap::new();
     let mut descriptor_bytes = 0usize;
     for base in (0..bytes.len()).step_by(PAIR) {
-        let end = (base + HALF).min(bytes.len());
+        let primary_end = (base + HALF).min(bytes.len());
+        let mirror = (base + PAIR).min(bytes.len()).saturating_sub(base + HALF);
+        // As `scan_sds_range`: the last pair only as far as its mirror goes.
+        let end = base + primary_extent(primary_end - base, mirror);
         let mut at = base;
         while at + 20 <= end {
             if bytes[at..at + 20].iter().all(|v| *v == 0) {
@@ -1487,6 +1509,74 @@ mod freed_slot_tests {
         put(&mut sds, 112, &freed);
         put(&mut sds, 208, &record(208, 261, &descriptor(76)));
         sds
+    }
+
+    /// Bytes no descriptor was written to, as the clusters held them before:
+    /// not zeros (a xorshift sequence, fixed for the test).
+    fn leftovers(bytes: &mut [u8]) {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 24) as u8 | 1;
+        }
+    }
+
+    /// The last pair of a stream that ends inside its mirror half: one
+    /// descriptor mirrored, the stream ending at its mirror's end, and the
+    /// primary after it holding what its clusters held before (as the
+    /// stream of a 10 TB Windows 11 volume 95% full did, 2026-12-05).
+    fn partial_last_pair() -> Vec<u8> {
+        let first = record(0, 256, &descriptor(80));
+        let mut sds = vec![0u8; HALF + first.len()];
+        put(&mut sds, 0, &first);
+        leftovers(&mut sds[first.len().next_multiple_of(16)..HALF]);
+        sds
+    }
+
+    #[test]
+    fn the_primary_past_the_last_mirror_is_not_read() {
+        let sds = partial_last_pair();
+        let summary = scan_sds_range(&Bytes(sds.clone()), budget(), |_, _| Ok(())).unwrap();
+        assert_eq!(summary.records, 1);
+        assert_eq!(
+            sds_records(&sds)
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [256]
+        );
+    }
+
+    #[test]
+    fn a_full_pair_s_primary_tail_still_has_to_be_zero() {
+        // The same leftovers in the first pair's primary, with a whole
+        // mirror after it: refused, as before.
+        let mut sds = vec![0u8; PAIR + 4096];
+        put(&mut sds, 0, &record(0, 256, &descriptor(80)));
+        leftovers(&mut sds[112..HALF]);
+        let error = scan_sds_range(&Bytes(sds.clone()), budget(), |_, _| Ok(())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("$Secure:$SDS record at byte 112"),
+            "{error:#}"
+        );
+        assert!(sds_records(&sds).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_named_past_the_last_mirror_is_still_refused() {
+        // A descriptor the index names where the primary is not mirrored.
+        let mut sds = partial_last_pair();
+        let named = record(4096, 300, &descriptor(60));
+        sds[4096..4096 + named.len()].copy_from_slice(&named);
+        let wanted = header(&named[..20]).unwrap();
+        let error = descriptor_at(&Bytes(sds), &wanted, 65536).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("indexed SDS mirror is absent"),
+            "{error:#}"
+        );
     }
 
     #[test]

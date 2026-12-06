@@ -147,12 +147,12 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
             remaining.len()
         );
     }
-    let mut failed = Vec::new();
-    for file in &remaining {
-        if let Err(error) = wof_files::expand(&file.path) {
-            failed.push((file.path.clone(), error.to_string()));
-        }
-    }
+    // With the backup and restore privileges, as Windows' servicing reaches
+    // the files TrustedInstaller keeps (the Store's packages).
+    let failed: Vec<(PathBuf, String)> = wof_files::expand_all(&remaining)?
+        .into_iter()
+        .map(|(path, error)| (path, error.to_string()))
+        .collect();
     let left: Vec<(PathBuf, String)> = wof_files::census(&root)
         .files
         .into_iter()

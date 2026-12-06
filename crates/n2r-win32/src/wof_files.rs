@@ -24,7 +24,6 @@ use windows_sys::Win32::{
 /// IO_REPARSE_TAG_WOF.
 pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 const FSCTL_DELETE_EXTERNAL_BACKING: u32 = 0x0009_0314;
-const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -127,6 +126,10 @@ pub fn wof_backed(path: &Path) -> io::Result<bool> {
 /// lead to is not on this directory's volume, or is walked where it is.
 /// Each file is asked (`wof_backed`), since a listing does not show it.
 pub fn census(root: &Path) -> WofCensus {
+    // Where they are held, the backup and restore privileges let a file
+    // TrustedInstaller keeps be asked too; without them it is counted as
+    // not asked.
+    let _privileges = backup_restore().ok();
     let mut census = WofCensus::default();
     let mut pending = vec![verbatim(root)];
     while let Some(directory) = pending.pop() {
@@ -240,24 +243,56 @@ pub fn expand(path: &Path) -> io::Result<()> {
 fn expand_once(path: &Path) -> io::Result<()> {
     match delete_backing(path) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let metadata = std::fs::metadata(&path)?;
-            let mut permissions = metadata.permissions();
-            {
-                use std::os::windows::fs::MetadataExt;
-                if metadata.file_attributes() & FILE_ATTRIBUTE_READONLY == 0 {
-                    return Err(error);
-                }
+            // The read-only mark is changed through a handle opened with
+            // backup semantics (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+            // SYNCHRONIZE), so that a file whose security admits only
+            // TrustedInstaller is reached as the expansion reaches it.
+            let attributes = OpenOptions::new()
+                .access_mode(0x0010_0180)
+                .share_mode(7)
+                .custom_flags(0x0200_0000)
+                .open(path)?;
+            let mut permissions = attributes.metadata()?.permissions();
+            if !permissions.readonly() {
+                return Err(error);
             }
             #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
-            std::fs::set_permissions(&path, permissions.clone())?;
-            let expanded = delete_backing(&path);
+            attributes.set_permissions(permissions.clone())?;
+            let expanded = delete_backing(path);
             permissions.set_readonly(true);
-            let restored = std::fs::set_permissions(&path, permissions);
+            let restored = attributes.set_permissions(permissions);
             expanded.and(restored)
         }
         other => other,
     }
+}
+
+/// Backup and restore privileges, enabled while files are asked and
+/// expanded: with them, backup semantics reach a file whose security admits
+/// only TrustedInstaller (`C:\Program Files\WindowsApps`, where the Store
+/// keeps packages WOF compresses; 8,742 such files were denied to an
+/// administrator without them, 2026-12-05). Restored when dropped.
+pub struct BackupRestore(#[allow(dead_code)] crate::attestation_native::Privileges);
+
+/// Enables the backup and restore privileges an administrator holds.
+pub fn backup_restore() -> io::Result<BackupRestore> {
+    crate::attestation_native::Privileges::enable_for(&["SeBackupPrivilege", "SeRestorePrivilege"])
+        .map(BackupRestore)
+}
+
+/// Expands every file of `files`, with the backup and restore privileges
+/// enabled for the batch; the files that could not be expanded, with why.
+pub fn expand_all(files: &[WofFile]) -> io::Result<Vec<(PathBuf, io::Error)>> {
+    let _privileges = backup_restore()?;
+    Ok(files
+        .iter()
+        .filter_map(|file| {
+            expand(&file.path)
+                .err()
+                .map(|error| (file.path.clone(), error))
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -293,6 +328,55 @@ mod tests {
         expand(&before.files[0].path).unwrap();
         assert!(census(directory.path()).files.is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+    }
+
+    /// A file whose security lets an administrator only read it (as
+    /// TrustedInstaller keeps the Store's packages) is expanded with the
+    /// backup and restore privileges, and keeps that security.
+    #[test]
+    fn a_file_only_readable_by_the_administrator_is_expanded_with_the_privileges() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("guarded.txt");
+        std::fs::write(&file, "guarded ".repeat(100_000)).unwrap();
+        let compressed = std::process::Command::new("compact.exe")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        if !compressed.status.success() || !wof_backed(&file).unwrap() {
+            eprintln!("WOF does not back files here; nothing to check");
+            return;
+        }
+        // Everyone may read; no one may write: what an administrator meets
+        // under C:\Program Files\WindowsApps.
+        let path = file.to_string_lossy().into_owned();
+        let guard = std::process::Command::new("icacls.exe")
+            .args([path.as_str(), "/inheritance:r", "/grant:r", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(guard.status.success(), "{guard:?}");
+        assert!(delete_backing(&verbatim(&file)).is_err());
+
+        let failed = expand_all(&[WofFile {
+            path: file.clone(),
+            plain_bytes: 0,
+        }])
+        .unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(!wof_backed(&file).unwrap());
+        let acl = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&acl.stdout).contains("Everyone:(R)"),
+            "{acl:?}"
+        );
+        // Give the temporary directory back its deletion.
+        std::process::Command::new("icacls.exe")
+            .args([path.as_str(), "/grant", "*S-1-1-0:(F)"])
+            .output()
+            .unwrap();
     }
 
     /// A read-only file is expanded too and keeps its mark.

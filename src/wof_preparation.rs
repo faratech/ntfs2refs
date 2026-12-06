@@ -122,10 +122,15 @@ fn display(path: &Path) -> String {
 /// Those it cannot expand in place (a trust label keeps the Store's
 /// packages from being written; a file in use) the conversion can make
 /// plain instead, if the user agrees to that too: then true, which the run
-/// hands to its recovery environment (`--plain-wof-files`). Errs, with
-/// nothing changed, where the user declines or the volume has no room.
+/// hands to its recovery environment (`--plain-wof-files`), with what their
+/// plain copies take: the conversion keeps each in its working storage, so
+/// the run gives that storage as much more. Errs, with nothing changed,
+/// where the user declines or the volume has no room.
 #[cfg(windows)]
-pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>) -> Result<bool> {
+pub(crate) fn offer(
+    letter: char,
+    confirm: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<(bool, u64)> {
     use n2r_win32::wof_files;
     let root = PathBuf::from(format!(r"{letter}:\"));
     println!(
@@ -141,7 +146,7 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
     }
     if found.files.is_empty() {
         println!("{letter}: holds no files WOF keeps compressed.");
-        return offer_temporary(letter, &found.temporary, confirm);
+        return Ok((offer_temporary(letter, &found.temporary, confirm)?, 0));
     }
     let compact_os = crate::running_windows::tool("compact.exe", &["/compactos:query"])
         .map(|text| compact_os_on(&text))
@@ -179,7 +184,10 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
         .into_iter()
         .map(|(path, error)| (path, error.to_string()))
         .collect();
-    let left: Vec<(PathBuf, String)> = wof_files::census(&root)
+    let still = wof_files::census(&root);
+    // What their plain copies take in the conversion's working storage.
+    let copy_bytes = still.plain_bytes();
+    let left: Vec<(PathBuf, String)> = still
         .files
         .into_iter()
         .map(|file| {
@@ -200,13 +208,13 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
             leftover_refusal(letter, &left, expanded)
         );
         offer_temporary(letter, &found.temporary, confirm)?;
-        return Ok(true);
+        return Ok((true, copy_bytes));
     }
     println!(
         "{} file(s) WOF kept compressed on {letter}: are expanded; none remain.",
         found.files.len()
     );
-    offer_temporary(letter, &found.temporary, confirm)
+    Ok((offer_temporary(letter, &found.temporary, confirm)?, 0))
 }
 
 /// What the run says of the objects marked TEMPORARY.

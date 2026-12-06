@@ -1070,8 +1070,10 @@ mod windows {
         // and before anything else is changed.
         // Those it cannot expand in place the conversion makes plain, where
         // the user agrees: the recovery environment is told so.
-        let plain_wof_files = if data_volume {
-            false
+        // The plain copies of those are kept in the working storage, which
+        // is given as much more (`wof_copy_bytes`).
+        let (plain_wof_files, wof_copy_bytes) = if data_volume {
+            (false, 0)
         } else {
             crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?
         };
@@ -1194,7 +1196,15 @@ mod windows {
         let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
             Some(scratch) => (scratch, inventory, args.boot_partition),
             None => {
-                let working = crate::same_disk_carve::working_bytes(carve_source, working_kind);
+                // What a run needs, and the plain copies of the files WOF
+                // keeps compressed that it makes plain, rounded up per file
+                // to a cluster and given a tenth more for the store's own.
+                let working = crate::same_disk_carve::working_bytes(carve_source, working_kind)
+                    .saturating_add(
+                        wof_copy_bytes
+                            .saturating_add(wof_copy_bytes / 10)
+                            .saturating_add(64 << 20),
+                    );
                 let carve = crate::same_disk_carve::carve_bytes(working);
                 let (donor_free, donor_source) = if donor == letter {
                     (windows_space.total_free_bytes, carve_source)

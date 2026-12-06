@@ -815,8 +815,9 @@ leaves the boot order and the machine starts the converted Windows.
 - **Files marked TEMPORARY** (Windows' telemetry marks its downloaded
   settings so): ReFS does not keep that caching hint. The run names them and
   asks to carry them over without it, their contents unchanged.
-- **App Control's origin claims** (`$KERNEL.SMARTLOCKER.ORIGINCLAIM` and the
-  hash kept with it): why Windows trusts a program, written only by the
+- **App Control's SmartLocker records** (`$KERNEL.SMARTLOCKER.*`: its origin
+  claim, the hash kept with it, an installer's uninstall strings): why
+  Windows trusts a program, written only by the
   kernel, so the new volume cannot have them; Windows asks again, by the
   program's reputation, the next time each runs. The run says whether Smart
   App Control is off, on or evaluating, warns where it or another App Control

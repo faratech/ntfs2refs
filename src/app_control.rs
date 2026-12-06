@@ -69,7 +69,7 @@ pub(crate) fn enforced_policies(listing: &str) -> Vec<String> {
 /// What the run says before it asks.
 pub(crate) fn question(letter: char, sac: SmartAppControl, enforced: &[String]) -> String {
     let mut text = format!(
-        "Files on {letter}: can carry App Control's origin claims ($KERNEL.SMARTLOCKER.ORIGINCLAIM and its hash): why Windows trusts a program, kept by the kernel, which only the kernel writes. The converted volume cannot have them; without them Windows asks again, by the program's reputation, the next time each runs. Smart App Control is {}.",
+        "Files on {letter}: can carry App Control's SmartLocker records ($KERNEL.SMARTLOCKER.ORIGINCLAIM, its hash, an installer's uninstall strings): why Windows trusts a program, kept by the kernel, which only the kernel writes. The converted volume cannot have them; without them Windows asks again, by the program's reputation, the next time each runs. Smart App Control is {}.",
         sac.describe()
     );
     if sac == SmartAppControl::On || !enforced.is_empty() {

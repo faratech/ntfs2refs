@@ -288,16 +288,17 @@ fn set_digest(set: &Set) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-/// App Control's origin claim on a file and the hash cached with it
-/// (`$KERNEL.SMARTLOCKER.ORIGINCLAIM`, `$KERNEL.SMARTLOCKER.HASH`): why it
-/// trusts the file (a managed installer wrote it, or it inherited an
-/// installer's reputation), kept so that it need not ask again. Only the
-/// kernel writes them, so a new volume cannot have them; without them
-/// Windows asks again the next time the file runs. 54,476 files of a
-/// Windows 11 26300 volume carried one (2026-12-05).
+/// App Control's SmartLocker records on a file (`$KERNEL.SMARTLOCKER.*`, the
+/// purge caches apart): its origin claim, why App Control trusts the file (a
+/// managed installer wrote it, or it inherited an installer's reputation),
+/// the hash kept with it, and what it notes of an installer's uninstall
+/// strings. Only the kernel writes them, so a new volume cannot have them;
+/// without them Windows asks again the next time the file runs. On a
+/// Windows 11 26300 volume (2026-12-05) 72,659 files carried ORIGINCLAIM,
+/// 66,268 HASH and 2 installers UNINSTALLSTRINGS.
 pub(crate) fn is_origin_claim(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"$KERNEL.SMARTLOCKER.ORIGINCLAIM")
-        || name.eq_ignore_ascii_case(b"$KERNEL.SMARTLOCKER.HASH")
+    const SMARTLOCKER: &[u8] = b"$KERNEL.SMARTLOCKER.";
+    name.len() > SMARTLOCKER.len() && name[..SMARTLOCKER.len()].eq_ignore_ascii_case(SMARTLOCKER)
 }
 
 /// The caller must hold the actual Windows inspection and alias domain. These
@@ -368,4 +369,33 @@ pub(crate) fn windows_target_projection(
         omitted,
     };
     Ok((target, Some(normalization)))
+}
+
+#[cfg(test)]
+mod origin_claim_tests {
+    use super::is_origin_claim;
+
+    /// The SmartLocker records a Windows 11 26300 volume carried
+    /// (2026-12-05), any case; not the purge caches, which are left behind
+    /// anyway, and no other $Kernel name.
+    #[test]
+    fn app_control_s_smartlocker_records_are_its_origin_claims() {
+        for name in [
+            "$KERNEL.SMARTLOCKER.ORIGINCLAIM",
+            "$KERNEL.SMARTLOCKER.HASH",
+            "$KERNEL.SMARTLOCKER.UNINSTALLSTRINGS",
+            "$Kernel.SmartLocker.OriginClaim",
+        ] {
+            assert!(is_origin_claim(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "$KERNEL.SMARTLOCKER.",
+            "$KERNEL.PURGE.SMARTLOCKER.VALID",
+            "$KERNEL.CFDONOTCONVERT",
+            "$CI.CATALOGHINT",
+            "SMARTLOCKER.ORIGINCLAIM",
+        ] {
+            assert!(!is_origin_claim(name.as_bytes()), "{name}");
+        }
+    }
 }

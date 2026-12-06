@@ -932,6 +932,20 @@ pub fn parse_stream_entries_with_limit(bytes: &[u8], maximum: usize) -> Result<V
     Ok(entries)
 }
 
+/// The flags of a DATA attribute that is compressed and marked sparse.
+const COMPRESSED_SPARSE: u16 = 0x8001;
+
+/// Whether a segment of a DATA stream has its leader's form. A continuation
+/// of a compressed stream may also carry the sparse bit: a compressed
+/// stream already has its holes, and NTFS keeps its form on the leader.
+fn segment_form_matches(leader: &AttributeInventory, segment: &AttributeInventory) -> bool {
+    segment.flags == leader.flags
+        || leader.flags == 1
+            && segment.flags == COMPRESSED_SPARSE
+            && segment.lowest_vcn > 0
+            && segment.compression_unit == 0
+}
+
 fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Result<()> {
     ensure!(
         ((if complete_file { 1 } else { 16 })..=RECORD_MASK).contains(&record.record_number)
@@ -960,11 +974,23 @@ fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Resul
             && attribute.flags == 0x8000
             && !attribute.resident
             && attribute.compression_unit <= 4;
+        // A continuation of a compressed stream that still carries the
+        // sparse bit (0x8001, no unit): NTFS keeps the stream's form on its
+        // leader. Seen on a file WOF had kept in a compressed folder and
+        // that was expanded: leader 0x1, continuations 0x8001 (2026-12-05).
+        // The merge holds it to a compressed leader.
+        let compressed_continuation = complete_file
+            && attribute.type_code == 0x80
+            && attribute.flags == COMPRESSED_SPARSE
+            && !attribute.resident
+            && attribute.lowest_vcn > 0
+            && attribute.compression_unit == 0;
         ensure!(
             instances.insert(attribute.instance)
                 && (attribute.flags == 0 && attribute.compression_unit == 0
                     || encoded_data
-                    || sparse_data)
+                    || sparse_data
+                    || compressed_continuation)
                 && (attribute.type_code == 0x80
                     || complete_file && matches!(attribute.type_code, 0x90 | 0xa0 | 0xb0 | 0x100)
                     || attribute.name_utf16.is_empty()),
@@ -1278,7 +1304,7 @@ fn assemble_attributes_inner(
             for (_, segment) in &segments {
                 ensure!(
                     !segment.resident
-                        && segment.flags == leader.flags
+                        && segment_form_matches(leader, segment)
                         && (segment.compression_unit == leader.compression_unit
                             || (compressed || sparse)
                                 && segment.lowest_vcn > 0

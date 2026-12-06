@@ -587,3 +587,113 @@ mod extend_attribute_list_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod compressed_continuation_tests {
+    use super::*;
+
+    // C:\Windows\servicing\Sessions\Sessions.back.xml of a Windows 11 26300
+    // volume (2026-12-05), as on disk, after WOF's backing was removed from
+    // it in its compressed folder: FILE 65591 with its attribute list; its
+    // DATA leader in FILE 161125 (0x1, unit 4, VCN 0..1190) and two
+    // continuations still marked sparse (0x8001, no unit) in FILE 399991
+    // (VCN 1191..2383) and FILE 399992 (VCN 2384..3727).
+    const BASE: &[u8] = include_bytes!(
+        "../tests/fixtures/ntfs-compressed-continuation-sparse-bit/raw-record-65591.bin"
+    );
+    const LEADER: &[u8] = include_bytes!(
+        "../tests/fixtures/ntfs-compressed-continuation-sparse-bit/raw-record-161125.bin"
+    );
+    const SECOND: &[u8] = include_bytes!(
+        "../tests/fixtures/ntfs-compressed-continuation-sparse-bit/raw-record-399991.bin"
+    );
+    const THIRD: &[u8] = include_bytes!(
+        "../tests/fixtures/ntfs-compressed-continuation-sparse-bit/raw-record-399992.bin"
+    );
+
+    fn geometry() -> NtfsGeometry {
+        let total_sectors = 21_472_552_959;
+        NtfsGeometry {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: 4096,
+            total_sectors,
+            volume_size: total_sectors * 512,
+            total_clusters: total_sectors / 8,
+            mft_lcn: 786_432,
+            mftmirr_lcn: 2,
+            file_record_size: 1024,
+            index_record_size: 4096,
+            serial_number: 0x580e_a93b_0ea9_12d4,
+        }
+    }
+
+    fn parts() -> (Record, Vec<u8>, Vec<RecordEvidence>, RecordEvidence) {
+        let geometry = geometry();
+        let base = parse_record(BASE.to_vec(), &geometry).unwrap();
+        let list = base
+            .attributes
+            .iter()
+            .find(|a| a.report.type_code == 0x20)
+            .and_then(|a| a.resident_value.clone())
+            .unwrap();
+        let extensions = [(161_125, LEADER), (399_991, SECOND), (399_992, THIRD)]
+            .into_iter()
+            .map(|(number, raw)| {
+                evidence(number, raw, &parse_record(raw.to_vec(), &geometry).unwrap())
+            })
+            .collect();
+        let base_evidence = evidence(65_591, BASE, &base);
+        (base, list, extensions, base_evidence)
+    }
+
+    #[test]
+    fn a_compressed_stream_with_sparse_marked_continuations_assembles_as_compressed() {
+        let (_, list, extensions, base) = parts();
+        let flags: Vec<u16> = extensions
+            .iter()
+            .map(|e| {
+                e.attributes
+                    .iter()
+                    .find(|a| a.type_code == 0x80)
+                    .unwrap()
+                    .flags
+            })
+            .collect();
+        assert_eq!(flags, vec![0x1, 0x8001, 0x8001]);
+        let limits = lists::AssemblyLimits::from_working_bytes(64 << 20, 1024).unwrap();
+        let (canonical, assembly) =
+            lists::assemble_attributes_resource(base, extensions, &list, &geometry(), limits)
+                .unwrap();
+        let data: Vec<_> = canonical.iter().filter(|a| a.type_code == 0x80).collect();
+        assert_eq!(data.len(), 1, "{canonical:?}");
+        // One stream, with its leader's form: compressed, unit 4, the
+        // file's length, covering every VCN of the three segments.
+        assert_eq!(data[0].flags, 1);
+        assert_eq!(data[0].compression_unit, 4);
+        assert_eq!(data[0].logical_size, 15_230_018);
+        assert_eq!(
+            data[0].extents.iter().map(|e| e.length).sum::<u64>(),
+            3728 * 4096
+        );
+        assert_eq!(assembly.extensions.len(), 3);
+    }
+
+    #[test]
+    fn only_a_continuation_of_a_compressed_leader_may_carry_the_sparse_bit() {
+        let (_, list, mut extensions, base) = parts();
+        // The same leader marked sparse only: not the form of its
+        // continuations' 0x8001.
+        let leader = extensions[0]
+            .attributes
+            .iter_mut()
+            .find(|a| a.type_code == 0x80)
+            .unwrap();
+        leader.flags = 0x8000;
+        let limits = lists::AssemblyLimits::from_working_bytes(64 << 20, 1024).unwrap();
+        assert!(
+            lists::assemble_attributes_resource(base, extensions, &list, &geometry(), limits)
+                .is_err()
+        );
+    }
+}

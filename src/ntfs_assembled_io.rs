@@ -69,6 +69,19 @@ fn stream_candidate(number: u64, record: &Record) -> bool {
             == 1
 }
 
+/// The FILE record flags of a base whose attribute list the resource-bound
+/// resolver assembles: in use (0x1), with the directory (0x2) or view-index
+/// (0x8) bit, and with or without 0x4, which NTFS sets on the members of
+/// `$Extend` (`$Quota`, `$ObjId` and `$Reparse` carry 0xd, others 0x5 or
+/// 0x7). A nearly full volume fragments such an index until its mapping
+/// leaves the base record for an attribute list: `$Extend\$Reparse` of a
+/// 10 TB Windows volume 95% full held its `$R` allocation in 32 runs behind
+/// one (2026-12-05). The 0x4 bit changes nothing in how the record is read;
+/// the attributes and extensions are held to the same checks.
+pub(super) fn list_base_flags_admitted(flags: u16) -> bool {
+    matches!(flags & !0x4, 1 | 3 | 9)
+}
+
 pub(super) fn evidence(number: u64, raw: &[u8], record: &Record) -> RecordEvidence {
     RecordEvidence {
         record_number: number,
@@ -473,4 +486,104 @@ pub(super) fn retain_assembly(
     }
     let retained = heap_bytes(&assembly)?;
     budget.push(&mut report.attribute_assemblies, assembly, retained)
+}
+
+#[cfg(test)]
+mod extend_attribute_list_tests {
+    use super::*;
+
+    // `$Extend\$Reparse` of a 10 TB Windows 11 volume 95% full (2026-12-05),
+    // as on disk: the base (FILE 26, flags 0xd) with its attribute list, the
+    // extension holding INDEX_ROOT $R (FILE 145384) and the one holding
+    // INDEX_ALLOCATION $R in 32 runs and BITMAP $R (FILE 221092).
+    const BASE: &[u8] =
+        include_bytes!("../tests/fixtures/ntfs-extend-reparse-attribute-list/raw-record-26.bin");
+    const ROOT: &[u8] = include_bytes!(
+        "../tests/fixtures/ntfs-extend-reparse-attribute-list/raw-record-145384.bin"
+    );
+    const ALLOCATION: &[u8] = include_bytes!(
+        "../tests/fixtures/ntfs-extend-reparse-attribute-list/raw-record-221092.bin"
+    );
+
+    /// The volume's own geometry, from its boot sector.
+    fn geometry() -> NtfsGeometry {
+        let total_sectors = 21_472_552_959;
+        NtfsGeometry {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: 4096,
+            total_sectors,
+            volume_size: total_sectors * 512,
+            total_clusters: total_sectors / 8,
+            mft_lcn: 786_432,
+            mftmirr_lcn: 2,
+            file_record_size: 1024,
+            index_record_size: 4096,
+            serial_number: 0x580e_a93b_0ea9_12d4,
+        }
+    }
+
+    #[test]
+    fn an_extend_member_s_flags_are_admitted_beside_the_ordinary_forms() {
+        // Ordinary file, directory, view index; and the same with 0x4, as
+        // $Extend's members carry them on that volume (FILE 24-26: 0xd,
+        // FILE 28: 0x5, FILE 29: 0x7).
+        for flags in [0x1, 0x3, 0x9, 0x5, 0x7, 0xd] {
+            assert!(list_base_flags_admitted(flags), "{flags:#x}");
+        }
+        // Not in use, and forms the resolver has never been shown.
+        for flags in [0x0, 0x2, 0x4, 0x8, 0xb, 0xf, 0x11, 0x15] {
+            assert!(!list_base_flags_admitted(flags), "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn the_reparse_index_behind_an_attribute_list_assembles_completely() {
+        let geometry = geometry();
+        let base = parse_record(BASE.to_vec(), &geometry).unwrap();
+        assert_eq!(base.flags, 0xd);
+        assert_eq!(base.base, 0);
+        assert!(list_base_flags_admitted(base.flags));
+        // Not an ordinary stream file: it goes to the attribute assembler.
+        assert!(!stream_candidate(26, &base));
+        let list = base
+            .attributes
+            .iter()
+            .find(|a| a.report.type_code == 0x20)
+            .and_then(|a| a.resident_value.clone())
+            .expect("resident attribute list");
+        let root = parse_record(ROOT.to_vec(), &geometry).unwrap();
+        let allocation = parse_record(ALLOCATION.to_vec(), &geometry).unwrap();
+        assert_eq!((root.flags, allocation.flags), (1, 1));
+
+        let limits = lists::AssemblyLimits::from_working_bytes(64 << 20, 1024).unwrap();
+        let (canonical, assembly) = lists::assemble_attributes_resource(
+            evidence(26, BASE, &base),
+            vec![
+                evidence(145_384, ROOT, &root),
+                evidence(221_092, ALLOCATION, &allocation),
+            ],
+            &list,
+            &geometry,
+            limits,
+        )
+        .unwrap();
+
+        let named = |kind: u32| {
+            canonical
+                .iter()
+                .any(|a| a.type_code == kind && String::from_utf16_lossy(&a.name_utf16) == "$R")
+        };
+        assert!(named(0x90) && named(0xa0) && named(0xb0), "{canonical:?}");
+        assert!(canonical.iter().any(|a| a.type_code == 0x10));
+        assert!(canonical.iter().any(|a| a.type_code == 0x30));
+        assert_eq!(
+            assembly
+                .extensions
+                .iter()
+                .map(|e| e.record_number)
+                .collect::<Vec<_>>(),
+            vec![145_384, 221_092]
+        );
+    }
 }

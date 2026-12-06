@@ -309,7 +309,7 @@ impl PagedMftResolver {
         ensure!(
             number > 0
                 && record.base == 0
-                && matches!(record.flags, 1 | 3 | 9)
+                && super::list_base_flags_admitted(record.flags)
                 && record.links > 0
                 && record.attributes.iter().all(|a| a.report.flags == 0
                     && a.report.compression_unit == 0

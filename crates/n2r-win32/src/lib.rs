@@ -137,6 +137,8 @@ pub mod volume_policy;
 #[cfg(windows)]
 pub mod vss_observation;
 pub mod windows_build;
+#[cfg(windows)]
+pub mod wof_files;
 pub mod zone_policy;
 #[cfg(windows)]
 pub use attestation_native::collect_file_metadata;

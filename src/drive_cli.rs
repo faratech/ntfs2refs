@@ -1046,6 +1046,13 @@ mod windows {
                 crate::cloud_roots::refusal(letter, &found)
             );
         }
+        // Files WOF keeps compressed (CompactOS, and some of servicing's
+        // logs) are refused in the recovery environment: ReFS has no WOF.
+        // Found and, if the user agrees, expanded here, before the restart
+        // and before anything else is changed.
+        if !data_volume {
+            crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?;
+        }
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything

@@ -172,6 +172,7 @@ pub mod source_volume_label;
 pub(crate) mod verification_policy;
 #[cfg(windows)]
 pub(crate) mod verify_first;
+pub(crate) mod wof_preparation;
 
 #[cfg(windows)]
 pub(crate) mod resource_prepared_terminal;

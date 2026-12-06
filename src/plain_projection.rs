@@ -211,7 +211,7 @@ pub(crate) fn copy_key(file: &FileInventory) -> n2r_win32::plain_copy::PlainCopy
 /// of the new tree against the source's admission expects it so.
 pub(crate) fn wof_taken(file: &FileInventory) -> bool {
     PlainKind::WofExpanded.implemented()
-        && crate::plain_consent::takes_plain()
+        && crate::plain_consent::takes_wof_plain()
         && wof_file(file).ok().flatten().is_some()
 }
 
@@ -1430,6 +1430,11 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
     let (mut entries, mut rows, mut copies, mut wofs, mut sis_links) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let takes_plain = crate::plain_consent::takes_plain();
+    // A Windows volume whose user agreed to make plain only the files WOF
+    // keeps compressed: those are listed, and nothing else is (its other
+    // objects are refused by admission as before, and its System Volume
+    // Information is the Windows route's, not a data volume's).
+    let wof_only = crate::plain_consent::wof_only();
     let mut system = SystemFolders::new(files);
     let mut not_carried_allocated = 0u64;
     let mut not_present = 0u64;
@@ -1444,7 +1449,7 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
         if ntfs_admission::paged::internal_role(files, &file)?.is_some() {
             continue;
         }
-        if let Some(paths) = system.not_carried(&file)? {
+        if !wof_only && let Some(paths) = system.not_carried(&file)? {
             not_carried_allocated = not_carried_allocated.saturating_add(allocated(&file));
             rows.push(not_carried_row(
                 &file,
@@ -1452,7 +1457,7 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
             ));
             continue;
         }
-        if !takes_plain {
+        if !takes_plain && !wof_only {
             continue;
         }
         if !left_out.is_empty() {
@@ -1476,6 +1481,9 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
         let Some(transform) = of_file(&file)? else {
             continue;
         };
+        if wof_only && transform.kind != PlainKind::WofExpanded {
+            continue;
+        }
         let paths: Vec<String> = ntfs_admission::paged::user_paths(files, &file)
             .with_context(|| {
                 format!(
@@ -1499,7 +1507,9 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
             copies.push(n2r_win32::plain_copy::PlainCopyRequest {
                 key: copy_key(&file),
                 bytes: wof.plain_bytes,
-                through: n2r_win32::plain_copy::PlainRead::Filter,
+                // Through WOF, which has to be seen backing the file: a
+                // volume WOF is not attached to shows its sparse placeholder.
+                through: n2r_win32::plain_copy::PlainRead::Wof,
             });
             wofs.push(wof);
         }

@@ -366,7 +366,7 @@ Refusal before journal application gives the finding and the next step:
 | EFS-encrypted files this account cannot decrypt (each named), or encrypted with named streams, or compressed or sparse | Run as the user who encrypted them, import that user's EFS key, or run as the data recovery agent; or `cipher /d` |
 | An OFFLINE file with a reparse point (a storage manager's) that could not be recalled before the freeze, unless you agreed to leave it out; a folder with a storage manager's tag; any on a Windows boot volume | Start the storage manager, or recall the file by opening it; or agree to leave it out (`--leave-out-cloud`) |
 | Data Deduplication on a boot volume, with an unsupported stream layout, or with the Data Deduplication filter unavailable | Rehydrate the files on Windows Server with `Start-DedupJob -Type Unoptimization -Volume <drive>:`. An admitted data volume can convert the files to plain data with the filter and explicit consent |
-| A `compact /exe` file on a Windows boot volume or backed by a WIM image | The run reports the record number. Use `compact /u /exe <file>` to expand it before conversion. The running Windows' route (`--drive C`) finds and, with a yes, expands them before its restart, CompactOS included |
+| A `compact /exe` file on a Windows boot volume or backed by a WIM image | The run reports the record number. Use `compact /u /exe <file>` to expand it before conversion. The running Windows' route (`--drive C`) finds and, with a yes, expands them before its restart, CompactOS included, and makes plain in the conversion those it cannot expand (the Store's packages, files in use) if you agree to that too |
 | Cloud placeholders (OneDrive and other Cloud Files API providers) not wholly on this device that could not be downloaded before the freeze (each is named; a provider serves only the account that runs it), or a folder its provider has not listed in full, that you did not agree to leave out; one the Cloud Files API cannot report on; any on a Windows boot volume | Each is named. Start the provider, or make the files always available on this device; or agree to leave them out (`--leave-out-cloud`). On a Windows volume, move the folder off the volume: the running Windows' route names its sync folders before it restarts |
 | A named data stream on the root directory or on a reparse-point directory, or one on a directory that is encrypted, compressed or sparse | Remove the stream. A plain named stream on any other directory is carried over as the same directory's named stream on ReFS (shown in the lab by `ds3-dirstream-minimal` and `ds3-dirstream-lived-in`: identical listings, acceptance passed) |
 | Two names in one directory that differ only by case (both are given) | Rename one of them, then `fsutil file setCaseSensitiveInfo <directory> disable` |
@@ -800,9 +800,18 @@ leaves the boot order and the machine starts the converted Windows.
   WOF about every file of the volume (WOF hides its reparse point from
   listings), says how many there are and what they take expanded, refuses a
   volume without that room, and asks to expand them. With a yes it runs
-  `compact /compactos:never` where CompactOS is on, expands each remaining
-  file as `compact /u /exe` does, and refuses, naming them, if any remain.
-  They stay expanded whatever becomes of the conversion.
+  `compact /compactos:never` where CompactOS is on, and expands each remaining
+  file as `compact /u /exe` does, with the backup and restore privileges.
+  They stay expanded whatever becomes of the conversion. Files it cannot
+  expand there (the Store's packages under `WindowsApps`, which a trust label
+  keeps from being written by any program but the Store's; files in use) it
+  names and asks to make plain in the conversion instead: in the recovery
+  environment each is read through WOF, which has to answer that it backs
+  the file (otherwise the run refuses: a volume WOF is not attached to shows
+  a placeholder), and the new volume holds it uncompressed, without its
+  WofCompressedData stream and reparse point. Only such files are made plain
+  on a Windows volume; anything else the frozen volume would make plain
+  refuses it.
 - **Hibernation:** a volume with a hibernation file (which Fast Startup keeps)
   is not converted. Before it changes anything the run says so and asks to
   turn hibernation off (`powercfg /hibernate off`, which deletes the file);

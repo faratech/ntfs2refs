@@ -88,6 +88,29 @@ pub(crate) fn leftover_refusal(
     )
 }
 
+/// What the run says, and asks, of the files it could not expand in place.
+pub(crate) fn leftover_question(
+    letter: char,
+    left: &[(PathBuf, String)],
+    expanded: usize,
+) -> String {
+    let shown = left
+        .iter()
+        .take(5)
+        .map(|(path, why)| format!("{} ({why})", display(path)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more = if left.len() > 5 {
+        format!(" and {} more", left.len() - 5)
+    } else {
+        String::new()
+    };
+    format!(
+        "{expanded} file(s) were expanded and stay so. {} on {letter}: could not be expanded here: {shown}{more}. The Store keeps its packages so that no program but its own writes them, and a file in use cannot be rewritten. The conversion can make them plain instead: in the recovery environment each is read through WOF, which has to be seen backing it, and the new volume holds it uncompressed; its WofCompressedData stream and reparse point are not carried over. Nothing is written to them.",
+        left.len()
+    )
+}
+
 /// A path as the user knows it, without `\\?\`.
 fn display(path: &Path) -> String {
     let text = path.display().to_string();
@@ -96,10 +119,13 @@ fn display(path: &Path) -> String {
 
 /// Finds the files WOF keeps compressed on the Windows volume `letter`
 /// and, if there are any and the user agrees (`confirm`), expands them all.
-/// Errs, with nothing changed, where the user declines or the volume has
-/// no room; and where files remain, naming them.
+/// Those it cannot expand in place (a trust label keeps the Store's
+/// packages from being written; a file in use) the conversion can make
+/// plain instead, if the user agrees to that too: then true, which the run
+/// hands to its recovery environment (`--plain-wof-files`). Errs, with
+/// nothing changed, where the user declines or the volume has no room.
 #[cfg(windows)]
-pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>) -> Result<()> {
+pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>) -> Result<bool> {
     use n2r_win32::wof_files;
     let root = PathBuf::from(format!(r"{letter}:\"));
     println!(
@@ -115,7 +141,7 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
     }
     if found.files.is_empty() {
         println!("{letter}: holds no files WOF keeps compressed.");
-        return Ok(());
+        return Ok(false);
     }
     let compact_os = crate::running_windows::tool("compact.exe", &["/compactos:query"])
         .map(|text| compact_os_on(&text))
@@ -166,17 +192,20 @@ pub(crate) fn offer(letter: char, confirm: &mut dyn FnMut(&str) -> Result<bool>)
         })
         .collect();
     if !left.is_empty() {
-        bail!(leftover_refusal(
-            letter,
-            &left,
-            found.files.len() - left.len()
-        ));
+        let expanded = found.files.len().saturating_sub(left.len());
+        println!("{}", leftover_question(letter, &left, expanded));
+        ensure!(
+            confirm("Make them plain in the conversion? [y/N]")?,
+            "{}",
+            leftover_refusal(letter, &left, expanded)
+        );
+        return Ok(true);
     }
     println!(
         "{} file(s) WOF kept compressed on {letter}: are expanded; none remain.",
         found.files.len()
     );
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -214,6 +243,29 @@ mod tests {
         );
         assert!(refusal.contains("Free 2.0 GiB"), "{refusal}");
         assert!(refusal.ends_with("Nothing was changed."), "{refusal}");
+    }
+
+    /// What the run of 2026-12-05 met: the Store's packages, which a trust
+    /// label keeps from being written, and a file in use.
+    #[test]
+    fn files_that_cannot_be_expanded_here_are_offered_to_the_conversion() {
+        let left = vec![
+            (
+                PathBuf::from(r"\\?\C:\Program Files\WindowsApps\Claude_6\app\resources\cowork-svc.exe"),
+                "The process cannot access the file because it is being used by another process. (os error 32)".to_owned(),
+            ),
+            (
+                PathBuf::from(r"\\?\C:\Program Files\WindowsApps\Clipchamp_4\AppxManifest.xml"),
+                "Access is denied. (os error 5)".to_owned(),
+            ),
+        ];
+        let text = leftover_question('C', &left, 3745);
+        assert!(text.starts_with("3745 file(s) were expanded and stay so. 2 on C: could not be expanded here: C:\\Program Files\\WindowsApps\\Claude_6"), "{text}");
+        assert!(
+            text.contains("read through WOF, which has to be seen backing it"),
+            "{text}"
+        );
+        assert!(text.contains("Nothing is written to them."), "{text}");
     }
 
     #[test]

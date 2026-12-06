@@ -75,6 +75,12 @@ pub struct Session {
     /// exact checksums alone.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_windows_build: Option<crate::boot_profile::RunningWindowsBuild>,
+    /// The user agreed before the restart that the files WOF keeps
+    /// compressed, which could not be expanded in place, are made plain in
+    /// the conversion (`--plain-wof-files`). (False in an earlier session:
+    /// they are refused.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_wof_files: bool,
 }
 
 /// What a same-disk session knows of the run's own partitions.
@@ -169,6 +175,9 @@ pub struct Request<'a> {
     /// What the running Windows reported of its build, bound to its loader
     /// and ReFS driver; none for a data partition.
     pub running_windows_build: Option<crate::boot_profile::RunningWindowsBuild>,
+    /// The user agreed that the files WOF keeps compressed that could not be
+    /// expanded before the restart are made plain in the conversion.
+    pub plain_wof_files: bool,
 }
 
 pub(crate) fn tool(program: &str, args: &[&str]) -> Result<String> {
@@ -690,6 +699,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             own_boot: own_boot.clone(),
             data_volume: request.data_volume,
             running_windows_build: request.running_windows_build.clone(),
+            plain_wof_files: request.plain_wof_files && !request.data_volume,
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
@@ -1518,10 +1528,15 @@ fn same_disk_args(directory: &Path, session: &Session) -> Vec<std::ffi::OsString
 /// the same Windows offline (`--windows-boot-volume` only: a data partition
 /// has no record).
 fn running_windows_build_args(session: &Session) -> Vec<String> {
-    match (&session.running_windows_build, session.data_volume) {
+    let mut args = match (&session.running_windows_build, session.data_volume) {
         (Some(record), false) => vec!["--running-windows-build".to_owned(), record.argument()],
         _ => Vec::new(),
+    };
+    // What the user agreed to before the restart, for the Windows volume.
+    if session.plain_wof_files && !session.data_volume {
+        args.push("--plain-wof-files".to_owned());
     }
+    args
 }
 
 /// The exclusion of the Windows volume `letter` from the working volume of
@@ -1926,6 +1941,23 @@ mod tests {
         assert_eq!(
             running_windows_build_args(&written),
             vec!["--running-windows-build".to_owned(), record.argument()]
+        );
+
+        // An earlier session agreed to nothing plain.
+        assert!(!written.plain_wof_files);
+        // The agreement to make plain the files WOF keeps compressed that
+        // could not be expanded before the restart reaches the converter.
+        session.plain_wof_files = true;
+        let written: Session =
+            serde_json::from_slice(&serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+        assert!(written.plain_wof_files);
+        assert_eq!(
+            running_windows_build_args(&written),
+            vec![
+                "--running-windows-build".to_owned(),
+                record.argument(),
+                "--plain-wof-files".to_owned()
+            ]
         );
 
         session.data_volume = true;

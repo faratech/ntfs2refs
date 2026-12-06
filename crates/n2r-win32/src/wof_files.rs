@@ -94,6 +94,12 @@ pub fn wof_backed(path: &Path) -> io::Result<bool> {
         .share_mode(7)
         .custom_flags(0x0200_0000)
         .open(path)?;
+    backs(&file)
+}
+
+/// Whether WOF backs the open file `file`: asked of the very handle a plain
+/// read goes through, so that what it reads is WOF's.
+pub fn backs(file: &std::fs::File) -> io::Result<bool> {
     let mut answer = [0u32; 16];
     let mut returned = 0u32;
     // SAFETY: a live handle, no input, aligned output of the stated size.

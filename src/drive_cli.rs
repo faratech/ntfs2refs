@@ -121,6 +121,12 @@ pub struct DriveArgs {
         value_parser = crate::boot_profile::RunningWindowsBuild::parse
     )]
     pub running_windows_build: Option<crate::boot_profile::RunningWindowsBuild>,
+    /// Set by the running-Windows route in its recovery environment: the
+    /// user agreed before the restart that the files WOF keeps compressed,
+    /// which could not be expanded in place, are made plain; those and
+    /// nothing else (`plain_consent::agree_wof_only`).
+    #[arg(long, hide = true, requires = "windows_boot_volume")]
+    pub plain_wof_files: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -606,6 +612,9 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         if args.give_back_working_storage {
             return crate::same_disk_carve::give_back();
         }
+        if args.plain_wof_files {
+            crate::plain_consent::agree_wof_only();
+        }
         if let Some(record) = &args.same_disk_record {
             n2r_win32::same_disk::resume(record)
                 .and_then(|_| n2r_win32::same_disk::settle())
@@ -1050,9 +1059,13 @@ mod windows {
         // logs) are refused in the recovery environment: ReFS has no WOF.
         // Found and, if the user agrees, expanded here, before the restart
         // and before anything else is changed.
-        if !data_volume {
-            crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?;
-        }
+        // Those it cannot expand in place the conversion makes plain, where
+        // the user agrees: the recovery environment is told so.
+        let plain_wof_files = if data_volume {
+            false
+        } else {
+            crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?
+        };
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything
@@ -1381,6 +1394,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             data_volume,
             windows_partition_offset: selected.partition.offset_bytes,
             running_windows_build,
+            plain_wof_files,
         })?;
         *carved = false;
         Ok(0)
@@ -3716,6 +3730,16 @@ mod tests {
         assert!(parse(&["--no-short-names", "--check"]).is_ok());
         assert!(parse(&["--no-short-names", "--short-names", "refuse"]).is_err());
         assert!(parse(&["--no-short-names", "--windows-boot-volume"]).is_err());
+    }
+
+    /// The recovery environment's agreement to make plain the files WOF
+    /// keeps compressed is for a Windows volume only.
+    #[test]
+    fn plain_wof_files_is_for_a_windows_volume_only() {
+        assert!(parse(&["--plain-wof-files"]).is_err());
+        let args = parse(&["--windows-boot-volume", "--plain-wof-files"]).unwrap();
+        assert!(args.plain_wof_files && args.windows_boot_volume);
+        assert!(!parse(&["--windows-boot-volume"]).unwrap().plain_wof_files);
     }
 
     #[test]

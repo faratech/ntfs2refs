@@ -13,7 +13,13 @@
 //! the run before anything is built.
 //!
 //! Every other route (a Windows boot volume, the running Windows) is never
-//! offered, and refuses such objects as before.
+//! offered, and refuses such objects as before, with one exception: the
+//! running Windows' route asks, before its restart, to make plain the files
+//! WOF keeps compressed that it could not expand in place (the Store's
+//! packages, which a trust label keeps from being written; files in use).
+//! In its recovery environment the converter is then told so
+//! (`--plain-wof-files`, [`agree_wof_only`]): files WOF keeps compressed
+//! are made plain, and nothing else is.
 use crate::plain_projection::PlainList;
 use anyhow::{Result, bail};
 use std::{
@@ -28,6 +34,11 @@ enum State {
     Offered,
     /// The user agreed to this list.
     Agreed(PlainList),
+    /// A Windows volume whose user agreed, before the restart into its
+    /// recovery environment, that the files WOF keeps compressed are made
+    /// plain: those and nothing else. The frozen list is agreed when every
+    /// object of it is such a file.
+    WofOnly,
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Refused);
@@ -60,13 +71,51 @@ pub(crate) fn take_plain_on_this_thread(on: bool) {
 }
 
 /// Whether this run takes objects to plain (offered or agreed) rather than
-/// refusing them.
+/// refusing them. A Windows volume's WOF-only agreement is not this: its
+/// other objects are refused as before ([`takes_wof_plain`]).
 pub(crate) fn takes_plain() -> bool {
     #[cfg(test)]
     if TAKES_PLAIN_ON_THIS_THREAD.with(|cell| cell.get()) {
         return true;
     }
-    !matches!(*state(), State::Refused)
+    !matches!(*state(), State::Refused | State::WofOnly)
+}
+
+/// The running Windows' recovery environment: its user agreed, before the
+/// restart, that the files WOF keeps compressed are made plain.
+pub(crate) fn agree_wof_only() {
+    let mut state = state();
+    if matches!(*state, State::Refused) {
+        *state = State::WofOnly;
+    }
+}
+
+/// Whether this run takes only the files WOF keeps compressed to plain.
+pub(crate) fn wof_only() -> bool {
+    matches!(*state(), State::WofOnly)
+}
+
+/// Whether this run makes plain the files WOF keeps compressed: any run
+/// that takes objects to plain, and a Windows volume's WOF-only agreement.
+pub(crate) fn takes_wof_plain() -> bool {
+    takes_plain() || wof_only()
+}
+
+/// Pure: the frozen list of a WOF-only agreement, agreed when every object
+/// of it is a file WOF keeps compressed.
+pub(crate) fn bind_wof_only(frozen: &PlainList) -> Result<String> {
+    if let Some(other) = frozen
+        .entries()
+        .iter()
+        .find(|entry| entry.kind != n2r_win32::plain_ledger::PlainKind::WofExpanded)
+    {
+        bail!(
+            "{} of the frozen Windows volume would be converted to a plain file as {}, and only files WOF keeps compressed were agreed to before the restart. Nothing was changed",
+            other.path,
+            other.kind
+        );
+    }
+    Ok(frozen.sha256())
 }
 
 /// The user agreed to `list`.
@@ -149,6 +198,8 @@ pub(crate) fn bind(frozen: &PlainList, agreed: Option<&PlainList>) -> Result<Str
 pub(crate) fn bind_frozen(frozen: &PlainList) -> Result<String> {
     match &*state() {
         State::Agreed(list) => bind(frozen, Some(list)),
+        // It stays WOF-only: no other object is taken to plain afterwards.
+        State::WofOnly => bind_wof_only(frozen),
         _ => bind(frozen, None),
     }
 }
@@ -402,6 +453,51 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    fn of_kind(path: &str, kind: PlainKind) -> PlainEntry {
+        PlainEntry {
+            kind,
+            path: path.to_owned(),
+            cleared_attributes: 0,
+            bytes: 3000,
+            volume_extra_bytes: 0,
+            working_extra_bytes: 0,
+            download_bytes: 0,
+        }
+    }
+
+    /// A Windows volume's WOF-only agreement binds a frozen list of files
+    /// WOF keeps compressed, and nothing else.
+    #[test]
+    fn a_wof_only_agreement_binds_only_files_wof_keeps_compressed() {
+        let wof = PlainList::new(vec![
+            of_kind(
+                r"\Program Files\WindowsApps\Clipchamp\AppxManifest.xml",
+                PlainKind::WofExpanded,
+            ),
+            of_kind(
+                r"\Program Files\WindowsApps\Clipchamp\resources.pri",
+                PlainKind::WofExpanded,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(bind_wof_only(&wof).unwrap(), wof.sha256());
+        assert_eq!(
+            bind_wof_only(&PlainList::default()).unwrap(),
+            PlainList::default().sha256()
+        );
+        let mixed = PlainList::new(vec![
+            of_kind(r"\Users\a\doc.txt", PlainKind::EfsDecrypted),
+            of_kind(r"\Windows\x.dll", PlainKind::WofExpanded),
+        ])
+        .unwrap();
+        let refusal = bind_wof_only(&mixed).unwrap_err().to_string();
+        assert!(refusal.contains(r"\Users\a\doc.txt"), "{refusal}");
+        assert!(
+            refusal.contains("only files WOF keeps compressed were agreed"),
+            "{refusal}"
+        );
     }
 
     #[test]

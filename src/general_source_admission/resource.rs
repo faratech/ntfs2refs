@@ -1286,12 +1286,17 @@ impl ResourceSourceContext {
             // What the frozen source makes plain files of has to be in the
             // list the user agreed to before it was frozen: the subset rule
             // (`plain_consent::bind`). The ledger is kept with the run's
-            // records below. A Windows boot volume is never offered them.
+            // records below. A Windows boot volume is never offered them,
+            // except the files WOF keeps compressed where its user agreed
+            // before the restart into its recovery environment
+            // (`plain_consent::wof_only`): those, and nothing else, are
+            // listed, bound and copied through WOF as a data volume's are.
             // (A data volume's System Volume Information below its immediate
             // folders is not carried over, and is in the ledger, whether or
             // not the run takes objects to plain.)
             let mut plain = if binding.layout_profile
                 != n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
+                || crate::plain_consent::wof_only()
             {
                 let census = crate::plain_projection::census(&raw)?;
                 let agreed = crate::plain_consent::bind_frozen(&census.list)?;

@@ -421,8 +421,15 @@ pub struct PlainCopyRequest {
 /// How a copy is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlainRead {
-    /// Through the filter that owns the object (WOF), as [`PLAIN_READ_FLAGS`].
+    /// Through the filter that owns the object (Data Deduplication, a cloud
+    /// files provider), as [`PLAIN_READ_FLAGS`].
     Filter,
+    /// A file WOF keeps compressed, read through WOF as [`PlainRead::Filter`]
+    /// reads, once WOF has answered, of the very handle that is read, that
+    /// it backs the file. Where WOF is not attached (a recovery environment
+    /// that did not load it), the open file is WOF's sparse placeholder and
+    /// would read as zeros of the file's length: such a read is refused.
+    Wof,
     /// An EFS file, opened as any program opens it, without backup
     /// semantics, with this process's token: EFS decrypts it only where that
     /// token holds its key, and refuses the open otherwise.
@@ -629,8 +636,28 @@ pub fn take_armed(volume: &str) -> io::Result<()> {
                 sequence_number,
             } => open_plain_by_id(&volume, record_number, sequence_number),
             PlainRead::Filter => open_plain_by_id(&volume, key.record_number, key.sequence_number),
+            PlainRead::Wof => {
+                let file = open_plain_by_id(&volume, key.record_number, key.sequence_number)?;
+                require_wof_backed(&file, key.record_number)?;
+                Ok(file)
+            }
         }
     })
+}
+
+/// That WOF backs `file`, asked of the handle its plain copy is read from.
+#[cfg(windows)]
+pub fn require_wof_backed(file: &File, record_number: u64) -> io::Result<()> {
+    match crate::wof_files::backs(file) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(invalid(format!(
+            "MFT record {record_number} is a file WOF keeps compressed, and WOF does not back it as it is opened here (WOF is not attached to the volume in this Windows): its plain bytes cannot be read, and its placeholder is not copied in their place"
+        ))),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("asking WOF whether it backs MFT record {record_number}: {error}"),
+        )),
+    }
 }
 
 /// Fails when copies were armed and never taken: the observation that
@@ -843,6 +870,42 @@ pub fn open_plain(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WOF copy is read only once WOF has said, of the handle it is read
+    /// through, that it backs the file: a plain file (as a WOF file looks
+    /// where WOF is not attached) is refused, by record.
+    #[cfg(windows)]
+    #[test]
+    fn a_wof_copy_is_read_only_where_wof_backs_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("plain.txt");
+        std::fs::write(&plain, "not compressed ".repeat(10_000)).unwrap();
+        let error = require_wof_backed(&open_plain(&plain).unwrap(), 4242).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "MFT record 4242 is a file WOF keeps compressed, and WOF does not back it"
+            ),
+            "{error}"
+        );
+
+        let compressed = directory.path().join("compressed.txt");
+        std::fs::write(&compressed, "compressed by WOF ".repeat(100_000)).unwrap();
+        let made = std::process::Command::new("compact.exe")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(&compressed)
+            .output()
+            .unwrap();
+        if !made.status.success() || !crate::wof_files::wof_backed(&compressed).unwrap() {
+            eprintln!("WOF does not back files here; only the refusal is checked");
+            return;
+        }
+        let file = open_plain(&compressed).unwrap();
+        require_wof_backed(&file, 4243).unwrap();
+        // And it reads the plain bytes, not the placeholder.
+        let mut bytes = String::new();
+        (&file).read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, "compressed by WOF ".repeat(100_000));
+    }
     use sha2::{Digest, Sha256};
 
     fn key(record: u64, stream: &str) -> PlainCopyKey {

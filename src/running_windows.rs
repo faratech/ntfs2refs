@@ -355,14 +355,40 @@ fn set_in_control_sets(mount: &Path, key: &str, name: &str, kind: &str, data: &s
     Ok(())
 }
 
+/// The boot manager's default as the run keeps it to put back: an entry's
+/// identifier (`{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`), never an alias such
+/// as `{current}`, which names another entry in the recovery environment.
+fn previous_default_by_identifier(default: &str) -> Result<()> {
+    let inner = default
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'));
+    let identifier = inner.is_some_and(|inner| {
+        let groups: Vec<&str> = inner.split('-').collect();
+        groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+            && groups
+                .iter()
+                .all(|group| group.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    ensure!(
+        identifier,
+        "Windows' boot manager names its default as {default}, not by an entry's identifier; the recovery environment could not put it back. Nothing was changed."
+    );
+    Ok(())
+}
+
 /// Adds the run's ramdisk options and loader to Windows' own boot store,
 /// for an image at `\\<relative>\\n2r-running\\winre.wim` on the working
 /// volume `scratch`, and makes the loader the boot manager's default with no
 /// wait. What it replaced is answered, to be put back.
 fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
-    let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}"])?;
+    // With /v: the default by its identifier. Without it bcdedit shows the
+    // running Windows' loader as `{current}`, which the recovery environment
+    // reads as its own loader when it puts the default back: the run of
+    // 2026-12-05 left the boot manager with no default that way.
+    let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
     let previous_default =
         bcd_value(&manager, "default").context("Windows' boot manager names no default entry")?;
+    previous_default_by_identifier(&previous_default)?;
     let previous_timeout = bcd_value(&manager, "timeout");
     let drive = format!("partition={scratch}:");
     let sdi_path = format!("\\{}{STAGING_DIRECTORY}\\boot.sdi", prefix(relative));
@@ -590,6 +616,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             })();
             if let Err(error) = pointed {
                 remove_firmware_entry(&firmware_entry);
+                discard_staging(&directory);
                 return Err(error.context("making the firmware entry of the boot partition"));
             }
             // The boot manager the firmware starts looks itself up by the entry's
@@ -605,12 +632,16 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             })();
             if let Err(error) = exported {
                 remove_firmware_entry(&firmware_entry);
+                discard_staging(&directory);
                 return Err(error.context("writing the boot partition's store"));
             }
             (firmware_entry, Some(store))
         }
         None => {
-            remove_stale_system_entries()?;
+            if let Err(error) = remove_stale_system_entries() {
+                discard_staging(&directory);
+                return Err(error);
+            }
             (String::new(), None)
         }
     };
@@ -786,6 +817,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         } else {
             remove_firmware_entry(&firmware_entry);
         }
+        discard_staging(&directory);
         return Err(error.context("staging the recovery environment; the boot order is as it was"));
     }
     // Staged here, in Windows, before anything is converted: the report opens
@@ -826,6 +858,16 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     )?;
     println!("Restarting in 10 seconds. `shutdown /a` stops it.");
     Ok(())
+}
+
+/// A staging that failed before the restart was armed: its directory, which
+/// this run made (an earlier one is cleared first), is taken away. Left in
+/// place, a staging without its session result reads as a run that has not
+/// ended, and its working partition was never given back (2026-12-05).
+fn discard_staging(directory: &Path) {
+    let unmount_args = dism_discard_unmount_args(&directory.join("mount"));
+    let _ = Command::new("dism.exe").args(&unmount_args).output();
+    let _ = fs::remove_dir_all(directory);
 }
 
 fn converter_args(request: &Request<'_>) -> Vec<String> {
@@ -1888,6 +1930,49 @@ mod tests {
 
         session.data_volume = true;
         assert!(running_windows_build_args(&session).is_empty());
+    }
+
+    /// The run of 2026-12-05 kept `{current}` as the default to put back and
+    /// put it back in the recovery environment, where `{current}` is the
+    /// run's own loader, which it then deleted: the boot manager was left
+    /// with no default. The default is kept by its identifier only.
+    #[test]
+    fn the_default_is_kept_by_its_identifier_and_never_by_an_alias() {
+        assert!(previous_default_by_identifier("{be633660-eca1-11f1-a0c9-c3b1650011d6}").is_ok());
+        for alias in [
+            "{current}",
+            "{default}",
+            "{bootmgr}",
+            "",
+            "be633660-eca1-11f1-a0c9-c3b1650011d6",
+            "{be633660-eca1-11f1-a0c9-c3b1650011d}",
+            "{be633660-eca1-11f1-a0c9-c3b1650011dg}",
+        ] {
+            let error = previous_default_by_identifier(alias)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Nothing was changed"), "{alias}: {error}");
+        }
+        let manager = "Windows Boot Manager\n--------------------\nidentifier              {9dea862c-5cdd-4e70-acc1-f32b344d4795}\ndefault                 {be633660-eca1-11f1-a0c9-c3b1650011d6}\ntimeout                 30\n";
+        assert_eq!(
+            bcd_value(manager, "default").as_deref(),
+            Some("{be633660-eca1-11f1-a0c9-c3b1650011d6}")
+        );
+    }
+
+    /// A staging that failed before the restart leaves nothing that reads as
+    /// a run still going: its directory is gone.
+    #[test]
+    fn a_staging_that_failed_before_the_restart_is_taken_away() {
+        let runs = tempfile::tempdir().unwrap();
+        let directory = runs.path().join(STAGING_DIRECTORY);
+        fs::create_dir_all(directory.join("mount")).unwrap();
+        fs::write(directory.join("winre.wim"), b"copied image").unwrap();
+        assert!(!directory.join(RESULT_FILE).exists());
+        discard_staging(&directory);
+        assert!(!directory.exists());
+        // A second call on nothing is harmless.
+        discard_staging(&directory);
     }
 
     #[test]

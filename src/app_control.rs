@@ -40,12 +40,22 @@ impl SmartAppControl {
     }
 }
 
-/// Policies Windows enforces that only audit or evaluate: they block
-/// nothing, so leaving origin claims behind changes nothing they do.
-const AUDIT_ONLY: [&str; 2] = [
-    "VerifiedAndReputableDesktopEvaluation",
+/// Policies Windows itself enforces that do not decide by origin claims:
+/// they audit or evaluate (Smart App Control's evaluation and its
+/// supplements), or block by other rules (the vulnerable-driver blocklist,
+/// Windows' own endpoint policy), so leaving origin claims behind changes
+/// nothing they do. All four were enforced on a Windows 11 26300 with Smart
+/// App Control evaluating (2026-12-05).
+const NOT_BY_ORIGIN_CLAIMS: [&str; 3] = [
     "Microsoft Windows Cross Certificates for Code Integrity Exceptions Audit Policy",
+    "Microsoft Windows Driver Policy",
+    "Microsoft Windows Endpoint Security Policy",
 ];
+
+fn decides_by_origin_claims(policy: &str) -> bool {
+    !(NOT_BY_ORIGIN_CLAIMS.contains(&policy)
+        || policy.starts_with("VerifiedAndReputableDesktopEvaluation"))
+}
 
 /// The names of the policies `CiTool -lp` lists as currently enforced,
 /// other than those that only audit or evaluate.
@@ -58,7 +68,7 @@ pub(crate) fn enforced_policies(listing: &str) -> Vec<String> {
         } else if let Some(value) = line.strip_prefix("Is Currently Enforced:")
             && value.trim().eq_ignore_ascii_case("true")
             && let Some(policy) = name.take()
-            && !AUDIT_ONLY.contains(&policy.as_str())
+            && decides_by_origin_claims(&policy)
         {
             enforced.push(policy);
         }
@@ -142,6 +152,12 @@ mod tests {
     #[test]
     fn audit_and_evaluation_policies_are_not_enforcement() {
         assert!(enforced_policies(LISTING).is_empty());
+        // Windows' own, enforced on that machine, that do not decide by
+        // origin claims.
+        let windows_own = format!(
+            "{LISTING}    Friendly Name: VerifiedAndReputableDesktopEvaluationFlightSupplemental\n    Is Currently Enforced: true\n    Friendly Name: Microsoft Windows Driver Policy\n    Is Currently Enforced: true\n    Friendly Name: Microsoft Windows Endpoint Security Policy\n    Is Currently Enforced: true\n"
+        );
+        assert!(enforced_policies(&windows_own).is_empty());
         let with_intune = format!(
             "{LISTING}    Friendly Name: Contoso Managed Installer\n    Is Currently Enforced: true\n"
         );

@@ -150,18 +150,42 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
     }
     let mut default_log_records = Vec::new();
     let mut default_log_stream_sha256 = Vec::new();
-    for (wanted, names) in [
-        ("$Extend\\$RmMetadata\\$TxfLog\\$Tops", vec!["", "$T"]),
-        ("$Extend\\$RmMetadata\\$TxfLog\\$TxfLog.blf", vec![""]),
+    // The default log's two containers, whatever CLFS numbered them (1 and 2
+    // when Windows is installed; 4 and 9 on a Windows 11 volume in use for a
+    // while, 2026-12-05). Exactly two, each held to the profile below.
+    let mut containers = Vec::new();
+    for ordinal in 0..count {
+        let file = get(ordinal)?;
+        if let Some(found) = role(&file)?
+            && ntfs_admission::is_txf_log_container(&found)
+        {
+            containers.push(found);
+        }
+    }
+    containers.sort();
+    ensure!(
+        containers.len() == 2,
+        "the default transaction log has {} container(s), not 2: {}",
+        containers.len(),
+        containers.join(", ")
+    );
+    let mut wanted_files = vec![
         (
-            "$Extend\\$RmMetadata\\$TxfLog\\$TxfLogContainer00000000000000000001",
-            vec![""],
+            "$Extend\\$RmMetadata\\$TxfLog\\$Tops".to_owned(),
+            vec!["", "$T"],
         ),
         (
-            "$Extend\\$RmMetadata\\$TxfLog\\$TxfLogContainer00000000000000000002",
+            "$Extend\\$RmMetadata\\$TxfLog\\$TxfLog.blf".to_owned(),
             vec![""],
         ),
-    ] {
+    ];
+    wanted_files.extend(
+        containers
+            .into_iter()
+            .map(|container| (container, vec![""])),
+    );
+    for (wanted, names) in wanted_files {
+        let wanted = wanted.as_str();
         let file = scope_role_file(count, &mut get, &mut role, wanted)?;
         ensure!(
             !file.is_directory

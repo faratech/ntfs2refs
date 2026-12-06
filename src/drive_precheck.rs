@@ -1441,3 +1441,271 @@ mod tests {
         assert!(!text.contains("would refuse this volume"), "{text}");
     }
 }
+
+/// A dry run of what the recovery environment reads of a Windows volume,
+/// on a shadow copy of it, without a restart. Ignored by default; run as
+///
+/// `N2R_DRY_RUN_DEVICE=\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN
+///  N2R_DRY_RUN_WORK=<empty directory> cargo test --lib -- --ignored
+///  --nocapture dry_run_of_a_volume_snapshot`
+///
+/// It inspects the snapshot as the conversion of a Windows volume does
+/// (`WindowsPreparation`, the internal indexes), takes the census of what
+/// would be made plain with the WOF-only agreement, and asks every object
+/// the per-object policy, printing each distinct refusal with how many
+/// objects it names and some of them. A refusal of the inspection itself
+/// ends it, as it ends a run. A snapshot is not frozen by the converter:
+/// its partition length and its shadow-copy files are its own.
+#[cfg(all(test, windows))]
+mod dry_run {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    /// Reads a volume device in whole aligned blocks, as raw volume reads
+    /// have to be made, for a reader that asks for any range.
+    struct AlignedDevice {
+        file: fs::File,
+        length: u64,
+        position: u64,
+        base: u64,
+        block: Vec<u8>,
+        valid: usize,
+    }
+
+    const BLOCK: usize = 1 << 20;
+
+    impl AlignedDevice {
+        fn fill(&mut self, at: u64) -> std::io::Result<()> {
+            let base = at - at % BLOCK as u64;
+            if self.valid != 0 && self.base == base {
+                return Ok(());
+            }
+            let wanted = usize::try_from((self.length - base).min(BLOCK as u64)).unwrap();
+            let aligned = wanted.next_multiple_of(4096).min(BLOCK);
+            self.file.seek(SeekFrom::Start(base))?;
+            let mut read = 0;
+            while read < aligned {
+                let n = self.file.read(&mut self.block[read..aligned])?;
+                if n == 0 {
+                    break;
+                }
+                read += n;
+            }
+            self.base = base;
+            self.valid = read.min(wanted);
+            Ok(())
+        }
+    }
+
+    impl Read for AlignedDevice {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.position >= self.length || output.is_empty() {
+                return Ok(0);
+            }
+            self.fill(self.position)?;
+            let within = (self.position - self.base) as usize;
+            if within >= self.valid {
+                return Ok(0);
+            }
+            let n = output.len().min(self.valid - within);
+            output[..n].copy_from_slice(&self.block[within..within + n]);
+            self.position += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for AlignedDevice {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.position = match to {
+                SeekFrom::Start(at) => at,
+                SeekFrom::End(delta) => self.length.checked_add_signed(delta).unwrap_or(0),
+                SeekFrom::Current(delta) => self.position.checked_add_signed(delta).unwrap_or(0),
+            };
+            Ok(self.position)
+        }
+    }
+
+    fn open(device: &str) -> AlignedDevice {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(device)
+            .unwrap_or_else(|error| panic!("opening {device}: {error}"));
+        let mut boot = [0u8; 512];
+        file.read_exact(&mut boot).unwrap();
+        assert_eq!(&boot[3..11], b"NTFS    ", "{device} is not NTFS");
+        let sector = u64::from(u16::from_le_bytes([boot[11], boot[12]]));
+        let sectors = u64::from_le_bytes(boot[40..48].try_into().unwrap());
+        AlignedDevice {
+            file,
+            // The volume, and the backup boot sector after it.
+            length: (sectors + 1) * sector,
+            position: 0,
+            base: 0,
+            block: vec![0; BLOCK],
+            valid: 0,
+        }
+    }
+
+    #[test]
+    #[ignore = "reads a shadow copy named by N2R_DRY_RUN_DEVICE"]
+    fn dry_run_of_a_volume_snapshot() {
+        let device = std::env::var("N2R_DRY_RUN_DEVICE").expect("N2R_DRY_RUN_DEVICE");
+        let work =
+            std::path::PathBuf::from(std::env::var("N2R_DRY_RUN_WORK").expect("N2R_DRY_RUN_WORK"));
+        fs::create_dir_all(&work).unwrap();
+        let mut reader = open(&device);
+        let length = reader.length;
+        let available = n2r_win32::resource_native::observe_available_resources(&work).unwrap();
+        let scratch =
+            super::super::resource::aligned(available.scratch_available_bytes.saturating_sub(
+                super::super::resource::reserve(available.scratch_available_bytes),
+            ));
+        let resources = super::super::resource::budget(available, scratch, 0).unwrap();
+        let budget = SourceMetadataBudget::from_resource_budget(resources).unwrap();
+        let source_scratch = SourceScratch::new(budget).unwrap();
+        let started = std::time::Instant::now();
+        println!("dry run: inspecting {device} ({length} bytes) as a Windows volume");
+        // As the conversion of a Windows volume inspects it, frozen.
+        let raw = crate::ntfs_inspect::inspect_paged_with_layout_scope(
+            &mut reader,
+            length,
+            resources,
+            crate::verification_policy::VerificationPolicy::ExtentIdentityV1,
+            &work.join("raw"),
+            &source_scratch,
+            n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("INSPECTION REFUSED: {error:#}"));
+        println!(
+            "dry run: inspection done in {:.0} s: {} records, allocation {:?}",
+            started.elapsed().as_secs_f64(),
+            raw.file_count(),
+            raw.allocation().status
+        );
+        // The online check's verification of the internal indexes (the
+        // Windows variant needs the frozen run's own disk binding).
+        match crate::ntfs_internal::verify_domain(&mut reader, &raw, &work.join("indexes")) {
+            Ok(_) => println!("dry run: internal indexes verified"),
+            // The run uses the Windows variant, with a live object-ID witness
+            // this snapshot has none of: a root object ID refuses only here.
+            Err(error) => {
+                println!("internal indexes (data-volume check, not the run's): {error:#}")
+            }
+        }
+
+        match crate::ntfs_transactions::inspect_scope_domain(&raw) {
+            Ok(scope) => println!(
+                "dry run: transaction scope: {} default log record(s), {} Windows user TxF marker(s)",
+                scope.default_log_records.len(),
+                scope.windows_user_marker_records
+            ),
+            Err(error) => println!("TRANSACTION SCOPE REFUSED: {error:#}"),
+        }
+
+        // As the run agreed before its restart.
+        crate::plain_consent::agree_wof_only();
+        crate::plain_consent::agree_to_drop_origin_claims();
+        match crate::plain_projection::census(&raw) {
+            Ok(census) => println!(
+                "dry run: plain census with the WOF-only agreement: {} object(s), {} WOF file(s), {} copies, {} not carried",
+                census.list.len(),
+                census.wof.len(),
+                census.copies.len(),
+                census.rows.len().saturating_sub(census.list.len())
+            ),
+            Err(error) => println!("PLAIN CENSUS REFUSED: {error:#}"),
+        }
+
+        let mut counts = ntfs_admission::TreeCounts::default();
+        for ordinal in 0..raw.file_count() {
+            let file = raw.file(ordinal).unwrap();
+            if ntfs_admission::paged::internal_role(&raw, &file)
+                .unwrap()
+                .is_none()
+            {
+                counts.add(&file).unwrap();
+            }
+        }
+        let sha: [u8; 32] = hex::decode(raw.canonical_sha256().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let admission = SourceResourceAdmission::new_held(
+            sha,
+            raw.header().mft_record_count,
+            raw.file_count(),
+            counts.files,
+            counts.directories,
+            counts.streams,
+            resources,
+            true,
+        )
+        .unwrap_or_else(|error| panic!("RESOURCE ADMISSION REFUSED: {error}"));
+        let aliases = crate::boot_alias::WindowsAliasDomain::derive(
+            &raw,
+            &work.join("windows-aliases"),
+            &source_scratch,
+        )
+        .unwrap_or_else(|error| panic!("WINDOWS ALIASES REFUSED: {error:#}"));
+        println!("dry run: {} Windows alias(es) derived", aliases.len());
+        let mut reasons: std::collections::BTreeMap<String, (u64, Vec<String>)> =
+            Default::default();
+        let mut asked = 0u64;
+        for ordinal in 0..raw.file_count() {
+            let file = raw.file(ordinal).unwrap();
+            if ntfs_admission::paged::internal_role(&raw, &file)
+                .unwrap()
+                .is_some()
+            {
+                continue;
+            }
+            asked += 1;
+            // The Windows policy, as the conversion of a Windows volume
+            // applies it.
+            let mut issues = match ntfs_admission::paged::ordinary_user_issues_windows(
+                &raw, &file, admission, &aliases,
+            ) {
+                Ok(issues) => issues,
+                Err(error) => vec![format!("ERROR {error:#}")],
+            };
+            // What the shadow tree makes of its extended attributes.
+            if let Err(error) = crate::ntfs_extended_attributes::windows_target_projection(&file) {
+                issues.push(format!("EA PROJECTION {error:#}"));
+            }
+            for issue in issues {
+                // Grouped by what it says, not by the object it names: its
+                // start, with the record numbers taken out.
+                let key: String = issue
+                    .chars()
+                    .take(130)
+                    .collect::<String>()
+                    .split("FILE ")
+                    .map(|part| part.trim_start_matches(|c: char| c.is_ascii_digit()))
+                    .collect::<Vec<_>>()
+                    .join("FILE #");
+                let entry = reasons.entry(key).or_default();
+                entry.0 += 1;
+                if entry.1.len() < 4 {
+                    let path = ntfs_admission::paged::refused_object_path(&raw, &file)
+                        .map(|p| format!("\\{}", p.join("\\")))
+                        .unwrap_or_else(|| format!("FILE {}", file.record_number));
+                    entry.1.push(path);
+                }
+            }
+        }
+        println!(
+            "dry run: {asked} object(s) asked; {} distinct refusal(s):",
+            reasons.len()
+        );
+        for (reason, (count, examples)) in &reasons {
+            println!(
+                "  {count:>7}  {reason}\n           e.g. {}",
+                examples.join(" | ")
+            );
+        }
+        println!("dry run: done in {:.0} s", started.elapsed().as_secs_f64());
+    }
+}

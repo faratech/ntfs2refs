@@ -127,6 +127,12 @@ pub struct DriveArgs {
     /// nothing else (`plain_consent::agree_wof_only`).
     #[arg(long, hide = true, requires = "windows_boot_volume")]
     pub plain_wof_files: bool,
+    /// Set by the running-Windows route in its recovery environment: the
+    /// user agreed before the restart that App Control's origin claims,
+    /// which only the kernel writes, are left behind
+    /// (`plain_consent::agree_to_drop_origin_claims`).
+    #[arg(long, hide = true, requires = "windows_boot_volume")]
+    pub drop_origin_claims: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -615,6 +621,9 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         if args.plain_wof_files {
             crate::plain_consent::agree_wof_only();
         }
+        if args.drop_origin_claims {
+            crate::plain_consent::agree_to_drop_origin_claims();
+        }
         if let Some(record) = &args.same_disk_record {
             n2r_win32::same_disk::resume(record)
                 .and_then(|_| n2r_win32::same_disk::settle())
@@ -1061,10 +1070,19 @@ mod windows {
         // and before anything else is changed.
         // Those it cannot expand in place the conversion makes plain, where
         // the user agrees: the recovery environment is told so.
-        let plain_wof_files = if data_volume {
-            false
+        // The plain copies of those are kept in the working storage, which
+        // is given as much more (`wof_copy_bytes`).
+        let (plain_wof_files, wof_copy_bytes) = if data_volume {
+            (false, 0)
         } else {
             crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?
+        };
+        // App Control's origin claims, which only the kernel writes: said,
+        // with a warning where something enforces them, and asked.
+        let drop_origin_claims = if data_volume {
+            false
+        } else {
+            crate::app_control::offer(letter, &mut |prompt| confirm(prompt))?
         };
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
@@ -1178,7 +1196,15 @@ mod windows {
         let (scratch, inventory, boot_partition) = match args.scratch_directory.as_deref() {
             Some(scratch) => (scratch, inventory, args.boot_partition),
             None => {
-                let working = crate::same_disk_carve::working_bytes(carve_source, working_kind);
+                // What a run needs, and the plain copies of the files WOF
+                // keeps compressed that it makes plain, rounded up per file
+                // to a cluster and given a tenth more for the store's own.
+                let working = crate::same_disk_carve::working_bytes(carve_source, working_kind)
+                    .saturating_add(
+                        wof_copy_bytes
+                            .saturating_add(wof_copy_bytes / 10)
+                            .saturating_add(64 << 20),
+                    );
                 let carve = crate::same_disk_carve::carve_bytes(working);
                 let (donor_free, donor_source) = if donor == letter {
                     (windows_space.total_free_bytes, carve_source)
@@ -1395,6 +1421,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             windows_partition_offset: selected.partition.offset_bytes,
             running_windows_build,
             plain_wof_files,
+            drop_origin_claims,
         })?;
         *carved = false;
         Ok(0)

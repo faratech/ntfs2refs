@@ -38,11 +38,22 @@ pub(crate) fn restore_isolated_source(
         &geometry == expected_geometry,
         "isolated NTFS geometry or volume serial differs from the live pre-freeze source"
     );
-    let sha = hex::encode(n2r_win32::sha256_native::hash_range(
-        &mut source,
-        0,
-        length,
-    )?);
+    // As `restore_original_unchanged` does: under the check-once policy
+    // `bring_original_online_unchanged` compares no hash (the disk has been
+    // offline, read-only and opened only for reading since it was frozen,
+    // and its state and boot sector are compared here before and after), so
+    // hashing the whole partition only for that pin read every byte for
+    // nothing: 15 hours on a 10 TB Windows volume refused before apply
+    // (2026-12-05). `--verify thorough` still hashes it and compares.
+    let sha = if n2r_win32::verify_policy::checks_once() {
+        "0".repeat(64)
+    } else {
+        hex::encode(n2r_win32::sha256_native::hash_range(
+            &mut source,
+            0,
+            length,
+        )?)
+    };
     source.seek(SeekFrom::Start(0))?;
     let mut after_boot = [0u8; 512];
     source.read_exact(&mut after_boot)?;

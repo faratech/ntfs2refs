@@ -288,9 +288,24 @@ fn set_digest(set: &Set) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// App Control's SmartLocker records on a file (`$KERNEL.SMARTLOCKER.*`, the
+/// purge caches apart): its origin claim, why App Control trusts the file (a
+/// managed installer wrote it, or it inherited an installer's reputation),
+/// the hash kept with it, and what it notes of an installer's uninstall
+/// strings. Only the kernel writes them, so a new volume cannot have them;
+/// without them Windows asks again the next time the file runs. On a
+/// Windows 11 26300 volume (2026-12-05) 72,659 files carried ORIGINCLAIM,
+/// 66,268 HASH and 2 installers UNINSTALLSTRINGS.
+pub(crate) fn is_origin_claim(name: &[u8]) -> bool {
+    const SMARTLOCKER: &[u8] = b"$KERNEL.SMARTLOCKER.";
+    name.len() > SMARTLOCKER.len() && name[..SMARTLOCKER.len()].eq_ignore_ascii_case(SMARTLOCKER)
+}
+
 /// The caller must hold the actual Windows inspection and alias domain. These
 /// user-mode-unsettable kernel caches remain archived as source facts, while
 /// every ordinary target EA retains its exact flags, name bytes and value.
+/// App Control's origin claims are left behind likewise where the user
+/// agreed (`plain_consent::origin_claims_dropped`), and refused otherwise.
 pub(crate) fn windows_target_projection(
     file: &FileInventory,
 ) -> Result<(Set, Option<WindowsKernelPurgeEaNormalization>)> {
@@ -303,6 +318,7 @@ pub(crate) fn windows_target_projection(
     // present after the next starts). Like the purge caches it is kernel
     // state, not set from user mode, and comes back by itself.
     const CF_DO_NOT_CONVERT: &[u8] = b"$Kernel.CFDoNotConvert";
+    let origin_claims = crate::plain_consent::origin_claims_dropped();
     let raw = file_set(file)?;
     let mut omitted_count = 0usize;
     for entry in &raw.entries {
@@ -317,12 +333,18 @@ pub(crate) fn windows_target_projection(
                     .get(..PURGE.len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PURGE));
             let hive_mark = entry.name.eq_ignore_ascii_case(CF_DO_NOT_CONVERT);
+            let origin_claim = is_origin_claim(&entry.name);
             ensure!(
-                entry.flags == 0 && (purge_cache || hive_mark),
-                "Windows target EA projection refuses an unsupported $Kernel name or flags at FILE {}: {:?} (flags {:#x})",
+                entry.flags == 0 && (purge_cache || hive_mark || origin_claims && origin_claim),
+                "Windows target EA projection refuses an unsupported $Kernel name or flags at FILE {}: {:?} (flags {:#x}){}",
                 file.record_number,
                 String::from_utf8_lossy(&entry.name),
-                entry.flags
+                entry.flags,
+                if origin_claim {
+                    ": an App Control origin claim, which only the kernel writes and the conversion carries over only where the user agreed to leave such claims behind"
+                } else {
+                    ""
+                }
             );
             omitted_count += 1;
         }
@@ -347,4 +369,33 @@ pub(crate) fn windows_target_projection(
         omitted,
     };
     Ok((target, Some(normalization)))
+}
+
+#[cfg(test)]
+mod origin_claim_tests {
+    use super::is_origin_claim;
+
+    /// The SmartLocker records a Windows 11 26300 volume carried
+    /// (2026-12-05), any case; not the purge caches, which are left behind
+    /// anyway, and no other $Kernel name.
+    #[test]
+    fn app_control_s_smartlocker_records_are_its_origin_claims() {
+        for name in [
+            "$KERNEL.SMARTLOCKER.ORIGINCLAIM",
+            "$KERNEL.SMARTLOCKER.HASH",
+            "$KERNEL.SMARTLOCKER.UNINSTALLSTRINGS",
+            "$Kernel.SmartLocker.OriginClaim",
+        ] {
+            assert!(is_origin_claim(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "$KERNEL.SMARTLOCKER.",
+            "$KERNEL.PURGE.SMARTLOCKER.VALID",
+            "$KERNEL.CFDONOTCONVERT",
+            "$CI.CATALOGHINT",
+            "SMARTLOCKER.ORIGINCLAIM",
+        ] {
+            assert!(!is_origin_claim(name.as_bytes()), "{name}");
+        }
+    }
 }

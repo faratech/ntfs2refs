@@ -276,27 +276,30 @@ fn canonical_original(stored: &[u8], expected: &TrustLabelPlaceholder) -> Result
     );
     let source_layout = security_descriptor::validate_with_limit(&expected.original, maximum)?;
     let source_aces = acl_entries(&expected.original, source_layout.sacl)?;
-    let ordinal = source_aces
-        .iter()
-        .position(|(at, _)| *at == expected.ace_offset)
-        .context("source trust-label SACL ordinal absent")?;
     let native_layout = security_descriptor::validate_with_limit(stored, maximum)?;
     let native_aces = acl_entries(stored, native_layout.sacl)?;
-    let &(at, length) = native_aces
-        .get(ordinal)
-        .context("native placeholder SACL ordinal absent")?;
-    let &(source_at, source_length) = source_aces.get(ordinal).context("source ACE absent")?;
-    ensure!(
-        length == 24
-            && source_length == 24
-            && stored[at] == 0x0d
-            && expected.original[source_at] == 0x14
-            && stored[at + 8..at + length]
-                == expected.original[source_at + 8..source_at + source_length],
-        "native placeholder ACE shape or ordinal differs"
-    );
+    // Each trust ACE (one, or the Store's two) by its SACL ordinal.
     let mut original = stored.to_vec();
-    original[at..at + 8].copy_from_slice(&expected.original[source_at..source_at + 8]);
+    for trust in &expected.aces {
+        let ordinal = source_aces
+            .iter()
+            .position(|(at, _)| *at == trust.offset)
+            .context("source trust-label SACL ordinal absent")?;
+        let &(at, length) = native_aces
+            .get(ordinal)
+            .context("native placeholder SACL ordinal absent")?;
+        let &(source_at, source_length) = source_aces.get(ordinal).context("source ACE absent")?;
+        ensure!(
+            length == 24
+                && source_length == 24
+                && stored[at] == 0x0d
+                && expected.original[source_at] == 0x14
+                && stored[at + 8..at + length]
+                    == expected.original[source_at + 8..source_at + source_length],
+            "native placeholder ACE shape or ordinal differs"
+        );
+        original[at..at + 8].copy_from_slice(&expected.original[source_at..source_at + 8]);
+    }
     ensure!(
         crate::ntfs_attestation::same_security_with_limit(&original, &expected.original, maximum)?,
         "native restored descriptor semantics differ from exact source security"

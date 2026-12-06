@@ -81,6 +81,11 @@ pub struct Session {
     /// they are refused.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_wof_files: bool,
+    /// The user agreed before the restart that App Control's origin claims
+    /// are left behind (`--drop-origin-claims`). (False in an earlier
+    /// session: they are refused.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_origin_claims: bool,
 }
 
 /// What a same-disk session knows of the run's own partitions.
@@ -178,6 +183,8 @@ pub struct Request<'a> {
     /// The user agreed that the files WOF keeps compressed that could not be
     /// expanded before the restart are made plain in the conversion.
     pub plain_wof_files: bool,
+    /// The user agreed that App Control's origin claims are left behind.
+    pub drop_origin_claims: bool,
 }
 
 pub(crate) fn tool(program: &str, args: &[&str]) -> Result<String> {
@@ -700,6 +707,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             data_volume: request.data_volume,
             running_windows_build: request.running_windows_build.clone(),
             plain_wof_files: request.plain_wof_files && !request.data_volume,
+            drop_origin_claims: request.drop_origin_claims && !request.data_volume,
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
@@ -1535,6 +1543,9 @@ fn running_windows_build_args(session: &Session) -> Vec<String> {
     // What the user agreed to before the restart, for the Windows volume.
     if session.plain_wof_files && !session.data_volume {
         args.push("--plain-wof-files".to_owned());
+    }
+    if session.drop_origin_claims && !session.data_volume {
+        args.push("--drop-origin-claims".to_owned());
     }
     args
 }

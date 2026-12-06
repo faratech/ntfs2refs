@@ -971,17 +971,41 @@ pub(crate) fn of_file(file: &FileInventory) -> Result<Option<PlainTransform>> {
 pub(crate) fn admitted_attributes(reparse_point: bool) -> u32 {
     if crate::plain_consent::takes_plain() && !reparse_point {
         CLEARABLE_ATTRIBUTES
+    } else if crate::plain_consent::wof_only() && !reparse_point {
+        // A Windows volume's agreement: TEMPORARY only (OFFLINE there is a
+        // storage manager's, and stays refused).
+        n2r_win32::plain_ledger::TEMPORARY
     } else {
         0
     }
 }
 
+/// What a Windows volume's agreement made before its restart takes to
+/// plain (`plain_consent::wof_only`): a file WOF keeps compressed, and an
+/// object whose only clearable mark is TEMPORARY, a caching hint ReFS does
+/// not keep (Windows' telemetry marks its downloaded settings so). Nothing
+/// else.
+pub(crate) fn windows_agreement_takes(transform: PlainTransform) -> bool {
+    match transform.kind {
+        PlainKind::WofExpanded => true,
+        PlainKind::AttributesCleared => {
+            transform.cleared_attributes == n2r_win32::plain_ledger::TEMPORARY
+        }
+        _ => false,
+    }
+}
+
 /// The attributes the new object is made without, for this run.
 pub(crate) fn cleared_on_target(file: &FileInventory) -> Result<u32> {
-    if !crate::plain_consent::takes_plain() {
-        return Ok(0);
+    if crate::plain_consent::takes_plain() {
+        return Ok(of_file(file)?.map_or(0, PlainTransform::target_cleared));
     }
-    Ok(of_file(file)?.map_or(0, PlainTransform::target_cleared))
+    if crate::plain_consent::wof_only() {
+        return Ok(of_file(file)?
+            .filter(|transform| windows_agreement_takes(*transform))
+            .map_or(0, PlainTransform::target_cleared));
+    }
+    Ok(0)
 }
 
 /// A path as a listing names it: `\` and the components.
@@ -1481,10 +1505,19 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
         let Some(transform) = of_file(&file)? else {
             continue;
         };
-        if wof_only && transform.kind != PlainKind::WofExpanded {
+        if wof_only && !windows_agreement_takes(transform) {
             continue;
         }
-        let paths: Vec<String> = ntfs_admission::paged::user_paths(files, &file)
+        // A Windows volume's (the WOF-only agreement is a Windows volume's)
+        // by the Windows rule: its long names, the 8.3 aliases beside them
+        // and the record's link counter a hint, as its admission names it.
+        // A data volume's by the data rule.
+        let names = if wof_only {
+            ntfs_admission::paged::canonical_paths_for_alias_preparation(files, &file)
+        } else {
+            ntfs_admission::paged::user_paths(files, &file)
+        };
+        let paths: Vec<String> = names
             .with_context(|| {
                 format!(
                     "the names of MFT record {}, which is converted to plain",

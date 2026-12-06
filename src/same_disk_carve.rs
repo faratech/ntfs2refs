@@ -308,10 +308,12 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf
         home.display()
     );
     let working_mb = working.div_ceil(1 << 20);
+    // A little more, so that the volume left is whole 64 MiB units long.
+    let shrink = partition_size_of(letter).map_or(working_mb, |size| shrink_mb(size, working_mb));
     let working_letter = free_letter('C')?;
     let before_partitions = disk_partitions_of(letter);
     diskpart(&format!(
-        "select volume {letter}\r\nshrink desired={working_mb} minimum={working_mb}\r\n"
+        "select volume {letter}\r\nshrink desired={shrink} minimum={shrink}\r\n"
     ))
     .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
     let made = diskpart(&format!(
@@ -365,6 +367,42 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf
         return Err(error);
     }
     finish
+}
+
+/// The shrink, in MiB, that makes room for `working_mb` and leaves a volume
+/// of `size` bytes a whole number of 64 MiB units long: the conversion's
+/// ReFS covers whole units, and a volume that is not would be shrunk again
+/// by the NTFS driver in the recovery environment (by 43 MiB on a 10 TB
+/// Windows 11 volume, 2026-12-05), which also keeps `--diagnose` from
+/// running there. A volume that is not a whole number of MiB is left to
+/// that shrink.
+pub(crate) fn shrink_mb(size: u64, working_mb: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const UNIT: u64 = 64 << 20;
+    let Some(after) = working_mb
+        .checked_mul(MIB)
+        .and_then(|bytes| size.checked_sub(bytes))
+    else {
+        return working_mb;
+    };
+    let extra = after % UNIT;
+    if extra.is_multiple_of(MIB) && after > extra {
+        working_mb + extra / MIB
+    } else {
+        working_mb
+    }
+}
+
+/// The length of the volume `letter`'s partition, as Windows lists it.
+fn partition_size_of(letter: char) -> Option<u64> {
+    let root = format!("{letter}:\\");
+    n2r_win32::drive_inventory::inventory_drives_readonly()
+        .ok()?
+        .disks
+        .iter()
+        .flat_map(|disk| disk.partitions.iter())
+        .find(|p| p.mount_paths.iter().any(|m| m.eq_ignore_ascii_case(&root)))?
+        .size_bytes
 }
 
 /// Whether a run's partitions are on this machine's Windows disk now.
@@ -678,6 +716,43 @@ The maximum number of reclaimable bytes is: 5070 MB
     #[test]
     fn a_carve_holds_the_working_storage_and_nothing_more() {
         assert_eq!(super::carve_bytes(30 << 30), 30 << 30);
+    }
+
+    /// The volume a carve leaves is whole 64 MiB units long, so that the
+    /// recovery environment has no geometry shrink to make.
+    #[test]
+    fn a_carve_leaves_the_volume_whole_64_mib_units_long() {
+        const MIB: u64 = 1 << 20;
+        const UNIT: u64 = 64 << 20;
+        // A 10 TB Windows 11 C: before a carve (37 MiB past a unit), and others.
+        for size in [
+            10_993_947_115_520u64,
+            1000 * UNIT + 43 * MIB,
+            1000 * UNIT,
+            500 * UNIT + MIB,
+        ] {
+            for working_mb in [100u64, 31_744, 32_461] {
+                if working_mb * MIB + UNIT > size {
+                    // No room for the carve: `require_room` refuses it first.
+                    continue;
+                }
+                let shrink = super::shrink_mb(size, working_mb);
+                assert!(
+                    shrink >= working_mb && shrink < working_mb + 64,
+                    "{size} {working_mb}"
+                );
+                assert_eq!(
+                    (size - shrink * MIB) % UNIT,
+                    0,
+                    "{size} {working_mb} {shrink}"
+                );
+            }
+        }
+        // A volume that is not whole MiB is left to the recovery
+        // environment's shrink.
+        assert_eq!(super::shrink_mb(1000 * UNIT + 4096, 100), 100);
+        // Nothing to shrink into.
+        assert_eq!(super::shrink_mb(50 * MIB, 100), 100);
     }
 
     #[test]

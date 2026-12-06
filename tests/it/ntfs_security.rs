@@ -460,9 +460,17 @@ fn refuses_wrong_sds_offsets_and_unparsed_nonzero_tail() {
     p64(&mut b, 8, 16);
     p64(&mut b, 0x40000 + 8, 16);
     assert!(sec::reconcile_table(&b, &sii, &sdh).is_err());
-    let mut b = sds;
+    // A nonzero byte after the last record, where the mirror covers it.
+    let mut b = sds.clone();
+    b.resize(0x40000 + 4096, 0);
     b[100] = 1;
     assert!(sec::reconcile_table(&b, &sii, &sdh).is_err());
+    // Past the mirror's extent the primary of the last pair has never been
+    // written by NTFS, and is not read (a 95% full Windows volume held its
+    // clusters' earlier contents there, 2026-12-05).
+    let mut b = sds;
+    b[100] = 1;
+    assert!(sec::reconcile_table(&b, &sii, &sdh).is_ok());
 }
 #[test]
 fn requires_exact_sds_sii_sdh_membership() {

@@ -90,6 +90,21 @@ pub(crate) fn agree_wof_only() {
     }
 }
 
+static ORIGIN_CLAIMS_DROPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The running Windows' recovery environment: its user agreed, before the
+/// restart, that App Control's origin claims are left behind
+/// (`ntfs_extended_attributes::is_origin_claim`).
+pub(crate) fn agree_to_drop_origin_claims() {
+    ORIGIN_CLAIMS_DROPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether this run leaves App Control's origin claims behind.
+pub(crate) fn origin_claims_dropped() -> bool {
+    ORIGIN_CLAIMS_DROPPED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Whether this run takes only the files WOF keeps compressed to plain.
 pub(crate) fn wof_only() -> bool {
     matches!(*state(), State::WofOnly)
@@ -104,13 +119,14 @@ pub(crate) fn takes_wof_plain() -> bool {
 /// Pure: the frozen list of a WOF-only agreement, agreed when every object
 /// of it is a file WOF keeps compressed.
 pub(crate) fn bind_wof_only(frozen: &PlainList) -> Result<String> {
-    if let Some(other) = frozen
-        .entries()
-        .iter()
-        .find(|entry| entry.kind != n2r_win32::plain_ledger::PlainKind::WofExpanded)
-    {
+    if let Some(other) = frozen.entries().iter().find(|entry| {
+        !crate::plain_projection::windows_agreement_takes(crate::plain_projection::PlainTransform {
+            kind: entry.kind,
+            cleared_attributes: entry.cleared_attributes,
+        })
+    }) {
         bail!(
-            "{} of the frozen Windows volume would be converted to a plain file as {}, and only files WOF keeps compressed were agreed to before the restart. Nothing was changed",
+            "{} of the frozen Windows volume would be converted to a plain file as {}, and only files WOF keeps compressed, and the TEMPORARY mark, were agreed to before the restart. Nothing was changed",
             other.path,
             other.kind
         );
@@ -495,9 +511,31 @@ mod tests {
         let refusal = bind_wof_only(&mixed).unwrap_err().to_string();
         assert!(refusal.contains(r"\Users\a\doc.txt"), "{refusal}");
         assert!(
-            refusal.contains("only files WOF keeps compressed were agreed"),
+            refusal
+                .contains("only files WOF keeps compressed, and the TEMPORARY mark, were agreed"),
             "{refusal}"
         );
+
+        // Windows' telemetry settings, marked TEMPORARY: that mark alone
+        // is taken off; OFFLINE (a storage manager's) is not.
+        let mut temporary = of_kind(
+            r"\ProgramData\Microsoft\Diagnosis\DownloadedSettings\utc.app.json",
+            PlainKind::AttributesCleared,
+        );
+        temporary.cleared_attributes = n2r_win32::plain_ledger::TEMPORARY;
+        let with_temporary = PlainList::new(vec![
+            temporary.clone(),
+            of_kind(r"\Windows\x.dll", PlainKind::WofExpanded),
+        ])
+        .unwrap();
+        assert_eq!(
+            bind_wof_only(&with_temporary).unwrap(),
+            with_temporary.sha256()
+        );
+        let mut offline = temporary;
+        offline.cleared_attributes =
+            n2r_win32::plain_ledger::TEMPORARY | n2r_win32::plain_ledger::OFFLINE;
+        assert!(bind_wof_only(&PlainList::new(vec![offline]).unwrap()).is_err());
     }
 
     #[test]

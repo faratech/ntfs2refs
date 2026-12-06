@@ -227,14 +227,16 @@ fn refuses_matching_but_incorrectly_hashed_sds_copies() {
 #[test]
 fn an_invalid_sds_header_is_named_by_its_place_and_fields() {
     let mut image = fixture();
-    // Something nonzero where the next record would start, 48 bytes in.
-    for at in [SDS + 48, SDS + 0x40000 + 48] {
-        image[at] = 7;
+    // The first record's security ID made 0 in both copies: within the
+    // mirrored data, where a record has to be whole. (Past the last
+    // mirror's extent nothing is read: `ntfs_security::primary_extent`.)
+    for at in [SDS + 4, SDS + 0x40000 + 4] {
+        image[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
     }
     let s = inspect(&image).security_reconciliation.unwrap();
     assert_eq!(s.status, Status::Rejected);
     assert!(
-        s.detail.contains("$Secure:$SDS record at byte 48"),
+        s.detail.contains("$Secure:$SDS record at byte 0"),
         "{}",
         s.detail
     );

@@ -96,6 +96,9 @@ pub(super) fn normalize_geometry(
     run: &Path,
     // The NTFS driver resizes the source here, and it is not undone.
     _authority: &SourceChangeAuthority,
+    // The running Windows' record of its build, for the boot profile check
+    // after the resize (`validate`).
+    running_windows_build: Option<&crate::boot_profile::RunningWindowsBuild>,
 ) -> Result<n2r_win32::discovery::VolumeDiscovery> {
     use n2r_win32::discovery::{self, Role};
     // The role the source was selected in: an offline Windows installation,
@@ -366,7 +369,7 @@ pub(super) fn normalize_geometry(
         "source disk, sibling partitions or selected GPT metadata changed beyond the admitted length"
     );
     if windows {
-        validate(&after.binding)?;
+        validate(&after.binding, running_windows_build)?;
     }
     write_new(
         &run.join("boot-geometry-complete.json"),
@@ -571,27 +574,65 @@ try{
 }catch{$message=$_.Exception.Message;$id=[string]$_.FullyQualifiedErrorId;if($null-ne$request){try{$after=State}catch{}};Emit @{success=$false;resize_attempted=$attempted;before=$before;after=$after;error=$message.Substring(0,[Math]::Min(4096,$message.Length));error_id=$id.Substring(0,[Math]::Min(256,$id.Length));raw_source_writes=$false;source_may_already_be_resized=$attempted};exit 1}
 "#;
 
-/// Read the installed loader and ReFS driver before admitting a boot profile.
-/// Conversion still validates the offline installation and its control OS.
-///
-/// `windows` is the installed Windows' own build (major, minor, build) where
-/// it is known: the running Windows' (RtlGetVersion). The file stamps of a
-/// Windows do not say its build (26300 stamps its files 26100, as 24H2 and
-/// Server 2025 do), so without it only an exact match of both files admits.
-pub(super) fn require_qualified_profile(
-    root: &Path,
-    windows: Option<[u32; 3]>,
-) -> Result<&'static crate::boot_profile::BootProfile> {
+/// How the build of the Windows whose boot profile is checked is known.
+/// The file stamps of a Windows do not say it (26300 stamps its files 26100,
+/// as 24H2 and Server 2025 do), so where it is not known only an exact match
+/// of both files admits.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum KnownBuild<'a> {
+    /// The running Windows: its own report (RtlGetVersion).
+    Running([u32; 3]),
+    /// The running Windows' report from before the restart into its recovery
+    /// environment, taken only where both files are still the ones it had.
+    Recorded(&'a crate::boot_profile::RunningWindowsBuild),
+    /// An offline Windows with no such record.
+    Unknown,
+}
+
+/// The checksums of the loader and the ReFS driver of the Windows at `root`.
+fn boot_component_hashes(root: &Path) -> Result<(String, String)> {
     let component_hash = |relative| {
         let path = root.join(relative);
         hash(&path)
             .with_context(|| format!("could not read Windows boot component {}", path.display()))
     };
-    let winload = component_hash("System32\\winload.efi")?;
-    let refs = component_hash("System32\\drivers\\refs.sys")?;
+    Ok((
+        component_hash("System32\\winload.efi")?,
+        component_hash("System32\\drivers\\refs.sys")?,
+    ))
+}
+
+/// The running Windows at `root`, reporting `build`, checked against the
+/// qualified profiles and recorded for its recovery environment, where the
+/// same Windows is offline and its build cannot be read.
+pub(super) fn running_windows_build(
+    root: &Path,
+    build: [u32; 3],
+) -> Result<crate::boot_profile::RunningWindowsBuild> {
+    require_qualified_profile(root, KnownBuild::Running(build))?;
+    let (winload_efi_sha256, refs_sys_sha256) = boot_component_hashes(root)?;
+    Ok(crate::boot_profile::RunningWindowsBuild {
+        windows_build: build,
+        winload_efi_sha256,
+        refs_sys_sha256,
+    })
+}
+
+/// Read the installed loader and ReFS driver before admitting a boot profile.
+/// Conversion still validates the offline installation and its control OS.
+pub(super) fn require_qualified_profile(
+    root: &Path,
+    known: KnownBuild<'_>,
+) -> Result<&'static crate::boot_profile::BootProfile> {
+    let (winload, refs) = boot_component_hashes(root)?;
     if let Some(profile) = crate::boot_profile::matching(&winload, &refs) {
         return Ok(profile);
     }
+    let windows = match known {
+        KnownBuild::Running(build) => Some(build),
+        KnownBuild::Recorded(record) => record.build_of(&winload, &refs),
+        KnownBuild::Unknown => None,
+    };
     // The same build after its monthly updates: both files' revisions and
     // hashes change, their stamped build and the Windows build do not.
     let stamp = |relative| {
@@ -614,10 +655,16 @@ pub(super) fn require_qualified_profile(
             |(major, minor, build)| format!("{major}.{minor}.{build}"),
         )
     };
-    let windows = windows.map_or_else(
-        || "not known (an offline Windows is matched by its checksums alone)".to_owned(),
-        |[major, minor, build]| format!("{major}.{minor}.{build}"),
-    );
+    let windows = match (windows, known) {
+        (Some([major, minor, build]), _) => format!("{major}.{minor}.{build}"),
+        (None, KnownBuild::Recorded(record)) => format!(
+            "not known: the running Windows reported {} before the restart, with System32\\winload.efi {} and System32\\drivers\\refs.sys {}, and these files are not those",
+            record.windows_build.map(|part| part.to_string()).join("."),
+            record.winload_efi_sha256,
+            record.refs_sys_sha256
+        ),
+        (None, _) => "not known (an offline Windows is matched by its checksums alone)".to_owned(),
+    };
     anyhow::bail!(
         "Windows at {} is outside every qualified boot profile. Its Windows build is {windows}. System32\\winload.efi SHA-256 is {winload}, stamped {}. System32\\drivers\\refs.sys SHA-256 is {refs}, stamped {}. Qualified profiles are {}, of their Windows builds.",
         root.display(),
@@ -627,8 +674,12 @@ pub(super) fn require_qualified_profile(
     )
 }
 
+/// `running` is the record the running-Windows route made of this Windows
+/// before the restart into its recovery environment, where it now runs;
+/// none for an installed Windows converted from another.
 pub(super) fn validate(
     binding: &GeneralDiskBinding,
+    running: Option<&crate::boot_profile::RunningWindowsBuild>,
 ) -> Result<&'static crate::boot_profile::BootProfile> {
     ensure!(
         binding.layout_profile == GeneralDiskLayoutProfile::OfflineWindows,
@@ -651,9 +702,11 @@ pub(super) fn validate(
         );
         held.push(file);
     }
-    // An offline Windows: its own build is not read, so its loader and
-    // driver must match a profile exactly.
-    let profile = require_qualified_profile(&root, None)?;
+    // An offline Windows: its own build is not read. It is known only from
+    // the running Windows' record, for the files that record names; without
+    // one the loader and driver must match a profile exactly.
+    let known = running.map_or(KnownBuild::Unknown, KnownBuild::Recorded);
+    let profile = require_qualified_profile(&root, known)?;
     ensure!(
         profile.geometry_unit_bytes == REFS_GEOMETRY_UNIT,
         "boot profile {} expects a different ReFS geometry unit",
@@ -783,7 +836,7 @@ mod tests {
         std::fs::write(system.join("winload.efi"), loader).unwrap();
         std::fs::write(drivers.join("refs.sys"), refs).unwrap();
 
-        let error = require_qualified_profile(windows.path(), Some([10, 0, 26300]))
+        let error = require_qualified_profile(windows.path(), KnownBuild::Running([10, 0, 26300]))
             .unwrap_err()
             .to_string();
         assert!(error.contains("Windows build is 10.0.26300"), "{error}");
@@ -805,6 +858,54 @@ mod tests {
             error.contains(&crate::boot_profile::qualified_ids()),
             "{error}"
         );
+    }
+
+    /// In the recovery environment the running Windows is offline: its build
+    /// comes from the record made before the restart, and only for the files
+    /// that record names.
+    #[test]
+    fn the_recorded_build_is_taken_only_for_the_files_it_names() {
+        let windows = tempfile::tempdir().unwrap();
+        let system = windows.path().join("System32");
+        let drivers = system.join("drivers");
+        std::fs::create_dir_all(&drivers).unwrap();
+        let loader = b"MZ loader of the running Windows";
+        let refs = b"MZ ReFS driver of the running Windows";
+        std::fs::write(system.join("winload.efi"), loader).unwrap();
+        std::fs::write(drivers.join("refs.sys"), refs).unwrap();
+        let record = crate::boot_profile::RunningWindowsBuild {
+            windows_build: [10, 0, 26300],
+            winload_efi_sha256: hex::encode(Sha256::digest(loader)),
+            refs_sys_sha256: hex::encode(Sha256::digest(refs)),
+        };
+        // Not a qualified profile, so no record is made of it.
+        let error = running_windows_build(windows.path(), [10, 0, 26300])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Windows build is 10.0.26300"), "{error}");
+
+        // The files it names: the build is known (the stamps of these
+        // stand-ins cannot be read, so the profile still does not match).
+        let error = require_qualified_profile(windows.path(), KnownBuild::Recorded(&record))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Windows build is 10.0.26300."), "{error}");
+
+        // Another loader: the record says nothing of this Windows.
+        std::fs::write(system.join("winload.efi"), b"MZ another loader").unwrap();
+        let error = require_qualified_profile(windows.path(), KnownBuild::Recorded(&record))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not known: the running Windows reported 10.0.26300 before the restart"),
+            "{error}"
+        );
+        assert!(error.contains("these files are not those"), "{error}");
+
+        let error = require_qualified_profile(windows.path(), KnownBuild::Unknown)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("matched by its checksums alone"), "{error}");
     }
 
     #[test]

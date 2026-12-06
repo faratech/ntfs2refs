@@ -68,6 +68,13 @@ pub struct Session {
     /// excluded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_disk: Option<SameDisk>,
+    /// The build the running Windows reported before the restart, bound to
+    /// the checksums of its loader and ReFS driver: in the environment the
+    /// same Windows is offline and nothing there says its build. (A session
+    /// an earlier version wrote has none; its Windows is then admitted by
+    /// exact checksums alone.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_windows_build: Option<crate::boot_profile::RunningWindowsBuild>,
 }
 
 /// What a same-disk session knows of the run's own partitions.
@@ -159,6 +166,9 @@ pub struct Request<'a> {
     pub thorough: bool,
     pub recheck_everything: bool,
     pub memory_limit: Option<u64>,
+    /// What the running Windows reported of its build, bound to its loader
+    /// and ReFS driver; none for a data partition.
+    pub running_windows_build: Option<crate::boot_profile::RunningWindowsBuild>,
 }
 
 pub(crate) fn tool(program: &str, args: &[&str]) -> Result<String> {
@@ -648,6 +658,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             same_disk: request.same_disk.clone(),
             own_boot: own_boot.clone(),
             data_volume: request.data_volume,
+            running_windows_build: request.running_windows_build.clone(),
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
@@ -916,6 +927,7 @@ fn run_converter(
         .arg(scratch.join("conversion"))
         .args(&session.converter_args)
         .args(same_disk_args(directory, session))
+        .args(running_windows_build_args(session))
         .stdout(Stdio::piped())
         .stderr(
             match fs::File::create(directory.join("converter-errors.txt")) {
@@ -1460,6 +1472,16 @@ fn same_disk_args(directory: &Path, session: &Session) -> Vec<std::ffi::OsString
     ]
 }
 
+/// The running Windows' record of its build, for the converter that checks
+/// the same Windows offline (`--windows-boot-volume` only: a data partition
+/// has no record).
+fn running_windows_build_args(session: &Session) -> Vec<String> {
+    match (&session.running_windows_build, session.data_volume) {
+        (Some(record), false) => vec!["--running-windows-build".to_owned(), record.argument()],
+        _ => Vec::new(),
+    }
+}
+
 /// The exclusion of the Windows volume `letter` from the working volume of
 /// `scratch` on the same disk, recorded at `record`.
 fn activate_same_disk(
@@ -1826,6 +1848,47 @@ fn bcdboot_args(os_windows_directory: &Path, boot: char) -> [String; 6] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session of the run of 2026-12-05, which the recovery environment
+    /// refused for want of the Windows build: with the record, the converter
+    /// there is handed it; a data partition and an earlier session are not.
+    #[test]
+    fn the_running_windows_build_reaches_the_converter_in_the_environment() {
+        let earlier = r#"{
+  "volume_serial": "0EA9-12D4",
+  "firmware_entry": "",
+  "data_volume": false,
+  "converter_args": [],
+  "preserve_recovery_memory_limit": true,
+  "scratch_disk_id": "F543ACE5-1A2F-480F-8186-1DE0BE627807",
+  "windows_disk_id": "F543ACE5-1A2F-480F-8186-1DE0BE627807",
+  "scratch_relative": "ntfs2refs-runs\\",
+  "windows_partition_offset": 227540992,
+  "same_disk": { "boot_partitions": [] }
+}"#;
+        let mut session: Session = serde_json::from_str(earlier).unwrap();
+        assert!(session.running_windows_build.is_none());
+        assert!(running_windows_build_args(&session).is_empty());
+
+        let record = crate::boot_profile::RunningWindowsBuild {
+            windows_build: [10, 0, 26300],
+            winload_efi_sha256: "cd736797b74b87714cd53d78e5724de3bc7263c3db91e4f9eeb66969ad795443"
+                .to_owned(),
+            refs_sys_sha256: "73f090134532221059f8587033b5508f8998e3b70d801df412d511ea83000048"
+                .to_owned(),
+        };
+        session.running_windows_build = Some(record.clone());
+        let written: Session =
+            serde_json::from_slice(&serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+        assert_eq!(written.running_windows_build.as_ref(), Some(&record));
+        assert_eq!(
+            running_windows_build_args(&written),
+            vec!["--running-windows-build".to_owned(), record.argument()]
+        );
+
+        session.data_volume = true;
+        assert!(running_windows_build_args(&session).is_empty());
+    }
 
     #[test]
     fn identifiers_and_values_come_out_of_bcdedit_text() {

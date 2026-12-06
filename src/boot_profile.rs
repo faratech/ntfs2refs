@@ -4,7 +4,7 @@
 //! and `capabilities` reports the same rows, so what is enforced and what is
 //! announced cannot drift apart. A row is added together with the lab
 //! evidence that qualified it. Nothing here relaxes a check.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct BootProfile {
@@ -83,6 +83,68 @@ pub fn matching_build(
             && profile.file_build == winload.2
             && profile.file_build == refs.2
     })
+}
+
+/// The build the running Windows reported for itself (RtlGetVersion) before
+/// the restart into its recovery environment, bound to the checksums of the
+/// loader and ReFS driver it had then. In the environment the same Windows
+/// is offline: nothing there says its build (its files are stamped 26100,
+/// whatever it is), so the converter takes this build for it, and only
+/// where both files are still exactly these ([`Self::build_of`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunningWindowsBuild {
+    pub windows_build: [u32; 3],
+    pub winload_efi_sha256: String,
+    pub refs_sys_sha256: String,
+}
+
+impl RunningWindowsBuild {
+    /// `10.0.26300:<winload.efi SHA-256>:<refs.sys SHA-256>`, as
+    /// [`Self::argument`] writes it.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let malformed = || format!("{text:?} is not BUILD:WINLOAD-SHA256:REFS-SHA256");
+        let mut parts = text.split(':');
+        let (Some(build), Some(winload), Some(refs), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(malformed());
+        };
+        let numbers = build
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| malformed())?;
+        let windows_build: [u32; 3] = numbers.try_into().map_err(|_| malformed())?;
+        let sha256 = |value: &str| {
+            (value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .then(|| value.to_owned())
+            .ok_or_else(malformed)
+        };
+        Ok(Self {
+            windows_build,
+            winload_efi_sha256: sha256(winload)?,
+            refs_sys_sha256: sha256(refs)?,
+        })
+    }
+
+    pub fn argument(&self) -> String {
+        let [major, minor, build] = self.windows_build;
+        format!(
+            "{major}.{minor}.{build}:{}:{}",
+            self.winload_efi_sha256, self.refs_sys_sha256
+        )
+    }
+
+    /// The recorded build, where the loader and the ReFS driver are the ones
+    /// the running Windows had; otherwise nothing is known of it.
+    pub fn build_of(&self, winload_efi_sha256: &str, refs_sys_sha256: &str) -> Option<[u32; 3]> {
+        (self.winload_efi_sha256 == winload_efi_sha256 && self.refs_sys_sha256 == refs_sys_sha256)
+            .then_some(self.windows_build)
+    }
 }
 
 /// The identifiers of every qualified profile, for a refusal to name.
@@ -201,6 +263,44 @@ mod tests {
             matching_build([10, 0, 26100], (6, 2, 26100), (6, 2, 26100)),
             None
         );
+    }
+
+    const WINLOAD: &str = "cd736797b74b87714cd53d78e5724de3bc7263c3db91e4f9eeb66969ad795443";
+    const REFS: &str = "73f090134532221059f8587033b5508f8998e3b70d801df412d511ea83000048";
+
+    /// The record the running Windows on 26300.9974 hands to its recovery
+    /// environment, where the run of 2026-12-05 was refused for lack of it.
+    #[test]
+    fn the_running_windows_build_round_trips_and_binds_to_both_files() {
+        let record = RunningWindowsBuild {
+            windows_build: [10, 0, 26300],
+            winload_efi_sha256: WINLOAD.to_owned(),
+            refs_sys_sha256: REFS.to_owned(),
+        };
+        assert_eq!(
+            RunningWindowsBuild::parse(&record.argument()).unwrap(),
+            record
+        );
+        assert_eq!(record.build_of(WINLOAD, REFS), Some([10, 0, 26300]));
+        let other = "0".repeat(64);
+        assert_eq!(record.build_of(&other, REFS), None);
+        assert_eq!(record.build_of(WINLOAD, &other), None);
+    }
+
+    #[test]
+    fn a_malformed_running_windows_build_is_refused() {
+        for text in [
+            "",
+            "10.0.26300",
+            &format!("10.0:{WINLOAD}:{REFS}"),
+            &format!("10.0.x:{WINLOAD}:{REFS}"),
+            &format!("10.0.26300:{WINLOAD}"),
+            &format!("10.0.26300:{WINLOAD}:{REFS}:extra"),
+            &format!("10.0.26300:{}:{REFS}", WINLOAD.to_uppercase()),
+            &format!("10.0.26300:{}:{REFS}", &WINLOAD[1..]),
+        ] {
+            assert!(RunningWindowsBuild::parse(text).is_err(), "{text:?}");
+        }
     }
 
     /// Windows 11 24H2 and Server 2025 carry the same 26100 stamps; they

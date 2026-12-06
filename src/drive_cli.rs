@@ -109,6 +109,18 @@ pub struct DriveArgs {
     /// of the source's exclusion there (`n2r_win32::native::same_disk`).
     #[arg(long, hide = true, value_name = "RECORD")]
     pub same_disk_record: Option<PathBuf>,
+    /// Set by the running-Windows route in its recovery environment: the
+    /// build the running Windows reported before the restart, bound to the
+    /// checksums of its loader and ReFS driver
+    /// (`boot_profile::RunningWindowsBuild`). Taken only for those files.
+    #[arg(
+        long,
+        hide = true,
+        requires = "windows_boot_volume",
+        value_name = "BUILD:WINLOAD:REFS",
+        value_parser = crate::boot_profile::RunningWindowsBuild::parse
+    )]
+    pub running_windows_build: Option<crate::boot_profile::RunningWindowsBuild>,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -1009,14 +1021,21 @@ mod windows {
             .map(crate::confirmation::format_volume_serial)
             .context("the volume's serial number could not be read")?;
         let windows = n2r_win32::current_windows_directory()?;
-        if !data_volume {
-            // The source is the running Windows: its build is the one
-            // Windows reports for itself.
+        // The source is the running Windows: its build is the one Windows
+        // reports for itself. In the recovery environment the same Windows
+        // is offline and nothing says its build, so it is recorded here with
+        // the checksums of the files it is good for.
+        let running_windows_build = if data_volume {
+            None
+        } else {
             let build = n2r_win32::run_environment::windows_version()
                 .context("The running Windows boot profile check failed. Nothing was changed.")?;
-            super::boot::require_qualified_profile(&windows, Some(build))
-                .context("The running Windows boot profile check failed. Nothing was changed.")?;
-        }
+            Some(
+                super::boot::running_windows_build(&windows, build).context(
+                    "The running Windows boot profile check failed. Nothing was changed.",
+                )?,
+            )
+        };
         // Cloud placeholders are refused on a Windows volume; found here,
         // before a restart, not in the recovery environment after one.
         if !data_volume {
@@ -1354,6 +1373,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             same_disk,
             data_volume,
             windows_partition_offset: selected.partition.offset_bytes,
+            running_windows_build,
         })?;
         *carved = false;
         Ok(0)
@@ -1884,7 +1904,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             let decision = super::boot::geometry_decision(partition_bytes)?;
             if args.windows_boot_volume {
                 super::boot::admit_geometry(decision, partition_bytes, mode)?;
-                let profile = super::boot::validate(&before.binding)?;
+                let profile =
+                    super::boot::validate(&before.binding, args.running_windows_build.as_ref())?;
                 if mode == crate::execution_mode::ExecutionMode::Diagnose {
                     print_boot_qualification(profile);
                 }
@@ -2138,6 +2159,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             observed_handles,
             defender,
             &mut exclusion,
+            args.running_windows_build.as_ref(),
         );
         if let Some(exclusion) = exclusion {
             exclusion.finish();
@@ -2744,6 +2766,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         observed_handles: Option<u64>,
         defender: Option<crate::defender_exclusion::Offer>,
         exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
+        // The running Windows' record of its build, where this is that
+        // Windows converted in its recovery environment.
+        running_windows_build: Option<&crate::boot_profile::RunningWindowsBuild>,
     ) -> Result<u8> {
         // Room on the volume for the new file system itself, before anything
         // is made: a volume short of it was found out only while the new
@@ -2886,7 +2911,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 let authority = mode.source_change_authority(
                     "the Windows NTFS driver shrink that prepares ReFS geometry",
                 )?;
-                let shrunk = super::boot::normalize_geometry(before, &run, &authority)?;
+                let shrunk = super::boot::normalize_geometry(
+                    before,
+                    &run,
+                    &authority,
+                    running_windows_build,
+                )?;
                 ensure!(
                     shrunk.binding.identity.partition_bytes == converted_partition_bytes,
                     "the Windows NTFS driver left the partition {} bytes long, not the {converted_partition_bytes} the working volume was formatted for",

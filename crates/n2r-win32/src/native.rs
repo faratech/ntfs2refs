@@ -3458,10 +3458,16 @@ impl GeneralFrozenPartition {
             let mut hash = Sha256::new();
             let mut buffer = vec![0u8; MAX_IO];
             let mut left = self.byte_len();
+            let shown = crate::progress::activity(
+                "Checking the whole volume is unchanged",
+                crate::progress::Unit::Bytes,
+                Some(left),
+            );
             while left != 0 {
                 let count = left.min(MAX_IO as u64) as usize;
                 self.read_exact(&mut buffer[..count])?;
                 hash.update(&buffer[..count]);
+                shown.advance(count as u64);
                 left -= count as u64;
             }
             if hex::encode(hash.finalize()) != expected_sha256 {

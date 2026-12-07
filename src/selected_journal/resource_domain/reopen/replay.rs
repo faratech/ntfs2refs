@@ -892,10 +892,16 @@ impl JournalObservation<'_> {
         let mut digest = pin_hash(self.ticket.digest_algorithm())?;
         let mut buffers = Buffers::new();
         let mut rows = n2r_win32::AscendingRanges::new(u64::from(self.ticket.range_count));
+        let shown_checked = n2r_win32::progress::activity(
+            "Checking what was put back",
+            n2r_win32::progress::Unit::Ranges,
+            Some(u64::from(self.ticket.range_count)),
+        );
         while let Some((ordinal, group_end)) = rows.next(|ordinal| {
             self.index_entry(ordinal)
                 .map(|(offset, length, _, _)| (ordinal, offset, length))
         })? {
+            shown_checked.advance(1);
             if let Some(end) = group_end {
                 reach(target, end);
             }
@@ -1012,10 +1018,16 @@ impl JournalObservation<'_> {
         let mut digest = pin_hash(self.ticket.digest_algorithm())?;
         let mut buffers = Buffers::new();
         let mut rows = n2r_win32::AscendingRanges::new(u64::from(self.ticket.range_count));
+        let shown_checked = n2r_win32::progress::activity(
+            "Checking what was put back",
+            n2r_win32::progress::Unit::Ranges,
+            Some(u64::from(self.ticket.range_count)),
+        );
         while let Some((ordinal, group_end)) = rows.next(|ordinal| {
             self.index_entry(ordinal)
                 .map(|(offset, length, _, _)| (ordinal, offset, length))
         })? {
+            shown_checked.advance(1);
             if let Some(end) = group_end {
                 reach(target, end);
             }
@@ -1245,7 +1257,13 @@ impl JournalObservation<'_> {
         // counted them: the first granule of a range at offset 0, which is
         // written last, and then megabyte chunks of what follows it.
         let mut chunk = 0u64;
+        let shown = n2r_win32::progress::activity(
+            "Writing ReFS in place again",
+            n2r_win32::progress::Unit::Ranges,
+            Some(u64::from(self.ticket.range_count)),
+        );
         for ordinal in 0..u64::from(self.ticket.range_count) {
+            shown.set(ordinal);
             let row = self.record(ordinal)?;
             let skip = if row.offset == 0 { GRANULE } else { 0 };
             chunk = add(chunk, skip / GRANULE)?;
@@ -1265,6 +1283,7 @@ impl JournalObservation<'_> {
             )?;
             chunk = add(chunk, (row.length - skip).div_ceil(BUFFER as u64))?;
         }
+        drop(shown);
         n2r_win32::perf::step("replay: flush and write boot sector");
         target.sync_all()?;
         let first = self.record(0)?;
@@ -1770,7 +1789,13 @@ impl BoundJournalObservation<'_> {
         )?;
 
         let forward = direction == PagedRecoveryDirection::Resume;
+        let shown_replay = n2r_win32::progress::activity(
+            "Writing ReFS in place again",
+            n2r_win32::progress::Unit::Ranges,
+            Some((u64::from(ticket.range_count)) as u64),
+        );
         for ordinal in 0..u64::from(ticket.range_count) {
+            shown_replay.set(ordinal as u64);
             let row = {
                 let mut journal = writer.journal_read_view()
                 .context("partition replay: opening same-J read view after pending source flush/readback")?;

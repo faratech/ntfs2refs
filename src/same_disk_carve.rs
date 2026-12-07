@@ -312,10 +312,28 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf
     let shrink = partition_size_of(letter).map_or(working_mb, |size| shrink_mb(size, working_mb));
     let working_letter = free_letter('C')?;
     let before_partitions = disk_partitions_of(letter);
+    // Shrinking a full volume moves what is in the way: minutes to hours,
+    // and Windows says nothing until it ends. Its time is estimated as every
+    // byte of the shrunk part read and written once at the disk's measured
+    // speed, which is what the most it moves takes.
+    let label = format!("Shrinking {letter}: by {shrink} MB for the working partition");
+    let shown = match read_speed(letter) {
+        Some(speed) => n2r_win32::progress::estimated(
+            label,
+            shrink_estimate(shrink.saturating_mul(1 << 20), speed),
+        ),
+        None => n2r_win32::progress::activity(label, n2r_win32::progress::Unit::Operations, None),
+    };
     diskpart(&format!(
         "select volume {letter}\r\nshrink desired={shrink} minimum={shrink}\r\n"
     ))
     .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
+    drop(shown);
+    let _shown = n2r_win32::progress::activity(
+        "Creating and formatting the working partition",
+        n2r_win32::progress::Unit::Operations,
+        None,
+    );
     let made = diskpart(&format!(
         "select volume {letter}\r\ncreate partition primary\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\n"
     ));
@@ -394,6 +412,31 @@ pub(crate) fn shrink_mb(size: u64, working_mb: u64) -> u64 {
 }
 
 /// The length of the volume `letter`'s partition, as Windows lists it.
+/// The time a shrink by `bytes` is expected to take at most: each byte read
+/// and written once at `speed` bytes a second, and not less than a minute.
+fn shrink_estimate(bytes: u64, speed: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64((2.0 * bytes as f64 / speed.max(1.0)).max(60.0))
+}
+
+/// How fast the volume reads, in bytes a second: 256 MiB from its middle,
+/// where the cache is least likely to hold it. `None` where it cannot be read.
+fn read_speed(letter: char) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const SAMPLE: u64 = 256 << 20;
+    let size = partition_size_of(letter)?;
+    let mut volume = std::fs::File::open(format!(r"\\.\{letter}:")).ok()?;
+    let start = (size / 2) & !((1 << 20) - 1);
+    volume.seek(SeekFrom::Start(start)).ok()?;
+    let mut buffer = vec![0u8; 4 << 20];
+    let began = std::time::Instant::now();
+    let mut read = 0u64;
+    while read < SAMPLE {
+        volume.read_exact(&mut buffer).ok()?;
+        read += buffer.len() as u64;
+    }
+    Some(read as f64 / began.elapsed().as_secs_f64().max(0.001))
+}
+
 fn partition_size_of(letter: char) -> Option<u64> {
     let root = format!("{letter}:\\");
     n2r_win32::drive_inventory::inventory_drives_readonly()

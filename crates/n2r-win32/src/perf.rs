@@ -640,6 +640,7 @@ fn sample_storage(at: &str) {
 /// For the handful of large steps of a phase, not for anything per object.
 pub fn step(name: &'static str) {
     sample_storage(name);
+    crate::console::step(name);
     crate::stack_sampler::note_step(name);
     let ops = sample_os();
     let mut steps = STEPS
@@ -756,6 +757,7 @@ pub fn prephase(name: &str) -> Prephase {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !running && prephase.is_none() {
+        crate::console::prephase(name);
         crate::stack_sampler::note_phase(name);
         sample_os();
         clear_page_loads();

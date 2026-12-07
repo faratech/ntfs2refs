@@ -360,7 +360,13 @@ fn read_staged(
     let mut staging: Option<Stage> = None;
     let mut staged_bytes = 0u64;
     let mut serial = 0u64;
+    let shown = n2r_win32::progress::activity(
+        "Writing ReFS in place",
+        n2r_win32::progress::Unit::Ranges,
+        Some(range_count),
+    );
     for ordinal in 0..range_count {
+        shown.set(ordinal);
         if ordinal == range_count / 2 {
             // Everything before the hold is written before it, and no write
             // spans it.

@@ -519,7 +519,13 @@ pub fn reconcile_paged(
         };
     let mut legacy_writer =
         SortedRecordWriter::new(&base.join("security-legacy"), *b"N2RSLEG1", scratch)?;
+    let shown_descriptors = n2r_win32::progress::activity(
+        "Checking security descriptors",
+        n2r_win32::progress::Unit::Records,
+        Some((capture.legacy_count()) as u64),
+    );
     for ordinal in 0..capture.legacy_count() {
+        shown_descriptors.set(ordinal as u64);
         let item = capture.legacy(ordinal)?;
         ensure!(
             item.sequence_number != 0
@@ -568,7 +574,13 @@ pub fn reconcile_paged(
     let has_legacy = legacy.len() > 0;
     let mut legacy_bound = 0u64;
     let mut previous = None;
+    let shown_owners = n2r_win32::progress::activity(
+        "Checking each file's security",
+        n2r_win32::progress::Unit::Files,
+        Some((files.file_count()) as u64),
+    );
     for ordinal in 0..files.file_count() {
+        shown_owners.set(ordinal as u64);
         let file = files.file_shared(ordinal)?;
         ensure!(
             file.base_file_reference == 0

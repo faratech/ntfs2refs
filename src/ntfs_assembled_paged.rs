@@ -528,7 +528,13 @@ impl PagedMftResolver {
             consumed.len() == physical.len(),
             "orphaned or multiply consumed MFT extension"
         );
+        let shown_extensions = n2r_win32::progress::activity(
+            "Resolving attribute lists",
+            n2r_win32::progress::Unit::Records,
+            Some((physical.len()) as u64),
+        );
         for ordinal in 0..physical.len() {
+            shown_extensions.set(ordinal as u64);
             let raw_bytes = physical
                 .record_bytes(ordinal)?
                 .checked_add(consumed.record_bytes(ordinal)?)
@@ -577,7 +583,13 @@ impl PagedMftResolver {
                 "extension allocation/base ownership does not match canonical files"
             );
         }
+        let shown_lists = n2r_win32::progress::activity(
+            "Resolving attribute lists",
+            n2r_win32::progress::Unit::Records,
+            Some((assemblies.len()) as u64),
+        );
         for ordinal in 0..assemblies.len() {
+            shown_lists.set(ordinal as u64);
             let assembly_bytes = assemblies.record_bytes(ordinal)?;
             let decode_bytes = assembly_bytes
                 .checked_mul(32)
@@ -686,7 +698,13 @@ impl PagedMftResolver {
                 && files.header().records_scanned == allocated,
             "allocated MFT records lack complete canonical/extension coverage"
         );
+        let shown_bases = n2r_win32::progress::activity(
+            "Joining files across their MFT records",
+            n2r_win32::progress::Unit::Files,
+            Some((files.file_count()) as u64),
+        );
         for ordinal in 0..files.file_count() {
+            shown_bases.set(ordinal as u64);
             let bytes = files
                 .ordinal_wire_bytes(ordinal)?
                 .checked_mul(32)

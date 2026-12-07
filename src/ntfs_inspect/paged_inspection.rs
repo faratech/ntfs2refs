@@ -1309,8 +1309,14 @@ fn inspect_paged_internal<R: Read + Seek>(
         WrittenRows::new(&scratch, record_count),
     );
     // The windows of the MFT whose reads were read ahead, and those reads.
+    let shown = n2r_win32::progress::activity(
+        "Scanning the MFT",
+        n2r_win32::progress::Unit::Records,
+        Some(record_count),
+    );
     let (mut windows_ahead, mut reads_ahead) = (0u64, Vec::new());
     for number in 0..record_count {
+        shown.set(number);
         let byte_offset = number / 8;
         let block = byte_offset / bitmap_buf.len() as u64;
         if block != bitmap_block {
@@ -1480,6 +1486,7 @@ fn inspect_paged_internal<R: Read + Seek>(
     drop(raw);
     report.blockers = Vec::new();
     drop(scan_memory);
+    drop(shown);
     n2r_win32::perf::step("NTFS: finish raw file store");
     let extension_pin = extension_writer.finish()?;
     let file_pin = files_writer.finish()?;
@@ -1568,7 +1575,13 @@ fn inspect_paged_internal<R: Read + Seek>(
                 })
                 .context("raw hashing working memory overflow")?,
         )?;
+        let shown = n2r_win32::progress::activity(
+            "Recording stream evidence",
+            n2r_win32::progress::Unit::Files,
+            Some(files.file_count() as u64),
+        );
         for ordinal in 0..files.file_count() {
+            shown.set(ordinal as u64);
             offsets.write_all(&evidence.byte_len().to_le_bytes())?;
             let file = files.file_shared(ordinal)?;
             for index in 0..file.streams.len() {

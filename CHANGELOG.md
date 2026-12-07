@@ -12,7 +12,16 @@ entry are in the pull request named beside it and in `docs/performance.md`.
 - **Progress**: at a console a run shows one line with its step, the time so
   far and the time left (a range at first, one figure once its pace is
   known), covering the whole run. Redirected output keeps the JSON rows.
-  `--progress auto|bar|json|none` chooses; auto is the default.
+  `--progress auto|bar|json|text|none` chooses; auto is the default.
+- **Live readout**: each long step counts what it does (MFT records, files,
+  ranges, bytes) with its rate and time left, in the bar, the console's
+  title, and with `--progress text` one whole line every five seconds, as
+  chkdsk shows it. The running-Windows route uses text in its recovery
+  environment, shows the converter's notes and timing lines as they come
+  rather than after it ends, and keeps `status.json` current beside the
+  run's records, so a long step is never silent. Every step gives a time
+  left: Windows' shrink of the volume, which reports nothing, an estimate
+  from the disk's measured speed, said to be one.
 - **Shorter start**: the explanations printed before the question appear only
   with `--explain`; the volume, target, mode, verification and the way back
   to NTFS are always printed.

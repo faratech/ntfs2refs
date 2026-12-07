@@ -4,6 +4,8 @@ fn main() -> std::process::ExitCode {
     use ntfs2refs::resource_partition_alpha::PreparedOfflineOutcome;
     // On the console of the minimal Windows, before anything else.
     ntfs2refs::disclaimer::print();
+    // A whole line every few seconds, as chkdsk shows it, for every step.
+    n2r_win32::console::set_mode(Some(n2r_win32::console::Mode::Text));
     let outcome = std::thread::Builder::new()
         .name("cold-prepared-conversion".into())
         .stack_size(ntfs2refs::resource_partition_alpha::WORKER_STACK_BYTES)
@@ -14,6 +16,7 @@ fn main() -> std::process::ExitCode {
                 anyhow::anyhow!("offline worker panicked; keep recovery boot and all artifacts")
             })?
         });
+    n2r_win32::console::finish();
     // The start script of the recovery image restarts the machine on these
     // two codes and keeps its console open on every other.
     match outcome {

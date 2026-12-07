@@ -346,10 +346,19 @@ pub fn hash_next(reader: &mut impl Read, length: u64) -> io::Result<[u8; 32]> {
     {
         let mut hash = Overlapped::new(OVERLAP_CHUNK)?;
         let mut buffer = vec![0; OVERLAP_CHUNK];
+        // A long read is shown live: a whole partition takes hours.
+        let shown = crate::progress::activity_if_idle(
+            "Reading and hashing",
+            crate::progress::Unit::Bytes,
+            Some(length),
+        );
         while left > 0 {
             let count = left.min(buffer.len() as u64) as usize;
             reader.read_exact(&mut buffer[..count])?;
             hash.update(&buffer[..count])?;
+            if let Some(shown) = &shown {
+                shown.advance(count as u64);
+            }
             left -= count as u64;
         }
         return hash.finish();

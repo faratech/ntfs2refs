@@ -1192,7 +1192,13 @@ impl<'a> JournalObservation<'a> {
             add(self.format.body, HEADER as u64)?,
             self.ticket.journal_length,
         );
+        let shown_resolved = n2r_win32::progress::activity(
+            "Checking the recovery journal",
+            n2r_win32::progress::Unit::Ranges,
+            Some((u64::from(self.ticket.range_count)) as u64),
+        );
         for ordinal in 0..u64::from(self.ticket.range_count) {
+            shown_resolved.set(ordinal as u64);
             let row = self.record_through(Some(&mut reader), ordinal)?;
             frame(&mut selected, &row.range())?;
             let mut hash = pin_hash(algorithm)?;

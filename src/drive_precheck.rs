@@ -1555,6 +1555,8 @@ mod dry_run {
         let work =
             std::path::PathBuf::from(std::env::var("N2R_DRY_RUN_WORK").expect("N2R_DRY_RUN_WORK"));
         fs::create_dir_all(&work).unwrap();
+        // The live readout, as the recovery environment shows it.
+        n2r_win32::console::set_mode(Some(n2r_win32::console::Mode::Text));
         let mut reader = open(&device);
         let length = reader.length;
         let available = n2r_win32::resource_native::observe_available_resources(&work).unwrap();

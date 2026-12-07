@@ -973,7 +973,6 @@ fn run_converter(
     session: &Session,
     note: &mut dyn FnMut(String),
 ) -> u8 {
-    use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
         .args(["--drive", &letter.to_string()])
@@ -988,13 +987,9 @@ fn run_converter(
         .args(&session.converter_args)
         .args(same_disk_args(directory, session))
         .args(running_windows_build_args(session))
+        .args(live_progress_args(directory))
         .stdout(Stdio::piped())
-        .stderr(
-            match fs::File::create(directory.join("converter-errors.txt")) {
-                Ok(file) => Stdio::from(file),
-                Err(_) => Stdio::inherit(),
-            },
-        )
+        .stderr(Stdio::piped())
         .spawn();
     let mut child = match child {
         Ok(child) => child,
@@ -1005,21 +1000,15 @@ fn run_converter(
     };
     // What it prints is shown as it comes; the line that says how to recover
     // is kept on the working disk, for a run cut off before it ends.
-    let mut transcript = fs::File::create(directory.join("converter-output.txt")).ok();
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-            println!("{line}");
-            if let Some(file) = transcript.as_mut() {
-                use std::io::Write;
-                let _ = writeln!(file, "{line}");
-            }
-            if let Some(command) = recover_command_in(&line) {
-                if let Ok(bytes) = serde_json::to_vec_pretty(&command) {
-                    let _ = fs::write(directory.join(RECOVER_FILE), bytes);
-                }
+    let transcript = fs::File::create(directory.join("converter-output.txt")).ok();
+    let errors = fs::File::create(directory.join("converter-errors.txt")).ok();
+    forward(&mut child, transcript, errors, |line| {
+        if let Some(command) = recover_command_in(line) {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&command) {
+                let _ = fs::write(directory.join(RECOVER_FILE), bytes);
             }
         }
-    }
+    });
     match child.wait() {
         Ok(status) => {
             note(format!("The converter ended with {status}."));
@@ -1139,6 +1128,7 @@ fn recover_from(
             "--yes",
         ]);
         process.args(same_disk_args(directory, session));
+        process.args(live_progress_args(directory));
         if let Some(mib) = limit {
             process.args(["--memory-limit", mib]);
         }
@@ -1260,7 +1250,6 @@ fn rebased(recorded: &str, here: &Path) -> String {
 /// Runs a process, shows what it prints and keeps it in `kept`; whether it
 /// succeeded.
 fn tee(mut process: Command, kept: &Path) -> bool {
-    use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let Ok(mut child) = process
         .stdout(Stdio::piped())
@@ -1269,32 +1258,58 @@ fn tee(mut process: Command, kept: &Path) -> bool {
     else {
         return false;
     };
-    let mut file = fs::File::create(kept).ok();
-    let errors = child.stderr.take().map(|stderr| {
+    let file = fs::File::create(kept).ok();
+    let errors = file.as_ref().and_then(|file| file.try_clone().ok());
+    forward(&mut child, file, errors, |_| {});
+    child.wait().is_ok_and(|status| status.success())
+}
+
+/// The converter's live progress: a whole line every few seconds (its
+/// stdout here is a pipe, so a bar redrawn in place would never show), and
+/// `status.json` kept current in `directory`, on the working disk.
+pub(crate) fn live_progress_args(directory: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "--progress".into(),
+        "text".into(),
+        "--status-directory".into(),
+        directory.as_os_str().to_owned(),
+    ]
+}
+
+/// Shows what a child prints as it comes, both streams, line by line, and
+/// keeps each stream in its file (`errors` may be a clone of `output`'s);
+/// `each` sees every line of stdout. Stderr is shown live as well: a long
+/// step's notes and timing lines are seen while it runs, not after.
+fn forward(
+    child: &mut std::process::Child,
+    mut output: Option<fs::File>,
+    errors: Option<fs::File>,
+    mut each: impl FnMut(&str),
+) {
+    use std::io::{BufRead, BufReader, Write};
+    let stderr = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
-            BufReader::new(stderr)
-                .lines()
-                .map_while(|l| l.ok())
-                .collect::<Vec<_>>()
+            let mut errors = errors;
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                if let Some(file) = errors.as_mut() {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
         })
     });
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             println!("{line}");
-            if let Some(file) = file.as_mut() {
+            if let Some(file) = output.as_mut() {
                 let _ = writeln!(file, "{line}");
             }
+            each(&line);
         }
     }
-    if let Some(lines) = errors.and_then(|handle| handle.join().ok()) {
-        for line in lines {
-            eprintln!("{line}");
-            if let Some(file) = file.as_mut() {
-                let _ = writeln!(file, "{line}");
-            }
-        }
+    if let Some(handle) = stderr {
+        let _ = handle.join();
     }
-    child.wait().is_ok_and(|status| status.success())
 }
 
 /// The file system of a volume, from `fsutil`.
@@ -1911,6 +1926,35 @@ fn bcdboot_args(os_windows_directory: &Path, boot: char) -> [String; 6] {
         "UEFI".to_owned(),
         "/addlast".to_owned(),
     ]
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    /// Both streams of the converter are shown and kept as they come, and
+    /// every stdout line is seen (the recovery command is found in them).
+    #[test]
+    fn both_streams_are_shown_and_kept_and_stdout_is_seen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "echo out-line& echo err-line 1>&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = fs::File::create(directory.path().join("out.txt")).ok();
+        let errors = fs::File::create(directory.path().join("err.txt")).ok();
+        let mut seen = Vec::new();
+        forward(&mut child, output, errors, |line| {
+            seen.push(line.trim().to_owned())
+        });
+        assert!(child.wait().unwrap().success());
+        assert_eq!(seen, ["out-line"]);
+        let read = |name: &str| fs::read_to_string(directory.path().join(name)).unwrap();
+        assert_eq!(read("out.txt").trim(), "out-line");
+        assert_eq!(read("err.txt").trim(), "err-line");
+    }
 }
 
 #[cfg(test)]

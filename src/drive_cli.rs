@@ -34,6 +34,9 @@ pub enum ProgressMode {
     Bar,
     /// One JSON row every two seconds, as scripts read it.
     Json,
+    /// One whole line of text every five seconds, as chkdsk shows it (for a
+    /// console behind a pipe, such as the recovery environment's).
+    Text,
     /// No progress.
     None,
 }
@@ -133,6 +136,11 @@ pub struct DriveArgs {
     /// (`plain_consent::agree_to_drop_origin_claims`).
     #[arg(long, hide = true, requires = "windows_boot_volume")]
     pub drop_origin_claims: bool,
+    /// Keeps `status.json` in this directory current with the live progress
+    /// line (set by the running-Windows route in its recovery environment,
+    /// where the console is behind a pipe and a restart may come between).
+    #[arg(long, hide = true)]
+    pub status_directory: Option<PathBuf>,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -638,8 +646,17 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             ProgressMode::Auto => None,
             ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
             ProgressMode::Json => Some(n2r_win32::console::Mode::Json),
+            ProgressMode::Text => Some(n2r_win32::console::Mode::Text),
             ProgressMode::None => Some(n2r_win32::console::Mode::None),
         });
+        // The live line, kept in status.json where it was asked for.
+        if let Some(directory) = args
+            .status_directory
+            .as_ref()
+            .filter(|directory| directory.is_dir())
+        {
+            n2r_win32::console::set_status_directory(directory);
+        }
         // Says once if Windows' drive optimization runs during a conversion (#132).
         if args.drive.is_some() || args.recover.is_some() {
             n2r_win32::maintenance_watch::start();
@@ -3615,6 +3632,64 @@ mod tests {
         Cli::try_parse_from(arguments).map(|cli| cli.drive)
     }
     const NONCE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// The command lines the running-Windows route starts in its recovery
+    /// environment, live progress included: a conversion, and a recovery
+    /// (backward too), which must start for the volume to come back.
+    #[test]
+    fn the_recovery_environment_command_lines_parse_with_live_progress() {
+        let live: Vec<String> =
+            crate::running_windows::live_progress_args(std::path::Path::new("D:/n2r-running"))
+                .into_iter()
+                .map(|arg| arg.into_string().unwrap())
+                .collect();
+        let mut conversion: Vec<String> = [
+            "ntfs2refs",
+            "--drive",
+            "C",
+            "--windows-boot-volume",
+            "--yes",
+            "--volume-serial",
+            "1234-ABCD",
+            "--scratch-directory",
+            "D:/n2r-running/conversion",
+        ]
+        .map(String::from)
+        .to_vec();
+        conversion.extend(live.iter().cloned());
+        let parsed = Cli::try_parse_from(&conversion).unwrap().drive;
+        assert_eq!(parsed.progress, Some(ProgressMode::Text));
+        assert!(parsed.status_directory.is_some());
+        for rollback in [false, true] {
+            let mut recovery: Vec<String> = [
+                "ntfs2refs",
+                "--recover",
+                "D:/n2r-running/conversion/run",
+                "--recovery-sha256",
+                NONCE,
+                "--yes",
+            ]
+            .map(String::from)
+            .to_vec();
+            recovery.extend(live.iter().cloned());
+            if rollback {
+                recovery.push("--rollback".into());
+            }
+            let parsed = Cli::try_parse_from(&recovery).unwrap().drive;
+            assert_eq!(parsed.progress, Some(ProgressMode::Text));
+            assert_eq!(parsed.rollback, rollback);
+        }
+    }
+
+    #[test]
+    fn the_recovery_environment_asks_for_whole_lines_and_a_status_file() {
+        let args = parse(&["--progress", "text", "--status-directory", "X:/run"]).unwrap();
+        assert_eq!(args.progress, Some(ProgressMode::Text));
+        assert_eq!(
+            args.status_directory.as_deref(),
+            Some(std::path::Path::new("X:/run"))
+        );
+    }
 
     #[test]
     fn a_review_is_for_a_conversion_of_a_data_volume() {

@@ -32,6 +32,9 @@ pub enum Mode {
     Bar,
     /// One JSON row every two seconds on stdout, as scripts read it.
     Json,
+    /// One whole line of text every few seconds, as chkdsk shows it: for a
+    /// console whose output is a pipe (the recovery environment's).
+    Text,
     /// Nothing.
     None,
 }
@@ -40,6 +43,7 @@ const UNSET: u8 = 0;
 const BAR: u8 = 1;
 const JSON: u8 = 2;
 const NONE: u8 = 3;
+const TEXT: u8 = 4;
 static MODE: AtomicU8 = AtomicU8::new(UNSET);
 
 /// Sets how progress is reported, for the rest of the process. `None` asks
@@ -56,6 +60,7 @@ pub fn set_mode(mode: Option<Mode>) {
         match mode {
             Mode::Bar => BAR,
             Mode::Json => JSON,
+            Mode::Text => TEXT,
             Mode::None => NONE,
         },
         Ordering::Relaxed,
@@ -67,6 +72,7 @@ pub fn mode() -> Mode {
     match MODE.load(Ordering::Relaxed) {
         BAR => Mode::Bar,
         NONE => Mode::None,
+        TEXT => Mode::Text,
         _ => Mode::Json,
     }
 }
@@ -233,6 +239,7 @@ fn shown() -> std::sync::MutexGuard<'static, Option<Shown>> {
 /// The run has begun `name` ([`crate::perf::phase`] calls this). The first
 /// phase starts the bar.
 pub fn phase(name: &str) {
+    live_phase(name);
     if mode() != Mode::Bar {
         return;
     }
@@ -275,14 +282,32 @@ pub fn finish() {
         clear(state);
         state.ended = true;
     }
+    drop(guard);
+    let status = {
+        let mut live = self::live();
+        live.ended = true;
+        let line = format!("Ended after {}", clock(live.elapsed()));
+        live.status_file
+            .clone()
+            .map(|path| (path, status_value(&line, &live, None)))
+    };
+    if let Some((path, status)) = status {
+        write_status(&path, &status);
+    }
 }
 
 /// Runs `print` (a line to stdout or stderr) with the bar out of its way.
 /// `held` keeps the bar off until the next whole line: `print` left a
 /// prompt waiting on the line.
 pub fn around<T>(held: bool, print: impl FnOnce() -> T) -> T {
-    if MODE.load(Ordering::Relaxed) != BAR {
-        return print();
+    match MODE.load(Ordering::Relaxed) {
+        BAR => {}
+        TEXT => {
+            // No line is printed under a question waiting for its answer.
+            HELD.store(held, Ordering::Relaxed);
+            return print();
+        }
+        _ => return print(),
     }
     let mut guard = shown();
     let Some(state) = guard.as_mut() else {
@@ -331,26 +356,65 @@ fn draw(state: &mut Shown, now: Instant) {
     let estimate = state
         .phase
         .map(|(at, began)| estimate(at, now.duration_since(began).as_secs_f64(), elapsed));
+    // A counted step shows its own share, count and time left, as chkdsk
+    // shows each of its stages; between counted steps, the run's.
+    if let Some(step) = crate::progress::current() {
+        let mut tail = String::new();
+        if let Some(left_now) = step.seconds_left().filter(|_| step.seconds >= 5.0) {
+            tail.push_str(&format!("  about {} left", span(left_now)));
+        }
+        tail.push_str(&format!("  {}", clock(elapsed)));
+        let label = match step.fraction() {
+            Some(_) => step.label.clone(),
+            None => short(&step),
+        };
+        let text = bar_line(step.fraction(), &label, &tail);
+        return draw_text(state, text);
+    }
+    let mut tail = format!("  {} elapsed", clock(elapsed));
+    match estimate {
+        Some(estimate) if estimate.settled => {
+            tail.push_str("  ");
+            tail.push_str(&left(estimate.least, estimate.most));
+        }
+        _ => tail.push_str("  estimating time left"),
+    }
+    let text = bar_line(
+        Some(estimate.map_or(0.0, |estimate| estimate.done)),
+        state.label,
+        &tail,
+    );
+    draw_text(state, text);
+}
+
+/// `[####------------]  25%  label  tail`, at most [`WIDTH`] characters:
+/// the label is what gives way, never the time. Without a share the bar
+/// is left empty and no percentage is shown.
+fn bar_line(fraction: Option<f64>, label: &str, tail: &str) -> String {
+    let filled = fraction.map_or(0, |fraction| ((fraction * 16.0).round() as usize).min(16));
     let mut text = String::with_capacity(WIDTH + 8);
-    let percent = estimate.map_or(0.0, |estimate| estimate.done);
-    let filled = ((percent * 16.0).round() as usize).min(16);
     text.push('[');
     text.extend(std::iter::repeat_n('#', filled));
     text.extend(std::iter::repeat_n('-', 16 - filled));
     text.push(']');
-    text.push_str(&format!(
-        " {:3.0}%  {}  {} elapsed",
-        percent * 100.0,
-        state.label,
-        clock(elapsed)
-    ));
-    match estimate {
-        Some(estimate) if estimate.settled => {
-            text.push_str("  ");
-            text.push_str(&left(estimate.least, estimate.most));
-        }
-        _ => text.push_str("  estimating time left"),
+    match fraction {
+        Some(fraction) => text.push_str(&format!(" {:3.0}%  ", (fraction * 100.0).floor())),
+        None => text.push_str("  "),
     }
+    let room = WIDTH.saturating_sub(text.chars().count() + tail.chars().count());
+    let shown: String = if label.chars().count() > room {
+        let mut cut: String = label.chars().take(room.saturating_sub(3)).collect();
+        cut.push_str("...");
+        cut
+    } else {
+        label.to_owned()
+    };
+    text.push_str(&shown);
+    text.push_str(tail);
+    text
+}
+
+fn draw_text(state: &mut Shown, mut text: String) {
     // The line is ASCII but the label: cut on a character boundary.
     let mut end = text.len().min(WIDTH);
     while !text.is_char_boundary(end) {
@@ -368,6 +432,379 @@ fn draw(state: &mut Shown, now: Instant) {
     let _ = out.flush();
     state.drawn = width.max(state.drawn);
 }
+
+// ---------------------------------------------------------------------------
+// The live readout: what the run is doing now, as chkdsk shows it.
+//
+// Whatever the mode, once a mode is set and the run has begun a phase or a
+// counted activity (`crate::progress::activity`), a helper thread wakes once
+// a second and puts the current line in the console's title and, where a
+// run directory asked for it, in `status.json` there. Under `Text` it also
+// prints the line, whole, every [`PRINT_EVERY`] and whenever the step
+// changes; under `Json` the same as a `conversion-status-v1` row. A line:
+//
+// `ntfs2refs [2/13] Inspecting NTFS | Scanning the MFT: 1,234,567 of 9,000,000 records (13%), 52,000/s, about 3 min left | 4:12 elapsed`
+
+/// A question is waiting for its answer (text mode): no line is printed.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often a line is printed while the step stays the same.
+const PRINT_EVERY: Duration = Duration::from_secs(5);
+
+struct Live {
+    started: Option<Instant>,
+    phase: Option<String>,
+    stage: Option<(usize, usize)>,
+    step: Option<&'static str>,
+    ticker: bool,
+    ended: bool,
+    status_file: Option<std::path::PathBuf>,
+    printed_at: Option<Instant>,
+    printed_key: String,
+    title: String,
+}
+
+impl Live {
+    fn elapsed(&self) -> f64 {
+        self.started
+            .map_or(0.0, |started| started.elapsed().as_secs_f64())
+    }
+}
+
+static LIVE: Mutex<Live> = Mutex::new(Live {
+    started: None,
+    phase: None,
+    stage: None,
+    step: None,
+    ticker: false,
+    ended: false,
+    status_file: None,
+    printed_at: None,
+    printed_key: String::new(),
+    title: String::new(),
+});
+
+fn live() -> std::sync::MutexGuard<'static, Live> {
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn live_phase(name: &str) {
+    let (label, stage) = phase_words(name);
+    let mut live = self::live();
+    live.started.get_or_insert_with(Instant::now);
+    live.phase = Some(label);
+    live.stage = stage;
+    live.step = None;
+    drop(live);
+    ensure_ticker();
+}
+
+/// A pre-phase ([`crate::perf::prephase`]): shown as a phase, without a bar.
+pub fn prephase(name: &str) {
+    live_phase(name);
+}
+
+/// A named step inside the current phase ([`crate::perf::step`] calls this):
+/// shown where no counted activity is open.
+pub fn step(name: &'static str) {
+    live().step = Some(name);
+}
+
+/// Keeps `status.json` in `directory` current with the live line, once a
+/// second, for as long as the run lasts (and says when it ended).
+pub fn set_status_directory(directory: &std::path::Path) {
+    live().status_file = Some(directory.join("status.json"));
+    ensure_ticker();
+}
+
+/// Starts the live readout's helper thread, once, if a mode has been set.
+pub fn ensure_ticker() {
+    if MODE.load(Ordering::Relaxed) == UNSET {
+        return;
+    }
+    // A counted step before the run's first phase (the running-Windows
+    // route's preparation before its restart) starts the bar too.
+    if mode() == Mode::Bar {
+        let mut guard = shown();
+        if guard.is_none() {
+            *guard = Some(Shown {
+                started: Instant::now(),
+                phase: None,
+                label: "Preparing",
+                drawn: 0,
+                held: false,
+                ended: false,
+            });
+            drop(guard);
+            let _ = std::thread::Builder::new()
+                .name("n2r-progress".into())
+                .spawn(tick);
+        }
+    }
+    {
+        let mut state = live();
+        if state.ticker || state.ended {
+            return;
+        }
+        state.ticker = true;
+        state.started.get_or_insert_with(Instant::now);
+    }
+    if std::thread::Builder::new()
+        .name("n2r-live".into())
+        .spawn(live_tick)
+        .is_err()
+    {
+        live().ticker = false;
+    }
+}
+
+fn live_tick() {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let activity = crate::progress::current();
+        // What to show is settled under the lock; the console, the title
+        // and the file are written after it is let go, so that a console
+        // that does not take output (a selection held in it) never holds a
+        // step of the run that marks itself here.
+        let (line, title, status, print) = {
+            let mut live = self::live();
+            if live.ended {
+                live.ticker = false;
+                return;
+            }
+            let Some(line) = status_line(&live, activity.as_ref()) else {
+                continue;
+            };
+            let title = (line != live.title).then(|| line.clone());
+            if title.is_some() {
+                live.title.clone_from(&line);
+            }
+            let status = live
+                .status_file
+                .clone()
+                .map(|path| (path, status_value(&line, &live, activity.as_ref())));
+            let key = format!(
+                "{:?}|{:?}|{:?}",
+                live.phase,
+                live.step,
+                activity.as_ref().map(|now| &now.label)
+            );
+            let due = !HELD.load(Ordering::Relaxed)
+                && (key != live.printed_key
+                    || live.printed_at.is_none_or(|at| at.elapsed() >= PRINT_EVERY));
+            let print = match mode() {
+                Mode::Text if due => Some(line.clone()),
+                Mode::Json if due => Some(
+                    serde_json::json!({
+                        "kind": "conversion-status-v1",
+                        "line": line,
+                        "activity": activity,
+                        "elapsed_seconds": live.elapsed().round(),
+                    })
+                    .to_string(),
+                ),
+                _ => None,
+            };
+            if print.is_some() {
+                live.printed_at = Some(Instant::now());
+                live.printed_key = key;
+            }
+            (line, title, status, print)
+        };
+        let _ = line;
+        if let Some(title) = title {
+            set_title(&title);
+        }
+        if let Some((path, status)) = status {
+            write_status(&path, &status);
+        }
+        if let Some(print) = print {
+            println!("{print}");
+        }
+    }
+}
+
+/// The live line, or `None` before the run has anything to show.
+fn status_line(live: &Live, activity: Option<&crate::progress::Snapshot>) -> Option<String> {
+    if live.phase.is_none() && activity.is_none() && live.step.is_none() {
+        return None;
+    }
+    let mut line = String::from("ntfs2refs");
+    if let Some((at, of)) = live.stage {
+        line.push_str(&format!(" [{at}/{of}]"));
+    }
+    if let Some(phase) = &live.phase {
+        line.push(' ');
+        line.push_str(phase);
+    }
+    match (activity, live.step) {
+        (Some(now), _) => {
+            line.push_str(" | ");
+            line.push_str(&describe(now));
+        }
+        (None, Some(step)) => {
+            line.push_str(" | ");
+            line.push_str(step);
+        }
+        (None, None) => {}
+    }
+    line.push_str(&format!(" | {} elapsed", clock(live.elapsed())));
+    Some(line)
+}
+
+/// `Scanning the MFT: 1,234 of 9,000 records (13%), 52/s, about 3 min left`.
+fn describe(now: &crate::progress::Snapshot) -> String {
+    let bytes = now.unit == crate::progress::Unit::Bytes;
+    let count = |value: u64| {
+        if bytes { size(value) } else { group(value) }
+    };
+    // A step that reports nothing: the time it is expected to take.
+    if now.estimated {
+        return match (now.total, now.seconds_left()) {
+            (Some(total), _) if now.completed >= total - total / 100 => {
+                format!("{}: longer than estimated", now.label)
+            }
+            (_, Some(left)) => format!("{}: about {} left (estimated)", now.label, span(left)),
+            _ => now.label.clone(),
+        };
+    }
+    // A step with nothing to count shows its words; the clock moves beside.
+    if now.completed == 0 && now.total.is_none() {
+        return now.label.clone();
+    }
+    let mut text = format!("{}: {}", now.label, count(now.completed));
+    if let Some(total) = now.total {
+        text.push_str(&format!(" of {}", count(total)));
+    }
+    if !bytes {
+        text.push(' ');
+        text.push_str(now.unit.noun());
+    }
+    if let Some(fraction) = now.fraction() {
+        text.push_str(&format!(" ({:.0}%)", (fraction * 100.0).floor()));
+    }
+    if let Some(rate) = now.rate() {
+        text.push_str(&format!(", {}/s", count(rate as u64)));
+    }
+    if let Some(left) = now.seconds_left().filter(|_| now.seconds >= 5.0) {
+        text.push_str(&format!(", about {} left", span(left)));
+    }
+    text
+}
+
+/// What the bar shows of a counted step: its words and how far it is.
+fn short(now: &crate::progress::Snapshot) -> String {
+    if now.estimated {
+        return format!("{} (estimated)", now.label);
+    }
+    match now.fraction() {
+        Some(fraction) => format!("{} {:.0}%", now.label, (fraction * 100.0).floor()),
+        None if now.unit == crate::progress::Unit::Bytes => {
+            format!("{} {}", now.label, size(now.completed))
+        }
+        None => format!("{} {}", now.label, group(now.completed)),
+    }
+}
+
+/// A phase's words and its stage among the run's (by distinct words).
+fn phase_words(name: &str) -> (String, Option<(usize, usize)>) {
+    let mut stages: Vec<&str> = Vec::new();
+    for (_, label, _) in PHASES {
+        if !stages.contains(label) {
+            stages.push(label);
+        }
+    }
+    if let Some((_, label, _)) = PHASES.iter().find(|(phase, _, _)| *phase == name) {
+        let at = stages.iter().position(|stage| stage == label).unwrap_or(0);
+        return ((*label).to_owned(), Some((at + 1, stages.len())));
+    }
+    let label = if name.starts_with("source-apply") {
+        "Writing ReFS in place".to_owned()
+    } else if name.starts_with("resource-recovery") {
+        "Recovering the volume".to_owned()
+    } else if name.starts_with("resource-review") {
+        "Checking the volume after recovery".to_owned()
+    } else if name == "restore-unchanged-original-ntfs" {
+        "Giving back the unchanged NTFS volume".to_owned()
+    } else {
+        let mut words = name.replace('-', " ");
+        if let Some(first) = words.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        words
+    };
+    (label, None)
+}
+
+/// `1,234,567`.
+fn group(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// `41.2 GB` (powers of 1000, as disks are sold).
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn status_value(
+    line: &str,
+    live: &Live,
+    activity: Option<&crate::progress::Snapshot>,
+) -> serde_json::Value {
+    let written = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    serde_json::json!({
+        "kind": "ntfs2refs-status-v1",
+        "line": line,
+        "phase": live.phase,
+        "step": live.step,
+        "activity": activity,
+        "elapsed_seconds": live.elapsed().round(),
+        "ended": live.ended,
+        "process_id": std::process::id(),
+        "written_unix_seconds": written,
+    })
+}
+
+fn write_status(path: &std::path::Path, status: &serde_json::Value) {
+    // Written beside and moved over, so a reader never sees half of it.
+    let partial = path.with_extension("json.partial");
+    if std::fs::write(&partial, status.to_string()).is_ok() {
+        let _ = std::fs::rename(&partial, path);
+    }
+}
+
+#[cfg(windows)]
+fn set_title(line: &str) {
+    let wide: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated wide string that outlives the call.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleTitleW(wide.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn set_title(_line: &str) {}
 
 #[derive(Clone, Copy, Debug)]
 struct Estimate {
@@ -454,7 +891,7 @@ fn left(least: f64, most: f64) -> String {
     let (low, high) = (span(least), span(most));
     if low == high {
         format!("about {high} left")
-    } else if least >= 90.0 {
+    } else if least >= 90.0 && most < 5400.0 {
         // Both in minutes: the unit once.
         format!("{} to {} left", low.trim_end_matches(" min"), high)
     } else {
@@ -462,12 +899,16 @@ fn left(least: f64, most: f64) -> String {
     }
 }
 
-/// Seconds, rounded to ten, under a minute and a half; minutes above.
+/// Seconds, rounded to ten, under a minute and a half; minutes above, and
+/// hours and minutes from an hour and a half.
 fn span(seconds: f64) -> String {
     if seconds < 90.0 {
         format!("{} s", ((seconds / 10.0).ceil() as u64).max(1) * 10)
-    } else {
+    } else if seconds < 5400.0 {
         format!("{} min", (seconds / 60.0).round() as u64)
+    } else {
+        let minutes = (seconds / 60.0).round() as u64;
+        format!("{} h {} min", minutes / 60, minutes % 60)
     }
 }
 
@@ -510,11 +951,96 @@ mod tests {
         );
     }
 
+    fn snapshot(
+        unit: crate::progress::Unit,
+        completed: u64,
+        total: Option<u64>,
+    ) -> crate::progress::Snapshot {
+        crate::progress::Snapshot {
+            label: "Scanning the MFT".into(),
+            unit,
+            completed,
+            total,
+            seconds: 20.0,
+            estimated: false,
+        }
+    }
+
+    #[test]
+    fn a_live_line_names_the_stage_the_count_the_rate_and_the_time_left() {
+        let live = Live {
+            started: None,
+            phase: Some("Inspecting NTFS".into()),
+            stage: Some((2, 13)),
+            step: Some("scan MFT records"),
+            ticker: false,
+            ended: false,
+            status_file: None,
+            printed_at: None,
+            printed_key: String::new(),
+            title: String::new(),
+        };
+        let now = snapshot(crate::progress::Unit::Records, 1_040_000, Some(9_000_000));
+        assert_eq!(
+            status_line(&live, Some(&now)).unwrap(),
+            "ntfs2refs [2/13] Inspecting NTFS | Scanning the MFT: 1,040,000 of 9,000,000 records (11%), 52,000/s, about 3 min left | 0:00 elapsed"
+        );
+        // Without a counted activity, the step the phase is in.
+        assert_eq!(
+            status_line(&live, None).unwrap(),
+            "ntfs2refs [2/13] Inspecting NTFS | scan MFT records | 0:00 elapsed"
+        );
+        let bytes = snapshot(crate::progress::Unit::Bytes, 41_200_000_000, None);
+        assert_eq!(describe(&bytes), "Scanning the MFT: 41.2 GB, 2.1 GB/s");
+    }
+
+    #[test]
+    fn the_bar_keeps_its_time_and_gives_way_with_the_label() {
+        let tail = "  about 2 h 3 min left  1:02:07";
+        let line = bar_line(
+            Some(0.42),
+            "Checking the whole volume is unchanged before giving it back to Windows",
+            tail,
+        );
+        assert!(line.chars().count() <= WIDTH, "{line}");
+        assert!(line.ends_with(tail), "{line}");
+        assert!(
+            line.starts_with("[#######---------]  42%  Checking"),
+            "{line}"
+        );
+        assert!(line.contains("..."), "{line}");
+        // Without a share: no percentage, an empty bar, the count in words.
+        let line = bar_line(None, "Looking for files 12,345 files", "  0:40");
+        assert_eq!(
+            line,
+            "[----------------]  Looking for files 12,345 files  0:40"
+        );
+    }
+
+    #[test]
+    fn phases_have_words_and_a_stage_number() {
+        let (label, stage) = phase_words("source-preparation");
+        assert_eq!(label, "Inspecting NTFS");
+        assert_eq!(stage.map(|(at, _)| at), Some(2));
+        assert_eq!(phase_words("source-recheck").1, stage);
+        assert_eq!(
+            phase_words("resource-recovery-replay"),
+            ("Recovering the volume".to_owned(), None)
+        );
+        assert_eq!(phase_words("shadow-release").0, "Shadow release");
+        assert_eq!(group(1_234_567), "1,234,567");
+        assert_eq!(group(12), "12");
+        assert_eq!(size(512), "512 bytes");
+        assert_eq!(size(10_995_116_277_760), "11.0 TB");
+    }
+
     #[test]
     fn time_left_reads_as_people_say_it() {
         assert_eq!(left(200.0, 220.0), "about 4 min left");
         assert_eq!(left(240.0, 420.0), "4 to 7 min left");
         assert_eq!(left(40.0, 50.0), "about 50 s left");
+        assert_eq!(span(7380.0), "2 h 3 min");
+        assert_eq!(left(3000.0, 7380.0), "50 min to 2 h 3 min left");
         assert_eq!(clock(187.0), "3:07");
         assert_eq!(clock(3727.0), "1:02:07");
     }

@@ -2404,7 +2404,13 @@ fn validate_readback<J: ReadSeek>(
     } else {
         None
     };
+    let shown_stored = n2r_win32::progress::activity(
+        "Reading back the recovery journal",
+        n2r_win32::progress::Unit::Ranges,
+        Some((u64::from(f.range_count)) as u64),
+    );
     for ordinal in 0..u64::from(f.range_count) {
+        shown_stored.set(ordinal as u64);
         let row = domain.row(ordinal)?;
         ensure!(
             reader.position() == row.descriptor_offset,
@@ -2498,7 +2504,13 @@ fn validate_readback<J: ReadSeek>(
     } else if !n2r_win32::verify_policy::checks_once() {
         n2r_win32::perf::step("read journal back: resolve copied ranges");
         let mut aggregate = aggregate_pin_hash(algorithm)?;
+        let shown_copied = n2r_win32::progress::activity(
+            "Reading back the recovery journal",
+            n2r_win32::progress::Unit::Ranges,
+            Some((u64::from(f.range_count)) as u64),
+        );
         for ordinal in 0..u64::from(f.range_count) {
+            shown_copied.set(ordinal as u64);
             let row = domain.row(ordinal)?;
             let range = SelectedRange {
                 offset: row.capture.offset,

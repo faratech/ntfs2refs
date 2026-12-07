@@ -774,8 +774,14 @@ fn verify_known_contents_in_accounted_report_with_aliases(
             Err(_) => break,
         }
     }
+    let shown = crate::progress::activity(
+        "Checking the converted files' contents",
+        crate::progress::Unit::Objects,
+        Some(rows.len() as u64),
+    );
     let mut next = 0;
     while next < rows.len() {
+        shown.set(next as u64);
         if helpers.len() < 2 {
             // One helper would only make this thread wait.
             helpers.clear();

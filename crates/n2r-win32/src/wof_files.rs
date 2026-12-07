@@ -67,6 +67,57 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// `\\?\` before a drive path, so that paths past MAX_PATH are walked too.
+/// About how many files the volume of `root` holds: the MFT's records in use
+/// or once used (its valid length over the record size), which NTFS says at
+/// once. The census counts names, so it is a guide to its total, no more.
+fn records_on_volume_of(root: &Path) -> Option<u64> {
+    let text = root.to_string_lossy();
+    let letter = text
+        .trim_start_matches(r"\\?\")
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)?;
+    let device = format!(r"\\.\{letter}:");
+    // FILE_READ_ATTRIBUTES where that is enough, else GENERIC_READ.
+    [0x0000_0080u32, 0x8000_0000]
+        .into_iter()
+        .find_map(|access| {
+            let volume = OpenOptions::new()
+                .access_mode(access)
+                .share_mode(7)
+                .open(&device)
+                .ok()?;
+            ntfs_volume_records(&volume)
+        })
+}
+
+/// MftValidDataLength / BytesPerFileRecordSegment from
+/// FSCTL_GET_NTFS_VOLUME_DATA on an open volume.
+fn ntfs_volume_records(volume: &std::fs::File) -> Option<u64> {
+    // Room for NTFS_VOLUME_DATA_BUFFER and the extended data after it.
+    let mut data = [0u8; 512];
+    let mut used = 0u32;
+    // SAFETY: a live handle, no input, a bounded output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            0x0009_0064, // FSCTL_GET_NTFS_VOLUME_DATA
+            ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut used,
+            ptr::null_mut(),
+        )
+    } != 0;
+    if !ok || used < 64 {
+        return None;
+    }
+    let record = u64::from(u32::from_le_bytes(data[48..52].try_into().ok()?));
+    let valid = u64::from_le_bytes(data[56..64].try_into().ok()?);
+    (record > 0).then(|| valid / record)
+}
+
 fn verbatim(path: &Path) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
     if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
@@ -142,6 +193,11 @@ pub fn census(root: &Path) -> WofCensus {
     // not asked.
     let _privileges = backup_restore().ok();
     let mut census = WofCensus::default();
+    let shown = crate::progress::activity(
+        "Looking for files Windows keeps compressed",
+        crate::progress::Unit::Files,
+        records_on_volume_of(root),
+    );
     let mut pending = vec![verbatim(root)];
     while let Some(directory) = pending.pop() {
         let pattern = wide(&directory.join("*"));
@@ -167,6 +223,7 @@ pub fn census(root: &Path) -> WofCensus {
             let name = name_of(&data);
             if name != "." && name != ".." {
                 let attributes = data.dwFileAttributes;
+                shown.advance(1);
                 let path = directory.join(&name);
                 let directory_entry = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
                 let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
@@ -299,9 +356,15 @@ pub fn backup_restore() -> io::Result<BackupRestore> {
 /// enabled for the batch; the files that could not be expanded, with why.
 pub fn expand_all(files: &[WofFile]) -> io::Result<Vec<(PathBuf, io::Error)>> {
     let _privileges = backup_restore()?;
+    let shown = crate::progress::activity(
+        "Expanding files Windows keeps compressed",
+        crate::progress::Unit::Files,
+        Some(files.len() as u64),
+    );
     Ok(files
         .iter()
         .filter_map(|file| {
+            shown.advance(1);
             expand(&file.path)
                 .err()
                 .map(|error| (file.path.clone(), error))
@@ -312,6 +375,16 @@ pub fn expand_all(files: &[WofFile]) -> io::Result<Vec<(PathBuf, io::Error)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_census_has_a_total_from_the_mft() {
+        let records = records_on_volume_of(Path::new(r"C:\")).expect("C: is NTFS");
+        assert!(records > 10_000, "{records}");
+        assert_eq!(
+            records_on_volume_of(Path::new(r"\\?\C:\Windows")),
+            Some(records)
+        );
+    }
 
     /// The backup and restore privileges are the process's: a test that
     /// enables them would change what another sees. One at a time.

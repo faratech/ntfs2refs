@@ -360,7 +360,7 @@ fn draw(state: &mut Shown, now: Instant) {
     // shows each of its stages; between counted steps, the run's.
     if let Some(step) = crate::progress::current() {
         let mut tail = String::new();
-        if let Some(left_now) = step.seconds_left().filter(|_| step.seconds >= 5.0) {
+        if let Some(left_now) = settled_left(&step) {
             tail.push_str(&format!("  about {} left", span(left_now)));
         }
         tail.push_str(&format!("  {}", clock(elapsed)));
@@ -686,10 +686,19 @@ fn describe(now: &crate::progress::Snapshot) -> String {
     if let Some(rate) = now.rate() {
         text.push_str(&format!(", {}/s", count(rate as u64)));
     }
-    if let Some(left) = now.seconds_left().filter(|_| now.seconds >= 5.0) {
+    if let Some(left) = settled_left(now) {
         text.push_str(&format!(", about {} left", span(left)));
     }
     text
+}
+
+/// The seconds left of a counted step, once its rate says something: the
+/// first seconds' rate (a cold cache, a slow start) says little of the rest,
+/// so none until 1% is done or half a minute has gone.
+fn settled_left(now: &crate::progress::Snapshot) -> Option<f64> {
+    let settled =
+        now.seconds >= 5.0 && (now.seconds >= 30.0 || now.fraction().is_some_and(|f| f >= 0.01));
+    now.seconds_left().filter(|_| settled)
 }
 
 /// What the bar shows of a counted step: its words and how far it is.
@@ -1043,5 +1052,30 @@ mod tests {
         assert_eq!(left(3000.0, 7380.0), "50 min to 2 h 3 min left");
         assert_eq!(clock(187.0), "3:07");
         assert_eq!(clock(3727.0), "1:02:07");
+    }
+
+    #[test]
+    fn no_time_left_is_shown_before_the_rate_settles() {
+        let slow_start = crate::progress::Snapshot {
+            label: "Scanning the MFT".into(),
+            unit: crate::progress::Unit::Records,
+            completed: 481,
+            total: Some(421_376),
+            seconds: 26.0,
+            estimated: false,
+        };
+        assert_eq!(settled_left(&slow_start), None);
+        assert!(!describe(&slow_start).contains("left"));
+        let later = crate::progress::Snapshot {
+            seconds: 31.0,
+            ..slow_start.clone()
+        };
+        assert!(settled_left(&later).is_some());
+        let one_percent = crate::progress::Snapshot {
+            completed: 4_300,
+            seconds: 6.0,
+            ..slow_start
+        };
+        assert!(describe(&one_percent).contains("left"));
     }
 }

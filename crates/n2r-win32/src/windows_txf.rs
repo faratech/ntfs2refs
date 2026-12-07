@@ -179,7 +179,7 @@ impl fmt::Display for VerifiedRefusal {
             f,
             "Windows TxF protected collection refused: {}; retained native evidence: {}",
             self.reason,
-            serde_json::to_string(self.witness.audit()).map_err(|_| fmt::Error)?
+            evidence(self.witness.audit())
         )
     }
 }
@@ -208,7 +208,7 @@ impl fmt::Display for Refusal {
             f,
             "Windows TxF marker observation refused: {}; retained native evidence: {}",
             self.reason,
-            serde_json::to_string(&self.audit).map_err(|_| fmt::Error)?
+            evidence(&self.audit)
         )
     }
 }
@@ -270,15 +270,7 @@ impl PendingWindowsTxfMarkers {
                             "Windows TxF marker selector identity/order differs",
                         ));
                     }
-                    // Covers both retained64KiB query replies, all fixed native
-                    // identity fields, vector growth and bounded error audit.
-                    let retained_bytes = (512 * 1024u64)
-                        .checked_add(payer.lease_heap_bytes())
-                        .and_then(|bytes| {
-                            bytes.checked_add(4 * mem::size_of::<WindowsTxfMarkerRow>() as u64)
-                        })
-                        .ok_or_else(|| invalid("Windows TxF marker retained RAM overflow"))?;
-                    let lease = payer.reserve(retained_bytes)?;
+                    let lease = payer.reserve(marker_bytes(payer.lease_heap_bytes()))?;
                     result.selected.try_reserve(1).map_err(io::Error::other)?;
                     result.leases.try_reserve(1).map_err(io::Error::other)?;
                     result.leases.push(lease);
@@ -355,6 +347,81 @@ impl PendingWindowsTxfMarkers {
         })
     }
 }
+/// How much of an unexpected resource-manager answer a row keeps.
+const RM_KEPT: usize = 256;
+
+/// What one marker keeps for as long as the witness lives: its row in each
+/// of the two passes (the row, its eight answers, 176 bytes in all, and the
+/// start of a resource-manager answer, each in an allocation of its own),
+/// its place in the selection and its lease, with room for those two
+/// vectors to grow. The 64 KiB the resource-manager query is given is one
+/// buffer at a time, in the base lease. It was 512 KiB a marker, which
+/// 28,199 markers made 14 GB on a machine with 8 (2026-12-06).
+fn marker_bytes(lease_heap: u64) -> u64 {
+    const ANSWERS: u64 = 2 * (24 + 24 + 8) + 48 + 16;
+    const QUERIES: u64 = 9;
+    // The heap's header and rounding for one allocation.
+    const ALLOCATION: u64 = 32;
+    let row = mem::size_of::<WindowsTxfMarkerRow>() as u64
+        + ANSWERS
+        + RM_KEPT as u64
+        + QUERIES * ALLOCATION;
+    2 * row
+        + 3 * mem::size_of::<(usize, FileIdentity)>() as u64
+        + 3 * mem::size_of::<Box<dyn ReportMemoryLease>>() as u64
+        + lease_heap
+        + ALLOCATION
+}
+
+/// At most this many failing rows are named in a refusal.
+const NAMED_FAILURES: usize = 20;
+
+/// The rows of a pass that are not as `validate_row` requires, as
+/// `FILE n: reason`, and how many there are.
+fn failures(pass: &WindowsTxfPass, serial: u64) -> (Vec<String>, usize) {
+    let mut named = Vec::new();
+    let mut count = 0;
+    for row in &pass.rows {
+        let reason = match row.open_error {
+            Some(code) => io::Error::from_raw_os_error(code).to_string(),
+            None => match validate_row(row, serial) {
+                Ok(()) => continue,
+                Err(error) => error.to_string(),
+            },
+        };
+        count += 1;
+        if named.len() < NAMED_FAILURES {
+            named.push(format!("FILE {}: {reason}", row.identity.record_number));
+        }
+    }
+    (named, count)
+}
+
+/// What a refusal shows of the audit: its scope, how many rows each pass
+/// observed, and the rows that failed (the first `NAMED_FAILURES`) whole.
+/// Every row of a Windows volume's audit on one line was tens of megabytes.
+fn evidence(audit: &WindowsTxfAudit) -> String {
+    fn failing(pass: &Option<WindowsTxfPass>, serial: u64) -> Vec<&WindowsTxfMarkerRow> {
+        pass.iter()
+            .flat_map(|pass| &pass.rows)
+            .filter(|row| row.open_error.is_some() || validate_row(row, serial).is_err())
+            .take(NAMED_FAILURES)
+            .collect()
+    }
+    let failing = |pass| failing(pass, audit.ntfs_serial);
+    serde_json::json!({
+        "kind": audit.kind,
+        "binding": audit.binding,
+        "source_inspection_sha256": audit.source_inspection_sha256,
+        "ntfs_serial": audit.ntfs_serial,
+        "rows_before": audit.before.as_ref().map(|pass| pass.rows.len()),
+        "rows_after": audit.after.as_ref().map(|pass| pass.rows.len()),
+        "failing_rows_before": failing(&audit.before),
+        "failing_rows_after": failing(&audit.after),
+    })
+    .to_string()
+}
+
 fn same(a: &Option<WindowsTxfQuery>, b: &Option<WindowsTxfQuery>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => {
@@ -475,6 +542,11 @@ fn capture(
             ));
         }
         binding.validate_volume_extent(&ext.bytes)?;
+        pass.rows
+            .try_reserve_exact(selected.len())
+            .map_err(io::Error::other)?;
+        // Every row is observed, so that a refusal names all that fail and
+        // not the first alone (one restart for each, 2026-12-06).
         for (_, identity) in selected {
             let mut row = WindowsTxfMarkerRow {
                 identity: identity.clone(),
@@ -509,10 +581,9 @@ fn capture(
                 )
             };
             if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                let error = io::Error::last_os_error();
-                row.open_error = error.raw_os_error();
+                row.open_error = Some(io::Error::last_os_error().raw_os_error().unwrap_or(31));
                 pass.rows.push(row);
-                return Err(error);
+                continue;
             }
             // SAFETY: unique ownership of the new native file handle.
             let file = unsafe { File::from_raw_handle(handle) };
@@ -531,21 +602,44 @@ fn capture(
                 "FSCTL_TXFS_GET_TRANSACTED_VERSION",
                 16,
             ));
-            row.resource_manager = Some(query(
+            let mut resource_manager = query(
                 &file,
                 QUERY_RM,
                 "FSCTL_TXFS_QUERY_RM_INFORMATION",
                 MAX_REPLY,
-            ));
+            );
+            // An answer here is a refusal (`validate_row`): its start is
+            // kept as evidence, not 64 KiB of it for every such row.
+            resource_manager.bytes.truncate(RM_KEPT);
+            resource_manager.bytes.shrink_to_fit();
+            row.resource_manager = Some(resource_manager);
             row.file_id_after = Some(info(&file, 18, 24, "FileIdInfo"));
             row.standard_after = Some(info(&file, 1, 24, "FileStandardInfo"));
             row.attributes_after = Some(info(&file, 9, 8, "FileAttributeTagInfo"));
             pass.rows.push(row);
-            validate_row(pass.rows.last().unwrap(), serial)?;
         }
         Ok(())
     })();
+    let status = status.and_then(|()| all_rows_valid(&pass, serial));
     (pass, status)
+}
+
+/// `Ok` where every row of the pass is as `validate_row` requires; else the
+/// rows that are not, named.
+fn all_rows_valid(pass: &WindowsTxfPass, serial: u64) -> io::Result<()> {
+    let (named, count) = failures(pass, serial);
+    if count == 0 {
+        return Ok(());
+    }
+    let more = match count - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Err(invalid(format!(
+        "{count} of {} object(s) with a TxF marker are not as the converter requires: {}{more}",
+        pass.rows.len(),
+        named.join("; ")
+    )))
 }
 fn bytes(query: &Option<WindowsTxfQuery>, length: usize) -> io::Result<&[u8]> {
     let q = query
@@ -606,7 +700,122 @@ fn validate_row(row: &WindowsTxfMarkerRow, serial: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::info;
+    use super::{
+        FileIdentity, WindowsTxfMarkerRow, WindowsTxfPass, WindowsTxfQuery, all_rows_valid, info,
+        marker_bytes, mem, validate_row,
+    };
+
+    const SERIAL: u64 = 6_345_194_996_125_733_588;
+
+    fn answer(bytes: &[u8]) -> Option<WindowsTxfQuery> {
+        Some(WindowsTxfQuery {
+            operation: "test",
+            code_or_class: 0,
+            succeeded: true,
+            native_error: None,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// A user file's marker row as Windows answers it: no transaction, the
+    /// resource-manager query refused with 6803 and no bytes.
+    fn marker(record: u64) -> WindowsTxfMarkerRow {
+        let identity = FileIdentity {
+            record_number: record,
+            sequence_number: 1,
+        };
+        let mut file_id = SERIAL.to_le_bytes().to_vec();
+        file_id.extend(identity.reference().to_le_bytes());
+        file_id.extend([0; 8]);
+        let mut standard = [0u8; 24];
+        standard[16] = 1;
+        let mut version = [0u8; 16];
+        version[..4].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+        WindowsTxfMarkerRow {
+            identity,
+            open_error: None,
+            file_id_before: answer(&file_id),
+            standard_before: answer(&standard),
+            attributes_before: answer(&[32, 0, 0, 0, 0, 0, 0, 0]),
+            metadata: answer(&[0; 48]),
+            version: answer(&version),
+            resource_manager: Some(WindowsTxfQuery {
+                operation: "test",
+                code_or_class: 0,
+                succeeded: false,
+                native_error: Some(6803),
+                bytes: Vec::new(),
+            }),
+            file_id_after: answer(&file_id),
+            standard_after: answer(&standard),
+            attributes_after: answer(&[32, 0, 0, 0, 0, 0, 0, 0]),
+        }
+    }
+
+    /// 28,199 markers were 14 GB of reservation on a machine with 8
+    /// (2026-12-06): a marker is paid for by what its two rows keep.
+    #[test]
+    fn a_marker_is_paid_for_by_what_it_keeps() {
+        let row = marker(40);
+        validate_row(&row, SERIAL).unwrap();
+        let answers: usize = [
+            &row.file_id_before,
+            &row.standard_before,
+            &row.attributes_before,
+            &row.metadata,
+            &row.version,
+            &row.resource_manager,
+            &row.file_id_after,
+            &row.standard_after,
+            &row.attributes_after,
+        ]
+        .iter()
+        .map(|query| query.as_ref().unwrap().bytes.len())
+        .sum();
+        assert_eq!(answers, 176);
+        // With the start of an unexpected resource-manager answer kept too.
+        let kept = mem::size_of::<WindowsTxfMarkerRow>() + answers + super::RM_KEPT;
+        assert!(2 * kept as u64 <= marker_bytes(0));
+        assert!(28_199 * marker_bytes(32) < 128 << 20);
+    }
+
+    #[test]
+    fn every_failing_row_is_named_up_to_twenty() {
+        let pass = |rows| WindowsTxfPass {
+            volume_open_error: None,
+            volume_extents: None,
+            ntfs_volume_data: None,
+            rows,
+        };
+        // A marker on a reparse point, and a file that did not open.
+        let reparse = |record| {
+            let mut row = marker(record);
+            let attributes = [32, 4, 0, 0, 27, 0, 0, 128];
+            (row.attributes_before, row.attributes_after) =
+                (answer(&attributes), answer(&attributes));
+            row
+        };
+        let mut unopened = marker(77);
+        unopened.open_error = Some(5);
+        let five = pass(vec![
+            marker(40),
+            reparse(41),
+            marker(42),
+            unopened,
+            marker(78),
+        ]);
+        let error = all_rows_valid(&five, SERIAL).unwrap_err().to_string();
+        assert!(error.starts_with("2 of 5 object(s)"), "{error}");
+        assert!(
+            error.contains("FILE 41: ") && error.contains("FILE 77: ") && !error.contains(" more"),
+            "{error}"
+        );
+        let many = pass((0..25).map(|n| reparse(100 + n)).collect());
+        let error = all_rows_valid(&many, SERIAL).unwrap_err().to_string();
+        assert_eq!(error.matches("FILE ").count(), 20, "{error}");
+        assert!(error.ends_with(" and 5 more"), "{error}");
+        all_rows_valid(&pass(vec![marker(40), marker(41)]), SERIAL).unwrap();
+    }
 
     #[test]
     fn each_information_class_is_answered_in_full_from_the_aligned_buffer() {

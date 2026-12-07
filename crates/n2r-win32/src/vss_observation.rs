@@ -570,6 +570,38 @@ impl Observation {
         })
     }
 
+    fn snapshots_refusal(&self) -> Option<io::Error> {
+        let presence = &self.source_snapshot_presence;
+        (presence.hresult == S_OK && presence.snapshots_present).then(|| {
+            invalid(
+                "the volume has shadow copies (snapshots: restore points, previous versions, or a backup's). A conversion in place would destroy them: delete them first (`vssadmin delete shadows /for=<drive>:`), then convert",
+            )
+        })
+    }
+
+    fn hosted_storage_refusal(&self) -> Option<io::Error> {
+        self.hosted_diff_areas.first().map(|area| {
+            invalid(format!(
+                "this volume stores shadow copies of {} ({} bytes of snapshot storage in use, {} area(s) in all): a conversion in place would destroy them. Delete those shadow copies or move their storage to another volume (`vssadmin list shadowstorage`), then convert",
+                area.original_volume,
+                area.used_bytes,
+                self.hosted_diff_areas.len()
+            ))
+        })
+    }
+
+    /// The refusal of [`Self::require_observed_catalog_clear`] where shadow
+    /// copies were found; `None` where none were, and where Windows did not
+    /// answer. For a volume that is asked again later, by another rule (the
+    /// running Windows, before its restart).
+    pub fn shadow_copies_found(&self) -> Option<io::Error> {
+        if let Some(Err(refusal)) = self.offline_refusal() {
+            return Some(refusal);
+        }
+        self.snapshots_refusal()
+            .or_else(|| self.hosted_storage_refusal())
+    }
+
     /// A source-presence/storage observation only. Callers must separately own and
     /// bind source freeze/exclusion; this is not a global VSS serialization lease.
     pub fn require_observed_catalog_clear(&self) -> io::Result<()> {
@@ -577,13 +609,8 @@ impl Observation {
             return answer;
         }
         self.require_observed_snapshot_absence()?;
-        if let Some(area) = self.hosted_diff_areas.first() {
-            return Err(invalid(format!(
-                "this volume stores shadow copies of {} ({} bytes of snapshot storage in use, {} area(s) in all): a conversion in place would destroy them. Delete those shadow copies or move their storage to another volume (`vssadmin list shadowstorage`), then convert",
-                area.original_volume,
-                area.used_bytes,
-                self.hosted_diff_areas.len()
-            )));
+        if let Some(refusal) = self.hosted_storage_refusal() {
+            return Err(refusal);
         }
         if !self.hosted_storage_enumerated
             || !matches!(self.hosted_diff_area_query_hresult, Some(S_OK | S_FALSE))
@@ -607,10 +634,8 @@ impl Observation {
             return answer;
         }
         let presence = &self.source_snapshot_presence;
-        if presence.hresult == S_OK && presence.snapshots_present {
-            return Err(invalid(
-                "the volume has shadow copies (snapshots: restore points, previous versions, or a backup's). A conversion in place would destroy them: delete them first (`vssadmin delete shadows /for=<drive>:`), then convert",
-            ));
+        if let Some(refusal) = self.snapshots_refusal() {
+            return Err(refusal);
         }
         if presence.hresult != S_OK || presence.compatibility_flags != 0 {
             return Err(invalid(format!(

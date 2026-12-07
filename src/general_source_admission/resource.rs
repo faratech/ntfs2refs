@@ -1732,8 +1732,6 @@ impl ResourceSourceContext {
                 "source_fingerprint_before_native":source_sha,
                 "native_pages_sha256":native.domain().sha256(),
                 "native_observation_origin":native.origin(),
-                "protected_windows_txf_markers":native.windows_txf_markers().map(|proof| proof.audit()),
-                "protected_windows_object_ids":native.windows_object_ids().map(|proof| proof.audit()),
                 "txf":native.txf(),
                 "txf_error":native.txf_error(),
                 "before":native.before(),
@@ -1757,10 +1755,28 @@ impl ResourceSourceContext {
                     "row_marker":"logical_hash status not_read_plain_runs_v1"
                 });
             }
+            // The two audits hold a row for every marker (28,199 TxF markers
+            // on a Windows 11 volume, 2026-12-06): they are written as they
+            // are held, not copied into a JSON tree first.
+            #[derive(Serialize)]
+            struct NativeWitness<'a, T: Serialize, O: Serialize> {
+                #[serde(flatten)]
+                record: &'a serde_json::Value,
+                protected_windows_txf_markers: Option<&'a T>,
+                protected_windows_object_ids: Option<&'a O>,
+            }
             save(
                 output,
                 "source-native-witness.json",
-                &native_witness,
+                &NativeWitness {
+                    record: &native_witness,
+                    protected_windows_txf_markers: native
+                        .windows_txf_markers()
+                        .map(|proof| proof.audit()),
+                    protected_windows_object_ids: native
+                        .windows_object_ids()
+                        .map(|proof| proof.audit()),
+                },
                 &scratch,
                 &mut metadata,
                 &mut reservations,

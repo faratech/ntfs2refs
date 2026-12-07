@@ -1055,6 +1055,19 @@ mod windows {
             .volume_serial
             .map(crate::confirmation::format_volume_serial)
             .context("the volume's serial number could not be read")?;
+        // Shadow copies (a System Restore point, a backup's) refuse the
+        // volume in the recovery environment, after the restart: found
+        // here, before it. Where Windows does not answer, the recovery
+        // environment asks by its own rule.
+        if let Some(volume) = selected.partition.volume_guid_paths.first() {
+            let root = format!("{}\\", volume.trim_end_matches('\\'));
+            if let Some(found) = n2r_win32::vss_observation::observe_catalog(&root)
+                .ok()
+                .and_then(|catalog| catalog.shadow_copies_found())
+            {
+                anyhow::bail!("{letter}: {found}. Nothing was changed.");
+            }
+        }
         let windows = n2r_win32::current_windows_directory()?;
         // The source is the running Windows: its build is the one Windows
         // reports for itself. In the recovery environment the same Windows

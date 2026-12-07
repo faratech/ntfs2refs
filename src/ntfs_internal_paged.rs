@@ -815,15 +815,9 @@ fn verify_domain_with_windows<R: Read + Seek>(
                             "Windows filesystem volume identity exceeds strict profile"
                         );
                     } else {
-                        ensure!(
-                            number >= 16
-                                && owner.base_file_reference == 0
-                                && !owner.is_metadata
-                                && owner.metadata_role
-                                    == ntfs_inspect::MetadataRole::OutsideExtendCandidate
-                                && owner.metadata_role_issue.is_none(),
-                            "unknown Windows object-ID source role"
-                        );
+                        // An ordinary file's or directory's, or the root
+                        // directory's: counted together below.
+                        crate::object_id_disposition::require_archived(source, &owner)?;
                         let identity = n2r_win32::attestation::FileIdentity {
                             record_number: number,
                             sequence_number: sequence,
@@ -854,7 +848,8 @@ fn verify_domain_with_windows<R: Read + Seek>(
                 ensure!(
                     ordinary == u64::try_from(proof.len())?
                         && ordinary.checked_add(volume_entries) == Some(object_id_count),
-                    "Windows object-ID complete native/raw/index membership differs"
+                    "Windows object-ID complete native/raw/index membership differs: {ordinary} archived, {} observed through Windows, {volume_entries} of the volume, {object_id_count} attribute(s)",
+                    proof.len()
                 );
                 windows_object_ids = Some(std::sync::Arc::new(
                     crate::boot_alias::WindowsObjectIdDomain::from_verified_archive(
@@ -1098,10 +1093,8 @@ fn data_object_ids_of<R: Read + Seek>(
                 "the volume's own object ID is not in the form the converter replaces"
             );
         } else {
-            ensure!(
-                crate::object_id_disposition::ordinary(&owner),
-                "MFT record {number} has an object ID and is not an ordinary file or directory"
-            );
+            // An ordinary file's or directory's, or the root directory's.
+            crate::object_id_disposition::require_archived(source, &owner)?;
             archive.push(
                 crate::object_id_disposition::key(number),
                 &crate::object_id_disposition::ObjectIdNotCarried {

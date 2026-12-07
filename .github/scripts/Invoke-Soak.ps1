@@ -348,6 +348,32 @@ function New-SoakContent([string]$root, [int]$seed, [int]$cluster, [bool]$many, 
     $null = & icacls.exe "$root\secured" /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
     $null = & icacls.exe "$root\sizes\f1.bin" /grant '*S-1-1-0:(R)'
     foreach ($file in $all | Get-Random -Count ([Math]::Min(20, $all.Count)) -SetSeed ($seed + 2)) { $null = & fsutil.exe objectid create $file.FullName 2>&1 }
+    # The root directory's own object ID, which a shortcut to the drive
+    # leaves, on every other seed (fsutil cannot open a root).
+    if ($seed % 2) {
+        if (-not ('N2RSoakObjectId' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class N2RSoakObjectId {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputSize, byte[] output, uint outputSize, out uint returned, IntPtr overlapped);
+    public static void Create(string path) {
+        // GENERIC_WRITE, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS; FSCTL_CREATE_OR_GET_OBJECT_ID.
+        using (SafeFileHandle handle = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "opening " + path);
+            byte[] output = new byte[64]; uint returned;
+            if (!DeviceIoControl(handle, 0x000900C0, IntPtr.Zero, 0, output, 64, out returned, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "giving " + path + " an object ID");
+        }
+    }
+}
+'@
+        }
+        [N2RSoakObjectId]::Create(([IO.Path]::GetPathRoot($root)))
+        $made.Add('an object ID on the root directory')
+    }
     # Attributes last: a read-only file refuses new times.
     $flags = @([IO.FileAttributes]::ReadOnly, [IO.FileAttributes]::Hidden, [IO.FileAttributes]::System, [IO.FileAttributes]::Archive, [IO.FileAttributes]::NotContentIndexed)
     foreach ($file in $all | Get-Random -Count ([Math]::Min(200, $all.Count)) -SetSeed ($seed + 3)) {

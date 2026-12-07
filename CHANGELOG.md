@@ -26,6 +26,19 @@ entry are in the pull request named beside it and in `docs/performance.md`.
   gave an object ID (Windows Terminal's `wt.exe` alias) no longer stops a
   Windows conversion in its recovery environment; the object ID is kept in
   the run's records like every other.
+- **An object ID on the root directory**: a volume whose root has one (a
+  shortcut to the drive leaves it; a Windows 11 `C:\` had) converts, as a
+  data volume and as a Windows volume; the ID is kept in the run's records
+  like a file's. Before, `--check` of such a data volume said the volume
+  had changed while it was read, and a Windows conversion stopped in its
+  recovery environment.
+- **Windows' markers in the recovery environment**: the memory set aside
+  for what Windows says of each TxF marker and object ID is what is kept
+  (about 2 KiB each, not 512 KiB: 28,199 markers were 14 GB on a machine
+  with 8); a refusal names every file that fails, the first twenty by
+  record, not the first alone.
+- **Shadow copies of the running Windows**: a restore point or a backup's
+  shadow copy is found before the restart, not after it.
 - **The report after a run on its own disk**: the report opens at logon
   from `ProgramData\ntfs2refs\runs`, where the records are kept once the
   working partition is gone; a record too large to keep whole keeps its

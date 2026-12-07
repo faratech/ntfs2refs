@@ -12,7 +12,7 @@
     Windows has no directory deeper than 16; a profile or a source tree does);
   - 300 files and 20 directories with object IDs, which is what link tracking
     leaves on the targets of shortcuts, and enough of them for the volume's
-    object-ID index to outgrow its root;
+    object-ID index to outgrow its root; and one on the root directory itself;
   - a shortcut to a file and one to a directory, made the way the shell does.
 
   Prints one JSON line saying what was made.
@@ -54,6 +54,9 @@ $ids = "$root\object ids"
 $null = New-Item -ItemType Directory -Path $ids
 foreach ($i in 0..299) { $path = '{0}\tracked file {1:d3}.dat' -f $ids, $i; [IO.File]::WriteAllBytes($path, (Bytes (40 + $i))); [N2RLabObjectId]::Create($path) }
 foreach ($i in 0..19) { $path = '{0}\tracked directory {1:d2}' -f $ids, $i; $null = New-Item -ItemType Directory -Path $path; [N2RLabObjectId]::Create($path) }
+# The root directory's own: a shortcut to the drive leaves one (C:\ of a
+# Windows 11 volume, 2026-12-06).
+[N2RLabObjectId]::Create("${SourceLetter}:\")
 
 $null = New-Item -ItemType Directory -Path "$root\shortcuts\a directory a shortcut points at"
 [IO.File]::WriteAllBytes("$root\shortcuts\a file a shortcut points at.txt", (Bytes 1500))
@@ -63,5 +66,5 @@ foreach ($pair in @(@('to a file.lnk', 'a file a shortcut points at.txt'), @('to
 }
 $query = & fsutil.exe objectid query "$root\shortcuts\a file a shortcut points at.txt" 2>&1 | Out-String
 
-[pscustomobject]@{ root = $root; deepest_directory_components = 27; object_ids = 320
+[pscustomobject]@{ root = $root; deepest_directory_components = 27; object_ids = 321
     shortcut_target_has_object_id = [bool]($LASTEXITCODE -eq 0 -and $query -match 'Object ID') } | ConvertTo-Json -Compress

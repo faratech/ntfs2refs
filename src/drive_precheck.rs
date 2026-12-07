@@ -1592,7 +1592,7 @@ mod dry_run {
         match crate::ntfs_internal::verify_domain(&mut reader, &raw, &work.join("indexes")) {
             Ok(_) => println!("dry run: internal indexes verified"),
             // The run uses the Windows variant, with a live object-ID witness
-            // this snapshot has none of: a root object ID refuses only here.
+            // this snapshot has none of.
             Err(error) => {
                 println!("internal indexes (data-volume check, not the run's): {error:#}")
             }

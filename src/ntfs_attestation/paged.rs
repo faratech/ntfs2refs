@@ -376,8 +376,17 @@ impl NativeRequestDomain for PagedObservationRequest<'_> {
                 "Windows object-ID selector does not belong to the retained Windows source"
             );
             self.source.with_file(index as u64, |file| {
-                if file.record_number < 16 {
-                    return Ok(None);
+                use crate::object_id_disposition::{Holder, holder};
+                // `$Volume`'s is the volume's own identity, matched against
+                // the index alone; the root directory's is observed like a
+                // file's.
+                match holder(file) {
+                    None | Some(Ok(Holder::Volume)) => return Ok(None),
+                    Some(Ok(Holder::Root | Holder::Ordinary)) => {}
+                    Some(Err(why)) => anyhow::bail!(
+                        "FILE {} has an object ID that is not carried over or kept: {why}",
+                        file.record_number
+                    ),
                 }
                 let mut attributes = file
                     .attributes
@@ -387,10 +396,7 @@ impl NativeRequestDomain for PagedObservationRequest<'_> {
                     return Ok(None);
                 };
                 ensure!(
-                    file.base_file_reference == 0
-                        && file.metadata_role
-                            == crate::ntfs_inspect::MetadataRole::OutsideExtendCandidate
-                        && attributes.next().is_none()
+                    attributes.next().is_none()
                         && attribute.resident
                         && attribute.name_utf16.is_empty()
                         && attribute.flags == 0

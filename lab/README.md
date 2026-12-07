@@ -458,8 +458,8 @@ logical sizes, and the worker resource measurements.
 `guest\Add-VolumeFeatures.ps1` after the content. These convert: `quota`
 (quotas enforced, with an entry for one user: recorded, not carried over),
 `objectids`
-(a file with an object ID, and a shortcut to a file and to a directory, which
-give their targets one), `manyobjectids` (`-DirectoryEntries` files with object
+(a file and the root directory with an object ID, and a shortcut to a file and
+to a directory, which give their targets one), `manyobjectids` (`-DirectoryEntries` files with object
 IDs, so that the volume's object-ID index outgrows its root), `security`
 (explicit and deny entries, a protected directory, another owner, an audit
 entry), `ea` (extended attributes), `links` (junction and symbolic links),
@@ -834,9 +834,10 @@ partition and lists exactly as before.
 `-ShapeSource <script>` runs a script from `lab\guest` against the source
 before it is listed, to give it objects a fresh Windows does not have:
 `Add-NamedStreams.ps1` (the lab volumes have no named streams),
-`Add-UsedWindowsObjects.ps1` (a tree 25 directories deep, 320 object IDs and
-two shortcuts: the installed Windows has no directory deeper than 16 and an
-object-ID index of one block), and `Add-DirectoryStream.ps1` (a directory
+`Add-UsedWindowsObjects.ps1` (a tree 25 directories deep, 321 object IDs,
+one of them the root directory's, and two shortcuts: the installed Windows
+has no directory deeper than 16 and an object-ID index of one block), and
+`Add-DirectoryStream.ps1` (a directory
 with a named stream, which converts as the same directory's named stream).
 
 `verdict.json` lists every piece of evidence an attempt retains with its size

@@ -503,6 +503,9 @@ trait ObjectReads {
     fn windows(&self) -> bool;
     /// Whether the alias domain holds a storage-hint normalization.
     fn storage_hint_normalized(&self) -> bool;
+    /// Whether the root directory's object ID is one the volume's
+    /// object-ID disposition verified and archived. Asked of the root alone.
+    fn root_object_id_accounted(&self, file: &ntfs::FileInventory) -> Result<bool>;
     /// Whether the source was inspected for a Windows conversion.
     fn is_windows_conversion(&self) -> bool;
     /// The case mark, stored times and security views of the object from
@@ -599,6 +602,13 @@ impl<N: NativeObservationDomain> ObjectReads for LiveReads<'_, N> {
     fn storage_hint_normalized(&self) -> bool {
         self.aliases
             .is_some_and(|aliases| aliases.storage_hint_normalization().is_some())
+    }
+    fn root_object_id_accounted(&self, file: &ntfs::FileInventory) -> Result<bool> {
+        match (self.aliases, self.object_ids) {
+            (Some(aliases), _) => aliases.windows_object_id_accounted(self.source, file),
+            (None, Some(object_ids)) => object_ids.accounted(self.source, file),
+            (None, None) => Ok(false),
+        }
     }
     fn is_windows_conversion(&self) -> bool {
         self.source.is_windows_conversion()
@@ -732,6 +742,8 @@ struct GatheredReads<'a> {
     // a refusal (of its case mark): that path is not read beforehand, and
     // such a refusal is made again in turn, where it is read.
     wanted_refused_path: Cell<bool>,
+    // Whether the root's object ID is accounted for: of a root with one.
+    root_object_id: Cell<Option<Result<bool>>>,
     windows: bool,
     storage_hint_normalized: bool,
     is_windows_conversion: bool,
@@ -795,6 +807,12 @@ impl<'a> GatheredReads<'a> {
                 user_paths: Cell::new(Some(user_paths)),
                 descriptor: Cell::new(Some(descriptor)),
                 wanted_refused_path: Cell::new(false),
+                // Read for the root alone, as its construction asks.
+                root_object_id: Cell::new(
+                    (file.record_number == 5
+                        && file.attributes.iter().any(|a| a.type_code == 0x40))
+                    .then(|| live.root_object_id_accounted(file)),
+                ),
                 windows: live.windows(),
                 storage_hint_normalized: live.storage_hint_normalized(),
                 is_windows_conversion: live.is_windows_conversion(),
@@ -804,6 +822,32 @@ impl<'a> GatheredReads<'a> {
         )
     }
 }
+/// Whether the root directory holds only what the projection knows: its
+/// standard information, name and security, its `$I30` index, the default
+/// transaction marker, a default storage hint where those are normalized,
+/// and an object ID where its disposition accounts for it (it is kept in
+/// the run's records and not carried over, like a file's).
+fn root_attributes_admitted(
+    file: &ntfs::FileInventory,
+    storage_hint_normalized: bool,
+    object_id_accounted: bool,
+) -> bool {
+    file.attributes.iter().all(|a| {
+        a.flags == 0
+            && a.lowest_vcn == 0
+            && ((matches!(a.type_code, 0x10 | 0x30 | 0x50)
+                && a.resident
+                && a.name_utf16.is_empty())
+                || (matches!(a.type_code, 0x90 | 0xa0 | 0xb0)
+                    && crate::ntfs_namespace::is_i30(&a.name_utf16))
+                || ntfs_admission::recognized_root_txf(a)
+                || (storage_hint_normalized && crate::ntfs_storage_class::recognized_default(a))
+                || (object_id_accounted
+                    && a.type_code == 0x40
+                    && crate::boot_alias::windows_object_id_bytes(a).is_ok()))
+    })
+}
+
 /// The answer a construction asks for a second time: it never does.
 fn asked_again(what: &str) -> anyhow::Error {
     anyhow::anyhow!("the projection asked for an object's {what} twice")
@@ -856,6 +900,11 @@ impl ObjectReads for GatheredReads<'_> {
     }
     fn storage_hint_normalized(&self) -> bool {
         self.storage_hint_normalized
+    }
+    fn root_object_id_accounted(&self, _: &ntfs::FileInventory) -> Result<bool> {
+        self.root_object_id
+            .take()
+            .unwrap_or_else(|| Err(asked_again("root object ID")))
     }
     fn is_windows_conversion(&self) -> bool {
         self.is_windows_conversion
@@ -981,17 +1030,11 @@ fn build_object(
             path.is_empty() && file.is_directory && file.streams.is_empty(),
             "invalid source root"
         );
+        // Asked only of a root that has an object ID.
+        let object_id_accounted = file.attributes.iter().any(|a| a.type_code == 0x40)
+            && reads.root_object_id_accounted(file)?;
         ensure!(
-            file.attributes.iter().all(|a| a.flags == 0
-                && a.lowest_vcn == 0
-                && ((matches!(a.type_code, 0x10 | 0x30 | 0x50)
-                    && a.resident
-                    && a.name_utf16.is_empty())
-                    || (matches!(a.type_code, 0x90 | 0xa0 | 0xb0)
-                        && crate::ntfs_namespace::is_i30(&a.name_utf16))
-                    || ntfs_admission::recognized_root_txf(a)
-                    || (reads.storage_hint_normalized()
-                        && crate::ntfs_storage_class::recognized_default(a)))),
+            root_attributes_admitted(file, reads.storage_hint_normalized(), object_id_accounted),
             "unknown root attributes"
         );
     } else {
@@ -2794,5 +2837,59 @@ mod descriptor_cache_tests {
         // without from then on.
         cache.0.clear();
         assert!(cache.0.get().is_none() && cache.0.get_mut().is_none());
+    }
+}
+
+#[cfg(test)]
+mod root_attribute_tests {
+    use super::*;
+
+    fn root(attributes: serde_json::Value) -> ntfs::FileInventory {
+        serde_json::from_value(serde_json::json!({
+            "record_number": 5, "sequence_number": 5, "hard_link_count": 1,
+            "is_directory": true, "is_metadata": true,
+            "metadata_role": "reserved_system_record", "base_file_reference": 0,
+            "names": [], "standard_information": null, "streams": [],
+            "attributes": attributes
+        }))
+        .unwrap()
+    }
+
+    fn attribute(type_code: u32, bytes: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "type_code": type_code, "instance": 0, "name_utf16": [], "flags": 0,
+            "resident": true, "logical_size": bytes.len(), "initialized_size": bytes.len(),
+            "allocated_size": bytes.len(), "lowest_vcn": 0, "extents": [],
+            "resident_sha256": n2r_win32::content_digest::of(bytes),
+            "resident_metadata_hex": hex::encode(bytes)
+        })
+    }
+
+    /// The root directory's object ID is admitted only where the volume's
+    /// object-ID disposition accounts for it, and only in its exact form.
+    #[test]
+    fn the_roots_object_id_is_admitted_only_when_it_is_accounted_for() {
+        let id: Vec<u8> = (1..=16).collect();
+        let plain = root(serde_json::json!([attribute(0x10, &[0; 48])]));
+        assert!(root_attributes_admitted(&plain, false, false));
+        let with_id = root(serde_json::json!([
+            attribute(0x10, &[0; 48]),
+            attribute(0x40, &id)
+        ]));
+        assert!(!root_attributes_admitted(&with_id, false, false));
+        assert!(root_attributes_admitted(&with_id, false, true));
+        // Not 16 bytes, or all zero: not an object ID the disposition holds.
+        for bytes in [&id[..8], &[0u8; 16][..]] {
+            let malformed = root(serde_json::json!([attribute(0x40, bytes)]));
+            assert!(!root_attributes_admitted(&malformed, false, true));
+        }
+        // Any other attribute stays unknown, whatever is accounted for.
+        for type_code in [0x60, 0x80, 0xc0, 0xe0] {
+            let unknown = root(serde_json::json!([attribute(type_code, &id)]));
+            assert!(
+                !root_attributes_admitted(&unknown, true, true),
+                "{type_code:#x}"
+            );
+        }
     }
 }

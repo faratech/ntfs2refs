@@ -141,15 +141,11 @@ impl WindowsObjectIdDomain {
         let Some(attribute) = attributes.next() else {
             return Ok(false);
         };
+        // An ordinary file's or directory's, or the root directory's.
         ensure!(
-            attributes.next().is_none()
-                && file.record_number >= 16
-                && file.sequence_number != 0
-                && file.base_file_reference == 0
-                && !file.is_metadata
-                && file.metadata_role == crate::ntfs_inspect::MetadataRole::OutsideExtendCandidate
-                && file.metadata_role_issue.is_none(),
-            "Windows ordinary object-ID scope differs"
+            attributes.next().is_none() && crate::object_id_disposition::archived(file),
+            "Windows ordinary object-ID scope differs at FILE {}",
+            file.record_number
         );
         ensure!(
             source.is_windows_conversion()

@@ -47,7 +47,7 @@ converter prints.
 
 | Feature | Difference | The run says | Lab case |
 |---|---|---|---|
-| Object IDs of files and directories (Windows gives one to the target of a shortcut) | The converter matches each ID with the NTFS index and keeps it in the run's records. The converted volume omits those IDs | "N file(s) and directories have an object ID ... not carried over" | `objectids`, `manyobjectids` (3,050 of them) |
+| Object IDs of files and directories, the root directory's too (Windows gives one to the target of a shortcut) | The converter matches each ID with the NTFS index and keeps it in the run's records. The converted volume omits those IDs | "N file(s) and directories have an object ID ... not carried over" | `objectids`, `manyobjectids` (3,050 of them) |
 | NTFS (LZNT1) compression | The data is stored uncompressed; the listing accepts the missing flag | "NTFS-compressed streams ... are decoded into ordinary ReFS data" | `mixed` on clusters up to 4 KiB |
 | The change journal | The converted volume starts a new one | nothing | `usn` |
 | Disk quotas (quota management, limits, entries for users) | Both NTFS quota indexes are read in full and every entry is kept in the run's records. The converted volume starts without the NTFS quota limits. The independent listing covers file and directory fidelity | "Disk quotas are set on this volume ... not carried over", before the prompt | Windows 11 build 26300, `rof-quota`. Preflight recorded four entries, the listing matched, and native use passed on ReFS 3.14. Development converter SHA-256 `370073b109b1a2d911370d6f5864dcd7f79f6206897fdfd251ee55980a17001d` |

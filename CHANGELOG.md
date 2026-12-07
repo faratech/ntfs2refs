@@ -22,6 +22,16 @@ entry are in the pull request named beside it and in `docs/performance.md`.
   run's records, so a long step is never silent. Every step gives a time
   left: Windows' shrink of the volume, which reports nothing, an estimate
   from the disk's measured speed, said to be one.
+- **App execution aliases with object IDs**: a reparse point that Windows
+  gave an object ID (Windows Terminal's `wt.exe` alias) no longer stops a
+  Windows conversion in its recovery environment; the object ID is kept in
+  the run's records like every other.
+- **The report after a run on its own disk**: the report opens at logon
+  from `ProgramData\ntfs2refs\runs`, where the records are kept once the
+  working partition is gone; a record too large to keep whole keeps its
+  first 4 MiB, and an earlier run's copy is never left in its place. A
+  refusal shows its reason on the screen, its native evidence in the
+  run's files.
 - **Shorter start**: the explanations printed before the question appear only
   with `--explain`; the volume, target, mode, verification and the way back
   to NTFS are always printed.

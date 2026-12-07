@@ -841,21 +841,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     // Staged here, in Windows, before anything is converted: the report opens
     // at the first logon afterwards, from the working disk.
     let report = directory.join(RESULT_FILE);
-    let opened = tool(
-        "reg.exe",
-        &[
-            "add",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
-            "/v",
-            "ntfs2refs",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &format!("cmd.exe /c start \"\" notepad.exe \"{}\"", report.display()),
-            "/f",
-        ],
-    );
-    if let Err(error) = opened {
+    if let Err(error) = open_report_at_logon(&report, false) {
         println!("Note: the report will not open by itself at the next logon ({error:#}).");
     }
     match boot {
@@ -876,6 +862,33 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     )?;
     println!("Restarting in 10 seconds. `shutdown /a` stops it.");
     Ok(())
+}
+
+const REPORT_AT_LOGON: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
+
+/// The next logon opens `report` in Notepad. `if_pending`: only where that
+/// logon has not come yet (the entry is still there): the report is named
+/// again where it is kept, its first place (the working partition) going
+/// away before the logon (2026-12-06).
+pub(crate) fn open_report_at_logon(report: &Path, if_pending: bool) -> Result<()> {
+    if if_pending && tool("reg.exe", &["query", REPORT_AT_LOGON, "/v", "ntfs2refs"]).is_err() {
+        return Ok(());
+    }
+    tool(
+        "reg.exe",
+        &[
+            "add",
+            REPORT_AT_LOGON,
+            "/v",
+            "ntfs2refs",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &format!("cmd.exe /c start \"\" notepad.exe \"{}\"", report.display()),
+            "/f",
+        ],
+    )
+    .map(|_| ())
 }
 
 /// A staging that failed before the restart was armed: its directory, which
@@ -1015,7 +1028,7 @@ fn run_converter(
             if !status.success() {
                 if let Ok(errors) = fs::read_to_string(directory.join("converter-errors.txt")) {
                     for line in errors.lines().filter(|l| !l.trim().is_empty()) {
-                        note(format!("  {line}"));
+                        note(format!("  {}", readable(line, "converter-errors.txt")));
                     }
                 }
             }
@@ -1291,7 +1304,7 @@ fn forward(
         std::thread::spawn(move || {
             let mut errors = errors;
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("{line}");
+                eprintln!("{}", readable(&line, "converter-errors.txt"));
                 if let Some(file) = errors.as_mut() {
                     let _ = writeln!(file, "{line}");
                 }
@@ -1300,7 +1313,7 @@ fn forward(
     });
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            println!("{line}");
+            println!("{}", readable(&line, "converter-output.txt"));
             if let Some(file) = output.as_mut() {
                 let _ = writeln!(file, "{line}");
             }
@@ -1310,6 +1323,32 @@ fn forward(
     if let Some(handle) = stderr {
         let _ = handle.join();
     }
+}
+
+/// What a person reads of a line the converter printed: a refusal carries
+/// its native evidence on the same line, tens of kilobytes of it, which
+/// buried its reason on the recovery environment's screen (2026-12-06). The
+/// reason is kept and the rest is named, whole in `file`.
+fn readable<'a>(line: &'a str, file: &str) -> std::borrow::Cow<'a, str> {
+    const LONGEST: usize = 1000;
+    if line.len() <= LONGEST {
+        return line.into();
+    }
+    let cut = line
+        .find("; retained native evidence")
+        .filter(|at| *at <= LONGEST)
+        .unwrap_or_else(|| {
+            (0..=600)
+                .rev()
+                .find(|at| line.is_char_boundary(*at))
+                .unwrap_or(0)
+        });
+    format!(
+        "{} ... ({} more characters, in {file})",
+        &line[..cut],
+        line.len() - cut
+    )
+    .into()
 }
 
 /// The file system of a volume, from `fsutil`.
@@ -1931,6 +1970,30 @@ fn bcdboot_args(os_windows_directory: &Path, boot: char) -> [String; 6] {
 #[cfg(test)]
 mod forward_tests {
     use super::*;
+
+    /// A refusal's reason is read on the screen, its evidence named.
+    #[test]
+    fn a_long_refusal_shows_its_reason_and_names_where_the_rest_is() {
+        let evidence = format!("{{\"rows\":[{}]}}", "0,".repeat(20_000));
+        let line = format!(
+            "Source preparation refused before apply: Windows object-ID marker native identity/type changed; retained native evidence: {evidence}"
+        );
+        let shown = readable(&line, "converter-errors.txt");
+        assert!(shown.starts_with(
+            "Source preparation refused before apply: Windows object-ID marker native identity/type changed ... ("
+        ));
+        assert!(shown.ends_with("more characters, in converter-errors.txt)"));
+        assert!(shown.len() < 200);
+        // Without the marker, the first 600 bytes, never inside a character.
+        let plain = "é".repeat(1000);
+        let shown = readable(&plain, "converter-output.txt");
+        assert!(shown.starts_with(&"é".repeat(300)));
+        // A line of ordinary length is shown as it is.
+        assert_eq!(
+            readable("Verifying ReFS metadata", "x"),
+            "Verifying ReFS metadata"
+        );
+    }
 
     /// Both streams of the converter are shown and kept as they come, and
     /// every stdout line is seen (the recovery command is found in them).

@@ -534,12 +534,17 @@ fn validate_row(row: &WindowsObjectIdRow, serial: u64) -> io::Result<()> {
     let id = bytes(&row.file_id_before, 24)?;
     let standard = bytes(&row.standard_before, 24)?;
     let attrs = bytes(&row.attributes_before, 8)?;
+    // A reparse point may hold an object ID (Windows gave one to an app
+    // execution alias, `wt.exe`, 2026-12-06): the handle is the point's own
+    // (opened without following it), the object ID is archived and not
+    // carried over, and the point is converted by its own policy. Its flag
+    // and its tag have to agree.
+    let reparse = u32_at(attrs, 0)? & 0x400 != 0;
     if u64_at(id, 0)? != serial
         || u64_at(id, 8)? != row.identity.reference()
         || u64_at(id, 16)? != 0
         || standard[20] != 0
-        || u32_at(attrs, 0)? & 0x400 != 0
-        || u32_at(attrs, 4)? != 0
+        || reparse != (u32_at(attrs, 4)? != 0)
         || !same(&row.file_id_before, &row.file_id_after)
         || !same(&row.standard_before, &row.standard_after)
         || !same(&row.attributes_before, &row.attributes_after)
@@ -554,7 +559,74 @@ fn validate_row(row: &WindowsObjectIdRow, serial: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::info;
+    use super::{FileIdentity, WindowsObjectIdQuery, WindowsObjectIdRow, info, validate_row};
+
+    fn answer(bytes: &[u8]) -> Option<WindowsObjectIdQuery> {
+        Some(WindowsObjectIdQuery {
+            operation: "test",
+            code_or_class: 0,
+            succeeded: true,
+            native_error: None,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// The row the 10 TB Windows' run refused on (2026-12-06): `wt.exe`, an
+    /// app execution alias (a reparse point, tag 0x8000001B) with an object
+    /// ID, its bytes as the protected collection read them.
+    fn wt_alias(attributes: [u8; 8]) -> WindowsObjectIdRow {
+        let file_id = [
+            212, 18, 169, 14, 59, 169, 14, 88, 230, 143, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let standard = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut object_id = [0u8; 64];
+        object_id[..48].copy_from_slice(&[
+            250, 51, 221, 250, 230, 240, 241, 17, 133, 30, 255, 204, 100, 40, 203, 82, 140, 109,
+            25, 48, 56, 90, 45, 65, 191, 33, 207, 125, 211, 213, 234, 104, 250, 51, 221, 250, 230,
+            240, 241, 17, 133, 30, 255, 204, 100, 40, 203, 82,
+        ]);
+        WindowsObjectIdRow {
+            identity: FileIdentity {
+                record_number: 167_910,
+                sequence_number: 2,
+            },
+            open_error: None,
+            file_id_before: answer(&file_id),
+            standard_before: answer(&standard),
+            attributes_before: answer(&attributes),
+            object_id: answer(&object_id),
+            file_id_after: answer(&file_id),
+            standard_after: answer(&standard),
+            attributes_after: answer(&attributes),
+        }
+    }
+    const SERIAL: u64 = 6_345_194_996_125_733_588;
+
+    #[test]
+    fn a_reparse_point_with_an_object_id_is_observed_when_its_flag_and_tag_agree() {
+        // ARCHIVE | REPARSE_POINT, IO_REPARSE_TAG_APPEXECLINK.
+        validate_row(&wt_alias([32, 4, 0, 0, 27, 0, 0, 128]), SERIAL).unwrap();
+        // A plain file: neither the flag nor a tag.
+        validate_row(&wt_alias([32, 0, 0, 0, 0, 0, 0, 0]), SERIAL).unwrap();
+    }
+
+    #[test]
+    fn a_reparse_flag_without_a_tag_or_a_tag_without_the_flag_is_refused() {
+        for attributes in [[32, 4, 0, 0, 0, 0, 0, 0], [32, 0, 0, 0, 27, 0, 0, 128]] {
+            let error = validate_row(&wt_alias(attributes), SERIAL).unwrap_err();
+            assert!(
+                error.to_string().contains("identity/type changed"),
+                "{error}"
+            );
+        }
+        // Another volume's file, and one whose attributes moved meanwhile.
+        assert!(validate_row(&wt_alias([32, 4, 0, 0, 27, 0, 0, 128]), SERIAL + 1).is_err());
+        let mut moved = wt_alias([32, 4, 0, 0, 27, 0, 0, 128]);
+        moved.attributes_after = answer(&[32, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(validate_row(&moved, SERIAL).is_err());
+    }
 
     #[test]
     fn each_information_class_is_answered_in_full_from_the_aligned_buffer() {

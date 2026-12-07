@@ -591,6 +591,23 @@ pub(crate) fn give_back() -> Result<u8> {
         let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
         copy_records(runs, &kept)?;
         say(format!("The run's records are kept in {}.", kept.display()));
+        // The report the next logon opens was named on the working
+        // partition, which is about to go: it opens from the kept copy.
+        for staging in fs::read_dir(runs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join(crate::running_windows::STAGING_DIRECTORY))
+            .chain([runs.join(crate::running_windows::STAGING_DIRECTORY)])
+        {
+            let Ok(relative) = staging.strip_prefix(runs) else {
+                continue;
+            };
+            let report = kept.join(relative).join("session-result.txt");
+            if report.exists() {
+                let _ = crate::running_windows::open_report_at_logon(&report, true);
+            }
+        }
     }
     let letters: Vec<char> = [working, boot].into_iter().flatten().collect();
     remove(&letters, record.windows_letter).with_context(|| {
@@ -615,13 +632,23 @@ pub(crate) fn give_back() -> Result<u8> {
 
 /// The records of every run under `from` (its JSON, text and log files, not
 /// its images, journal or pages) copied under `to`.
+///
+/// A text record larger than 64 MiB (a refusal's native evidence on one
+/// line, 2026-12-06) is kept as its first 4 MiB, where its reason is, and
+/// says so; a larger JSON record is not kept. A copy an earlier run left
+/// under the same name is never kept in place of a record not copied.
 fn copy_records(from: &Path, to: &Path) -> Result<()> {
+    copy_records_within(from, to, 64 << 20, 4 << 20)
+}
+
+fn copy_records_within(from: &Path, to: &Path, whole: u64, head_bytes: u64) -> Result<()> {
     for entry in walk(from)? {
-        let keep = entry
+        let extension = entry
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "txt" | "log"));
-        if !keep || fs::metadata(&entry)?.len() > 64 << 20 {
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(extension.as_str(), "json" | "txt" | "log") {
             continue;
         }
         let relative = entry.strip_prefix(from)?;
@@ -629,7 +656,26 @@ fn copy_records(from: &Path, to: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&entry, &target)?;
+        let length = fs::metadata(&entry)?.len();
+        if length <= whole {
+            fs::copy(&entry, &target)?;
+        } else if extension == "json" {
+            let _ = fs::remove_file(&target);
+        } else {
+            use std::io::{Read, Write};
+            let mut head = Vec::new();
+            fs::File::open(&entry)?
+                .take(head_bytes)
+                .read_to_end(&mut head)?;
+            let mut file = fs::File::create(&target)?;
+            file.write_all(&head)?;
+            write!(
+                file,
+                "\r\n[ntfs2refs: {} more bytes of this record were not kept; the first {} are above]\r\n",
+                length - head.len() as u64,
+                head.len()
+            )?;
+        }
     }
     Ok(())
 }
@@ -672,6 +718,41 @@ pub(crate) fn require_room(letter: char, carve: u64, free: u64, source: Source) 
 
 #[cfg(test)]
 mod tests {
+    /// The records kept of a run whose refusal outgrew the copy limit
+    /// (2026-12-06): its reason is kept, an earlier run's copy is not.
+    #[test]
+    fn an_oversized_record_keeps_its_head_and_no_earlier_copy_is_left_in_its_place() {
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        let staging = from.path().join("n2r-running");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("converter-output.txt"), "short").unwrap();
+        let refusal = format!("Source preparation refused: why{}", "x".repeat(400));
+        std::fs::write(staging.join("converter-errors.txt"), &refusal).unwrap();
+        std::fs::write(staging.join("evidence.json"), "[".repeat(400)).unwrap();
+        std::fs::write(staging.join("shadow.vhdx"), "image").unwrap();
+        // What an earlier run left in the kept folder.
+        let kept = to.path().join("n2r-running");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("converter-errors.txt"), "an earlier run").unwrap();
+        std::fs::write(kept.join("evidence.json"), "an earlier run").unwrap();
+
+        super::copy_records_within(from.path(), to.path(), 100, 40).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(kept.join("converter-output.txt")).unwrap(),
+            "short"
+        );
+        let errors = std::fs::read_to_string(kept.join("converter-errors.txt")).unwrap();
+        assert!(errors.starts_with(&refusal[..40]), "{errors}");
+        assert!(
+            errors.contains(&format!("{} more bytes", refusal.len() - 40)),
+            "{errors}"
+        );
+        assert!(!kept.join("evidence.json").exists());
+        assert!(!kept.join("shadow.vhdx").exists());
+    }
+
     #[test]
     fn a_partition_not_whole_4_kib_units_is_shrunk_to_whole_64_mib_units() {
         // Lab ns48-c-10tb: C: extended to its maximum less 2 GB.

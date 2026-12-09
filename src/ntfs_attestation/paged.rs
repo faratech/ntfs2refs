@@ -820,18 +820,15 @@ fn compare_domain_with_header(
                 .after
                 .as_ref()
                 .context("native metadata after absent")?;
-            let check_metadata = if windows_paths {
-                crate::ntfs_source_view::check_metadata_windows_with_limit
-            } else {
-                crate::ntfs_source_view::check_metadata_with_limit
-            };
-            timestamps = Some(check_metadata(
-                file_view,
+            // The projection holds the object again to the same view.
+            timestamps = Some(crate::ntfs_source_view::check_observed_metadata(
+                &file,
                 geometry.serial_number,
                 &descriptor,
                 before,
                 after,
                 admission.budget.max_row_bytes,
+                windows_paths,
             )?);
             security_view = Some(crate::ntfs_source_view::check_security_views_with_limit(
                 &descriptor,

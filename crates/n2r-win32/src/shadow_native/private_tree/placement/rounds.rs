@@ -47,7 +47,7 @@ impl Mover {
     /// destination (its evidence is known only once it is captured), with
     /// the switch off, or where fewer than two handles open.
     pub(super) fn new(tree: &PrivateTree, resource: bool) -> Option<Self> {
-        if !resource || !crate::verify_policy::verifies_once() || tree.recovery_origin.is_some() {
+        if !resource || !crate::verify_policy::places_once() || tree.recovery_origin.is_some() {
             return None;
         }
         let helpers =

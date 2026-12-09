@@ -30,12 +30,24 @@ const PAGE: usize = 4 * CLUSTER;
 const SECURITY_OID: u64 = 0x530;
 const MAX_DEPTH: u8 = 8;
 const MAX_REPLACEMENTS: usize = 16_384;
-// The compact bootstrap report can retain hex bytes, row digests and
-// container entries. Account for that expansion before consuming its input.
-const BOOTSTRAP_BYTES_PER_INPUT_BYTE: u64 = 64;
-// Both old and new versions of four changed clusters, plus the owner,
-// patch and traversal indexes derived from this page.
-const GRAPH_BYTES_PER_PAGE: u64 = 64 * 1024;
+// What the bootstrap keeps of what it reads, at most, paid before it reads.
+// The streaming profile planned here keeps 16 bytes of address for each
+// container row (whose value alone is 160 bytes) and 8 for each page, with
+// their vectors' growth; a detailed mapping would keep the 160-byte value
+// and its fields. Two bytes for each byte read covers either with room. A
+// 10 TB Windows 11 volume's bootstrap read 122.8 MB and held 12.8 MB at its
+// peak (2026-12-08); at 64 for each it was charged 7.3 GiB, more than a
+// recovery environment of 8 GB has.
+const BOOTSTRAP_BYTES_PER_INPUT_BYTE: u64 = 2;
+// What the walk keeps of each page it reads: the owner and traversal index
+// entries of its four clusters, with their trees' nodes. The page and its
+// rows live on the walk's stack (`planning_workspace`), and a changed
+// cluster is paid for when it is kept (`PATCH_BYTES`).
+const GRAPH_BYTES_PER_PAGE: u64 = 1024;
+// A changed cluster kept: its old and new copies, and its entry.
+const PATCH_BYTES: u64 = 2 * CLUSTER as u64 + 256;
+// A security row's key, kept to refuse a duplicate SecurityId.
+const SECURITY_KEY_BYTES: u64 = 64;
 
 struct AccountedBootstrap<'a, R> {
     reader: &'a mut R,
@@ -78,6 +90,68 @@ mod workspace_tests {
         assert!(reader.read(&mut [0; 4]).is_err());
         assert_eq!(input.position(), 0);
         assert_eq!(offered, 4 * BOOTSTRAP_BYTES_PER_INPUT_BYTE);
+    }
+
+    fn walker<'a>(
+        reader: &'a mut Cursor<Vec<u8>>,
+        charge: &'a mut dyn FnMut(u64) -> Result<()>,
+    ) -> Walker<'a, Cursor<Vec<u8>>> {
+        Walker {
+            reader,
+            volume_clusters: 8,
+            signature: 0,
+            protected: BTreeSet::new(),
+            replacements: &[],
+            replacement_by_hash: BTreeMap::new(),
+            replacement_by_semantics: BTreeMap::new(),
+            descriptor_mode: DescriptorMode::NativeCanonical,
+            max_pages: 4,
+            max_changed_clusters: 4,
+            charge: Some(charge),
+            pages: 0,
+            owners: BTreeMap::new(),
+            patches: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_page_read_pays_for_its_indexes_and_a_changed_cluster_for_its_copies() {
+        let mut input = Cursor::new(vec![7u8; 8 * CLUSTER]);
+        let mut charged = Vec::new();
+        let mut record = |bytes| {
+            charged.push(bytes);
+            Ok(())
+        };
+        let mut walk = walker(&mut input, &mut record);
+        let before = walk.read_page([0, 1, 2, 3]).unwrap();
+        let mut after = before.clone();
+        after[CLUSTER] ^= 1;
+        walk.retain([0, 1, 2, 3], &before, &after).unwrap();
+        // The same change again is the patch already kept, paid for once.
+        walk.retain([0, 1, 2, 3], &before, &after).unwrap();
+        assert_eq!(walk.patches.len(), 1);
+        drop(walk);
+        assert_eq!(charged, [GRAPH_BYTES_PER_PAGE, PATCH_BYTES]);
+        // A page pays for what its indexes keep, not for copies of it: the
+        // 125,000 pages of a large volume's walks are 122 MiB, not 7.6 GiB.
+        assert!(GRAPH_BYTES_PER_PAGE * 125_000 < 128 << 20);
+    }
+
+    #[test]
+    fn a_changed_cluster_is_kept_only_once_it_is_paid_for() {
+        let mut input = Cursor::new(vec![7u8; 8 * CLUSTER]);
+        let mut refuse = |bytes| {
+            if bytes == PATCH_BYTES {
+                anyhow::bail!("test memory limit reached")
+            }
+            Ok(())
+        };
+        let mut walk = walker(&mut input, &mut refuse);
+        let before = walk.read_page([0, 1, 2, 3]).unwrap();
+        let mut after = before.clone();
+        after[0] ^= 1;
+        assert!(walk.retain([0, 1, 2, 3], &before, &after).is_err());
+        assert!(walk.patches.is_empty());
     }
 }
 
@@ -460,6 +534,9 @@ impl<R: Read + Seek> Walker<'_, R> {
                     self.patches.len() < self.max_changed_clusters as usize,
                     "trust-label changed-cluster budget exhausted"
                 );
+                if let Some(charge) = self.charge.as_mut() {
+                    charge(PATCH_BYTES).context("reserving a trust-label changed cluster")?;
+                }
                 self.patches.insert(
                     offset,
                     SecurityClusterPatch {
@@ -663,7 +740,13 @@ impl<R: Read + Seek> Walker<'_, R> {
                         .copy_from_slice(&repaired.checksum.to_le_bytes());
                     counts.matches = repaired.matches;
                 }
-                Tree::Security => self.security_row(row, &before, &mut after, counts)?,
+                Tree::Security => {
+                    if let Some(charge) = self.charge.as_mut() {
+                        charge(SECURITY_KEY_BYTES)
+                            .context("reserving a trust-label security key")?;
+                    }
+                    self.security_row(row, &before, &mut after, counts)?
+                }
             }
         }
         self.retain(physical, &before, &after)?;
@@ -882,10 +965,15 @@ fn plan_profile<'a, R: Read + Seek>(
     descriptor_mode: DescriptorMode,
     mut charge: Option<&'a mut dyn FnMut(u64) -> Result<()>>,
 ) -> Result<SecurityPatchPlan> {
+    // A plan that pays for each page it reads reads as many as the volume's
+    // tables hold (`TrustLabelRecipes::graph_pages`); the walk refuses a
+    // page seen twice and a level too deep, so it ends without a ceiling.
+    // One that pays for nothing keeps the fixed one.
     ensure!(
         !replacements.is_empty()
             && replacements.len() <= MAX_REPLACEMENTS
-            && (1..=65_536).contains(&max_page_reads)
+            && max_page_reads >= 1
+            && (charge.is_some() || max_page_reads <= 65_536)
             && (1..=16_384).contains(&max_changed_clusters),
         "trust-label replacement or resource bounds unsupported"
     );
@@ -1259,5 +1347,115 @@ mod index_row_tests {
         let mut short_value = [row(0, 0, 16, 0), row(1, 2, 0, 0)];
         short_value[1].value_length = 40;
         assert!(index_value_range(&short_value[1], &short_value, 2, 1).is_err());
+    }
+}
+
+/// What the bootstrap of a large ReFS volume keeps, against what it reads.
+/// Not an assertion about any machine: run by hand on a mounted ReFS volume
+/// (N2R_REFS_VOLUME=\\.\X:, N2R_REFS_VOLUME_BYTES its length) to see the
+/// share of each byte read that the report holds once the read is done.
+#[cfg(all(test, windows))]
+mod bootstrap_measurement {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const BLOCK: u64 = 64 * 1024;
+
+    /// Reads a volume handle only in whole, aligned blocks.
+    struct Aligned {
+        file: std::fs::File,
+        length: u64,
+        position: u64,
+        block: Option<(u64, Vec<u8>)>,
+    }
+
+    impl Read for Aligned {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.position >= self.length || buffer.is_empty() {
+                return Ok(0);
+            }
+            let start = self.position / BLOCK * BLOCK;
+            if self.block.as_ref().is_none_or(|(at, _)| *at != start) {
+                let mut bytes = vec![0; BLOCK.min(self.length - start) as usize];
+                self.file.seek(SeekFrom::Start(start))?;
+                self.file.read_exact(&mut bytes)?;
+                self.block = Some((start, bytes));
+            }
+            let (_, bytes) = self.block.as_ref().expect("block read above");
+            let from = (self.position - start) as usize;
+            let count = buffer.len().min(bytes.len() - from);
+            buffer[..count].copy_from_slice(&bytes[from..from + count]);
+            self.position += count as u64;
+            Ok(count)
+        }
+    }
+
+    impl Seek for Aligned {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.position = match position {
+                SeekFrom::Start(at) => at,
+                SeekFrom::End(delta) => self.length.saturating_add_signed(delta),
+                SeekFrom::Current(delta) => self.position.saturating_add_signed(delta),
+            };
+            Ok(self.position)
+        }
+    }
+
+    fn committed() -> (u64, u64) {
+        n2r_win32::resource_native::own_commit().expect("this process's committed memory")
+    }
+
+    #[test]
+    #[ignore = "reads a mounted ReFS volume named by N2R_REFS_VOLUME"]
+    fn the_bootstrap_of_a_large_volume_keeps_a_small_share_of_what_it_reads() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::var("N2R_REFS_VOLUME").expect("N2R_REFS_VOLUME");
+        let length: u64 = std::env::var("N2R_REFS_VOLUME_BYTES")
+            .expect("N2R_REFS_VOLUME_BYTES")
+            .parse()
+            .expect("a length in bytes");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .expect("the volume");
+        let mut volume = Aligned {
+            file,
+            length,
+            position: 0,
+            block: None,
+        };
+        let mut charged = 0u64;
+        let mut count = |bytes: u64| {
+            charged += bytes;
+            Ok(())
+        };
+        let (before, _) = committed();
+        let inspected = crate::refs_inspect::inspect_with_resource_profile(
+            &mut AccountedBootstrap {
+                reader: &mut volume,
+                charge: &mut count,
+            },
+            length,
+            crate::ntfs_admission::ResourceProfile::ExperimentalStreamingTreeV2,
+        )
+        .expect("the bootstrap");
+        let (held, peak) = committed();
+        let read = charged / BOOTSTRAP_BYTES_PER_INPUT_BYTE;
+        let report = serde_json::to_vec(&inspected.bootstrap)
+            .expect("report")
+            .len() as u64;
+        println!(
+            "read {read} bytes; charged {charged}; the report holds {} bytes more committed ({:.2} per byte read), peaked {} more ({:.2} per byte read); its JSON is {report} bytes",
+            held.saturating_sub(before),
+            held.saturating_sub(before) as f64 / read as f64,
+            peak.saturating_sub(before),
+            peak.saturating_sub(before) as f64 / read as f64,
+        );
+        assert!(
+            charged >= peak.saturating_sub(before),
+            "the bootstrap was charged less than it took"
+        );
+        drop(inspected);
     }
 }

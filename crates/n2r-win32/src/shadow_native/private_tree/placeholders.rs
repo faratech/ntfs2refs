@@ -24,7 +24,9 @@
 //!
 //! A named stream's placeholder is opened again through its file, by the
 //! file's ID, and then by its name under the file's checked path; a carrier
-//! by its ID, with the DELETE access it is retired with. What is never
+//! is found by its ID and opened by its checked path, with the DELETE access
+//! it is retired with (Windows refuses to delete a file through a handle
+//! opened by its ID). What is never
 //! closed: a placeholder an observation holds ([`Held`]) or pins
 //! ([`Placeholders::pin`]); one handed out to be changed, until the store
 //! is used again; and those of a batch on the calling thread
@@ -882,9 +884,10 @@ impl Placeholders {
     pub(super) fn insert(&mut self, key: StreamKey, file: PrivatePlaceholder) -> io::Result<()> {
         let object = u32::try_from(key.object_index)
             .map_err(|_| invalid("private placeholder object index exceeds 32 bits"))?;
-        // Every placeholder can be closed: an unnamed stream or a carrier is
-        // opened again by its file ID, a named stream by its file's ID and
-        // its name (`PrivatePlaceholder::reopen_by_id`).
+        // Every placeholder can be closed: an unnamed stream is opened again
+        // by its file ID, a carrier by its ID and then its path, a named
+        // stream by its file's ID and its name
+        // (`PrivatePlaceholder::reopen_by_id`).
         let closable = true;
         let position = match self.view().position(&key) {
             Ok(_) => {

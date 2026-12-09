@@ -64,7 +64,15 @@ impl StageOwner {
     }
 
     /// Retire an unpublished shadow after diagnosis or a resolved preparation failure.
+    ///
+    /// The working-storage readout holds the image's file to measure it, as
+    /// it does until a conversion gives the image up after its capture: it
+    /// lets go first (`perf::note_shadow_released`). Held, the file outlived
+    /// its deletion, and a clean diagnosis of the 10 TB Windows volume's thin
+    /// clone said its shadow could not be removed ("owned backing retirement
+    /// was not observed complete").
     pub(crate) fn retire_unpublished(self) -> RetirementReceipt {
+        n2r_win32::perf::note_shadow_released();
         match self {
             Self::Vhdx(owner) => RetirementReceipt::Vhdx(owner.retire_unpublished()),
         }

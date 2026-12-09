@@ -1528,7 +1528,7 @@ mod refusal_tests {
             object(39, 38, "x", true),
             object(40, 39, "y", false),
         ]);
-        let mut system = crate::plain_projection::SystemFolders::new(&files);
+        let mut system = crate::plain_projection::SystemFolders::new(&files, false);
         let below: Vec<u64> = files
             .0
             .iter()
@@ -1538,6 +1538,116 @@ mod refusal_tests {
         // The folder, its own file and its folder are not; nothing outside
         // it is, whatever a folder there is called.
         assert_eq!(below, [32, 33, 34]);
+    }
+
+    /// A Windows volume's System Restore caches, two folders down in System
+    /// Volume Information, have 8.3 names beside their long ones (a
+    /// Windows 11 volume's thin-clone rehearsal, 2026-12-07: they stopped
+    /// its conversion as the new tree was made). They are found below the
+    /// folders by the Windows route's paths, which the data route's refuse.
+    #[test]
+    fn a_windows_objects_short_name_does_not_hide_it_below_the_system_folders() {
+        struct Files(Vec<FileInventory>);
+        impl crate::ntfs_inspect::RootFileDomain for Files {
+            fn header(&self) -> &crate::ntfs_inspect::SourceHeader {
+                unreachable!("not asked")
+            }
+            fn file_count(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn file(&self, ordinal: u64) -> Result<FileInventory> {
+                Ok(self.0[ordinal as usize].clone())
+            }
+            fn find_record(
+                &self,
+                number: u64,
+                sequence: Option<u16>,
+            ) -> Result<Option<FileInventory>> {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|file| {
+                        file.record_number == number
+                            && sequence.is_none_or(|wanted| wanted == file.sequence_number)
+                    })
+                    .cloned())
+            }
+            fn allocated_record(&self, _number: u64) -> Result<bool> {
+                Ok(true)
+            }
+            fn extension_record(&self, _number: u64) -> Result<bool> {
+                Ok(false)
+            }
+            fn revalidate(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let name = |parent: u64, name: &str, namespace: u8| ntfs::NameInventory {
+            name: name.to_owned(),
+            name_utf16: name.encode_utf16().collect(),
+            namespace,
+            parent_record_number: parent,
+            parent_sequence_number: 1,
+        };
+        let object = |record: u64, names: Vec<ntfs::NameInventory>, directory: bool| {
+            let mut file = directory_with_stream("", 0);
+            file.record_number = record;
+            file.is_directory = directory;
+            file.hard_link_count = names.len() as u16;
+            file.names = names;
+            file
+        };
+        let cache = "{41739780-1bfc-4009-866a-92030c054e7a}_OnDiskSnapshotProp";
+        let files = Files(vec![
+            // The root, which a path is walked up to.
+            object(5, vec![name(5, ".", 3)], true),
+            object(30, vec![name(5, "System Volume Information", 3)], true),
+            object(31, vec![name(30, "SPP", 3)], true),
+            object(
+                32,
+                vec![name(31, "OnlineMetadataCache", 1), name(31, "ONLINE~1", 2)],
+                true,
+            ),
+            object(33, vec![name(32, cache, 1), name(32, "{41739~1", 2)], false),
+            object(
+                34,
+                vec![name(30, "IndexerVolumeGuid", 1), name(30, "INDEXE~1", 2)],
+                false,
+            ),
+        ]);
+        let mut windows = crate::plain_projection::SystemFolders::new(&files, true);
+        let found: Vec<(u64, Option<Vec<Vec<String>>>)> = files
+            .0
+            .iter()
+            .map(|file| (file.record_number, windows.not_carried(file).unwrap()))
+            .collect();
+        let path = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect();
+        assert_eq!(
+            found,
+            [
+                (5, None),
+                (30, None),
+                (31, None),
+                (
+                    32,
+                    Some(vec![path(&[
+                        "System Volume Information",
+                        "SPP",
+                        "OnlineMetadataCache"
+                    ])])
+                ),
+                (
+                    33,
+                    Some(vec![path(&[
+                        "System Volume Information",
+                        "SPP",
+                        "OnlineMetadataCache",
+                        cache
+                    ])])
+                ),
+                (34, None),
+            ]
+        );
     }
 
     /// The checked source readers take a directory's named stream: the lab's

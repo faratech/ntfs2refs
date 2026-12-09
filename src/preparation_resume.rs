@@ -362,7 +362,7 @@ impl ResumeIntent {
                 && self.profiles.supported(),
             "resume epoch/budget/format differs"
         );
-        self.pair.validate()?;
+        self.pair.validate_resource_bounded()?;
         self.working.validate()?;
         if let Origin::WorkspaceMigration {
             prior_arena_root,

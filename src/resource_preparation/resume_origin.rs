@@ -562,7 +562,7 @@ impl LegacyResumeOrigin {
             source: routes.source,
             shadow: routes.shadow,
         };
-        pair.validate()?;
+        pair.validate_resource_bounded()?;
         routes.journal.validate()?;
         let working_volume = n2r_win32::layout::guid_bytes(&routes.journal.disk.volume_guid)?;
         for data in [&pair.source, &pair.shadow] {

@@ -168,24 +168,34 @@ pub fn check_metadata_with_limit(
     )
 }
 
-/// The paged Windows owner has already closed the complete raw I30 join.
-/// Native before/after canonical counts still match without rewriting the hint.
-pub(crate) fn check_metadata_windows_with_limit(
+/// Windows' metadata of `f` held to the frozen source, wherever it is
+/// checked: by the comparison of the two, and again by the projection of a
+/// run that evaluates every object again (a thorough run, a diagnosis). An
+/// object this run makes plain from its copy is held to the view the filter
+/// that owns it gives Windows (`plain_projection::observed_view`: WOF hides
+/// its reparse point), every other object to its raw record.
+///
+/// `windows_paths`: the paged Windows owner has already closed the complete
+/// raw I30 join, so the raw FILE link counter is a hint; native before/after
+/// canonical counts still have to match.
+pub(crate) fn check_observed_metadata(
     f: &FileInventory,
     serial: u64,
     sd: &[u8],
     before: &Snapshot,
     after: &Snapshot,
     maximum_security_bytes: u64,
+    windows_paths: bool,
 ) -> Result<TimestampView> {
+    let view = crate::plain_projection::observed_view(f)?;
     check_metadata_with_link_counter_hint(
-        f,
+        view.as_ref().unwrap_or(f),
         serial,
         sd,
         before,
         after,
         maximum_security_bytes,
-        true,
+        windows_paths,
     )
 }
 
@@ -451,4 +461,218 @@ pub fn diagnose(raw: &NtfsInspection, inspection_pin: &str, native: &Report) -> 
         source_admitted: false,
         execution_authorized: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfs_inspect::{
+        AttributeInventory, Extent, LogicalHashStatus, MetadataRole, NameInventory,
+        StandardInformation, StreamInventory,
+    };
+    use n2r_win32::attestation::{Query, SecurityQuery};
+
+    const SERIAL: u64 = 0x1122_3344_5566_7788;
+
+    fn stream(name: &str, flags: u16, logical: u64) -> StreamInventory {
+        StreamInventory {
+            name: name.to_owned(),
+            name_utf16: name.encode_utf16().collect(),
+            resident: false,
+            flags,
+            logical_size: logical,
+            initialized_size: logical,
+            allocated_size: 4096,
+            extents: vec![],
+            resident_sha256: None,
+            logical_sha256: Some("00".repeat(16)),
+            logical_hash_status: LogicalHashStatus::Complete,
+        }
+    }
+
+    fn attribute(type_code: u32, name: &str, flags: u16, logical: u64) -> AttributeInventory {
+        AttributeInventory {
+            type_code,
+            instance: 0,
+            name_utf16: name.encode_utf16().collect(),
+            flags,
+            resident: false,
+            logical_size: logical,
+            initialized_size: logical,
+            allocated_size: 4096,
+            lowest_vcn: 0,
+            compression_unit: 0,
+            total_allocated_size: None,
+            extents: vec![Extent {
+                logical_offset: 0,
+                physical_offset: Some(8192),
+                length: 4096,
+            }],
+            resident_sha256: None,
+            resident_metadata_hex: None,
+        }
+    }
+
+    /// A file `compact /exe` left as WOF writes it on the disk: its reparse
+    /// point (16 bytes of data), an unnamed stream of 4096 bytes that is
+    /// sparse, and WofCompressedData; REPARSE_POINT, SPARSE_FILE and ARCHIVE.
+    fn wof_file() -> FileInventory {
+        let mut point = n2r_win32::reparse_layout::IO_REPARSE_TAG_WOF
+            .to_le_bytes()
+            .to_vec();
+        point.extend_from_slice(&16u16.to_le_bytes());
+        point.extend_from_slice(&0u16.to_le_bytes());
+        for value in [1u32, 2, 1, 0] {
+            point.extend_from_slice(&value.to_le_bytes());
+        }
+        let wof = n2r_win32::reparse_layout::WOF_COMPRESSED_DATA;
+        FileInventory {
+            record_number: 41,
+            sequence_number: 1,
+            hard_link_count: 1,
+            is_directory: false,
+            is_metadata: false,
+            metadata_role: MetadataRole::OutsideExtendCandidate,
+            metadata_role_issue: None,
+            base_file_reference: 0,
+            names: vec![NameInventory {
+                name: "wt.exe".into(),
+                name_utf16: "wt.exe".encode_utf16().collect(),
+                namespace: 1,
+                parent_record_number: 5,
+                parent_sequence_number: 5,
+            }],
+            standard_information: Some(StandardInformation {
+                creation_time: 134_000_000_000_000_001,
+                access_time: 134_000_000_000_000_002,
+                modification_time: 134_000_000_000_000_003,
+                mft_change_time: 134_000_000_000_000_004,
+                file_attributes: 0x620,
+                security_id: None,
+            }),
+            streams: vec![stream("", 0x8000, 4096), stream(wof, 0, 1000)],
+            attributes: vec![
+                attribute(0x80, "", 0x8000, 4096),
+                attribute(0x80, wof, 0, 1000),
+                attribute(0xc0, "", 0, point.len() as u64),
+            ],
+            extended_attributes: None,
+            reparse: Some(n2r_win32::reparse_layout::Point { buffer: point }),
+        }
+    }
+
+    /// Windows' view of `file` with WOF attached: no reparse point, ARCHIVE
+    /// only (the lab's listing of a `compact /exe` file shows 0x20).
+    fn windows_view(file: &FileInventory, sd: &[u8]) -> Snapshot {
+        let si = file.standard_information.as_ref().unwrap();
+        let mut basic = vec![0; 40];
+        for (i, time) in [
+            si.creation_time,
+            si.access_time,
+            si.modification_time,
+            si.mft_change_time,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            basic[i * 8..i * 8 + 8].copy_from_slice(&time.to_le_bytes());
+        }
+        basic[32..36].copy_from_slice(&0x20u32.to_le_bytes());
+        let mut standard = vec![0; 24];
+        standard[..8].copy_from_slice(&4096u64.to_le_bytes());
+        standard[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        standard[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let mut id = vec![0; 24];
+        id[..8].copy_from_slice(&SERIAL.to_le_bytes());
+        id[8..16].copy_from_slice(
+            &(file.record_number | u64::from(file.sequence_number) << 48).to_le_bytes(),
+        );
+        let mut tag = vec![0; 8];
+        tag[..4].copy_from_slice(&0x20u32.to_le_bytes());
+        Snapshot {
+            extended_attributes: Some(Default::default()),
+            extended_attributes_error: None,
+            reparse: None,
+            directory_case_sensitivity: None,
+            queries: [(0, basic), (1, standard), (18, id), (9, tag)]
+                .into_iter()
+                .map(|(class, bytes)| Query {
+                    class,
+                    bytes,
+                    native_error: None,
+                })
+                .collect(),
+            security: sd.to_vec(),
+            security_error: None,
+            kernel_security: Some(SecurityQuery {
+                bytes: sd.to_vec(),
+                native_error: None,
+            }),
+        }
+    }
+
+    /// The thin-clone rehearsal of a Windows volume (Dec 7): every object
+    /// matched in the comparison, and a diagnosis, which evaluates each
+    /// object again in the projection, stopped there with "native reparse
+    /// tag/attribute differs from raw source": the projection held a WOF
+    /// file made plain to its raw record, the comparison to WOF's view.
+    #[test]
+    fn a_file_made_plain_is_held_to_its_filters_view_wherever_it_is_checked() {
+        let mut sd = vec![0; 40];
+        sd[0] = 1;
+        sd[2..4].copy_from_slice(&0x8004u16.to_le_bytes());
+        sd[4..8].copy_from_slice(&20u32.to_le_bytes());
+        sd[16..20].copy_from_slice(&32u32.to_le_bytes());
+        sd[20..32].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        sd[32] = 2;
+        sd[34..36].copy_from_slice(&8u16.to_le_bytes());
+        let file = wof_file();
+        let windows = windows_view(&file, &sd);
+        let limit = crate::ntfs_security::MAX_DESCRIPTOR_BYTES as u64;
+        // Held to its raw record, Windows' view of it differs: WOF hides
+        // the reparse point.
+        let raw = check_metadata_with_link_counter_hint(
+            &file, SERIAL, &sd, &windows, &windows, limit, true,
+        )
+        .unwrap_err();
+        assert!(
+            raw.to_string()
+                .contains("native reparse tag/attribute differs from raw source"),
+            "{raw:#}"
+        );
+        let _held = crate::plain_projection::COPY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let run = tempfile::tempdir().unwrap();
+        let contents = vec![7u8; 4096];
+        n2r_win32::plain_copy::arm(
+            &run.path().join(n2r_win32::plain_copy::DIRECTORY),
+            vec![n2r_win32::plain_copy::PlainCopyRequest {
+                key: crate::plain_projection::copy_key(&file),
+                bytes: contents.len() as u64,
+                through: n2r_win32::plain_copy::PlainRead::Filter,
+            }],
+        )
+        .unwrap();
+        n2r_win32::plain_copy::take_armed_with(|_| Ok(&contents[..])).unwrap();
+        crate::plain_consent::take_plain_on_this_thread(true);
+        // Made plain from its copy, it is held to WOF's view, by the
+        // comparison and by the projection alike, and Windows' view is that.
+        let observed = check_observed_metadata(&file, SERIAL, &sd, &windows, &windows, limit, true);
+        // A Windows that showed the reparse point WOF hides would not be.
+        let mut shown = windows.clone();
+        for query in &mut shown.queries {
+            if query.class == 9 {
+                query.bytes[..4].copy_from_slice(&0x620u32.to_le_bytes());
+                query.bytes[4..8]
+                    .copy_from_slice(&n2r_win32::reparse_layout::IO_REPARSE_TAG_WOF.to_le_bytes());
+            }
+        }
+        let not_hidden = check_observed_metadata(&file, SERIAL, &sd, &shown, &shown, limit, true);
+        crate::plain_consent::take_plain_on_this_thread(false);
+        n2r_win32::plain_copy::remove(run.path()).unwrap();
+        let timestamps = observed.unwrap();
+        assert_eq!(timestamps.stored, timestamps.native_before);
+        assert!(not_hidden.is_err());
+    }
 }

@@ -754,7 +754,7 @@ fn read(
             let (mut stays, mut copied) = (0u64, 0u64);
             // System Volume Information below its immediate folders: not
             // carried over, as the conversion's admission decides it.
-            let mut system = crate::plain_projection::SystemFolders::new(&raw);
+            let mut system = crate::plain_projection::SystemFolders::new(&raw, false);
             let (mut not_carried, mut not_carried_bytes, mut not_carried_allocated) =
                 (0u64, 0u64, 0u64);
             let mut not_carried_example = None;
@@ -1610,7 +1610,7 @@ mod dry_run {
         // As the run agreed before its restart.
         crate::plain_consent::agree_wof_only();
         crate::plain_consent::agree_to_drop_origin_claims();
-        match crate::plain_projection::census(&raw) {
+        match crate::plain_projection::census(&raw, true) {
             Ok(census) => println!(
                 "dry run: plain census with the WOF-only agreement: {} object(s), {} WOF file(s), {} copies, {} not carried",
                 census.list.len(),

@@ -128,6 +128,92 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
     }
 }
 
+/// What the new file system's metadata takes for each file record: 5.9 GB of
+/// image blocks at the start of the volume for 421,376 records (a 10 TB
+/// Windows 11 volume's thin-clone rehearsal, 2026-12-07).
+const METADATA_PER_RECORD: u64 = 16 << 10;
+
+/// The part of the volume where the new file system puts its own metadata,
+/// and so where a file's data may have to make way for it and be written
+/// elsewhere: what a format allocates to itself ([`room_for_refs`]: 1 GiB and
+/// half a hundredth of the volume) and the metadata its files take, where
+/// file data may stay in the zone it keeps (`zone_policy`); the whole zone
+/// (`keep_free`: a tenth of the volume and 0.6 GiB) and that metadata where
+/// the zone is kept clear. On the 10 TB volume's thin clone, 191,471 pieces
+/// were moved, which took some 33 GB of the image.
+pub(crate) fn low_region(volume: u64, records: u64) -> u64 {
+    let format = if n2r_win32::zone_policy::data_in_zone() {
+        (1u64 << 30).saturating_add(volume / 200)
+    } else {
+        (volume / 10).saturating_add(600 << 20)
+    };
+    format.saturating_add(records.saturating_mul(METADATA_PER_RECORD))
+}
+
+/// The working storage that the volume's own file layout bounds, for a run
+/// that gives its image up (`n2r_win32::image_layout`): the image (every
+/// 1 MiB block around a partial last cluster, what may make way for the new
+/// file system's metadata and be written packed elsewhere, what is written
+/// whole, and that metadata), its capture (what was written into it) and
+/// the run's other files, as [`working_bytes`] counts them (a third of 44 KiB
+/// a record, and 10 GiB).
+///
+/// [`working_bytes`] holds a volume whose files lie close together, as on
+/// the lab's (61.7 GiB). Where they are spread out, the image is larger: the
+/// thin-clone rehearsal of a 10 TB Windows volume, 421,376 records, had 38.7
+/// GiB of image and 9.3 GiB of other files before its capture, where 38 GiB
+/// was carved.
+pub(crate) fn layout_bound(layout: &n2r_win32::image_layout::ImageLayout, records: u64) -> u64 {
+    // A Windows volume converts to 4096-byte ReFS clusters.
+    const CLUSTER: u64 = 4096;
+    let block = n2r_win32::image_layout::IMAGE_BLOCK_BYTES;
+    let metadata = records.saturating_mul(METADATA_PER_RECORD);
+    let whole = layout
+        .resident
+        .saturating_mul(CLUSTER)
+        .saturating_add(layout.whole_bytes);
+    let image = layout
+        .tail_blocks
+        .saturating_add(layout.unplaced_tails)
+        .saturating_mul(block)
+        .saturating_add(layout.low_bytes)
+        .saturating_add(whole)
+        .saturating_add(metadata);
+    let captured = layout
+        .tails
+        .saturating_mul(CLUSTER)
+        .saturating_add(whole)
+        .saturating_add(metadata);
+    let other = records.saturating_mul(15 << 10).saturating_add(10 << 30);
+    image.saturating_add(captured).saturating_add(other)
+}
+
+/// The most a volume that can shrink by `reach` and has `free` bytes free
+/// can be carved by while what has to stay free on it does ([`keep_free`]).
+pub(crate) fn spare_within(reach: u64, free: u64, source: Source) -> u64 {
+    // What has to stay free shrinks with the volume, slower than the carve
+    // grows: the largest carve that leaves it, by halving.
+    let (mut low, mut high) = (0u64, reach.min(free));
+    while low < high {
+        let carve = high - (high - low) / 2;
+        if free.saturating_sub(carve) >= keep_free(source, carve) {
+            low = carve;
+        } else {
+            high = carve - 1;
+        }
+    }
+    low
+}
+
+/// What a run on its own disk is carved: the working storage it is sized
+/// for, and up to what its volume's layout bounds (`bound`) where the
+/// volume can spare that (`spare`, of which an eighth stays), never less
+/// than before. A volume whose files lie close together keeps its carve; one
+/// whose files are spread out is given the room its image may take.
+pub(crate) fn chosen_carve(working: u64, bound: u64, spare: u64) -> u64 {
+    carve_bytes(working).max(bound.min(spare - spare / 8))
+}
+
 /// What has to stay free on the Windows volume once it is shrunk by
 /// `carve`. The new file system keeps a zone at its start for its own
 /// metadata, where no file data may stay, and has that metadata to put
@@ -840,6 +926,87 @@ The maximum number of reclaimable bytes is: 5070 MB
     #[test]
     fn a_carve_holds_the_working_storage_and_nothing_more() {
         assert_eq!(super::carve_bytes(30 << 30), 30 << 30);
+    }
+
+    /// A 10 TB Windows 11 volume whose files are spread over it (its
+    /// thin-clone rehearsal, 2026-12-07): 38 GiB were sized from its file
+    /// records, and its run had 38.7 GiB of image and 9.3 GiB of other files
+    /// before its capture. Its layout bounds what it may take above that.
+    #[test]
+    fn a_volume_whose_files_are_spread_out_is_given_what_its_layout_bounds() {
+        use super::Working::*;
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        let records = 421_376u64;
+        let source = super::Source {
+            in_use: 9_745_000_000_000,
+            volume: 10_953_173_237_760,
+            records,
+        };
+        // What its file layout said, the low part's bytes and the data
+        // written whole aside.
+        let layout = n2r_win32::image_layout::ImageLayout {
+            records: 383_341,
+            tails: 284_563,
+            tail_blocks: 27_233,
+            resident: 39_389,
+            ..Default::default()
+        };
+        let by_records = super::working_bytes(source, ImageReleased);
+        let bound = super::layout_bound(&layout, records);
+        assert!(by_records < 39 << 30, "{by_records}");
+        // Above what its run held before the capture, with room for it.
+        assert!(bound > (48 << 30) + (7 << 30), "{bound}");
+        assert!(bound < 64 << 30, "{bound}");
+        // What may make way for the new file system's metadata adds itself.
+        let low = n2r_win32::image_layout::ImageLayout {
+            low_bytes: 20 << 30,
+            ..layout
+        };
+        assert_eq!(super::layout_bound(&low, records), bound + (20 << 30));
+        // The run is given it where the volume can spare it; never less
+        // than the file records ask; and as much as it can spare beyond.
+        assert_eq!(super::chosen_carve(by_records, bound, 400 << 30), bound);
+        assert_eq!(super::chosen_carve(by_records, bound, 8 << 30), by_records);
+        assert_eq!(
+            super::chosen_carve(by_records, bound, 48 << 30),
+            (48 << 30) - (6 << 30)
+        );
+        // A volume whose files lie close together keeps its carve.
+        assert_eq!(
+            super::chosen_carve(by_records, by_records / 2, 400 << 30),
+            by_records
+        );
+        // Where file data may stay in the zone, what makes way is what the
+        // new file system takes at the start (some 61 GiB here); where the
+        // zone is kept clear, the whole zone.
+        let low = super::low_region(source.volume, records);
+        assert!(low > 55 << 30 && low < 64 << 30, "{low}");
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
+        assert!(super::low_region(source.volume, records) > source.volume / 10);
+        n2r_win32::zone_policy::rule_for_this_thread(None);
+    }
+
+    /// The most a volume can be carved by leaves what has to stay free on
+    /// it, and a byte more would not.
+    #[test]
+    fn what_a_volume_can_spare_leaves_what_has_to_stay_free() {
+        for zone in [false, true] {
+            n2r_win32::zone_policy::rule_for_this_thread(Some(zone));
+            let source = super::Source {
+                in_use: 24 << 30,
+                volume: 64 << 30,
+                records: 1 << 18,
+            };
+            let free = 40u64 << 30;
+            let spare = super::spare_within(60 << 30, free, source);
+            assert!(spare > 0);
+            assert!(free - spare >= super::keep_free(source, spare));
+            assert!(free - spare - 1 < super::keep_free(source, spare + 1));
+            // Never beyond how far it can shrink.
+            assert_eq!(super::spare_within(spare / 2, free, source), spare / 2);
+            assert_eq!(super::spare_within(60 << 30, 0, source), 0);
+        }
+        n2r_win32::zone_policy::rule_for_this_thread(None);
     }
 
     /// The volume a carve leaves is whole 64 MiB units long, so that the

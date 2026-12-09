@@ -240,15 +240,39 @@ impl WindowsPathAlias {
 }
 
 pub(crate) fn aliases_for(
-    source: &PagedInspection,
+    source: &impl crate::ntfs_inspect::RootFileDomain,
     file: &FileInventory,
 ) -> Result<Vec<WindowsPathAlias>> {
+    if replaced(source, file)? {
+        return Ok(Vec::new());
+    }
     let canonical =
         crate::ntfs_admission::paged::canonical_paths_for_alias_preparation(source, file)?;
     aliases_for_canonical(file, &canonical)
 }
 
+/// Whether the new file system replaces `file` rather than the tree making
+/// it: an NTFS internal object (`internal_role`), which the expected tree
+/// leaves out (`shadow_tree::source_pages`). Its 8.3 name goes with it, in
+/// the plan and in each check of the plan against the source alike. Windows
+/// makes one beside a TxF log container's long name where short-name
+/// creation is on; a plan that held links for two of them stopped a Windows
+/// 11 volume's thin-clone rehearsal as its aliases were made ("canonical
+/// source object is absent from the expected tree", 2026-12-07).
+fn replaced(
+    source: &impl crate::ntfs_inspect::RootFileDomain,
+    file: &FileInventory,
+) -> Result<bool> {
+    Ok(crate::ntfs_admission::paged::internal_role(source, file)?.is_some())
+}
+
 /// [`aliases_for`] of `file`, whose canonical paths are `canonical`.
+///
+/// An object below System Volume Information's immediate folders is not
+/// carried over (`system_volume_information_not_carried`), and its 8.3
+/// names with it: it has none here, in the plan and in each check of the
+/// plan against the source alike. (One with names on both sides is refused
+/// by admission, by name; its aliases are derived as any object's.)
 fn aliases_for_canonical(
     file: &FileInventory,
     canonical: &[Vec<String>],
@@ -262,6 +286,9 @@ fn aliases_for_canonical(
         names.len() == canonical.len(),
         "Windows canonical path/name coverage differs"
     );
+    if crate::ntfs_admission::system_not_carried(canonical, file) == Ok(true) {
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     for alias in file.names.iter().filter(|name| name.namespace == 2) {
         // A separate DOS FILE_NAME belongs to the Win32 name in this parent.
@@ -538,7 +565,11 @@ impl WindowsAliasDomain {
         let first = self.entries.find_ordinal(key)?;
         let canonical =
             crate::ntfs_admission::paged::canonical_paths_for_alias_preparation(source, file)?;
-        let expected = aliases_for_canonical(file, &canonical)?;
+        let expected = if replaced(source, file)? {
+            Vec::new()
+        } else {
+            aliases_for_canonical(file, &canonical)?
+        };
         ensure!(
             first.is_some() == !expected.is_empty(),
             "Windows source alias coverage differs"
@@ -716,10 +747,13 @@ impl<'a> WindowsAliasNativeDomain<'a> {
                 .context("Windows alias native row memory overflow")?,
         )?;
         let alias = self.aliases.alias(u64::try_from(ordinal)?)?;
-        let (canonical_object_index, directory) =
-            self.index(alias.source_record, alias.source_sequence)?;
-        let (parent_object_index, parent_directory) =
-            self.index(alias.parent_record, alias.parent_sequence)?;
+        let link = || format!("the short-name link \\{}", alias.path.join("\\"));
+        let (canonical_object_index, directory) = self
+            .index(alias.source_record, alias.source_sequence)
+            .with_context(|| format!("{}, of MFT record {}", link(), alias.source_record))?;
+        let (parent_object_index, parent_directory) = self
+            .index(alias.parent_record, alias.parent_sequence)
+            .with_context(|| format!("{}, in MFT record {}", link(), alias.parent_record))?;
         ensure!(
             directory == alias.directory
                 && parent_directory
@@ -788,5 +822,180 @@ impl n2r_win32::shadow_native::windows_aliases::WindowsAliasInputDomain
     }
     fn revalidate(&self) -> io::Result<()> {
         self.revalidate_owner().map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(record: u64, names: &[(&str, u8)]) -> FileInventory {
+        FileInventory {
+            record_number: record,
+            sequence_number: 1,
+            hard_link_count: names.len() as u16,
+            is_directory: false,
+            is_metadata: false,
+            metadata_role: crate::ntfs_inspect::MetadataRole::OutsideExtendCandidate,
+            metadata_role_issue: None,
+            base_file_reference: 0,
+            names: names
+                .iter()
+                .map(|(name, namespace)| crate::ntfs_inspect::NameInventory {
+                    name: (*name).to_owned(),
+                    name_utf16: name.encode_utf16().collect(),
+                    namespace: *namespace,
+                    parent_record_number: 31,
+                    parent_sequence_number: 1,
+                })
+                .collect(),
+            standard_information: None,
+            streams: vec![],
+            attributes: vec![],
+            extended_attributes: None,
+            reparse: None,
+        }
+    }
+
+    /// An object below System Volume Information's immediate folders is not
+    /// carried over, and its 8.3 name is no link of the new volume: System
+    /// Restore's caches on a Windows 11 volume (its thin-clone rehearsal,
+    /// 2026-12-07). An object in the folder itself keeps its link.
+    #[test]
+    fn an_object_not_carried_over_has_no_short_name_link() {
+        let path = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect();
+        let cache = "{41739780-1bfc-4009-866a-92030c054e7a}_OnDiskSnapshotProp";
+        let below = file(33, &[(cache, 1), ("{41739~1", 2)]);
+        let canonical: Vec<Vec<String>> = vec![path(&[
+            "System Volume Information",
+            "SPP",
+            "OnlineMetadataCache",
+            cache,
+        ])];
+        assert!(
+            aliases_for_canonical(&below, &canonical)
+                .unwrap()
+                .is_empty()
+        );
+        let carried = file(34, &[("IndexerVolumeGuid", 1), ("INDEXE~1", 2)]);
+        let aliases = aliases_for_canonical(
+            &carried,
+            &[path(&["System Volume Information", "IndexerVolumeGuid"])],
+        )
+        .unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(
+            aliases[0].path,
+            ["System Volume Information", "INDEXE~1"].map(str::to_owned)
+        );
+        // Anywhere else, the same names keep the link.
+        let elsewhere = aliases_for_canonical(&below, &[path(&["Users", cache])]).unwrap();
+        assert_eq!(elsewhere.len(), 1);
+    }
+
+    /// An NTFS internal object has no short-name link, though Windows made
+    /// it an 8.3 name: TxF's log containers on a Windows 11 volume, which the
+    /// expected tree leaves out (its thin-clone rehearsal, 2026-12-07,
+    /// stopped as its aliases were made). A folder beside it keeps its link.
+    #[test]
+    fn an_internal_object_has_no_short_name_link() {
+        use crate::ntfs_inspect::{MetadataRole, NameInventory, RootFileDomain, SourceHeader};
+        struct Files(Vec<FileInventory>);
+        impl RootFileDomain for Files {
+            fn header(&self) -> &SourceHeader {
+                unreachable!("not asked")
+            }
+            fn file_count(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn file(&self, ordinal: u64) -> Result<FileInventory> {
+                Ok(self.0[ordinal as usize].clone())
+            }
+            fn find_record(
+                &self,
+                number: u64,
+                sequence: Option<u16>,
+            ) -> Result<Option<FileInventory>> {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|file| {
+                        file.record_number == number
+                            && sequence.is_none_or(|wanted| wanted == file.sequence_number)
+                    })
+                    .cloned())
+            }
+            fn allocated_record(&self, _number: u64) -> Result<bool> {
+                Ok(true)
+            }
+            fn extension_record(&self, _number: u64) -> Result<bool> {
+                Ok(false)
+            }
+            fn revalidate(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let name = |parent: u64, name: &str, namespace: u8| NameInventory {
+            name: name.to_owned(),
+            name_utf16: name.encode_utf16().collect(),
+            namespace,
+            parent_record_number: parent,
+            parent_sequence_number: 1,
+        };
+        let object = |record: u64, role: MetadataRole, names: Vec<NameInventory>, directory| {
+            let mut object = file(record, &[]);
+            object.metadata_role = role;
+            object.is_directory = directory;
+            object.hard_link_count = names.len() as u16;
+            object.names = names;
+            object
+        };
+        let (outside, extend) = (
+            MetadataRole::OutsideExtendCandidate,
+            MetadataRole::ExtendDescendantCandidate,
+        );
+        let container = "$TxfLogContainer00000000000000000004";
+        let files = Files(vec![
+            object(5, outside, vec![name(5, ".", 3)], true),
+            object(
+                11,
+                MetadataRole::ReservedSystemRecord,
+                vec![name(5, "$Extend", 3)],
+                true,
+            ),
+            object(27, extend, vec![name(11, "$RmMetadata", 3)], true),
+            object(30, extend, vec![name(27, "$TxfLog", 3)], true),
+            object(
+                31,
+                extend,
+                vec![name(30, container, 1), name(30, "$TXFLO~2", 2)],
+                false,
+            ),
+            object(
+                40,
+                outside,
+                vec![name(5, "Program Files", 1), name(5, "PROGRA~1", 2)],
+                true,
+            ),
+        ]);
+        let of = |record: u64| {
+            let file = files
+                .0
+                .iter()
+                .find(|file| file.record_number == record)
+                .unwrap();
+            (
+                replaced(&files, file).unwrap(),
+                aliases_for(&files, file).unwrap(),
+            )
+        };
+        let (internal, links) = of(31);
+        assert!(internal);
+        assert!(links.is_empty());
+        let (internal, links) = of(40);
+        assert!(!internal);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].path, ["PROGRA~1"]);
+        assert_eq!(links[0].canonical_path, ["Program Files"]);
     }
 }

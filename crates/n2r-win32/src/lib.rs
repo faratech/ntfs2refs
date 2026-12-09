@@ -39,6 +39,7 @@ pub mod extended_attributes_native;
 pub mod file_storage;
 pub mod file_version;
 pub mod general_layout;
+pub mod image_layout;
 #[cfg(windows)]
 pub mod io_profile;
 #[cfg(windows)]

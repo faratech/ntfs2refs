@@ -73,6 +73,15 @@ fn describe(comparison: &Comparison, report: &Path) -> Vec<String> {
             comparison.case_marks_not_carried
         )
     };
+    // App Control's origin claims the run was asked to leave behind.
+    let unclaimed = if comparison.origin_claims_dropped == 0 {
+        String::new()
+    } else {
+        format!(
+            " {} object(s) no longer carry App Control's origin claims, as agreed with --drop-origin-claims.",
+            comparison.origin_claims_dropped
+        )
+    };
     let accepted = if comparison.allowed.is_empty() {
         String::new()
     } else {
@@ -88,7 +97,7 @@ fn describe(comparison: &Comparison, report: &Path) -> Vec<String> {
     };
     if comparison.identical() {
         lines.push(format!(
-            "The volume lists as it did before the conversion: {} object(s) then, {} now{}.{accepted}{dropped}{unmarked} Report: {}",
+            "The volume lists as it did before the conversion: {} object(s) then, {} now{}.{accepted}{dropped}{unmarked}{unclaimed} Report: {}",
             comparison.before_objects,
             comparison.after_objects,
             if comparison.short_names_as_links == 0 {
@@ -188,12 +197,14 @@ pub(super) fn after(
     let then = Listing::open(&before_path)?;
     let now = Listing::open(&after_path)?;
     // A run is held to exactly what it said it leaves behind: a short name
-    // it was asked to drop, and a case-sensitive mark where it said it does
-    // not set one, are counted when they are gone, not differences. Where
-    // the mark is carried over, a directory that lost it is a difference.
+    // it was asked to drop, a case-sensitive mark where it said it does not
+    // set one, and App Control's origin claims it was asked to leave behind,
+    // are counted when they are gone, not differences. Where the mark is
+    // carried over, a directory that lost it is a difference.
     let declared = volume_manifest::Declared {
         short_names_dropped: crate::short_name_disposition::dropped(),
         case_marks_not_carried: !case_marks.carried(),
+        origin_claims_dropped: crate::plain_consent::origin_claims_dropped(),
     };
     let report = run.join(REPORT);
     let verdict = match plain_ledger {

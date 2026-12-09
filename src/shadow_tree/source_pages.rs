@@ -653,18 +653,16 @@ impl<N: NativeObservationDomain> ObjectReads for LiveReads<'_, N> {
         } else {
             None
         };
-        let check_metadata = if self.aliases.is_some() {
-            crate::ntfs_source_view::check_metadata_windows_with_limit
-        } else {
-            crate::ntfs_source_view::check_metadata_with_limit
-        };
-        let timestamps = check_metadata(
+        // Held to what the comparison held it to: an object made plain from
+        // its copy to the view its filter gives Windows.
+        let timestamps = crate::ntfs_source_view::check_observed_metadata(
             file,
             self.source.header().geometry.serial_number,
             stored,
             before,
             after,
             admission.budget.max_row_bytes,
+            self.aliases.is_some(),
         )?;
         let views = crate::ntfs_source_view::check_security_views_with_limit(
             stored,

@@ -1129,20 +1129,25 @@ enum SystemDepth {
 }
 
 /// Finds the objects of a source below System Volume Information's
-/// immediate folders (what a data volume's conversion does not carry over,
+/// immediate folders (what a conversion does not carry over,
 /// `system_volume_information_not_carried`) without deriving each object's
 /// path: each directory's place is found once, walking up to the first
 /// directory already placed.
 pub(crate) struct SystemFolders<'a, D: RootFileDomain> {
     files: &'a D,
     known: std::collections::HashMap<u64, SystemDepth>,
+    /// A Windows volume's paths are its long names, its 8.3 names beside
+    /// them (`canonical_paths_for_alias_preparation`); a data volume's are
+    /// `user_paths`.
+    windows: bool,
 }
 
 impl<'a, D: RootFileDomain> SystemFolders<'a, D> {
-    pub(crate) fn new(files: &'a D) -> Self {
+    pub(crate) fn new(files: &'a D, windows: bool) -> Self {
         Self {
             files,
             known: Default::default(),
+            windows,
         }
     }
 
@@ -1217,7 +1222,12 @@ impl<'a, D: RootFileDomain> SystemFolders<'a, D> {
         if !self.may_be_below(file)? {
             return Ok(None);
         }
-        let paths = ntfs_admission::paged::user_paths(self.files, file).with_context(|| {
+        let paths = if self.windows {
+            ntfs_admission::paged::canonical_paths_for_alias_preparation(self.files, file)
+        } else {
+            ntfs_admission::paged::user_paths(self.files, file)
+        }
+        .with_context(|| {
             format!(
                 "the names of MFT record {}, below the folders of System Volume Information",
                 file.record_number
@@ -1444,22 +1454,26 @@ fn counted_streams(file: &FileInventory) -> (u64, u64) {
     )
 }
 
-/// The objects of a frozen data volume that are converted to plain: the
-/// list, and the ledger's rows with every name of each object; and those of
+/// The objects of a frozen volume that are converted to plain: the list,
+/// and the ledger's rows with every name of each object; and those of
 /// System Volume Information not carried over, each with a row of its own
 /// and on no list. NTFS-internal objects are never converted. A run that
 /// does not take objects to plain converts none, and still leaves out what
-/// System Volume Information does not carry.
-pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
+/// System Volume Information does not carry. `windows`: the volume holds a
+/// Windows (its paths are the Windows route's).
+pub(crate) fn census(files: &impl RootFileDomain, windows: bool) -> Result<Census> {
     let (mut entries, mut rows, mut copies, mut wofs, mut sis_links) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let takes_plain = crate::plain_consent::takes_plain();
     // A Windows volume whose user agreed to make plain only the files WOF
     // keeps compressed: those are listed, and nothing else is (its other
-    // objects are refused by admission as before, and its System Volume
-    // Information is the Windows route's, not a data volume's).
+    // objects are refused by admission as before). What its System Volume
+    // Information does not carry is left out as a data volume's is: a
+    // Windows that made a restore point keeps System Restore's caches two
+    // folders down (`SPP\OnlineMetadataCache`, `SPP\SppGroupCache`; a
+    // Windows 11 volume's thin-clone rehearsal, 2026-12-07).
     let wof_only = crate::plain_consent::wof_only();
-    let mut system = SystemFolders::new(files);
+    let mut system = SystemFolders::new(files, windows);
     let mut not_carried_allocated = 0u64;
     let mut not_present = 0u64;
     let mut first_not_present = None;
@@ -1473,7 +1487,7 @@ pub(crate) fn census(files: &impl RootFileDomain) -> Result<Census> {
         if ntfs_admission::paged::internal_role(files, &file)?.is_some() {
             continue;
         }
-        if !wof_only && let Some(paths) = system.not_carried(&file)? {
+        if let Some(paths) = system.not_carried(&file)? {
             not_carried_allocated = not_carried_allocated.saturating_add(allocated(&file));
             rows.push(not_carried_row(
                 &file,

@@ -494,10 +494,12 @@ plain silently. This version converts:
   the reads may hold the volume open: the run asks for it to be closed and
   waits up to 5 minutes for the lock, naming what holds it.
 
-What a data volume keeps in `System Volume Information` below that folder's
-own folders (a chkdsk log, Data Deduplication's chunk store) is Windows' own,
-and is not carried over: the folder, its own files and the folders directly
-in it are made, those folders empty. It is not a conversion and needs no
+What a data volume or a Windows volume keeps in `System Volume Information`
+below that folder's own folders (a chkdsk log, Data Deduplication's chunk
+store, System Restore's caches under `SPP`) is Windows' own, and is not
+carried over: the folder, its own files and the folders directly in it are
+made, those folders empty. On a Windows volume such an object's 8.3 names
+are not carried either. It is not a conversion and needs no
 answer. The check says how many such objects there are, and their bytes; the
 conversion records each in `plain-conversions.json`
 (`system_volume_information_not_carried`: its names, what it counted, and
@@ -848,8 +850,12 @@ anything changes it says how much it needs and asks:
   has no geometry shrink to make, and `--diagnose` can run).
   Its size follows the number of file records of `C:` (44 KiB each and
   10 GiB; about 17 GiB for a volume of 150,000 files with `--verify fast`), not
-  the bytes in use. `C:` must keep free besides what the new file system needs
-  on it (`--check` of a data volume shows the rule).
+  the bytes in use. That holds a volume whose files lie close together. The
+  run also reads `C:`'s file layout: every write into the new file system's
+  image takes the 1 MiB block around it, so where files are spread out (their
+  partial last clusters in many blocks) it may need more, and it takes up to
+  that where `C:` can spare it, saying so. `C:` must keep free besides what the
+  new file system needs on it (`--check` of a data volume shows the rule).
 - It starts the recovery environment from the machine's own EFI partition:
   two entries in Windows' boot store (the environment's image on the working
   partition, and a loader for it as the boot manager's default, with no
@@ -1170,7 +1176,12 @@ plain").
   The converted volume is verified in full after the changes are written, in
   both modes. A diagnosis (`--diagnose`) leaves nothing out: it stops before
   the new volume is examined, which is where a conversion makes the checks it
-  leaves out earlier. A partition on the disk of the running Windows never
+  leaves out earlier. The one exception is the placement of the new volume's
+  extents, which a diagnosis of a `--verify fast` run makes as that
+  conversion does: the comparison of each file's complete mapping that ends
+  placement is made in a diagnosis too, and recording every file's whole
+  mapping with every move of it took 87 GB and 72 minutes on a 10 TB volume
+  of fragmented files. A partition on the disk of the running Windows never
   leaves anything out either. A recovery (`--recover`) makes every check a
   recovery makes, and makes an identical one once while it holds what it
   checks: it hashes the journal and its working files in full once, reads
@@ -1303,6 +1314,11 @@ listings in memory. The path enumeration also grows with the file count.
 It costs two full reads of the volume. What a conversion is meant to change
 is accepted and counted (the NTFS compression flag, what Windows keeps in
 `System Volume Information`, whether carried over or not, and on a Windows volume each 8.3 name as a link).
+What the run said it leaves behind is counted apart when it is gone, and
+nothing else: 8.3 names with `--short-names drop`, and App Control's origin
+claims with `--drop-origin-claims` (the listing hashes those claims apart
+from the other extended attributes, which must still be equal; by hand,
+`lab-volume-manifest compare ... --origin-claims-dropped`).
 A program that writes to the volume between the first listing and the start
 of the conversion shows as a difference, so close what uses the volume first.
 

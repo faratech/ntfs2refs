@@ -578,7 +578,7 @@ pub(crate) fn peek_resume_intent(
         "resume routing file changed"
     );
     intent.resources.validate()?;
-    intent.pair.validate()?;
+    intent.pair.validate_resource_bounded()?;
     intent.working.validate()?;
     ensure!(
         intent.schema_version == 1

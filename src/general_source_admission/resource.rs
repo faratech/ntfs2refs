@@ -1291,14 +1291,16 @@ impl ResourceSourceContext {
             // before the restart into its recovery environment
             // (`plain_consent::wof_only`): those, and nothing else, are
             // listed, bound and copied through WOF as a data volume's are.
-            // (A data volume's System Volume Information below its immediate
-            // folders is not carried over, and is in the ledger, whether or
-            // not the run takes objects to plain.)
-            let mut plain = if binding.layout_profile
-                != n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
-                || crate::plain_consent::wof_only()
-            {
-                let census = crate::plain_projection::census(&raw)?;
+            // (System Volume Information below its immediate folders is not
+            // carried over, and is in the ledger, on a data volume and on a
+            // Windows volume alike, whether or not the run takes objects to
+            // plain: so every run takes the census.)
+            let mut plain = {
+                let census = crate::plain_projection::census(
+                    &raw,
+                    binding.layout_profile
+                        == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
+                )?;
                 let agreed = crate::plain_consent::bind_frozen(&census.list)?;
                 // WOF files made plain grow the volume: refused here, with
                 // the numbers, where that does not fit its free space.
@@ -1356,8 +1358,6 @@ impl ResourceSourceContext {
                         .map_err(anyhow::Error::msg)?,
                 );
                 Some(ledger)
-            } else {
-                None
             };
             // Every object's paths are derived several times below (the
             // short-name plan, the selector's count, the comparison and the
@@ -2576,8 +2576,21 @@ impl ResourceSourceContext {
                 &mut gates,
                 "internal_replacement_state",
                 replacement_ready,
-                "exact internal roles are excluded only after all independent source obligations close",
+                "exact internal roles are excluded only after all independent source obligations close: this follows the objects, clean-volume, volume-flag, resource and internal-index checks and the unresolved inspection refusals, and is refused with any of them",
             );
+            // Every directory answered as the raw volume holds it, and
+            // refused only because NTFS's own directories wait on the
+            // replacement state: said so, not as directories unanswered.
+            let case_detail = if user_case_matched == directories
+                && raw_directories == directories + internal_directories
+                && !replacement_ready
+            {
+                format!(
+                    "Windows answered all {directories} directories as the raw volume holds them; NTFS's own {internal_directories} directories are decided with the internal replacement state, which is refused"
+                )
+            } else {
+                case_detail
+            };
             gate(
                 &mut gates,
                 "native_directory_case_sensitivity",

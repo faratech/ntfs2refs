@@ -1229,13 +1229,33 @@ mod windows {
                 // What a run needs, and the plain copies of the files WOF
                 // keeps compressed that it makes plain, rounded up per file
                 // to a cluster and given a tenth more for the store's own.
+                let wof_copies = wof_copy_bytes
+                    .saturating_add(wof_copy_bytes / 10)
+                    .saturating_add(64 << 20);
                 let working = crate::same_disk_carve::working_bytes(carve_source, working_kind)
-                    .saturating_add(
-                        wof_copy_bytes
-                            .saturating_add(wof_copy_bytes / 10)
-                            .saturating_add(64 << 20),
-                    );
-                let carve = crate::same_disk_carve::carve_bytes(working);
+                    .saturating_add(wof_copies);
+                // What the volume's own file layout bounds the image by:
+                // its files may be spread out, and every write into the
+                // image takes the 1 MiB block around it (a 10 TB volume's
+                // thin-clone rehearsal outgrew the working storage sized
+                // from its file records alone). A layout that cannot be
+                // read leaves the size from the file records.
+                let layout = n2r_win32::image_layout::scan(
+                    letter,
+                    crate::same_disk_carve::low_region(carve_source.volume, carve_source.records),
+                );
+                let bound = match &layout {
+                    Ok(layout) => {
+                        crate::same_disk_carve::layout_bound(layout, carve_source.records)
+                            .saturating_add(wof_copies)
+                    }
+                    Err(error) => {
+                        println!(
+                            "The file layout of {letter}: could not be read ({error}); the working storage is sized from its file records alone."
+                        );
+                        0
+                    }
+                };
                 let (donor_free, donor_source) = if donor == letter {
                     (windows_space.total_free_bytes, carve_source)
                 } else {
@@ -1251,8 +1271,32 @@ mod windows {
                         },
                     )
                 };
+                let spare = crate::same_disk_carve::spare_within(
+                    crate::same_disk_carve::shrinkable(donor)?,
+                    donor_free,
+                    donor_source,
+                );
+                let carve = crate::same_disk_carve::chosen_carve(working, bound, spare);
                 crate::same_disk_carve::require_room(donor, carve, donor_free, donor_source)?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                if let (Ok(layout), true) = (&layout, bound > working) {
+                    println!(
+                        "{letter}:'s file layout: {} of its streams end in a partial cluster, in {} different 1 MiB blocks, each of which the new file system's image takes whole, and {:.1} GiB of data lie where the new file system puts its own and may be moved. Its working storage may need up to {:.1} GiB, where {:.1} GiB is enough for files that lie close together{}.",
+                        layout.tails,
+                        layout.tail_blocks.saturating_add(layout.unplaced_tails),
+                        gib(layout.low_bytes),
+                        gib(bound),
+                        gib(working),
+                        if carve < bound {
+                            format!(
+                                "; {donor}: can spare {:.1} GiB of it, and the run is given that",
+                                gib(carve)
+                            )
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
                 println!(
                     "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
                     carve_source.records,
@@ -1264,7 +1308,7 @@ mod windows {
                     return Ok(0);
                 }
                 let os_root = format!("{donor}:\\");
-                let directory = crate::same_disk_carve::carve(donor, working, &os_root)?;
+                let directory = crate::same_disk_carve::carve(donor, carve, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;

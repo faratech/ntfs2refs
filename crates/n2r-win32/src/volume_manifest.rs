@@ -56,9 +56,17 @@ pub struct Record {
     /// For a relative symbolic link, the name it points at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relative_link_target: Option<String>,
-    /// SHA-256 over the extended attributes other than kernel caches, if any.
+    /// SHA-256 over the extended attributes other than kernel caches and
+    /// App Control's origin claims, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extended_attributes: Option<String>,
+    /// SHA-256 over App Control's SmartLocker records on the object
+    /// (`$KERNEL.SMARTLOCKER.*`: its origin claim, the hash kept with it, an
+    /// installer's uninstall strings), apart from the other extended
+    /// attributes: only the kernel writes them, and a conversion leaves them
+    /// behind where its user agreed (`--drop-origin-claims`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_claims: Option<String>,
     /// `$Kernel.Purge.*` attributes (caches the kernel discards whenever a
     /// file changes) and `$Kernel.CFDoNotConvert` (the mark the
     /// configuration manager puts on a hive it loads). Counted, not hashed.
@@ -209,6 +217,11 @@ pub struct Comparison {
     /// (`Declared::case_marks_not_carried`): never counted otherwise.
     #[serde(default, skip_serializing_if = "none_dropped")]
     pub case_marks_not_carried: usize,
+    /// Objects whose App Control origin claims are gone because the run was
+    /// asked to leave them behind (`Declared::origin_claims_dropped`): never
+    /// counted otherwise.
+    #[serde(default, skip_serializing_if = "none_dropped")]
+    pub origin_claims_dropped: usize,
     /// Expected differences, counted by kind.
     pub allowed: BTreeMap<String, usize>,
     pub difference_count: usize,
@@ -405,6 +418,10 @@ pub struct Declared {
     /// `windows_build::CASE_MARK_BUILDS`. A directory that gained the mark
     /// is a difference all the same.
     pub case_marks_not_carried: bool,
+    /// The run was asked to leave App Control's origin claims behind
+    /// (`--drop-origin-claims`). Claims that changed, or appeared, are a
+    /// difference all the same.
+    pub origin_claims_dropped: bool,
 }
 
 /// Compares the listing taken before conversion with the one taken after.
@@ -682,9 +699,14 @@ pub fn compare_declared(before: &[Record], after: &[Record], declared: Declared)
         // An 8.3 name must survive as a same-directory link to the long name.
         // The converter links every separately stored short name whose text
         // is not exactly the long name, so the same test decides it here.
+        // A short name goes with its object: one of System Volume
+        // Information's that is not carried over (held to that folder's own
+        // rule below) takes its short name with it.
         if let Some(short) = &record.short_name {
             let (parent, leaf) = parent_and_leaf(&record.path);
-            if short != leaf {
+            let left_with_its_object = inside_system_volume_information(&record.path)
+                && paths.after(&record.path, None).is_none();
+            if short != leaf && !left_with_its_object {
                 let alias = join(parent, short);
                 match paths.after(&alias, None) {
                     Some(link)
@@ -854,6 +876,23 @@ fn compare_declared_record(
             "extended attributes differ",
             "extended attributes differ".to_owned(),
         );
+    }
+    match (&record.origin_claims, &now.origin_claims) {
+        (None, None) => (),
+        (Some(was), Some(is)) if was == is => (),
+        (Some(_), None) if declared.origin_claims_dropped => result.origin_claims_dropped += 1,
+        (Some(_), None) => differ(
+            "App Control origin claims lost",
+            "App Control origin claims lost".to_owned(),
+        ),
+        (None, Some(_)) => differ(
+            "App Control origin claims appeared",
+            "App Control origin claims appeared".to_owned(),
+        ),
+        (Some(_), Some(_)) => differ(
+            "App Control origin claims differ",
+            "App Control origin claims differ".to_owned(),
+        ),
     }
     if let Some(what) = feature_view_differs(record, now) {
         differ("feature view differs", what);
@@ -1038,6 +1077,12 @@ fn compare_exact_record(record: &Record, now: Option<&Record>, differences: &mut
         differ(
             "extended attributes differ",
             "extended attributes differ".to_owned(),
+        );
+    }
+    if record.origin_claims != now.origin_claims {
+        differ(
+            "App Control origin claims changed",
+            "App Control origin claims changed".to_owned(),
         );
     }
     if let Some(what) = feature_view_differs(record, now) {
@@ -1630,6 +1675,87 @@ fn query_growing(
     }
 }
 
+/// Folders whose files' contents a listing does not read.
+static CONTENT_NOT_READ_UNDER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// For a listing of a thin clone, whose large files' data was left out and
+/// reads as zeros (`lab\New-ThinClone.ps1`): the files under these folders,
+/// as the listing names paths (`\n2r-junk`), keep every recorded property but
+/// the digest of their contents, which is not read. Hashing 9.7 TB of zeros
+/// through the clone's VHDX ran at 80 MB/s. Set once, before the listing;
+/// the listings before and after a conversion are made with the same.
+pub fn leave_content_unread_under(folders: Vec<String>) -> Result<(), String> {
+    if let Some(folder) = folders.iter().find(|folder| !folder.starts_with('\\')) {
+        return Err(format!(
+            "{folder} is not a path of the volume, such as \\n2r-junk"
+        ));
+    }
+    CONTENT_NOT_READ_UNDER
+        .set(folders)
+        .map_err(|_| "the folders whose contents are not read were already set".to_owned())
+}
+
+/// Whether the contents of the file at `path` are not read
+/// ([`leave_content_unread_under`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn content_unread(path: &str) -> bool {
+    CONTENT_NOT_READ_UNDER
+        .get()
+        .is_some_and(|folders| folders.iter().any(|folder| below(path, folder)))
+}
+
+/// Whether `path` is `folder` or below it, as Windows compares names.
+fn below(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('\\');
+    path.get(..folder.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(folder))
+        && matches!(path.as_bytes().get(folder.len()), None | Some(b'\\'))
+}
+
+/// What a listing keeps of an object's extended attributes: how many are
+/// kernel caches (counted, not hashed), a SHA-256 over App Control's origin
+/// claims, and one over the rest, each in the order the object holds them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExtendedAttributeDigests {
+    kernel_cache: u32,
+    origin_claims: Option<String>,
+    ordinary: Option<String>,
+}
+
+fn extended_attribute_digests(
+    entries: &[crate::extended_attributes::Entry],
+) -> ExtendedAttributeDigests {
+    use sha2::{Digest, Sha256};
+    const SMARTLOCKER: &[u8] = b"$KERNEL.SMARTLOCKER.";
+    let (mut ordinary, mut claims) = (Sha256::new(), Sha256::new());
+    let (mut ordinary_count, mut claim_count) = (0usize, 0usize);
+    let mut kernel_cache = 0;
+    for entry in entries {
+        let name = entry.name.to_ascii_uppercase();
+        if name.starts_with(b"$KERNEL.PURGE.") || name == b"$KERNEL.CFDONOTCONVERT" {
+            kernel_cache += 1;
+            continue;
+        }
+        let hasher = if name.len() > SMARTLOCKER.len() && name.starts_with(SMARTLOCKER) {
+            claim_count += 1;
+            &mut claims
+        } else {
+            ordinary_count += 1;
+            &mut ordinary
+        };
+        hasher.update([entry.flags]);
+        hasher.update((name.len() as u32).to_le_bytes());
+        hasher.update(&name);
+        hasher.update((entry.value.len() as u32).to_le_bytes());
+        hasher.update(&entry.value);
+    }
+    ExtendedAttributeDigests {
+        kernel_cache,
+        origin_claims: (claim_count != 0).then(|| hex::encode(claims.finalize())),
+        ordinary: (ordinary_count != 0).then(|| hex::encode(ordinary.finalize())),
+    }
+}
+
 #[cfg(windows)]
 pub use capture::{capture, capture_ordered, capture_output_is_separate};
 
@@ -2158,25 +2284,10 @@ mod capture {
             // for extended attributes can be stale.
             match crate::extended_attributes_native::capture(&file) {
                 Ok(set) if !set.is_empty() => {
-                    let mut hasher = Sha256::new();
-                    let mut ordinary = 0usize;
-                    for entry in &set.entries {
-                        let name = entry.name.to_ascii_uppercase();
-                        if name.starts_with(b"$KERNEL.PURGE.") || name == b"$KERNEL.CFDONOTCONVERT"
-                        {
-                            record.kernel_cache_attributes += 1;
-                            continue;
-                        }
-                        ordinary += 1;
-                        hasher.update([entry.flags]);
-                        hasher.update((name.len() as u32).to_le_bytes());
-                        hasher.update(&name);
-                        hasher.update((entry.value.len() as u32).to_le_bytes());
-                        hasher.update(&entry.value);
-                    }
-                    if ordinary != 0 {
-                        record.extended_attributes = Some(hex::encode(hasher.finalize()));
-                    }
+                    let digests = super::extended_attribute_digests(&set.entries);
+                    record.kernel_cache_attributes += digests.kernel_cache;
+                    record.extended_attributes = digests.ordinary;
+                    record.origin_claims = digests.origin_claims;
                 }
                 Ok(_) => (),
                 Err(error) => note(&mut record, "extended attributes", &format!("{error:?}")),
@@ -2222,7 +2333,7 @@ mod capture {
             Ok(streams) => record.streams = streams,
             Err(error) => note(&mut record, "named streams", &error),
         }
-        if !directory {
+        if !directory && !super::content_unread(&record.path) {
             match hash(&mut file, buffer) {
                 Ok((_, sha256)) => record.sha256 = Some(sha256),
                 // A placeholder whose data is not on the volume: its filter
@@ -2365,6 +2476,20 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder whose files' contents a listing does not read holds what
+    /// is below it, whatever the case of its name, and nothing beside it.
+    #[test]
+    fn a_folder_whose_contents_are_not_read_holds_what_is_below_it() {
+        assert!(below(r"\n2r-junk", r"\n2r-junk"));
+        assert!(below(r"\N2R-JUNK\d28\junk_1.bin", r"\n2r-junk"));
+        assert!(below(r"\n2r-junk\d28", r"\n2r-junk\"));
+        assert!(!below(r"\n2r-junker\junk_1.bin", r"\n2r-junk"));
+        assert!(!below(r"\n2r", r"\n2r-junk"));
+        assert!(!below(r"\Windows\notepad.exe", r"\n2r-junk"));
+        // A path of the volume, not a drive's.
+        assert!(leave_content_unread_under(vec![r"X:\n2r-junk".into()]).is_err());
+    }
 
     fn file(path: &str, sha: &str) -> Record {
         Record {
@@ -3574,6 +3699,144 @@ mod tests {
         let comparison = compare(&[directory("\\"), cached], &[directory("\\"), lost]);
         assert_eq!(comparison.difference_count, 1);
         assert_eq!(comparison.difference_kinds["extended attributes differ"], 1);
+    }
+
+    #[test]
+    fn app_control_s_origin_claims_go_only_where_the_run_left_them_behind() {
+        let mut claimed = file("\\rustup.exe", "11");
+        claimed.extended_attributes = Some("ee".to_owned());
+        claimed.origin_claims = Some("oc".to_owned());
+        let mut converted = file("\\rustup.exe", "11");
+        converted.extended_attributes = Some("ee".to_owned());
+        let before = [directory("\\"), claimed.clone()];
+        let after = [directory("\\"), converted.clone()];
+        // Without the run's word, the claims are lost.
+        let comparison = compare(&before, &after);
+        assert_eq!(comparison.difference_count, 1, "{comparison:?}");
+        assert_eq!(
+            comparison.difference_kinds["App Control origin claims lost"],
+            1
+        );
+        // A run asked to leave them behind: counted, and nothing else let
+        // through.
+        let dropped = Declared {
+            origin_claims_dropped: true,
+            ..Declared::default()
+        };
+        let comparison = compare_declared(&before, &after, dropped);
+        assert!(comparison.identical(), "{comparison:?}");
+        assert_eq!(comparison.origin_claims_dropped, 1);
+        assert!(comparison.allowed.is_empty());
+        let mut other_attributes_lost = converted.clone();
+        other_attributes_lost.extended_attributes = None;
+        let comparison =
+            compare_declared(&before, &[directory("\\"), other_attributes_lost], dropped);
+        assert_eq!(comparison.difference_count, 1, "{comparison:?}");
+        assert_eq!(comparison.difference_kinds["extended attributes differ"], 1);
+        // Claims that changed, or appeared, are a difference all the same.
+        let mut changed = claimed.clone();
+        changed.origin_claims = Some("xx".to_owned());
+        let comparison = compare_declared(&before, &[directory("\\"), changed], dropped);
+        assert_eq!(
+            comparison.difference_kinds["App Control origin claims differ"],
+            1
+        );
+        let comparison = compare_declared(&after, &before, dropped);
+        assert_eq!(
+            comparison.difference_kinds["App Control origin claims appeared"],
+            1
+        );
+        // A volume that must not have changed holds them to that.
+        let comparison = compare_exact(&before, &after);
+        assert_eq!(
+            comparison.difference_kinds["App Control origin claims changed"],
+            1
+        );
+    }
+
+    #[test]
+    fn a_listing_hashes_origin_claims_apart_from_the_other_extended_attributes() {
+        use crate::extended_attributes::Entry;
+        use sha2::{Digest, Sha256};
+        let entry = |name: &str, value: &[u8]| Entry {
+            flags: 0,
+            name: name.as_bytes().to_vec(),
+            value: value.to_vec(),
+        };
+        let ordinary = [entry("$CI.CATALOGHINT", b"hint"), entry("USER.NOTE", b"n")];
+        // The rest hash as they did before origin claims were kept apart, so
+        // a listing taken before still compares with one taken now.
+        let mut earlier = Sha256::new();
+        for entry in &ordinary {
+            earlier.update([entry.flags]);
+            earlier.update((entry.name.len() as u32).to_le_bytes());
+            earlier.update(&entry.name);
+            earlier.update((entry.value.len() as u32).to_le_bytes());
+            earlier.update(&entry.value);
+        }
+        let alone = extended_attribute_digests(&ordinary);
+        assert_eq!(alone.ordinary, Some(hex::encode(earlier.finalize())));
+        assert_eq!((alone.kernel_cache, alone.origin_claims), (0, None));
+
+        let held = |claim: &[u8]| {
+            extended_attribute_digests(&[
+                entry("$Kernel.SmartLocker.OriginClaim", claim),
+                ordinary[0].clone(),
+                entry("$KERNEL.PURGE.APPID.HASHINFO", b"cache"),
+                entry("$KERNEL.SMARTLOCKER.HASH", b"hash"),
+                entry("$KERNEL.PURGE.SMARTLOCKER.VALID", b"SMV1"),
+                ordinary[1].clone(),
+            ])
+        };
+        let claimed = held(b"claim");
+        assert_eq!(claimed.ordinary, alone.ordinary);
+        assert_eq!(claimed.kernel_cache, 2);
+        assert!(claimed.origin_claims.is_some());
+        // A changed claim changes the claims' hash, and only it.
+        let changed = held(b"other");
+        assert_ne!(changed.origin_claims, claimed.origin_claims);
+        assert_eq!(changed.ordinary, claimed.ordinary);
+        // The bare prefix is no claim, as for the converter.
+        let bare = extended_attribute_digests(&[entry("$KERNEL.SMARTLOCKER.", b"x")]);
+        assert_eq!(bare.origin_claims, None);
+        assert!(bare.ordinary.is_some());
+    }
+
+    #[test]
+    fn a_short_name_goes_with_an_object_of_system_volume_information_not_carried_over() {
+        let named = |path: &str, short: &str| {
+            let mut record = directory(path);
+            record.short_name = Some(short.to_owned());
+            record
+        };
+        let before = vec![
+            directory("\\"),
+            directory("\\System Volume Information"),
+            directory("\\System Volume Information\\SPP"),
+            named(
+                "\\System Volume Information\\SPP\\OnlineMetadataCache",
+                "ONLINE~1",
+            ),
+            named(
+                "\\System Volume Information\\SPP\\SppGroupCache",
+                "SPPGRO~1",
+            ),
+        ];
+        // The first is not carried over, and its short name goes with it;
+        // the second is, and has lost its short name.
+        let after = vec![
+            directory("\\"),
+            directory("\\System Volume Information"),
+            directory("\\System Volume Information\\SPP"),
+            directory("\\System Volume Information\\SPP\\SppGroupCache"),
+        ];
+        let comparison = compare(&before, &after);
+        assert_eq!(comparison.difference_count, 1, "{comparison:?}");
+        assert_eq!(comparison.difference_kinds["short name lost"], 1);
+        assert_eq!(
+            comparison.differences[0].what,
+            "short name SPPGRO~1 was lost"
+        );
     }
 
     #[test]

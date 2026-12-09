@@ -2723,12 +2723,11 @@ impl ReopenedResourceRecovery {
             .context("reopening the expected-tree binding")?;
         let (transformations, transformation_memory, drops) = match &publication.transformations {
             Some(pin) => {
+                // A Windows volume's run keeps them too, where it makes WOF
+                // files plain or leaves System Volume Information's contents
+                // out (`source_scope::transformation_facts_fit`).
                 ensure!(
-                    pin.schema == 1
-                        && pin.file_id_128 != [0; 16]
-                        && pin.file.bytes > 0
-                        && publication.source.layout_profile
-                            != n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
+                    pin.schema == 1 && pin.file_id_128 != [0; 16] && pin.file.bytes > 0,
                     "invalid recovery transformation facts pin"
                 );
                 if rollback {

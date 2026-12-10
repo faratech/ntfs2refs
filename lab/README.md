@@ -1010,6 +1010,21 @@ the restart, or anything that depends on the data left out; and what the
 running Windows does to a volume it mounts (objects under `System Volume
 Information`) is on the clone and not on the volume.
 
+### Two small checks from the first conversion on its own disk
+
+- `lab\Test-HeldOutput.ps1 -Converter <ntfs2refs.exe>` converts a small NTFS
+  volume on a VHDX while nobody reads the converter's stdout and stderr, as
+  a console window with text selected in it takes nothing, and says whether
+  the run ended meanwhile and what it said once it was read. A converter
+  from before the output pump stops at its first long line. Written
+  2026-12-09 and not yet run: the machine it was written on was too slow to
+  build the converter again.
+- `lab\Find-ShortNameLinks.ps1 -Root <folder>` lists the short-name links a
+  Windows volume's conversion left below a folder (symbolic links to a
+  sibling in the same directory, named as an 8.3 name), and with `-Remove`
+  removes them, the links only; it never walks into a link. Listed 5,169
+  below this repository after that conversion; `-Remove` has not been run.
+
 ## Storage and preservation
 
 Each attempt writes `.lab/hyperv/attempts/<Name>/`. Choose a new name. The full

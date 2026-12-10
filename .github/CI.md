@@ -80,7 +80,8 @@ Dispatch a fresh run to retry qualification after a failure.
    and Mike Fara appended, SHA-256 digests and RFC 3161 time stamps, and
    verifies both signatures with `signtool`.
 4. It qualifies those exact signed bytes with all 13 deterministic cases and
-   the five hosted soak profiles, 5 minutes each (owner, 2026-12-10). The
+   the five hosted soak profiles, 5 minutes each, all at once on runners of
+   their own as soon as the build is signed (owner, 2026-12-10). The
    nightly soak keeps 240 minutes and is not a gate.
 5. It checks the candidate commit and executable hashes against the native
    verdicts. It packages and attests the ZIP and executables and checks the

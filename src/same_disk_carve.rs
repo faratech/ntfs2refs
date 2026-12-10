@@ -180,13 +180,16 @@ pub(crate) fn keep_free(source: Source, carve: u64) -> u64 {
 /// zone it keeps for its metadata (`zone_policy`): what ReFS allocates to
 /// itself at format (1 GiB and half a hundredth of the volume with 4 KiB
 /// clusters, measured from 32 GB to 10 TB, docs/history/refs-zone-soft-reserve.md),
-/// 8 KiB of metadata for every file record, and 3 GiB to rewrite it in.
-/// The last two are not yet measured; lab fills set them.
+/// 8 KiB of metadata for every file record, and 3 GiB to rewrite it in,
+/// or a tenth of the volume where that is less (below 30 GiB). The last two
+/// are not yet measured; lab fills set them. A flat 3 GiB refused every
+/// volume with less than 4 GiB free, the 5 and 8 GiB disks the native
+/// regressions and the soak convert among them (#381).
 pub(crate) fn room_for_refs(volume: u64, records: u64) -> u64 {
     (1u64 << 30)
         .saturating_add(volume / 200)
         .saturating_add(records.saturating_mul(8 << 10))
-        .saturating_add(3 << 30)
+        .saturating_add((3u64 << 30).min(volume / 10))
 }
 
 /// The length, in whole 64 MiB units, a partition of `size` bytes is shrunk
@@ -711,6 +714,23 @@ The maximum number of reclaimable bytes is: 5070 MB
             super::room_for_refs(40 << 30, 1 << 18)
         );
         assert!(super::keep_free(source, 24 << 30) < 7 << 30);
+    }
+
+    /// The 3 GiB to rewrite in is a tenth of a volume below 30 GiB: a 5 GiB
+    /// disk with 3.5 GiB free is no longer refused (#381), and from 30 GiB
+    /// the rule is what it was.
+    #[test]
+    fn a_small_volume_needs_a_tenth_of_itself_to_rewrite_in() {
+        let gib = 1u64 << 30;
+        let five = super::room_for_refs(5 * gib, 3_095);
+        assert_eq!(five, gib + 5 * gib / 200 + 3_095 * 8192 + gib / 2);
+        assert!(five < 3 * gib + gib / 2);
+        for volume in [30 * gib, 40 * gib, 64 * gib, 1 << 40] {
+            assert_eq!(
+                super::room_for_refs(volume, 1 << 18),
+                gib + volume / 200 + (1 << 18) * 8192 + 3 * gib
+            );
+        }
     }
 
     #[test]

@@ -356,9 +356,27 @@ mod tests {
 
     /// A file whose security lets an administrator only read it (as
     /// TrustedInstaller keeps the Store's packages) is expanded with the
-    /// backup and restore privileges, and keeps that security.
+    /// backup and restore privileges, and keeps that security. Run alone in
+    /// a process of its own: other tests of this library enable and restore
+    /// the same process-wide privileges on their own threads (#383).
     #[test]
     fn a_file_only_readable_by_the_administrator_is_expanded_with_the_privileges() {
+        const ALONE: &str = "N2R_WOF_PRIVILEGE_TEST_ALONE";
+        const NAME: &str = "wof_files::tests::a_file_only_readable_by_the_administrator_is_expanded_with_the_privileges";
+        if std::env::var_os(ALONE).is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
         let _held = one_at_a_time();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("guarded.txt");
@@ -380,7 +398,22 @@ mod tests {
             .output()
             .unwrap();
         assert!(guard.status.success(), "{guard:?}");
-        assert!(delete_backing(&verbatim(&file)).is_err());
+        let give_back = || {
+            std::process::Command::new("icacls.exe")
+                .args([path.as_str(), "/grant", "*S-1-1-0:(F)"])
+                .output()
+                .unwrap()
+        };
+        if backup_restore().is_err() {
+            give_back();
+            eprintln!("this token holds no backup and restore privileges; nothing to check");
+            return;
+        }
+        if delete_backing(&verbatim(&file)).is_ok() {
+            give_back();
+            eprintln!("this token writes the file without enabling privileges; nothing to check");
+            return;
+        }
 
         let failed = expand_all(&[WofFile {
             path: file.clone(),
@@ -398,10 +431,7 @@ mod tests {
             "{acl:?}"
         );
         // Give the temporary directory back its deletion.
-        std::process::Command::new("icacls.exe")
-            .args([path.as_str(), "/grant", "*S-1-1-0:(F)"])
-            .output()
-            .unwrap();
+        give_back();
     }
 
     /// A read-only file is expanded too and keeps its mark.

@@ -16,7 +16,7 @@ worktree of its own, for a machine without the hosted runners.
 
 | Workflow | When | What |
 |---|---|---|
-| `workflows/ci.yml` | every push to main, every pull request, by hand | formatting and Clippy, all tests, x64 and ARM64 release builds, and deterministic x64 conversions and recovery |
+| `workflows/ci.yml` | every push to main, every pull request, by hand | formatting and Clippy, all tests, x64 and ARM64 builds, and deterministic x64 conversions and recovery: the native executables are built with the quick `ci` profile, and the two many-file cases are left to releases (owner, 2026-12-10) |
 | `workflows/soak.yml` | every night at 03:17 UTC, by hand | real conversions on the runners, round after round (below) |
 | `workflows/release.yml` | dispatch from main for an existing version tag | builds, signs, qualifies, packages and optionally publishes |
 
@@ -26,7 +26,8 @@ error fails the job. It is not a zero-warning gate.
 ## The soak
 
 `scripts/Invoke-Soak.ps1` converts NTFS volumes on virtual disks (VHDX) of the
-runner itself, round after round, for the minutes it is given (240 at night).
+runner itself, round after round, for the minutes it is given (240 at night,
+5 in a release).
 Each round draws everything from its seed: the NTFS cluster size (4
 to 64 KiB), the ReFS cluster size (4 or 64 KiB), the disk's size, and the
 content (files of boundary sizes, a random tree or up to 100,000 small files,
@@ -78,8 +79,9 @@ Dispatch a fresh run to retry qualification after a failure.
 3. It signs each with Azure Artifact Signing, Fara Technologies LLC first
    and Mike Fara appended, SHA-256 digests and RFC 3161 time stamps, and
    verifies both signatures with `signtool`.
-4. It qualifies those exact signed bytes with the deterministic cases, the
-   five 240-minute hosted soak profiles and the private Hyper-V lab.
+4. It qualifies those exact signed bytes with all 13 deterministic cases and
+   the five hosted soak profiles, 5 minutes each (owner, 2026-12-10). The
+   nightly soak keeps 240 minutes and is not a gate.
 5. It checks the candidate commit and executable hashes against the native
    verdicts. It packages and attests the ZIP and executables and checks the
    executable hashes again inside the ZIP. `QUALIFICATION.json` carries the

@@ -176,6 +176,7 @@ jobs:
     with:
       binaries: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
       source: ${{ needs.build.outputs.sha }}
+      minutes: '5'
 
   package:
     needs: [build, native, soak]

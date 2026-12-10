@@ -48,6 +48,20 @@ inherits = "release"
 codegen-units = 1
 lto = "fat"
 
+# For CI's native regressions only: the release profile's checks, its
+# dependencies optimised as in a release, and the workspace's own crates
+# built quickly (no LTO, opt-level 1). It compiles in a fraction of the
+# release build's time; releases are built and qualified with `release`.
+[profile.ci]
+inherits = "release"
+lto = false
+opt-level = 1
+debug = false
+codegen-units = 256
+
+[profile.ci.package."*"]
+opt-level = 3
+
 # Keep native-lab development builds from exhausting the image reserve.
 [profile.dev]
 debug = 1

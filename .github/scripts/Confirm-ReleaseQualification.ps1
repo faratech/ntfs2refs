@@ -8,7 +8,9 @@ param(
     [Parameter(Mandatory)][string]$Output,
     # Qualify on the native and seeded soak evidence alone: the private
     # Hyper-V lab was not run (owner, 2026-11-30). The record says so.
-    [switch]$WithoutLab
+    [switch]$WithoutLab,
+    # Minutes each soak profile ran in the release run (release.yml).
+    [int]$SoakMinutes = 5
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\NativeRegressionCases.ps1"
@@ -75,8 +77,8 @@ $soak = @(foreach ($profile in 'convert', 'many', 'resume', 'rollback', 'cancel'
     if ($rows.Count -lt 1) { throw "Missing soak verdicts for $profile" }
     $receipt = Read-Json (Join-Path $directory 'campaign.json')
     if ($receipt.schema -ne 1 -or "$($receipt.workflow_run)-$($receipt.workflow_attempt)" -cne $Request -or
-        @($receipt.profiles).Count -ne 1 -or @($receipt.profiles)[0] -cne $profile -or $receipt.minutes -ne 240 -or
-        $receipt.round_limit -ne 0 -or $receipt.stop_reason -cne 'duration' -or $receipt.elapsed_seconds -lt (240 * 60) -or
+        @($receipt.profiles).Count -ne 1 -or @($receipt.profiles)[0] -cne $profile -or $receipt.minutes -ne $SoakMinutes -or
+        $receipt.round_limit -ne 0 -or $receipt.stop_reason -cne 'duration' -or $receipt.elapsed_seconds -lt ($SoakMinutes * 60) -or
         $receipt.rounds -ne $rows.Count -or $receipt.rows_sha256 -cne (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()) {
         throw "Incomplete or mismatched soak campaign for $profile"
     }

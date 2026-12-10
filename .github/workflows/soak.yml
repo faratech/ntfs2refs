@@ -27,6 +27,10 @@ on:
       source:
         type: string
         default: ''
+      minutes:
+        description: Minutes each profile goes on starting rounds
+        type: string
+        default: '5'
 
 permissions:
   contents: read

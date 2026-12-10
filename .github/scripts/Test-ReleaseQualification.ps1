@@ -152,8 +152,8 @@ try {
         $dir = Join-Path $evidence "soak-records-$Profile"
         $path = Join-Path $dir 'rounds.jsonl'
         Save-Json $Row $path
-        Save-Json @{ schema = 1; workflow_run = '123'; workflow_attempt = '1'; profiles = @($Profile); minutes = 240; round_limit = 0
-            first_seed = $Row.seed; rounds = 1; stop_reason = 'duration'; elapsed_seconds = 14403
+        Save-Json @{ schema = 1; workflow_run = '123'; workflow_attempt = '1'; profiles = @($Profile); minutes = 5; round_limit = 0
+            first_seed = $Row.seed; rounds = 1; stop_reason = 'duration'; elapsed_seconds = 303
             rows_sha256 = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() } (Join-Path $dir 'campaign.json')
     }
     $soakRows = @{}
@@ -549,7 +549,7 @@ try {
 
     $campaignPath = Join-Path $evidence 'soak-records-convert/campaign.json'
     $campaign = Get-Content -LiteralPath $campaignPath -Raw | ConvertFrom-Json -AsHashtable
-    $short = $campaign.Clone(); $short.elapsed_seconds = 300
+    $short = $campaign.Clone(); $short.elapsed_seconds = 240
     Save-Json $short $campaignPath
     Invoke-Gate 'short-soak-campaign' 'Incomplete or mismatched soak campaign for convert'
     Save-Json $campaign $campaignPath

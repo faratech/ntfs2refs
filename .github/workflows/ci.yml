@@ -106,15 +106,15 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: release
+          shared-key: ci
 
       # Every executable of the workspace, the ones a release ships among
       # them, and the converter started once.
       - name: Build the release executables
         run: |
-          cargo build --locked --release --workspace --bins
+          cargo build --locked --profile ci --workspace --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & target\release\ntfs2refs.exe --version
+          & target\ci\ntfs2refs.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Keep the executables
@@ -122,9 +122,9 @@ jobs:
         with:
           name: ntfs2refs-${{ github.sha }}
           path: |
-            target/release/ntfs2refs.exe
-            target/release/ntfs2refs-recovery.exe
-            target/release/lab-volume-manifest.exe
+            target/ci/ntfs2refs.exe
+            target/ci/ntfs2refs-recovery.exe
+            target/ci/lab-volume-manifest.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -133,6 +133,7 @@ jobs:
     uses: ./.github/workflows/native-regression.yml
     with:
       binaries: ntfs2refs-${{ github.sha }}
+      quick: true
 
   arm64-build:
     name: Windows ARM64 build

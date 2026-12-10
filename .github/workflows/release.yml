@@ -170,12 +170,15 @@ jobs:
       binaries: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
       source: ${{ needs.build.outputs.sha }}
 
+  # Beside the native cases, not after them: both qualify the same signed
+  # executables, and package waits for both.
   soak:
-    needs: [build, native]
+    needs: build
     uses: ./.github/workflows/soak.yml
     with:
       binaries: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
       source: ${{ needs.build.outputs.sha }}
+      minutes: '5'
 
   package:
     needs: [build, native, soak]

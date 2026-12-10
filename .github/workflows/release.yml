@@ -194,6 +194,14 @@ jobs:
           ref: ${{ needs.build.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # The qualification gate as this workflow runs it: the release's own
+      # commit may be older than how its evidence is now gathered (a 5-minute
+      # soak since 2026-12-10, while 0.0.7's commit still asked for 240).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ needs.build.outputs.candidate }}
@@ -207,7 +215,9 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
           COMMIT: ${{ needs.build.outputs.sha }}
         run: |
-          ./.github/scripts/Confirm-ReleaseQualification.ps1 -Candidate "$env:RUNNER_TEMP/dist" -Evidence "$env:RUNNER_TEMP/evidence" -Tag $env:TAG -Commit $env:COMMIT -Request "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -Output "$env:RUNNER_TEMP/qualification" -WithoutLab
+          # Not part of the release's clean checkout (lab/New-Release.ps1).
+          Add-Content -LiteralPath .git/info/exclude -Value '/gate/'
+          ./gate/.github/scripts/Confirm-ReleaseQualification.ps1 -Candidate "$env:RUNNER_TEMP/dist" -Evidence "$env:RUNNER_TEMP/evidence" -Tag $env:TAG -Commit $env:COMMIT -Request "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -Output "$env:RUNNER_TEMP/qualification" -WithoutLab
           ./.github/scripts/Install-Toolchain.ps1
           ./lab/New-Release.ps1 -Binaries "$env:RUNNER_TEMP/dist/bin" -Output "$env:RUNNER_TEMP/dist/release" -Qualification "$env:RUNNER_TEMP/qualification"
           ./.github/scripts/Confirm-ReleaseArchive.ps1 -Archive "$env:RUNNER_TEMP/dist/release/ntfs2refs-$env:TAG-windows-x64.zip" -Candidate "$env:RUNNER_TEMP/dist" -Qualification "$env:RUNNER_TEMP/qualification"

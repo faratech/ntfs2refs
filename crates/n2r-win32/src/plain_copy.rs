@@ -367,8 +367,14 @@ impl PlainCopyStore {
         if file.metadata()?.len() != self.bytes {
             return Err(invalid("held plain payload length changed".into()));
         }
+        let shown = crate::progress::activity(
+            "Checking the plain copies again",
+            crate::progress::Unit::Bytes,
+            Some(self.bytes),
+        );
         for pin in &self.copies {
             file.seek(SeekFrom::Start(pin.offset))?;
+            shown.advance(pin.bytes);
             let (bytes, sha256) =
                 digest(&mut Read::by_ref(&mut *file).take(pin.bytes), &mut buffer)?;
             if bytes != pin.bytes || sha256 != pin.sha256 {
@@ -583,6 +589,11 @@ fn take_armed_requests<R: Read>(
     store.copies = pins;
     store._pins_memory = pins_memory;
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
+    let shown = crate::progress::activity(
+        "Copying files that cannot stay in place",
+        crate::progress::Unit::Bytes,
+        Some(requests.iter().map(|request| request.bytes).sum()),
+    );
     for request in requests {
         let mut source = open(request).map_err(|error| {
             io::Error::new(
@@ -594,6 +605,7 @@ fn take_armed_requests<R: Read>(
             )
         })?;
         store.copy_with_buffer(request.key.clone(), &mut source, request.bytes, &mut buffer)?;
+        shown.advance(request.bytes);
     }
     *state = Lifecycle::Taken(store);
     Ok(())

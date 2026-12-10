@@ -570,6 +570,45 @@ impl Observation {
         })
     }
 
+    fn snapshots_refusal(&self) -> Option<io::Error> {
+        let presence = &self.source_snapshot_presence;
+        (presence.hresult == S_OK && presence.snapshots_present).then(|| {
+            invalid(
+                "the volume has shadow copies (snapshots: restore points, previous versions, or a backup's). A conversion in place would destroy them: delete them first (`vssadmin delete shadows /for=<drive>:`), then convert",
+            )
+        })
+    }
+
+    fn hosted_storage_refusal(&self) -> Option<io::Error> {
+        self.hosted_diff_areas.first().map(|area| {
+            invalid(format!(
+                "this volume stores shadow copies of {} ({} bytes of snapshot storage in use, {} area(s) in all): a conversion in place would destroy them. Delete those shadow copies or move their storage to another volume (`vssadmin list shadowstorage`), then convert",
+                area.original_volume,
+                area.used_bytes,
+                self.hosted_diff_areas.len()
+            ))
+        })
+    }
+
+    /// The refusal of [`Self::require_observed_catalog_clear`] where shadow
+    /// copies were found; `None` where none were, and where Windows did not
+    /// answer. For a volume that is asked again later, by another rule (the
+    /// running Windows, before its restart).
+    /// Storage that holds nothing (an association Windows keeps once a
+    /// shadow copy has been made, 0 bytes used and allocated) has no file
+    /// on the volume, and is not what the later rule refuses.
+    pub fn shadow_copies_found(&self) -> Option<io::Error> {
+        if let Some(Err(refusal)) = self.offline_refusal() {
+            return Some(refusal);
+        }
+        let holding = self
+            .hosted_diff_areas
+            .iter()
+            .any(|area| area.used_bytes != 0 || area.allocated_bytes != 0);
+        self.snapshots_refusal()
+            .or_else(|| holding.then(|| self.hosted_storage_refusal()).flatten())
+    }
+
     /// A source-presence/storage observation only. Callers must separately own and
     /// bind source freeze/exclusion; this is not a global VSS serialization lease.
     pub fn require_observed_catalog_clear(&self) -> io::Result<()> {
@@ -577,13 +616,8 @@ impl Observation {
             return answer;
         }
         self.require_observed_snapshot_absence()?;
-        if let Some(area) = self.hosted_diff_areas.first() {
-            return Err(invalid(format!(
-                "this volume stores shadow copies of {} ({} bytes of snapshot storage in use, {} area(s) in all): a conversion in place would destroy them. Delete those shadow copies or move their storage to another volume (`vssadmin list shadowstorage`), then convert",
-                area.original_volume,
-                area.used_bytes,
-                self.hosted_diff_areas.len()
-            )));
+        if let Some(refusal) = self.hosted_storage_refusal() {
+            return Err(refusal);
         }
         if !self.hosted_storage_enumerated
             || !matches!(self.hosted_diff_area_query_hresult, Some(S_OK | S_FALSE))
@@ -607,10 +641,8 @@ impl Observation {
             return answer;
         }
         let presence = &self.source_snapshot_presence;
-        if presence.hresult == S_OK && presence.snapshots_present {
-            return Err(invalid(
-                "the volume has shadow copies (snapshots: restore points, previous versions, or a backup's). A conversion in place would destroy them: delete them first (`vssadmin delete shadows /for=<drive>:`), then convert",
-            ));
+        if let Some(refusal) = self.snapshots_refusal() {
+            return Err(refusal);
         }
         if presence.hresult != S_OK || presence.compatibility_flags != 0 {
             return Err(invalid(format!(
@@ -1520,6 +1552,43 @@ mod refusal_tests {
             execution_authorized: false,
             offline_evidence: None,
         }
+    }
+
+    /// The running Windows is asked before its restart what its recovery
+    /// environment refuses: shadow copies, and storage that holds one. The
+    /// association Windows keeps once one has been made, empty, is neither
+    /// (a Windows 11 C: had one, 2026-12-06).
+    #[test]
+    fn shadow_copies_are_found_and_empty_storage_is_not() {
+        assert!(clear().shadow_copies_found().is_none());
+        let mut snapshots = clear();
+        snapshots.source_snapshot_presence.snapshots_present = true;
+        assert!(snapshots.shadow_copies_found().is_some());
+        let area = |used, allocated| HostedDiffArea {
+            provider_id: guid(SOFTWARE_PROVIDER),
+            original_volume: "volume".into(),
+            storage_volume: "volume".into(),
+            maximum_bytes: 50 << 30,
+            allocated_bytes: allocated,
+            used_bytes: used,
+        };
+        let mut empty = clear();
+        empty.hosted_diff_areas.push(area(0, 0));
+        assert!(empty.shadow_copies_found().is_none());
+        // A conversion of a volume that is in use still refuses it.
+        assert!(empty.require_observed_catalog_clear().is_err());
+        for (used, allocated) in [(4096, 1 << 20), (0, 1 << 20)] {
+            let mut holding = clear();
+            holding.hosted_diff_areas.push(area(used, allocated));
+            assert!(
+                holding.shadow_copies_found().is_some(),
+                "{used} {allocated}"
+            );
+        }
+        // Where Windows did not answer, the recovery environment asks.
+        let mut unanswered = clear();
+        unanswered.source_snapshot_presence.hresult = S_FALSE;
+        assert!(unanswered.shadow_copies_found().is_none());
     }
 
     #[test]

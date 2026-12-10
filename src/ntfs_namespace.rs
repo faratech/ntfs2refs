@@ -490,7 +490,13 @@ fn reconcile_joined(
     drop(root);
     // Establish the complete binary-search directory domain before any join.
     let mut prior_directory = None;
+    let shown_directories = n2r_win32::progress::activity(
+        "Checking directories",
+        n2r_win32::progress::Unit::Records,
+        Some((directories.directory_count()) as u64),
+    );
     for ordinal in 0..directories.directory_count() {
+        shown_directories.set(ordinal as u64);
         let entry = directories.directory(ordinal)?;
         ensure!(
             entry.record_number < 1 << 48
@@ -512,7 +518,13 @@ fn reconcile_joined(
     // entries that held one.
     let mut names_to_join = 0u64;
     let mut entries_joined = 0u64;
+    let shown_names = n2r_win32::progress::activity(
+        "Checking file names",
+        n2r_win32::progress::Unit::Files,
+        Some((files.file_count()) as u64),
+    );
     for ordinal in 0..files.file_count() {
+        shown_names.set(ordinal as u64);
         let file = files.file_shared(ordinal)?;
         let id = reference(&file)?;
         ensure!(
@@ -609,7 +621,13 @@ fn reconcile_joined(
         "directory coverage differs"
     );
     let mut global_entry_ordinal = 0u64;
+    let shown_links = n2r_win32::progress::activity(
+        "Checking directory entries again",
+        n2r_win32::progress::Unit::Records,
+        Some((directories.directory_count()) as u64),
+    );
     for ordinal in 0..directories.directory_count() {
+        shown_links.set(ordinal as u64);
         let header = directories.directory(ordinal)?;
         let id = header.record_number | (u64::from(header.sequence_number) << 48);
         let mut previous: Option<Vec<u16>> = None;

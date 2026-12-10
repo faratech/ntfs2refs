@@ -236,7 +236,13 @@ pub(super) fn classify(
     let root_valid = root_file
         .as_ref()
         .is_some_and(|file| valid_role_anchor(file, &[u16::from(b'.')], file.sequence_number));
+    let shown_classes = n2r_win32::progress::activity(
+        "Classifying system files",
+        n2r_win32::progress::Unit::Files,
+        Some((files.file_count()) as u64),
+    );
     for ordinal in 0..files.file_count() {
+        shown_classes.set(ordinal as u64);
         let file = files.file_shared(ordinal)?;
         if file.record_number < 16 {
             states.set(
@@ -271,7 +277,13 @@ pub(super) fn classify(
     }
     drop(root_file);
     let mut stack = Vec::new();
+    let shown_anchors = n2r_win32::progress::activity(
+        "Classifying system files",
+        n2r_win32::progress::Unit::Files,
+        Some((files.file_count()) as u64),
+    );
     for start in 0..files.file_count() {
+        shown_anchors.set(start as u64);
         if !matches!(states.get(start)?, State::Unseen) {
             continue;
         }
@@ -341,7 +353,13 @@ pub(super) fn classify(
         }
     }
     let mut output = scratch.writer(&root.join("file-roles.pages"), PURPOSE)?;
+    let shown_roles = n2r_win32::progress::activity(
+        "Classifying system files",
+        n2r_win32::progress::Unit::Files,
+        Some((files.file_count()) as u64),
+    );
     for ordinal in 0..files.file_count() {
+        shown_roles.set(ordinal as u64);
         let byte = states.get_byte(ordinal)?;
         // Only unresolved states need the file number to decide whether the
         // legacy system-record exception applies and to report the object.

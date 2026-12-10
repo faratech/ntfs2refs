@@ -795,6 +795,47 @@ fn placeholder_flags() -> u32 {
     crate::verify_policy::shadow_file_flags(0x80200080 | crate::shadow_native::BACKUP_INTENT)
 }
 
+/// How a closed placeholder is opened again ([`PrivatePlaceholder::reopen_by_id`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ReopenRoute<'a> {
+    /// A named stream, whose file (the path before the stream's name) a
+    /// file ID names: the file by its ID, then the stream by its path.
+    StreamOf(&'a str),
+    /// A carrier: found by its file ID and opened by its path. It is
+    /// deleted when it is retired, and Windows refuses to delete a file
+    /// through a handle opened by its ID ("The parameter is incorrect",
+    /// os error 87). That ended a diagnosis of the 10 TB Windows volume
+    /// once its placeholders' window had closed a carrier.
+    CarrierByPath,
+    /// Any other unnamed stream: by its file ID.
+    ById,
+}
+
+/// The route of the placeholder at `path`, a carrier where `carrier`.
+fn reopen_route(path: &str, carrier: bool) -> ReopenRoute<'_> {
+    let stream = path
+        .rfind('\\')
+        .and_then(|slash| path[slash..].find(':').map(|colon| slash + colon))
+        .map(|colon| &path[..colon]);
+    match stream {
+        Some(file) => ReopenRoute::StreamOf(file),
+        None if carrier => ReopenRoute::CarrierByPath,
+        None => ReopenRoute::ById,
+    }
+}
+
+/// Opens the stream at `path` as a placeholder was made: with `access` and
+/// `flags`, and no sharing.
+fn open_recorded(path: &str, access: u32, flags: u32) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    crate::perf::add_call(crate::perf::Point::Opens);
+    File::options()
+        .access_mode(access)
+        .share_mode(0)
+        .custom_flags(flags)
+        .open(path)
+}
+
 impl PrivatePlaceholder {
     pub(super) fn enable_resource_placement(
         &mut self,
@@ -882,12 +923,10 @@ impl PrivatePlaceholder {
         // while held), checked to be the file and the path recorded; then
         // the stream is opened by its name under that path, with the access
         // and flags it was made with and no sharing, and held to the same
-        // file ID. A carrier or an unnamed stream is opened by its file ID.
-        let stream = state
-            .path
-            .rfind('\\')
-            .and_then(|slash| state.path[slash..].find(':').map(|colon| slash + colon))
-            .map(|colon| &state.path[..colon]);
+        // file ID. A carrier is found the same way and opened by its path
+        // (`ReopenRoute::CarrierByPath`); any other unnamed stream is opened
+        // by its file ID.
+        let route = reopen_route(&state.path, state.retire_identity.is_some());
         let open_by_id = |access: u32, share: u32| -> io::Result<File> {
             crate::perf::add_call(crate::perf::Point::Opens);
             // SAFETY: an initialized descriptor and a live handle on the
@@ -937,8 +976,8 @@ impl PrivatePlaceholder {
             }
             Ok(())
         };
-        let (file, _base) = match stream {
-            Some(base_path) => {
+        let (file, _base) = match route {
+            ReopenRoute::StreamOf(base_path) => {
                 let base = open_by_id(0x80, 3).map_err(|error| {
                     failed(
                         "reopen of the stream's file by file ID",
@@ -948,14 +987,8 @@ impl PrivatePlaceholder {
                 })?;
                 check_identity(&base, "identity check of the stream's file")?;
                 check_path(&base, base_path)?;
-                use std::os::windows::fs::OpenOptionsExt;
-                crate::perf::add_call(crate::perf::Point::Opens);
-                let file = File::options()
-                    .access_mode(state.access)
-                    .share_mode(0)
-                    .custom_flags(state.flags)
-                    .open(&state.path)
-                    .map_err(|error| {
+                let file =
+                    open_recorded(&state.path, state.access, state.flags).map_err(|error| {
                         failed(
                             "reopen of the named stream",
                             error.to_string(),
@@ -965,7 +998,31 @@ impl PrivatePlaceholder {
                 check_identity(&file, "identity check of the named stream")?;
                 (file, Some(base))
             }
-            None => {
+            ReopenRoute::CarrierByPath => {
+                // Attribute access alone is outside Windows' sharing check,
+                // so the carrier opens by its path, without sharing, while
+                // this handle holds it to the identity and path recorded.
+                let base = open_by_id(0x80, 3).map_err(|error| {
+                    failed(
+                        "reopen of the carrier by file ID",
+                        format!("OpenFileById failed: {error}"),
+                        error.kind(),
+                    )
+                })?;
+                check_identity(&base, "identity check of the carrier by its file ID")?;
+                check_path(&base, &state.path)?;
+                let file =
+                    open_recorded(&state.path, state.access, state.flags).map_err(|error| {
+                        failed(
+                            "reopen of the carrier by its path",
+                            error.to_string(),
+                            error.kind(),
+                        )
+                    })?;
+                check_identity(&file, "identity check of the carrier by its path")?;
+                (file, Some(base))
+            }
+            ReopenRoute::ById => {
                 let file = open_by_id(state.access, 0).map_err(|error| {
                     failed(
                         "reopen by file ID",
@@ -1239,7 +1296,7 @@ impl PrivatePlaceholder {
     /// uninitialized gap: doing so could zero-fill a huge retained prefix.
     /// Sharing remains disabled and the file remains SYSTEM-only on failure.
     pub fn initialize_at(&mut self, offset: u64, data: &[u8]) -> io::Result<serde_json::Value> {
-        self.initialize_at_with(offset, data, true)
+        self.initialize_at_with(offset, data, true, false)
     }
 
     /// [`Self::initialize_at`] for a caller that keeps no record of the
@@ -1251,7 +1308,20 @@ impl PrivatePlaceholder {
         offset: u64,
         data: &[u8],
     ) -> io::Result<serde_json::Value> {
-        self.initialize_at_with(offset, data, false)
+        self.initialize_at_with(offset, data, false, false)
+    }
+
+    /// [`Self::initialize_at_unhashed`] for a helper thread of a batch: the
+    /// comparison of the file's complete mapping that follows the write,
+    /// where the run makes one, runs under the workspace the batch's caller
+    /// reserved for it ([`PlaceholderState::mapping_workspace_bytes`]). A
+    /// helper never makes a reservation the pass cannot do without.
+    pub(in crate::shadow_native) fn initialize_at_unhashed_prepaid(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<serde_json::Value> {
+        self.initialize_at_with(offset, data, false, true)
     }
 
     fn initialize_at_with(
@@ -1259,6 +1329,7 @@ impl PrivatePlaceholder {
         offset: u64,
         data: &[u8],
         digest: bool,
+        prepaid: bool,
     ) -> io::Result<serde_json::Value> {
         let end = offset
             .checked_add(data.len() as u64)
@@ -1332,7 +1403,7 @@ impl PrivatePlaceholder {
         // retrieval map immediately after materializing it, so querying all
         // retrieval pointers on every 64 KiB chunk is redundant.
         if !crate::verify_policy::verifies_once() {
-            self.verify_placements()?;
+            self.verify_placements_prepaid(prepaid)?;
         }
         self.state.poisoned = false;
         if !digest {
@@ -1410,7 +1481,7 @@ impl PrivatePlaceholder {
         reposition: bool,
         mut guard: impl FnMut(&DestinationWindows) -> io::Result<()>,
     ) -> io::Result<Placement> {
-        let fast_skip_bitmap = crate::verify_policy::verifies_once();
+        let fast_skip_bitmap = crate::verify_policy::places_once();
         let limits = destination_limits(
             clusters,
             self.state.partition / crate::target_cluster::bytes(),
@@ -1657,7 +1728,7 @@ impl PrivatePlaceholder {
         // the system refused is still held to the complete mapping, and
         // recorded with it, as before.
         let narrowed = match (&moved, &self.state.resource) {
-            (Ok(_), Some(_)) if crate::verify_policy::verifies_once() => Some((
+            (Ok(_), Some(_)) if crate::verify_policy::places_once() => Some((
                 Vec::new(),
                 crate::retrieval_paging::Proof {
                     encoding: crate::retrieval_paging::DEFERRED_ENCODING.into(),
@@ -2317,5 +2388,119 @@ mod refused_part_of_the_way_tests {
         );
         // A reposition of a range that is not all on record is refused.
         assert!(tracked_after(&beside, 6, 10, 100, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reopen_route_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            ExtendedFileIdType, FILE_DISPOSITION_INFO, FILE_ID_128, FILE_ID_DESCRIPTOR,
+            FILE_ID_DESCRIPTOR_0, OpenFileById,
+        },
+    };
+
+    const ROOT: &str = r"\\?\Volume{48d9b640-aafd-45d9-b372-3894df444011}";
+
+    #[test]
+    fn a_carrier_is_opened_again_by_its_path_and_other_streams_as_before() {
+        let file = format!(r"{ROOT}\Windows\notepad.exe");
+        assert_eq!(reopen_route(&file, false), ReopenRoute::ById);
+        let carrier = format!(r"{ROOT}\n2r-sparse-carriers-{}\00000007", "ab".repeat(32));
+        assert_eq!(reopen_route(&carrier, true), ReopenRoute::CarrierByPath);
+        let base = format!(r"{ROOT}\Users\a.txt");
+        let stream = format!("{base}:Zone.Identifier");
+        assert_eq!(reopen_route(&stream, false), ReopenRoute::StreamOf(&base));
+        // A named stream goes through its file whatever else it is.
+        assert_eq!(reopen_route(&stream, true), ReopenRoute::StreamOf(&base));
+    }
+
+    fn delete(file: &File) -> io::Result<()> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: a live handle and an initialized FILE_DISPOSITION_INFO.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                4,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                mem::size_of_val(&disposition) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Why a carrier is opened by its path: retiring it deletes it, which
+    /// Windows refuses through a handle opened by its file ID, and does
+    /// through the handle the carrier's route opens.
+    #[test]
+    fn windows_deletes_a_carrier_through_its_path_and_not_through_its_file_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("carrier");
+        std::fs::write(&path, [0u8; 4096]).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        // A carrier's access (read, write, read control and DELETE) and
+        // flags (backup semantics, no reparse traversal).
+        let access = 0xc0020000 | 0x10000;
+        let flags = 0x02200080;
+        let identity =
+            super::super::info(&open_recorded(&path, access, flags).unwrap(), 18, 24).unwrap();
+        let volume = File::options()
+            .access_mode(0x80)
+            .share_mode(7)
+            .custom_flags(0x02000000)
+            .open(directory.path())
+            .unwrap();
+        let mut identifier = [0u8; 16];
+        identifier.copy_from_slice(&identity[8..24]);
+        let descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: ExtendedFileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                ExtendedFileId: FILE_ID_128 {
+                    Identifier: identifier,
+                },
+            },
+        };
+        let by_id = |access: u32, share: u32| -> File {
+            // SAFETY: an initialized descriptor and a live directory handle
+            // on the file's volume.
+            let handle = unsafe {
+                OpenFileById(
+                    volume.as_raw_handle(),
+                    &descriptor,
+                    access,
+                    share,
+                    ptr::null(),
+                    flags,
+                )
+            };
+            assert!(
+                !handle.is_null() && handle != INVALID_HANDLE_VALUE,
+                "{}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: sole ownership of the handle just opened.
+            unsafe { File::from_raw_handle(handle) }
+        };
+        let held = by_id(access, 0);
+        assert_eq!(delete(&held).unwrap_err().raw_os_error(), Some(87));
+        drop(held);
+        assert!(std::path::Path::new(&path).exists());
+        // The carrier's route: found by its ID with attribute access alone,
+        // which does not stand in the way of its path's open without sharing.
+        let found = by_id(0x80, 3);
+        let reopened = open_recorded(&path, access, flags).unwrap();
+        assert_eq!(super::super::info(&reopened, 18, 24).unwrap(), identity);
+        delete(&reopened).unwrap();
+        drop(reopened);
+        drop(found);
+        assert!(!std::path::Path::new(&path).exists());
     }
 }

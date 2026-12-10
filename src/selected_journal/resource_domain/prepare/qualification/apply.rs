@@ -130,6 +130,11 @@ fn check_selected_reaching<T: Read + Seek>(
 ) -> Result<[u8; 32]> {
     let mut aggregate = aggregate_pin_hash(algorithm)?;
     let mut rows = n2r_win32::AscendingRanges::new(u64::from(domain.facts.range_count));
+    let shown = n2r_win32::progress::activity(
+        "Reading back what was written",
+        n2r_win32::progress::Unit::Ranges,
+        Some(u64::from(domain.facts.range_count)),
+    );
     while let Some((row, group_end)) = rows.next(|ordinal| {
         domain
             .row(ordinal)
@@ -138,6 +143,7 @@ fn check_selected_reaching<T: Read + Seek>(
         if let Some(end) = group_end {
             reach(target, end);
         }
+        shown.advance(1);
         frame(
             &mut aggregate,
             &SelectedRange {
@@ -565,7 +571,13 @@ impl<'journal, 'domain, 'capture, 'proof, 'scope, 'expected>
                 written.serial
             );
         } else {
+            let shown = n2r_win32::progress::activity(
+                "Writing ReFS in place",
+                n2r_win32::progress::Unit::Ranges,
+                Some(u64::from(ticket.range_count)),
+            );
             for ordinal in 0..u64::from(ticket.range_count) {
+                shown.set(ordinal);
                 if ordinal == u64::from(ticket.range_count) / 2 {
                     n2r_win32::lab_hold::reached("apply-mid-ranges");
                 }

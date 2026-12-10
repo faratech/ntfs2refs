@@ -116,6 +116,63 @@ pub fn committable_bytes() -> io::Result<u64> {
     Ok(memory.ullAvailPageFile)
 }
 
+/// Who holds what Windows has committed, for a refusal that what Windows
+/// can still commit set: the commit charge and limit of the machine, and
+/// the private memory of this process. Where the process holds little of
+/// the charge, other programs (or the system) took it. `None` where Windows
+/// does not say.
+pub fn commit_holders() -> Option<String> {
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: the structure is initialized and its length is set.
+    if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
+        return None;
+    }
+    Some(commit_holders_text(
+        memory.ullTotalPageFile,
+        memory.ullAvailPageFile,
+        own_commit().map(|(now, _)| now),
+    ))
+}
+
+/// The private memory Windows has committed to this process, now and at its
+/// peak, in bytes. `None` where Windows does not say.
+pub fn own_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process and an initialized structure
+    // whose size is given in `cb`.
+    (unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) } != 0)
+        .then_some((
+            counters.PagefileUsage as u64,
+            counters.PeakPagefileUsage as u64,
+        ))
+}
+
+fn commit_holders_text(limit: u64, available: u64, own: Option<u64>) -> String {
+    let charged = limit.saturating_sub(available);
+    match own {
+        Some(own) => format!(
+            "Windows has committed {} of {} MiB, {} MiB of it to this process and {} MiB to other programs and the system",
+            charged >> 20,
+            limit >> 20,
+            own >> 20,
+            charged.saturating_sub(own) >> 20
+        ),
+        None => format!(
+            "Windows has committed {} of {} MiB",
+            charged >> 20,
+            limit >> 20
+        ),
+    }
+}
+
 /// The memory limit set for this process, if one was.
 pub fn memory_limit() -> Option<u64> {
     match COUNTED_FREE_LIMIT.load(Ordering::SeqCst) {
@@ -245,6 +302,22 @@ impl AvailableResources {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn a_commit_refusal_says_who_holds_the_commit() {
+        const MIB: u64 = 1 << 20;
+        // The thin clone's diagnose: 903 MiB held when Windows had about
+        // 512 MiB left of 8,742.
+        assert_eq!(
+            commit_holders_text(8742 * MIB, 512 * MIB, Some(2197 * MIB)),
+            "Windows has committed 8230 of 8742 MiB, 2197 MiB of it to this process and 6033 MiB to other programs and the system"
+        );
+        assert_eq!(
+            commit_holders_text(8742 * MIB, 512 * MIB, None),
+            "Windows has committed 8230 of 8742 MiB"
+        );
+        assert!(commit_holders().is_some_and(|text| text.starts_with("Windows has committed")));
+    }
 
     #[test]
     fn a_limit_counts_one_and_a_half_times_itself_as_free() {

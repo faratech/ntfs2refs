@@ -131,7 +131,13 @@ impl BoundJournalObservation<'_> {
         )?;
         let mut buffers = Buffers::new();
         let format = self.observation.format;
+        let shown_offline = n2r_win32::progress::activity(
+            "Writing ReFS in place",
+            n2r_win32::progress::Unit::Ranges,
+            Some((u64::from(ticket.range_count)) as u64),
+        );
         for ordinal in 0..u64::from(ticket.range_count) {
+            shown_offline.set(ordinal as u64);
             let row = {
                 let mut view = writer.journal_read_view()?;
                 partition_record(&policy, &mut view, format, ticket, ordinal)?

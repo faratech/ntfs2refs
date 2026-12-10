@@ -1289,6 +1289,11 @@ impl PagedSourceFingerprint {
         // frozen state) a lane of its own for each read it kept outstanding.
         // Both are paid for above, as they were for each batch.
         let mut lanes = FrozenLanes::open(source, depth.max(small_depth).saturating_sub(1))?;
+        let shown = n2r_win32::progress::activity(
+            "Reading the source's fingerprint",
+            n2r_win32::progress::Unit::Bytes,
+            Some(self.pins.covered_bytes),
+        );
         let mut flush = |pieces: &mut Vec<Chunk>, frames: &mut Vec<Option<Range>>| -> Result<()> {
             let digests = if crate::parallel_digest::small_reads(pieces) {
                 lanes.digest(source, pieces, small_depth)?
@@ -1306,6 +1311,7 @@ impl PagedSourceFingerprint {
                 }
                 digest.update(&hash)?;
             }
+            shown.advance(pieces.iter().map(|piece| piece.length as u64).sum());
             pieces.clear();
             frames.clear();
             Ok(())
@@ -1549,6 +1555,11 @@ impl PagedSourceFingerprint {
         let mut frames = Vec::new();
         frames.try_reserve_exact(batch)?;
         let mut digest = n2r_win32::sha256_native::Sha256::new()?;
+        let shown = n2r_win32::progress::activity(
+            "Reading the source's fingerprint",
+            n2r_win32::progress::Unit::Bytes,
+            Some(self.pins.covered_bytes),
+        );
         let mut flush = |pieces: &mut Vec<Chunk>, frames: &mut Vec<Option<Range>>| -> Result<()> {
             let digests = digest_chunks(source, pieces)?;
             ensure!(
@@ -1562,6 +1573,7 @@ impl PagedSourceFingerprint {
                 }
                 digest.update(&hash)?;
             }
+            shown.advance(pieces.iter().map(|piece| piece.length as u64).sum());
             pieces.clear();
             frames.clear();
             Ok(())

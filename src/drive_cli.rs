@@ -34,6 +34,9 @@ pub enum ProgressMode {
     Bar,
     /// One JSON row every two seconds, as scripts read it.
     Json,
+    /// One whole line of text every five seconds, as chkdsk shows it (for a
+    /// console behind a pipe, such as the recovery environment's).
+    Text,
     /// No progress.
     None,
 }
@@ -133,6 +136,11 @@ pub struct DriveArgs {
     /// (`plain_consent::agree_to_drop_origin_claims`).
     #[arg(long, hide = true, requires = "windows_boot_volume")]
     pub drop_origin_claims: bool,
+    /// Keeps `status.json` in this directory current with the live progress
+    /// line (set by the running-Windows route in its recovery environment,
+    /// where the console is behind a pipe and a restart may come between).
+    #[arg(long, hide = true)]
+    pub status_directory: Option<PathBuf>,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -638,11 +646,25 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             ProgressMode::Auto => None,
             ProgressMode::Bar => Some(n2r_win32::console::Mode::Bar),
             ProgressMode::Json => Some(n2r_win32::console::Mode::Json),
+            ProgressMode::Text => Some(n2r_win32::console::Mode::Text),
             ProgressMode::None => Some(n2r_win32::console::Mode::None),
         });
+        // The live line, kept in status.json where it was asked for.
+        if let Some(directory) = args
+            .status_directory
+            .as_ref()
+            .filter(|directory| directory.is_dir())
+        {
+            n2r_win32::console::set_status_directory(directory);
+        }
         // Says once if Windows' drive optimization runs during a conversion (#132).
         if args.drive.is_some() || args.recover.is_some() {
             n2r_win32::maintenance_watch::start();
+            // A click in the console window starts no selection while a
+            // volume is checked, converted or recovered: a selection holds
+            // the window's output until a key ends it. The mode is put back
+            // when the program ends (`console::end`).
+            n2r_win32::console::selection_off();
         }
         std::thread::Builder::new()
             .name("ntfs2refs-drive".to_owned())
@@ -1038,6 +1060,19 @@ mod windows {
             .volume_serial
             .map(crate::confirmation::format_volume_serial)
             .context("the volume's serial number could not be read")?;
+        // Shadow copies (a System Restore point, a backup's) refuse the
+        // volume in the recovery environment, after the restart: found
+        // here, before it. Where Windows does not answer, the recovery
+        // environment asks by its own rule.
+        if let Some(volume) = selected.partition.volume_guid_paths.first() {
+            let root = format!("{}\\", volume.trim_end_matches('\\'));
+            if let Some(found) = n2r_win32::vss_observation::observe_catalog(&root)
+                .ok()
+                .and_then(|catalog| catalog.shadow_copies_found())
+            {
+                anyhow::bail!("{letter}: {found}. Nothing was changed.");
+            }
+        }
         let windows = n2r_win32::current_windows_directory()?;
         // The source is the running Windows: its build is the one Windows
         // reports for itself. In the recovery environment the same Windows
@@ -1199,13 +1234,33 @@ mod windows {
                 // What a run needs, and the plain copies of the files WOF
                 // keeps compressed that it makes plain, rounded up per file
                 // to a cluster and given a tenth more for the store's own.
+                let wof_copies = wof_copy_bytes
+                    .saturating_add(wof_copy_bytes / 10)
+                    .saturating_add(64 << 20);
                 let working = crate::same_disk_carve::working_bytes(carve_source, working_kind)
-                    .saturating_add(
-                        wof_copy_bytes
-                            .saturating_add(wof_copy_bytes / 10)
-                            .saturating_add(64 << 20),
-                    );
-                let carve = crate::same_disk_carve::carve_bytes(working);
+                    .saturating_add(wof_copies);
+                // What the volume's own file layout bounds the image by:
+                // its files may be spread out, and every write into the
+                // image takes the 1 MiB block around it (a 10 TB volume's
+                // thin-clone rehearsal outgrew the working storage sized
+                // from its file records alone). A layout that cannot be
+                // read leaves the size from the file records.
+                let layout = n2r_win32::image_layout::scan(
+                    letter,
+                    crate::same_disk_carve::low_region(carve_source.volume, carve_source.records),
+                );
+                let bound = match &layout {
+                    Ok(layout) => {
+                        crate::same_disk_carve::layout_bound(layout, carve_source.records)
+                            .saturating_add(wof_copies)
+                    }
+                    Err(error) => {
+                        println!(
+                            "The file layout of {letter}: could not be read ({error}); the working storage is sized from its file records alone."
+                        );
+                        0
+                    }
+                };
                 let (donor_free, donor_source) = if donor == letter {
                     (windows_space.total_free_bytes, carve_source)
                 } else {
@@ -1221,8 +1276,32 @@ mod windows {
                         },
                     )
                 };
+                let spare = crate::same_disk_carve::spare_within(
+                    crate::same_disk_carve::shrinkable(donor)?,
+                    donor_free,
+                    donor_source,
+                );
+                let carve = crate::same_disk_carve::chosen_carve(working, bound, spare);
                 crate::same_disk_carve::require_room(donor, carve, donor_free, donor_source)?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                if let (Ok(layout), true) = (&layout, bound > working) {
+                    println!(
+                        "{letter}:'s file layout: {} of its streams end in a partial cluster, in {} different 1 MiB blocks, each of which the new file system's image takes whole, and {:.1} GiB of data lie where the new file system puts its own and may be moved. Its working storage may need up to {:.1} GiB, where {:.1} GiB is enough for files that lie close together{}.",
+                        layout.tails,
+                        layout.tail_blocks.saturating_add(layout.unplaced_tails),
+                        gib(layout.low_bytes),
+                        gib(bound),
+                        gib(working),
+                        if carve < bound {
+                            format!(
+                                "; {donor}: can spare {:.1} GiB of it, and the run is given that",
+                                gib(carve)
+                            )
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
                 println!(
                     "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
                     carve_source.records,
@@ -1234,7 +1313,7 @@ mod windows {
                     return Ok(0);
                 }
                 let os_root = format!("{donor}:\\");
-                let directory = crate::same_disk_carve::carve(donor, working, &os_root)?;
+                let directory = crate::same_disk_carve::carve(donor, carve, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
@@ -3615,6 +3694,64 @@ mod tests {
         Cli::try_parse_from(arguments).map(|cli| cli.drive)
     }
     const NONCE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// The command lines the running-Windows route starts in its recovery
+    /// environment, live progress included: a conversion, and a recovery
+    /// (backward too), which must start for the volume to come back.
+    #[test]
+    fn the_recovery_environment_command_lines_parse_with_live_progress() {
+        let live: Vec<String> =
+            crate::running_windows::live_progress_args(std::path::Path::new("D:/n2r-running"))
+                .into_iter()
+                .map(|arg| arg.into_string().unwrap())
+                .collect();
+        let mut conversion: Vec<String> = [
+            "ntfs2refs",
+            "--drive",
+            "C",
+            "--windows-boot-volume",
+            "--yes",
+            "--volume-serial",
+            "1234-ABCD",
+            "--scratch-directory",
+            "D:/n2r-running/conversion",
+        ]
+        .map(String::from)
+        .to_vec();
+        conversion.extend(live.iter().cloned());
+        let parsed = Cli::try_parse_from(&conversion).unwrap().drive;
+        assert_eq!(parsed.progress, Some(ProgressMode::Text));
+        assert!(parsed.status_directory.is_some());
+        for rollback in [false, true] {
+            let mut recovery: Vec<String> = [
+                "ntfs2refs",
+                "--recover",
+                "D:/n2r-running/conversion/run",
+                "--recovery-sha256",
+                NONCE,
+                "--yes",
+            ]
+            .map(String::from)
+            .to_vec();
+            recovery.extend(live.iter().cloned());
+            if rollback {
+                recovery.push("--rollback".into());
+            }
+            let parsed = Cli::try_parse_from(&recovery).unwrap().drive;
+            assert_eq!(parsed.progress, Some(ProgressMode::Text));
+            assert_eq!(parsed.rollback, rollback);
+        }
+    }
+
+    #[test]
+    fn the_recovery_environment_asks_for_whole_lines_and_a_status_file() {
+        let args = parse(&["--progress", "text", "--status-directory", "X:/run"]).unwrap();
+        assert_eq!(args.progress, Some(ProgressMode::Text));
+        assert_eq!(
+            args.status_directory.as_deref(),
+            Some(std::path::Path::new("X:/run"))
+        );
+    }
 
     #[test]
     fn a_review_is_for_a_conversion_of_a_data_volume() {

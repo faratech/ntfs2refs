@@ -468,11 +468,17 @@ fn hash_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
             let mut ready: VecDeque<Span> = VecDeque::new();
             let mut pending: VecDeque<Span> = VecDeque::new();
             let (mut dispatched, mut consumed) = (0u64, 0u64);
+            let shown = n2r_win32::progress::activity(
+                "Reading back what was written",
+                n2r_win32::progress::Unit::Ranges,
+                Some(range_count),
+            );
             let mut rows = 0..range_count;
             loop {
                 let Some(span) = ready.pop_front() else {
                     match rows.next() {
                         Some(ordinal) => {
+                            shown.set(ordinal + 1);
                             let (offset, length) = range(ordinal)?;
                             spans.add(offset, length, &mut |span| {
                                 ready.push_back(span);

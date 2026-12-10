@@ -35,6 +35,11 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value_t = 8)]
         threads: usize,
+        /// A folder of the volume (`\n2r-junk`) whose files' contents are
+        /// not read: a thin clone's, whose large files' data was left out.
+        /// Give the same to the listings that are compared.
+        #[arg(long, value_name = "PATH")]
+        content_not_read_under: Vec<String>,
     },
     /// Compare the listing taken before a conversion with the one taken after.
     Compare {
@@ -61,6 +66,12 @@ enum Command {
         /// this, as for a run that carries the mark over, it is one.
         #[arg(long, conflicts_with = "exact")]
         case_marks_not_carried: bool,
+        /// For a run made with `--drop-origin-claims`: an object whose App
+        /// Control origin claims are gone is counted
+        /// (`origin_claims_dropped`) instead of being a difference. Claims
+        /// that changed or appeared are one all the same.
+        #[arg(long, conflicts_with = "exact")]
+        origin_claims_dropped: bool,
         /// For a run that converted objects to plain files: its ledger
         /// (`plain-conversions.json` in the run's records). The objects it
         /// names are left out of the listing comparison, which is otherwise
@@ -78,9 +89,14 @@ fn main() -> Result<ExitCode> {
             root,
             output,
             threads,
+            content_not_read_under,
         } => {
             #[cfg(windows)]
             {
+                if !content_not_read_under.is_empty() {
+                    volume_manifest::leave_content_unread_under(content_not_read_under)
+                        .map_err(anyhow::Error::msg)?;
+                }
                 let started = std::time::Instant::now();
                 let summary = ntfs2refs::manifest_files::capture(&root, &output, threads, false)?;
                 println!(
@@ -96,7 +112,7 @@ fn main() -> Result<ExitCode> {
             }
             #[cfg(not(windows))]
             {
-                let _ = (root, output, threads);
+                let _ = (root, output, threads, content_not_read_under);
                 anyhow::bail!("listing a volume requires Windows")
             }
         }
@@ -107,11 +123,13 @@ fn main() -> Result<ExitCode> {
             exact,
             short_names_dropped,
             case_marks_not_carried,
+            origin_claims_dropped,
             plain_ledger,
         } => {
             let declared = volume_manifest::Declared {
                 short_names_dropped,
                 case_marks_not_carried,
+                origin_claims_dropped,
             };
             let before = Listing::open(&before)?;
             let after = Listing::open(&after)?;
@@ -143,6 +161,7 @@ fn main() -> Result<ExitCode> {
                     "short_names_as_links": comparison.short_names_as_links,
                     "short_names_dropped": comparison.short_names_dropped,
                     "case_marks_not_carried": comparison.case_marks_not_carried,
+                    "origin_claims_dropped": comparison.origin_claims_dropped,
                     "allowed": comparison.allowed,
                     "differences": comparison.difference_count,
                     "kinds": comparison.difference_kinds,

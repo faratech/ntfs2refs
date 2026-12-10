@@ -458,8 +458,8 @@ logical sizes, and the worker resource measurements.
 `guest\Add-VolumeFeatures.ps1` after the content. These convert: `quota`
 (quotas enforced, with an entry for one user: recorded, not carried over),
 `objectids`
-(a file with an object ID, and a shortcut to a file and to a directory, which
-give their targets one), `manyobjectids` (`-DirectoryEntries` files with object
+(a file and the root directory with an object ID, and a shortcut to a file and
+to a directory, which give their targets one), `manyobjectids` (`-DirectoryEntries` files with object
 IDs, so that the volume's object-ID index outgrows its root), `security`
 (explicit and deny entries, a protected directory, another owner, an audit
 entry), `ea` (extended attributes), `links` (junction and symbolic links),
@@ -834,9 +834,10 @@ partition and lists exactly as before.
 `-ShapeSource <script>` runs a script from `lab\guest` against the source
 before it is listed, to give it objects a fresh Windows does not have:
 `Add-NamedStreams.ps1` (the lab volumes have no named streams),
-`Add-UsedWindowsObjects.ps1` (a tree 25 directories deep, 320 object IDs and
-two shortcuts: the installed Windows has no directory deeper than 16 and an
-object-ID index of one block), and `Add-DirectoryStream.ps1` (a directory
+`Add-UsedWindowsObjects.ps1` (a tree 25 directories deep, 321 object IDs,
+one of them the root directory's, and two shortcuts: the installed Windows
+has no directory deeper than 16 and an object-ID index of one block), and
+`Add-DirectoryStream.ps1` (a directory
 with a named stream, which converts as the same directory's named stream).
 
 `verdict.json` lists every piece of evidence an attempt retains with its size
@@ -936,6 +937,93 @@ began again) and `RUN-ENDED-BEFORE-THE-CUT` (Windows was back before the
 power was to go). A verdict is written however the attempt ends; an error of
 the harness leaves `harness-error` with the error, and `result` has the
 outcome that stood when it happened.
+
+### Rehearsing it without a restart: a thin clone
+
+What refuses a Windows volume in its recovery environment is found there one
+restart at a time (a 10 TB Windows 11 volume, 2026-12: a security
+descriptor, an app execution alias with an object ID, the root directory's
+object ID, each after a restart and twenty minutes). `New-ThinClone.ps1`
+makes a clone of the Windows disk on a dynamic VHDX that the converter can be
+run on in that same Windows, as on an installed Windows on a second disk:
+
+```powershell
+lab\Invoke-ThinCloneRehearsal.ps1 -Stage build -SkipDataUnder '\n2r-junk' -SkipDataOver 1048576
+lab\Invoke-ThinCloneRehearsal.ps1 -Stage diagnose      # as often as it takes
+lab\Invoke-ThinCloneRehearsal.ps1 -Stage convert -ContentNotReadUnder '\n2r-junk'  # once it is clean
+lab\Invoke-ThinCloneRehearsal.ps1 -Stage remove
+```
+
+The clone has the disk's partitions at their places and, of the Windows
+volume, every allocated cluster except the data of the large plain files
+under the directories named (`-SkipDataUnder`, at least `-SkipDataOver`
+bytes, and not compressed, sparse, encrypted, a reparse point, offline,
+temporary or a system file), read from a shadow copy that is deleted again:
+the same file records, indexes, security, object IDs, transaction markers,
+extended attributes, reparse points, logs and geometry. It is made from the
+volume's own bitmap and Windows' mapping of the files left out, so nothing
+of NTFS is parsed and metadata of an unknown kind is copied like any other.
+The data left out reads as zeros. `-PlanOnly` of `New-ThinClone.ps1` says
+what a clone would hold and creates nothing.
+
+`build` also does what the run does before its restart where the user
+agrees: it takes the TEMPORARY mark off, and shrinks the clone's volume to
+whole 64 MiB units (`-PartitionBytes` for the length a run's carve left).
+The shadow copy's own storage file, which the shadow copy holds and the
+volume does not, is removed from the clone, and so is the empty shadow-copy
+storage association it carries (the recovery environment does not see one; a
+run in Windows refuses it). Link tracking (`TrkWks`) is
+stopped while two volumes share a volume object ID, and started again by
+`remove`.
+
+`diagnose` runs `--windows-boot-volume --diagnose` with what the recovery
+environment is told (`--running-windows-build`, `--plain-wof-files`,
+`--drop-origin-claims`) and a working directory of its own; exit 0 is a
+clean rehearsal. It runs with `--defender-exclusion add`: the recovery
+environment has no Defender, and in Windows its scan of every file the run
+opens made the step that asks Windows of each object twenty times slower. A
+run that stopped leaves the volume it built attached; the attempt detaches
+it, and gives the clone its letter back before the next.
+
+`convert` converts a differencing child of the clone (`child.vhdx`; the
+clone is only read), with the same arguments and no `--diagnose`. The child
+is listed with `lab-volume-manifest` before and after, and the listings are
+compared with the run's ledger of what it made plain (`--plain-ledger`) and
+with `--origin-claims-dropped`: the run leaves App Control's origin claims
+behind, as `--drop-origin-claims` asks, and the listing keeps their hash
+(`origin_claims`) apart from the other extended attributes, so an object
+whose claims are gone is counted, and any other change to its attributes is
+still a difference. A listing taken before the listing kept them apart
+holds them in its `extended_attributes`, and is not compared so. Its
+result also gives the run's peak working storage (`working-storage:` lines:
+shadow and run files together), which on its own disk the carve has to hold.
+A listing reads every file's data, the zeros of the files left out too, which
+through the clone's VHDX ran at 80 MB/s for 9.7 TB: `-ContentNotReadUnder
+'\n2r-junk'` lists those files without reading their contents
+(`lab-volume-manifest capture --content-not-read-under`), in both listings
+alike. The child stays attached for a look; the next stage, or `remove`, gives
+it up.
+
+It is a rehearsal, not a qualification. A clone does not show the exclusion
+of a volume on its own disk, the recovery environment's drivers and memory,
+the restart, or anything that depends on the data left out; and what the
+running Windows does to a volume it mounts (objects under `System Volume
+Information`) is on the clone and not on the volume.
+
+### Two small checks from the first conversion on its own disk
+
+- `lab\Test-HeldOutput.ps1 -Converter <ntfs2refs.exe>` converts a small NTFS
+  volume on a VHDX while nobody reads the converter's stdout and stderr, as
+  a console window with text selected in it takes nothing, and says whether
+  the run ended meanwhile and what it said once it was read. A converter
+  from before the output pump stops at its first long line. Written
+  2026-12-09 and not yet run: the machine it was written on was too slow to
+  build the converter again.
+- `lab\Find-ShortNameLinks.ps1 -Root <folder>` lists the short-name links a
+  Windows volume's conversion left below a folder (symbolic links to a
+  sibling in the same directory, named as an 8.3 name), and with `-Remove`
+  removes them, the links only; it never walks into a link. Listed 5,169
+  below this repository after that conversion; `-Remove` has not been run.
 
 ## Storage and preservation
 

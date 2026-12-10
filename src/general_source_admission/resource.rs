@@ -1291,14 +1291,16 @@ impl ResourceSourceContext {
             // before the restart into its recovery environment
             // (`plain_consent::wof_only`): those, and nothing else, are
             // listed, bound and copied through WOF as a data volume's are.
-            // (A data volume's System Volume Information below its immediate
-            // folders is not carried over, and is in the ledger, whether or
-            // not the run takes objects to plain.)
-            let mut plain = if binding.layout_profile
-                != n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
-                || crate::plain_consent::wof_only()
-            {
-                let census = crate::plain_projection::census(&raw)?;
+            // (System Volume Information below its immediate folders is not
+            // carried over, and is in the ledger, on a data volume and on a
+            // Windows volume alike, whether or not the run takes objects to
+            // plain: so every run takes the census.)
+            let mut plain = {
+                let census = crate::plain_projection::census(
+                    &raw,
+                    binding.layout_profile
+                        == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows,
+                )?;
                 let agreed = crate::plain_consent::bind_frozen(&census.list)?;
                 // WOF files made plain grow the volume: refused here, with
                 // the numbers, where that does not fit its free space.
@@ -1356,8 +1358,6 @@ impl ResourceSourceContext {
                         .map_err(anyhow::Error::msg)?,
                 );
                 Some(ledger)
-            } else {
-                None
             };
             // Every object's paths are derived several times below (the
             // short-name plan, the selector's count, the comparison and the
@@ -1732,8 +1732,6 @@ impl ResourceSourceContext {
                 "source_fingerprint_before_native":source_sha,
                 "native_pages_sha256":native.domain().sha256(),
                 "native_observation_origin":native.origin(),
-                "protected_windows_txf_markers":native.windows_txf_markers().map(|proof| proof.audit()),
-                "protected_windows_object_ids":native.windows_object_ids().map(|proof| proof.audit()),
                 "txf":native.txf(),
                 "txf_error":native.txf_error(),
                 "before":native.before(),
@@ -1757,10 +1755,28 @@ impl ResourceSourceContext {
                     "row_marker":"logical_hash status not_read_plain_runs_v1"
                 });
             }
+            // The two audits hold a row for every marker (28,199 TxF markers
+            // on a Windows 11 volume, 2026-12-06): they are written as they
+            // are held, not copied into a JSON tree first.
+            #[derive(Serialize)]
+            struct NativeWitness<'a, T: Serialize, O: Serialize> {
+                #[serde(flatten)]
+                record: &'a serde_json::Value,
+                protected_windows_txf_markers: Option<&'a T>,
+                protected_windows_object_ids: Option<&'a O>,
+            }
             save(
                 output,
                 "source-native-witness.json",
-                &native_witness,
+                &NativeWitness {
+                    record: &native_witness,
+                    protected_windows_txf_markers: native
+                        .windows_txf_markers()
+                        .map(|proof| proof.audit()),
+                    protected_windows_object_ids: native
+                        .windows_object_ids()
+                        .map(|proof| proof.audit()),
+                },
                 &scratch,
                 &mut metadata,
                 &mut reservations,
@@ -2560,8 +2576,21 @@ impl ResourceSourceContext {
                 &mut gates,
                 "internal_replacement_state",
                 replacement_ready,
-                "exact internal roles are excluded only after all independent source obligations close",
+                "exact internal roles are excluded only after all independent source obligations close: this follows the objects, clean-volume, volume-flag, resource and internal-index checks and the unresolved inspection refusals, and is refused with any of them",
             );
+            // Every directory answered as the raw volume holds it, and
+            // refused only because NTFS's own directories wait on the
+            // replacement state: said so, not as directories unanswered.
+            let case_detail = if user_case_matched == directories
+                && raw_directories == directories + internal_directories
+                && !replacement_ready
+            {
+                format!(
+                    "Windows answered all {directories} directories as the raw volume holds them; NTFS's own {internal_directories} directories are decided with the internal replacement state, which is refused"
+                )
+            } else {
+                case_detail
+            };
             gate(
                 &mut gates,
                 "native_directory_case_sensitivity",

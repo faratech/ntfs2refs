@@ -39,7 +39,7 @@ impl ResourceProfile {
                 crate::general_layout::MAX_EXPERIMENTAL_PARTITION_BYTES
             }
             Self::ResourceBoundedV4(Some(admission)) if admission.validate().is_ok() => {
-                i64::MAX as u64
+                crate::general_layout::RESOURCE_BOUNDED_PARTITION_BYTES
             }
             Self::ResourceBoundedV4(_) => 0,
         }

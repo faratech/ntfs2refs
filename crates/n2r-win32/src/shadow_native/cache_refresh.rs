@@ -2028,15 +2028,21 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     // The objects of one depth are set beside one another (`change_objects`):
     // none of them is another's parent, and every depth is finished before
     // the one above it begins.
-    let skip_linked =
-        !recovering && crate::verify_policy::checks_once() && crate::verify_policy::verifies_once();
+    //
+    // A file with other names is set here too, through its held handle,
+    // though the refresh above has set the same through every name. ReFS
+    // marks a file ARCHIVE when the handle its security was changed through
+    // closes, unless that handle has set its attributes since (measured on a
+    // ReFS Dev Drive, build 26300). A run that verifies once left these
+    // files out here: a catalog of a Windows 11 volume, hard-linked into
+    // System32\CatRoot and without ARCHIVE, was ARCHIVE by the capture of
+    // its thin clone, and the conversion stopped.
     super::change_objects(
         input,
         change_payer,
         ordered
             .iter()
             .rev()
-            .filter(|&(_, _, flags)| !(skip_linked && flags & LINKED != 0))
             .enumerate()
             .map(|(ordinal, (index, depth, _))| (ordinal, index, depth)),
         // The basic information read and set.
@@ -2767,6 +2773,107 @@ mod tests {
         };
         let names: Vec<&[String]> = listing_refresh_names(&item).collect();
         assert_eq!(names, vec![&first[..], &others[0][..]]);
+    }
+
+    /// ReFS marks a file ARCHIVE when the handle its security was changed
+    /// through closes, unless that handle has set its attributes since; the
+    /// same information set through every name does not stop it. Why every
+    /// file, one with other names too, is given its basic information through
+    /// its held handle last. Needs a ReFS volume (a Dev Drive will do):
+    /// `N2R_REFS_ROOT=R:\ cargo test -p n2r-win32 --lib -- --ignored
+    /// the_handle_that_set_security`.
+    #[test]
+    #[ignore = "needs a ReFS volume named in N2R_REFS_ROOT"]
+    fn the_handle_that_set_security_sets_the_attributes_last_on_refs() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SetKernelObjectSecurity,
+        };
+        let Some(root) = std::env::var_os("N2R_REFS_ROOT") else {
+            return;
+        };
+        let name = |path: &std::path::Path| -> Vec<String> {
+            vec![path.file_name().unwrap().to_string_lossy().into_owned()]
+        };
+        let sddl: Vec<u16> = "O:BAG:BAD:(A;;FA;;;BA)(A;;FA;;;SY)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: a terminated SDDL string; the descriptor is freed by the
+        // process's end, as a test's.
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        for through_held in [false, true] {
+            let directory = tempfile::tempdir_in(&root).unwrap();
+            let first = directory.path().join("catalog.cat");
+            let other = directory.path().join("linked.cat");
+            std::fs::write(&first, [0u8; 5000]).unwrap();
+            std::fs::hard_link(&first, &other).unwrap();
+            // The held handle's metadata rights, as completion holds it.
+            let held = File::options()
+                .access_mode(0x0010_0000 | 0x80 | 0x100 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000)
+                .share_mode(7)
+                .custom_flags(0x0220_0000)
+                .open(&first)
+                .unwrap();
+            // SAFETY: a live handle with WRITE_OWNER and WRITE_DAC, and the
+            // descriptor converted above: owner, group and DACL.
+            assert_ne!(
+                unsafe { SetKernelObjectSecurity(held.as_raw_handle(), 0x7, descriptor) },
+                0
+            );
+            let components = name(&first);
+            let additional = [name(&other)];
+            let item = Input {
+                components: &components,
+                additional_names: &additional,
+                directory: false,
+                times: [130_000_000_000_000_000; 4],
+                // A file without ARCHIVE, as the catalog was.
+                attributes: 0,
+                security: &[1],
+                expected_api_security: None,
+                extended_attributes: None,
+                reparse: None,
+                case_sensitive: None,
+                payload: &[],
+                expected_length: None,
+                expected_sha256: None,
+                source_offset: None,
+                source_runs: vec![],
+                named_streams: Vec::new(),
+                sparse: None,
+            };
+            if through_held {
+                basic(&held, &item).unwrap();
+            }
+            for path in [&first, &other] {
+                let link = File::options()
+                    .access_mode(0x0010_0180)
+                    .share_mode(7)
+                    .custom_flags(0x0220_0000)
+                    .open(path)
+                    .unwrap();
+                basic(&link, &item).unwrap();
+            }
+            drop(held);
+            let archive = std::fs::metadata(&first).unwrap().file_attributes() & 0x20 != 0;
+            assert_eq!(
+                archive, !through_held,
+                "set through the held handle: {through_held}"
+            );
+        }
     }
 
     #[test]

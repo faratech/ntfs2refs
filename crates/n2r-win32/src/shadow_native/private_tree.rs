@@ -442,7 +442,15 @@ impl PrivateTree {
         let mut tails = Vec::new();
         for (key, target) in std::mem::take(&mut self.sparse_targets) {
             self.before_backing_mutation(crate::target_cluster::bytes())?;
-            let (file, tail) = target.finish(self.files.remove(&key)?)?;
+            // A failure names the stream: one here said only "The parameter
+            // is incorrect" (a carrier opened again by its file ID).
+            let path = target.path.clone();
+            let (file, tail) = target.finish(self.files.remove(&key)?).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("finishing the sparse or carried stream {path:?}: {error}"),
+                )
+            })?;
             if let Some(tail) = tail {
                 tails.push((key.clone(), tail));
             }
@@ -1444,6 +1452,7 @@ impl PrivateTree {
                 ));
             }
         }
+        let payer = self.memory.as_ref().map(|memory| memory.payer());
         // The batch's placeholders, open together (and held open) on this
         // thread before any helper starts.
         let keys: Vec<StreamKey> = ordered.iter().map(|(key, _, _)| key.clone()).collect();
@@ -1464,63 +1473,109 @@ impl PrivateTree {
             }
             work.push((*idx, file));
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get())
-            .min(work.len());
-        let chunk_size = work.len().div_ceil(workers);
         // For each item: its native file identity, the digest of its
         // recorded tail and the digest its caller asked for.
         type Written = (Vec<u8>, Option<String>, Option<String>);
-        let mut results: Vec<Option<io::Result<Written>>> =
-            (0..items.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for chunk in work.chunks_mut(chunk_size) {
-                crate::perf::add_call(crate::perf::Point::ThreadStarts);
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (idx, file) in chunk.iter_mut() {
-                        let item = &items[*idx];
-                        let res = file
-                            .initialize_at_unhashed(item.offset, item.bytes)
-                            .and_then(|_| info(file.metadata_handle(), 18, 24))
-                            .map(|native_file_id| {
-                                let tail = recorded_tail_range(
-                                    item.logical_length,
-                                    item.offset,
-                                    item.bytes.len(),
-                                );
-                                let recorded = tail.map(|(start, stop)| {
-                                    hex::encode(Sha256::digest(&item.bytes[start..stop]))
-                                });
-                                // The same bytes are hashed once.
-                                let asked = match (item.digest_from, tail, &recorded) {
-                                    (Some(from), Some((start, stop)), Some(digest))
-                                        if from == start && stop == item.bytes.len() =>
-                                    {
-                                        Some(digest.clone())
-                                    }
-                                    (Some(from), _, _) => item
-                                        .bytes
-                                        .get(from..)
-                                        .map(|bytes| hex::encode(Sha256::digest(bytes))),
-                                    (None, _, _) => None,
-                                };
-                                (native_file_id, recorded, asked)
-                            });
-                        out.push((*idx, res));
-                    }
-                    out
-                }));
-            }
-            for handle in handles {
-                if let Ok(part) = handle.join() {
-                    for (idx, res) in part {
-                        results[idx] = Some(res);
+        // One item's write: on a helper thread with `prepaid`, under the
+        // workspace paid for it below.
+        let write = |idx: usize,
+                     file: &mut unwritten::PrivatePlaceholder,
+                     prepaid: bool|
+         -> io::Result<Written> {
+            let item = &items[idx];
+            let written = if prepaid {
+                file.initialize_at_unhashed_prepaid(item.offset, item.bytes)
+            } else {
+                file.initialize_at_unhashed(item.offset, item.bytes)
+            };
+            written
+                .and_then(|_| info(file.metadata_handle(), 18, 24))
+                .map(|native_file_id| {
+                    let tail =
+                        recorded_tail_range(item.logical_length, item.offset, item.bytes.len());
+                    let recorded = tail
+                        .map(|(start, stop)| hex::encode(Sha256::digest(&item.bytes[start..stop])));
+                    // The same bytes are hashed once.
+                    let asked = match (item.digest_from, tail, &recorded) {
+                        (Some(from), Some((start, stop)), Some(digest))
+                            if from == start && stop == item.bytes.len() =>
+                        {
+                            Some(digest.clone())
+                        }
+                        (Some(from), _, _) => item
+                            .bytes
+                            .get(from..)
+                            .map(|bytes| hex::encode(Sha256::digest(bytes))),
+                        (None, _, _) => None,
+                    };
+                    (native_file_id, recorded, asked)
+                })
+        };
+        // Where a write is followed by the comparison of its file's complete
+        // mapping (`verify_policy::verifies_once` false: a diagnosis, a
+        // thorough run), that comparison takes a workspace. A helper never
+        // makes a reservation the pass cannot do without: the workspaces are
+        // paid for here, as spare memory, in order, up to the first the
+        // ledger refuses; that item and those after it are written on this
+        // thread once the helpers are done, where what the run holds can be
+        // given up to make room. (The final comparison of placement stopped a
+        // diagnosis of the 10 TB Windows volume where its helpers paid
+        // their own.)
+        let mut paid = Vec::new();
+        let together = if crate::verify_policy::verifies_once() {
+            work.len()
+        } else if let Some(payer) = payer.as_deref() {
+            for (_, file) in &work {
+                let Ok(bytes) = file.mapping_workspace_bytes() else {
+                    break;
+                };
+                match payer.reserve_spare(bytes.unwrap_or(0)) {
+                    Ok(lease) => paid.push(lease),
+                    Err(_) => {
+                        crate::perf::add_call(crate::perf::Point::BatchCut);
+                        break;
                     }
                 }
             }
-        });
+            paid.len()
+        } else {
+            // No ledger: nothing is reserved, by a helper or here.
+            work.len()
+        };
+        let (helped, in_turn) = work.split_at_mut(together);
+        let mut results: Vec<Option<io::Result<Written>>> =
+            (0..items.len()).map(|_| None).collect();
+        if !helped.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |cores| cores.get())
+                .min(helped.len());
+            let chunk_size = helped.len().div_ceil(workers);
+            let write = &write;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in helped.chunks_mut(chunk_size) {
+                    crate::perf::add_call(crate::perf::Point::ThreadStarts);
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (idx, file) in chunk.iter_mut() {
+                            out.push((*idx, write(*idx, file, true)));
+                        }
+                        out
+                    }));
+                }
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        for (idx, res) in part {
+                            results[idx] = Some(res);
+                        }
+                    }
+                }
+            });
+        }
+        drop(paid);
+        for (idx, file) in in_turn.iter_mut() {
+            results[*idx] = Some(write(*idx, file, false));
+        }
         drop(work);
         self.files.end_batch();
         let mut asked = Vec::with_capacity(items.len());

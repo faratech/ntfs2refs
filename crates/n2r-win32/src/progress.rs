@@ -50,6 +50,24 @@ pub enum Unit {
     Streams,
     Bytes,
     Operations,
+    Records,
+    Files,
+    Ranges,
+}
+impl Unit {
+    /// What a count of this unit is called in a live line.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Objects => "objects",
+            Self::Aliases => "aliases",
+            Self::Streams => "streams",
+            Self::Bytes => "bytes",
+            Self::Operations => "steps",
+            Self::Records => "records",
+            Self::Files => "files",
+            Self::Ranges => "ranges",
+        }
+    }
 }
 
 /// Counters are scoped to the current phase/pass. Zero does not establish
@@ -117,11 +135,282 @@ impl Reporter {
         Self(Some(sink))
     }
     pub fn report(&self, update: Update) {
+        // What the live readout shows, whether or not a sink takes it.
+        note_reported(update);
         if let Some(sink) = &self.0 {
             sink.report(update);
         }
     }
     pub fn is_enabled(&self) -> bool {
         self.0.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The live readout's activity: what the run is doing now, counted.
+//
+// A long step opens an [`activity`] (its words, its unit, its total where
+// known) and advances it in the loop it already has; the console's readout
+// (`crate::console`) shows the innermost open activity, or else the last
+// [`Reporter::report`]ed update, with its count, rate and time left. Opening
+// one is a lock and an allocation; advancing it is one relaxed atomic add.
+// Like every value in this module it is diagnostic: nothing reads it to
+// decide anything.
+
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Instant;
+
+struct ActivityState {
+    label: String,
+    unit: Unit,
+    total: AtomicU64,
+    has_total: std::sync::atomic::AtomicBool,
+    completed: AtomicU64,
+    started: Instant,
+    // Its total is an expected time in milliseconds and its count the time
+    // so far: a step that reports nothing of its own (`estimated`).
+    estimated: std::sync::atomic::AtomicBool,
+}
+
+/// The open activities, outermost first.
+static OPEN: Mutex<Vec<Arc<ActivityState>>> = Mutex::new(Vec::new());
+/// The last reported update, when its phase and pass began, and when it came.
+static REPORTED: Mutex<Option<(Update, Instant, Instant)>> = Mutex::new(None);
+/// How long a reported update is shown after the last one came.
+const REPORTED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn open() -> std::sync::MutexGuard<'static, Vec<Arc<ActivityState>>> {
+    OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn note_reported(update: Update) {
+    let mut reported = REPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let started = match &*reported {
+        Some((last, started, _))
+            if last.phase == update.phase
+                && last.pass == update.pass
+                && last.unit == update.unit =>
+        {
+            *started
+        }
+        _ => Instant::now(),
+    };
+    *reported = Some((update, started, Instant::now()));
+    drop(reported);
+    crate::console::ensure_ticker();
+}
+
+/// An open activity; it closes when dropped.
+pub struct ActivityGuard(Arc<ActivityState>);
+
+impl ActivityGuard {
+    /// `count` more done.
+    pub fn advance(&self, count: u64) {
+        self.0.completed.fetch_add(count, Ordering::Relaxed);
+    }
+    /// `count` done in all.
+    pub fn set(&self, count: u64) {
+        self.0.completed.store(count, Ordering::Relaxed);
+    }
+    /// The total, where it is learnt after the activity opened.
+    pub fn set_total(&self, total: u64) {
+        self.0.total.store(total, Ordering::Relaxed);
+        self.0.has_total.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        let mut open = open();
+        if let Some(at) = open.iter().rposition(|state| Arc::ptr_eq(state, &self.0)) {
+            open.remove(at);
+        }
+    }
+}
+
+/// Opens an activity the live readout shows until the guard is dropped:
+/// `label` in words ("Scanning the MFT"), counted in `unit`, of `total`
+/// where it is known.
+pub fn activity(label: impl Into<String>, unit: Unit, total: Option<u64>) -> ActivityGuard {
+    let state = Arc::new(ActivityState {
+        label: label.into(),
+        unit,
+        total: AtomicU64::new(total.unwrap_or(0)),
+        has_total: std::sync::atomic::AtomicBool::new(total.is_some()),
+        completed: AtomicU64::new(0),
+        started: Instant::now(),
+        estimated: std::sync::atomic::AtomicBool::new(false),
+    });
+    open().push(Arc::clone(&state));
+    crate::console::ensure_ticker();
+    ActivityGuard(state)
+}
+
+/// An activity for a step that reports nothing of its own (Windows shrinking
+/// a volume): shown with the time it is expected to take, `expected`,
+/// which the live readout calls an estimate; held at 99% if it runs over.
+pub fn estimated(label: impl Into<String>, expected: std::time::Duration) -> ActivityGuard {
+    let guard = activity(
+        label,
+        Unit::Operations,
+        Some(expected.as_millis().max(1) as u64),
+    );
+    guard.0.estimated.store(true, Ordering::Relaxed);
+    guard
+}
+
+/// [`activity`], where no other is open: for a step that is part of many
+/// (a hash of one file among the working files) and is worth showing only
+/// when nothing that counts the whole is.
+pub fn activity_if_idle(
+    label: impl Into<String>,
+    unit: Unit,
+    total: Option<u64>,
+) -> Option<ActivityGuard> {
+    // The lock is let go before `activity` takes it again.
+    let idle = open().is_empty();
+    idle.then(|| activity(label, unit, total))
+}
+
+/// What the run is doing now, as the live readout shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub label: String,
+    pub unit: Unit,
+    pub completed: u64,
+    pub total: Option<u64>,
+    /// Seconds since this activity (or reported phase and pass) began.
+    pub seconds: f64,
+    /// The count is time and the total an estimate of it ([`estimated`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
+}
+
+impl Snapshot {
+    /// The share done, where there is a total.
+    pub fn fraction(&self) -> Option<f64> {
+        self.total
+            .filter(|total| *total > 0)
+            .map(|total| (self.completed as f64 / total as f64).clamp(0.0, 1.0))
+    }
+    /// Units a second so far.
+    pub fn rate(&self) -> Option<f64> {
+        (self.seconds >= 1.0 && self.completed > 0).then(|| self.completed as f64 / self.seconds)
+    }
+    /// Seconds left at the rate so far, where there is a total.
+    pub fn seconds_left(&self) -> Option<f64> {
+        let total = self.total?;
+        let rate = self.rate()?;
+        Some(total.saturating_sub(self.completed) as f64 / rate)
+    }
+}
+
+/// The innermost open activity, or else the last reported update.
+pub fn current() -> Option<Snapshot> {
+    if let Some(state) = open().last() {
+        return Some(Snapshot {
+            label: state.label.clone(),
+            unit: state.unit,
+            completed: if state.estimated.load(Ordering::Relaxed) {
+                // The time so far, never past the estimate: an estimate is
+                // held at most, not shown as done.
+                let total = state.total.load(Ordering::Relaxed);
+                (state.started.elapsed().as_millis() as u64).min(total.saturating_sub(total / 100))
+            } else {
+                state.completed.load(Ordering::Relaxed)
+            },
+            total: state
+                .has_total
+                .load(Ordering::Relaxed)
+                .then(|| state.total.load(Ordering::Relaxed)),
+            seconds: state.started.elapsed().as_secs_f64(),
+            estimated: state.estimated.load(Ordering::Relaxed),
+        });
+    }
+    let reported = REPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reported
+        .as_ref()
+        .filter(|(_, _, came)| came.elapsed() <= REPORTED_FOR)
+        .map(|(update, started, _)| Snapshot {
+            label: update.phase.label().to_owned(),
+            unit: update.unit,
+            completed: update.completed,
+            total: update.total,
+            seconds: started.elapsed().as_secs_f64(),
+            estimated: false,
+        })
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    // The activity stack is the process's: one test at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_innermost_activity_is_shown_and_the_outer_one_comes_back() {
+        let _held = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let outer = activity("Scanning the MFT", Unit::Records, Some(400));
+        outer.advance(100);
+        outer.advance(20);
+        let now = current().unwrap();
+        assert_eq!(
+            (now.label.as_str(), now.completed, now.total),
+            ("Scanning the MFT", 120, Some(400))
+        );
+        assert_eq!(now.fraction(), Some(0.3));
+        {
+            let inner = activity("Hashing a stream", Unit::Bytes, None);
+            inner.set(4096);
+            let now = current().unwrap();
+            assert_eq!((now.label.as_str(), now.total), ("Hashing a stream", None));
+            assert_eq!(now.fraction(), None);
+            inner.set_total(8192);
+            assert_eq!(current().unwrap().fraction(), Some(0.5));
+        }
+        assert_eq!(current().unwrap().label, "Scanning the MFT");
+        drop(outer);
+    }
+
+    #[test]
+    fn an_estimated_step_counts_its_time_and_is_held_short_of_done() {
+        let _held = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let step = estimated("Shrinking C:", std::time::Duration::from_secs(600));
+        let now = current().unwrap();
+        assert!(now.estimated);
+        assert_eq!(now.total, Some(600_000));
+        assert!(now.completed < 594_000);
+        drop(step);
+        let quick = estimated("Shrinking C:", std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(current().unwrap().completed, 99);
+        drop(quick);
+    }
+
+    #[test]
+    fn rate_and_time_left_follow_the_count() {
+        let snapshot = Snapshot {
+            label: "Writing changed ranges".into(),
+            unit: Unit::Bytes,
+            completed: 300,
+            total: Some(1000),
+            seconds: 10.0,
+            estimated: false,
+        };
+        assert_eq!(snapshot.rate(), Some(30.0));
+        assert_eq!(snapshot.seconds_left(), Some(700.0 / 30.0));
+        let early = Snapshot {
+            seconds: 0.5,
+            ..snapshot.clone()
+        };
+        assert_eq!(early.rate(), None);
     }
 }

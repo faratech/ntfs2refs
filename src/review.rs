@@ -229,8 +229,14 @@ pub(crate) fn volume_fingerprint<R: Read + Seek>(
     let mut digest = Sha256::new();
     digest.update(VOLUME_DOMAIN);
     digest.update(partition_bytes.to_le_bytes());
+    let shown = n2r_win32::progress::activity(
+        "Fingerprinting the whole volume",
+        n2r_win32::progress::Unit::Bytes,
+        Some(partition_bytes),
+    );
     let mut flush = |chunks: &mut Vec<Chunk>| -> Result<()> {
         for (chunk, hash) in chunks.iter().zip(digest_chunks(reader, chunks)?) {
+            shown.advance(chunk.length as u64);
             digest.update(chunk.offset.to_le_bytes());
             digest.update((chunk.length as u64).to_le_bytes());
             digest.update(hash);

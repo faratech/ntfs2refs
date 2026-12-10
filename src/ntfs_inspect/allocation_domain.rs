@@ -557,7 +557,13 @@ pub fn reconcile_allocation_domain<R: Read + Seek>(
         domain,
     };
     let mut previous = None;
+    let shown_files = n2r_win32::progress::activity(
+        "Collecting each file's clusters",
+        n2r_win32::progress::Unit::Files,
+        Some((files.file_count()) as u64),
+    );
     for ordinal in 0..files.file_count() {
+        shown_files.set(ordinal as u64);
         let file = files.file(ordinal)?;
         ensure!(
             file.base_file_reference == 0
@@ -610,7 +616,13 @@ pub fn reconcile_allocation_domain<R: Read + Seek>(
     );
     let mut previous: Option<Interval> = None;
     let mut owners = 0u64;
+    let shown_logical = n2r_win32::progress::activity(
+        "Checking cluster allocation",
+        n2r_win32::progress::Unit::Ranges,
+        Some((logical.len()) as u64),
+    );
     for ordinal in 0..logical.len() {
+        shown_logical.set(ordinal as u64);
         let interval: Interval = logical.get(ordinal)?;
         ensure!(
             logical.key(ordinal)? == key(interval.owner, interval.vcn),
@@ -653,7 +665,13 @@ pub fn reconcile_allocation_domain<R: Read + Seek>(
         "complete logical allocation owner count differs"
     );
     let mut previous_end = 0;
+    let shown_runs = n2r_win32::progress::activity(
+        "Checking cluster allocation",
+        n2r_win32::progress::Unit::Ranges,
+        Some((physical.len()) as u64),
+    );
     for ordinal in 0..physical.len() {
+        shown_runs.set(ordinal as u64);
         let interval: Interval = physical.get(ordinal)?;
         ensure!(
             physical.key(ordinal)? == key(interval.lcn, interval.ordinal)
@@ -687,8 +705,14 @@ pub fn reconcile_allocation_domain<R: Read + Seek>(
     } else {
         Some(physical.get::<Interval>(0)?)
     };
+    let shown_bitmap = n2r_win32::progress::activity(
+        "Reading the volume bitmap",
+        n2r_win32::progress::Unit::Bytes,
+        Some(needed),
+    );
     while offset < needed {
         let count = usize::try_from((needed - offset).min(window.len() as u64))?;
+        shown_bitmap.set(offset);
         bitmap.read_exact(&mut window[..count])?;
         digest.update(&window[..count]);
         let base = offset

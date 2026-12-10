@@ -6,7 +6,7 @@ use n2r_win32::GeneralFrozenPartition;
 
 fn announce_conversion_phase(message: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "Conversion: {message}");
+    let _ = writeln!(n2r_win32::console::stderr(), "Conversion: {message}");
 }
 
 /// Retain the original source admission capability through compact preparation,

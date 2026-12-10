@@ -754,7 +754,7 @@ fn read(
             let (mut stays, mut copied) = (0u64, 0u64);
             // System Volume Information below its immediate folders: not
             // carried over, as the conversion's admission decides it.
-            let mut system = crate::plain_projection::SystemFolders::new(&raw);
+            let mut system = crate::plain_projection::SystemFolders::new(&raw, false);
             let (mut not_carried, mut not_carried_bytes, mut not_carried_allocated) =
                 (0u64, 0u64, 0u64);
             let mut not_carried_example = None;
@@ -1555,6 +1555,8 @@ mod dry_run {
         let work =
             std::path::PathBuf::from(std::env::var("N2R_DRY_RUN_WORK").expect("N2R_DRY_RUN_WORK"));
         fs::create_dir_all(&work).unwrap();
+        // The live readout, as the recovery environment shows it.
+        n2r_win32::console::set_mode(Some(n2r_win32::console::Mode::Text));
         let mut reader = open(&device);
         let length = reader.length;
         let available = n2r_win32::resource_native::observe_available_resources(&work).unwrap();
@@ -1590,7 +1592,7 @@ mod dry_run {
         match crate::ntfs_internal::verify_domain(&mut reader, &raw, &work.join("indexes")) {
             Ok(_) => println!("dry run: internal indexes verified"),
             // The run uses the Windows variant, with a live object-ID witness
-            // this snapshot has none of: a root object ID refuses only here.
+            // this snapshot has none of.
             Err(error) => {
                 println!("internal indexes (data-volume check, not the run's): {error:#}")
             }
@@ -1608,7 +1610,7 @@ mod dry_run {
         // As the run agreed before its restart.
         crate::plain_consent::agree_wof_only();
         crate::plain_consent::agree_to_drop_origin_claims();
-        match crate::plain_projection::census(&raw) {
+        match crate::plain_projection::census(&raw, true) {
             Ok(census) => println!(
                 "dry run: plain census with the WOF-only agreement: {} object(s), {} WOF file(s), {} copies, {} not carried",
                 census.list.len(),

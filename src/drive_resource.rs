@@ -339,6 +339,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
         // Every move asks for the disk's state; its Windows roles are
         // checked every fifteen seconds meanwhile, not at every move.
         n2r_win32::verify_policy::roles_by_time(true);
+        // Its own words on the live line and its own timing lines: the pass
+        // ran for an hour of a 10 TB volume's conversion under the last
+        // step of the inspection before it (2026-12-08).
+        let _timed = n2r_win32::perf::prephase("file-placement");
         let prepass = (|| -> Result<()> {
             let available = n2r_win32::resource_native::observe_available_resources(run)?;
             let scratch = aligned(
@@ -472,14 +476,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // below, instead of at every checkpoint in between.
     if !crate::resource_preparation::recheck_everything() {
         n2r_win32::verify_policy::check_once();
-        // `--verify fast` checks each thing once: the passes that only look
-        // again at what another pass of this run checks are left out.
-        // `--verify thorough` (and `--recheck-everything`) keeps them all,
-        // and so does a diagnosis: it stops once the new volume's metadata
-        // is restored, before the frozen volume is examined, which is where
-        // a conversion makes the checks it leaves out earlier.
-        if verification_policy.is_fast() && mode != crate::execution_mode::ExecutionMode::Diagnose {
-            n2r_win32::verify_policy::verify_once();
+        match verified_once(verification_policy.is_fast(), mode) {
+            VerifiedOnce::Everything => n2r_win32::verify_policy::verify_once(),
+            VerifiedOnce::Placement => n2r_win32::verify_policy::place_once(),
+            VerifiedOnce::Nothing => {}
         }
     }
     let result = (|| -> Result<ConversionOutcome> {
@@ -698,6 +698,31 @@ pub(crate) fn convert_owned_with_provider_commitment(
         Err(error) => eprintln!("Could not close event ledger evidence: {error}"),
     }
     result
+}
+
+/// What a run verifies once (`n2r_win32::verify_policy`).
+#[derive(Debug, PartialEq, Eq)]
+enum VerifiedOnce {
+    /// `verify_once`: the passes that only look again at what another
+    /// pass of the run checks are left out.
+    Everything,
+    /// `place_once`: only where the shadow's extents are placed.
+    Placement,
+    Nothing,
+}
+
+/// `--verify fast` checks each thing once. `--verify thorough` keeps every
+/// check, and so does a diagnosis: it stops once the new volume's metadata
+/// is restored, before the frozen volume is examined, which is where a
+/// conversion makes the checks it leaves out earlier. A diagnosis of a fast
+/// run still places the shadow's extents as the conversion would: the last
+/// comparison of each file's complete mapping ends placement itself.
+fn verified_once(fast: bool, mode: crate::execution_mode::ExecutionMode) -> VerifiedOnce {
+    match (fast, mode) {
+        (false, _) => VerifiedOnce::Nothing,
+        (true, crate::execution_mode::ExecutionMode::Diagnose) => VerifiedOnce::Placement,
+        (true, crate::execution_mode::ExecutionMode::Convert) => VerifiedOnce::Everything,
+    }
 }
 
 fn parse_sha(text: &str) -> Result<[u8; 32]> {
@@ -1420,6 +1445,18 @@ mod bootstrap_budget_tests {
         assert_eq!(fund_observed_handles(base, Some(8)), base);
         assert_eq!(fund_observed_handles(base, Some(1_000_000)), base);
         assert_eq!(fund_observed_handles(base, Some(u64::MAX)), base);
+    }
+
+    #[test]
+    fn a_diagnosis_of_a_fast_run_places_extents_as_the_conversion_would() {
+        use crate::execution_mode::ExecutionMode::{Convert, Diagnose};
+        assert_eq!(verified_once(true, Convert), VerifiedOnce::Everything);
+        // Every other check of the diagnosis is kept; its placement records
+        // no file's whole mapping with every move (87 GB of proofs for the
+        // thin clone of the 10 TB Windows volume).
+        assert_eq!(verified_once(true, Diagnose), VerifiedOnce::Placement);
+        assert_eq!(verified_once(false, Convert), VerifiedOnce::Nothing);
+        assert_eq!(verified_once(false, Diagnose), VerifiedOnce::Nothing);
     }
 
     #[test]

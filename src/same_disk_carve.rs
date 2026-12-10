@@ -128,6 +128,92 @@ pub(crate) fn working_bytes(source: Source, working: Working) -> u64 {
     }
 }
 
+/// What the new file system's metadata takes for each file record: 5.9 GB of
+/// image blocks at the start of the volume for 421,376 records (a 10 TB
+/// Windows 11 volume's thin-clone rehearsal, 2026-12-07).
+const METADATA_PER_RECORD: u64 = 16 << 10;
+
+/// The part of the volume where the new file system puts its own metadata,
+/// and so where a file's data may have to make way for it and be written
+/// elsewhere: what a format allocates to itself ([`room_for_refs`]: 1 GiB and
+/// half a hundredth of the volume) and the metadata its files take, where
+/// file data may stay in the zone it keeps (`zone_policy`); the whole zone
+/// (`keep_free`: a tenth of the volume and 0.6 GiB) and that metadata where
+/// the zone is kept clear. On the 10 TB volume's thin clone, 191,471 pieces
+/// were moved, which took some 33 GB of the image.
+pub(crate) fn low_region(volume: u64, records: u64) -> u64 {
+    let format = if n2r_win32::zone_policy::data_in_zone() {
+        (1u64 << 30).saturating_add(volume / 200)
+    } else {
+        (volume / 10).saturating_add(600 << 20)
+    };
+    format.saturating_add(records.saturating_mul(METADATA_PER_RECORD))
+}
+
+/// The working storage that the volume's own file layout bounds, for a run
+/// that gives its image up (`n2r_win32::image_layout`): the image (every
+/// 1 MiB block around a partial last cluster, what may make way for the new
+/// file system's metadata and be written packed elsewhere, what is written
+/// whole, and that metadata), its capture (what was written into it) and
+/// the run's other files, as [`working_bytes`] counts them (a third of 44 KiB
+/// a record, and 10 GiB).
+///
+/// [`working_bytes`] holds a volume whose files lie close together, as on
+/// the lab's (61.7 GiB). Where they are spread out, the image is larger: the
+/// thin-clone rehearsal of a 10 TB Windows volume, 421,376 records, had 38.7
+/// GiB of image and 9.3 GiB of other files before its capture, where 38 GiB
+/// was carved.
+pub(crate) fn layout_bound(layout: &n2r_win32::image_layout::ImageLayout, records: u64) -> u64 {
+    // A Windows volume converts to 4096-byte ReFS clusters.
+    const CLUSTER: u64 = 4096;
+    let block = n2r_win32::image_layout::IMAGE_BLOCK_BYTES;
+    let metadata = records.saturating_mul(METADATA_PER_RECORD);
+    let whole = layout
+        .resident
+        .saturating_mul(CLUSTER)
+        .saturating_add(layout.whole_bytes);
+    let image = layout
+        .tail_blocks
+        .saturating_add(layout.unplaced_tails)
+        .saturating_mul(block)
+        .saturating_add(layout.low_bytes)
+        .saturating_add(whole)
+        .saturating_add(metadata);
+    let captured = layout
+        .tails
+        .saturating_mul(CLUSTER)
+        .saturating_add(whole)
+        .saturating_add(metadata);
+    let other = records.saturating_mul(15 << 10).saturating_add(10 << 30);
+    image.saturating_add(captured).saturating_add(other)
+}
+
+/// The most a volume that can shrink by `reach` and has `free` bytes free
+/// can be carved by while what has to stay free on it does ([`keep_free`]).
+pub(crate) fn spare_within(reach: u64, free: u64, source: Source) -> u64 {
+    // What has to stay free shrinks with the volume, slower than the carve
+    // grows: the largest carve that leaves it, by halving.
+    let (mut low, mut high) = (0u64, reach.min(free));
+    while low < high {
+        let carve = high - (high - low) / 2;
+        if free.saturating_sub(carve) >= keep_free(source, carve) {
+            low = carve;
+        } else {
+            high = carve - 1;
+        }
+    }
+    low
+}
+
+/// What a run on its own disk is carved: the working storage it is sized
+/// for, and up to what its volume's layout bounds (`bound`) where the
+/// volume can spare that (`spare`, of which an eighth stays), never less
+/// than before. A volume whose files lie close together keeps its carve; one
+/// whose files are spread out is given the room its image may take.
+pub(crate) fn chosen_carve(working: u64, bound: u64, spare: u64) -> u64 {
+    carve_bytes(working).max(bound.min(spare - spare / 8))
+}
+
 /// What has to stay free on the Windows volume once it is shrunk by
 /// `carve`. The new file system keeps a zone at its start for its own
 /// metadata, where no file data may stay, and has that metadata to put
@@ -315,10 +401,28 @@ pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf
     let shrink = partition_size_of(letter).map_or(working_mb, |size| shrink_mb(size, working_mb));
     let working_letter = free_letter('C')?;
     let before_partitions = disk_partitions_of(letter);
+    // Shrinking a full volume moves what is in the way: minutes to hours,
+    // and Windows says nothing until it ends. Its time is estimated as every
+    // byte of the shrunk part read and written once at the disk's measured
+    // speed, which is what the most it moves takes.
+    let label = format!("Shrinking {letter}: by {shrink} MB for the working partition");
+    let shown = match read_speed(letter) {
+        Some(speed) => n2r_win32::progress::estimated(
+            label,
+            shrink_estimate(shrink.saturating_mul(1 << 20), speed),
+        ),
+        None => n2r_win32::progress::activity(label, n2r_win32::progress::Unit::Operations, None),
+    };
     diskpart(&format!(
         "select volume {letter}\r\nshrink desired={shrink} minimum={shrink}\r\n"
     ))
     .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
+    drop(shown);
+    let _shown = n2r_win32::progress::activity(
+        "Creating and formatting the working partition",
+        n2r_win32::progress::Unit::Operations,
+        None,
+    );
     let made = diskpart(&format!(
         "select volume {letter}\r\ncreate partition primary\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\n"
     ));
@@ -397,6 +501,31 @@ pub(crate) fn shrink_mb(size: u64, working_mb: u64) -> u64 {
 }
 
 /// The length of the volume `letter`'s partition, as Windows lists it.
+/// The time a shrink by `bytes` is expected to take at most: each byte read
+/// and written once at `speed` bytes a second, and not less than a minute.
+fn shrink_estimate(bytes: u64, speed: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64((2.0 * bytes as f64 / speed.max(1.0)).max(60.0))
+}
+
+/// How fast the volume reads, in bytes a second: 256 MiB from its middle,
+/// where the cache is least likely to hold it. `None` where it cannot be read.
+fn read_speed(letter: char) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const SAMPLE: u64 = 256 << 20;
+    let size = partition_size_of(letter)?;
+    let mut volume = std::fs::File::open(format!(r"\\.\{letter}:")).ok()?;
+    let start = (size / 2) & !((1 << 20) - 1);
+    volume.seek(SeekFrom::Start(start)).ok()?;
+    let mut buffer = vec![0u8; 4 << 20];
+    let began = std::time::Instant::now();
+    let mut read = 0u64;
+    while read < SAMPLE {
+        volume.read_exact(&mut buffer).ok()?;
+        read += buffer.len() as u64;
+    }
+    Some(read as f64 / began.elapsed().as_secs_f64().max(0.001))
+}
+
 fn partition_size_of(letter: char) -> Option<u64> {
     let root = format!("{letter}:\\");
     n2r_win32::drive_inventory::inventory_drives_readonly()
@@ -551,6 +680,23 @@ pub(crate) fn give_back() -> Result<u8> {
         let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
         copy_records(runs, &kept)?;
         say(format!("The run's records are kept in {}.", kept.display()));
+        // The report the next logon opens was named on the working
+        // partition, which is about to go: it opens from the kept copy.
+        for staging in fs::read_dir(runs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join(crate::running_windows::STAGING_DIRECTORY))
+            .chain([runs.join(crate::running_windows::STAGING_DIRECTORY)])
+        {
+            let Ok(relative) = staging.strip_prefix(runs) else {
+                continue;
+            };
+            let report = kept.join(relative).join("session-result.txt");
+            if report.exists() {
+                let _ = crate::running_windows::open_report_at_logon(&report, true);
+            }
+        }
     }
     let letters: Vec<char> = [working, boot].into_iter().flatten().collect();
     remove(&letters, record.windows_letter).with_context(|| {
@@ -575,13 +721,23 @@ pub(crate) fn give_back() -> Result<u8> {
 
 /// The records of every run under `from` (its JSON, text and log files, not
 /// its images, journal or pages) copied under `to`.
+///
+/// A text record larger than 64 MiB (a refusal's native evidence on one
+/// line, 2026-12-06) is kept as its first 4 MiB, where its reason is, and
+/// says so; a larger JSON record is not kept. A copy an earlier run left
+/// under the same name is never kept in place of a record not copied.
 fn copy_records(from: &Path, to: &Path) -> Result<()> {
+    copy_records_within(from, to, 64 << 20, 4 << 20)
+}
+
+fn copy_records_within(from: &Path, to: &Path, whole: u64, head_bytes: u64) -> Result<()> {
     for entry in walk(from)? {
-        let keep = entry
+        let extension = entry
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "txt" | "log"));
-        if !keep || fs::metadata(&entry)?.len() > 64 << 20 {
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(extension.as_str(), "json" | "txt" | "log") {
             continue;
         }
         let relative = entry.strip_prefix(from)?;
@@ -589,7 +745,26 @@ fn copy_records(from: &Path, to: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&entry, &target)?;
+        let length = fs::metadata(&entry)?.len();
+        if length <= whole {
+            fs::copy(&entry, &target)?;
+        } else if extension == "json" {
+            let _ = fs::remove_file(&target);
+        } else {
+            use std::io::{Read, Write};
+            let mut head = Vec::new();
+            fs::File::open(&entry)?
+                .take(head_bytes)
+                .read_to_end(&mut head)?;
+            let mut file = fs::File::create(&target)?;
+            file.write_all(&head)?;
+            write!(
+                file,
+                "\r\n[ntfs2refs: {} more bytes of this record were not kept; the first {} are above]\r\n",
+                length - head.len() as u64,
+                head.len()
+            )?;
+        }
     }
     Ok(())
 }
@@ -632,6 +807,41 @@ pub(crate) fn require_room(letter: char, carve: u64, free: u64, source: Source) 
 
 #[cfg(test)]
 mod tests {
+    /// The records kept of a run whose refusal outgrew the copy limit
+    /// (2026-12-06): its reason is kept, an earlier run's copy is not.
+    #[test]
+    fn an_oversized_record_keeps_its_head_and_no_earlier_copy_is_left_in_its_place() {
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        let staging = from.path().join("n2r-running");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("converter-output.txt"), "short").unwrap();
+        let refusal = format!("Source preparation refused: why{}", "x".repeat(400));
+        std::fs::write(staging.join("converter-errors.txt"), &refusal).unwrap();
+        std::fs::write(staging.join("evidence.json"), "[".repeat(400)).unwrap();
+        std::fs::write(staging.join("shadow.vhdx"), "image").unwrap();
+        // What an earlier run left in the kept folder.
+        let kept = to.path().join("n2r-running");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("converter-errors.txt"), "an earlier run").unwrap();
+        std::fs::write(kept.join("evidence.json"), "an earlier run").unwrap();
+
+        super::copy_records_within(from.path(), to.path(), 100, 40).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(kept.join("converter-output.txt")).unwrap(),
+            "short"
+        );
+        let errors = std::fs::read_to_string(kept.join("converter-errors.txt")).unwrap();
+        assert!(errors.starts_with(&refusal[..40]), "{errors}");
+        assert!(
+            errors.contains(&format!("{} more bytes", refusal.len() - 40)),
+            "{errors}"
+        );
+        assert!(!kept.join("evidence.json").exists());
+        assert!(!kept.join("shadow.vhdx").exists());
+    }
+
     #[test]
     fn a_partition_not_whole_4_kib_units_is_shrunk_to_whole_64_mib_units() {
         // Lab ns48-c-10tb: C: extended to its maximum less 2 GB.
@@ -736,6 +946,87 @@ The maximum number of reclaimable bytes is: 5070 MB
     #[test]
     fn a_carve_holds_the_working_storage_and_nothing_more() {
         assert_eq!(super::carve_bytes(30 << 30), 30 << 30);
+    }
+
+    /// A 10 TB Windows 11 volume whose files are spread over it (its
+    /// thin-clone rehearsal, 2026-12-07): 38 GiB were sized from its file
+    /// records, and its run had 38.7 GiB of image and 9.3 GiB of other files
+    /// before its capture. Its layout bounds what it may take above that.
+    #[test]
+    fn a_volume_whose_files_are_spread_out_is_given_what_its_layout_bounds() {
+        use super::Working::*;
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        let records = 421_376u64;
+        let source = super::Source {
+            in_use: 9_745_000_000_000,
+            volume: 10_953_173_237_760,
+            records,
+        };
+        // What its file layout said, the low part's bytes and the data
+        // written whole aside.
+        let layout = n2r_win32::image_layout::ImageLayout {
+            records: 383_341,
+            tails: 284_563,
+            tail_blocks: 27_233,
+            resident: 39_389,
+            ..Default::default()
+        };
+        let by_records = super::working_bytes(source, ImageReleased);
+        let bound = super::layout_bound(&layout, records);
+        assert!(by_records < 39 << 30, "{by_records}");
+        // Above what its run held before the capture, with room for it.
+        assert!(bound > (48 << 30) + (7 << 30), "{bound}");
+        assert!(bound < 64 << 30, "{bound}");
+        // What may make way for the new file system's metadata adds itself.
+        let low = n2r_win32::image_layout::ImageLayout {
+            low_bytes: 20 << 30,
+            ..layout
+        };
+        assert_eq!(super::layout_bound(&low, records), bound + (20 << 30));
+        // The run is given it where the volume can spare it; never less
+        // than the file records ask; and as much as it can spare beyond.
+        assert_eq!(super::chosen_carve(by_records, bound, 400 << 30), bound);
+        assert_eq!(super::chosen_carve(by_records, bound, 8 << 30), by_records);
+        assert_eq!(
+            super::chosen_carve(by_records, bound, 48 << 30),
+            (48 << 30) - (6 << 30)
+        );
+        // A volume whose files lie close together keeps its carve.
+        assert_eq!(
+            super::chosen_carve(by_records, by_records / 2, 400 << 30),
+            by_records
+        );
+        // Where file data may stay in the zone, what makes way is what the
+        // new file system takes at the start (some 61 GiB here); where the
+        // zone is kept clear, the whole zone.
+        let low = super::low_region(source.volume, records);
+        assert!(low > 55 << 30 && low < 64 << 30, "{low}");
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
+        assert!(super::low_region(source.volume, records) > source.volume / 10);
+        n2r_win32::zone_policy::rule_for_this_thread(None);
+    }
+
+    /// The most a volume can be carved by leaves what has to stay free on
+    /// it, and a byte more would not.
+    #[test]
+    fn what_a_volume_can_spare_leaves_what_has_to_stay_free() {
+        for zone in [false, true] {
+            n2r_win32::zone_policy::rule_for_this_thread(Some(zone));
+            let source = super::Source {
+                in_use: 24 << 30,
+                volume: 64 << 30,
+                records: 1 << 18,
+            };
+            let free = 40u64 << 30;
+            let spare = super::spare_within(60 << 30, free, source);
+            assert!(spare > 0);
+            assert!(free - spare >= super::keep_free(source, spare));
+            assert!(free - spare - 1 < super::keep_free(source, spare + 1));
+            // Never beyond how far it can shrink.
+            assert_eq!(super::spare_within(spare / 2, free, source), spare / 2);
+            assert_eq!(super::spare_within(60 << 30, 0, source), 0);
+        }
+        n2r_win32::zone_policy::rule_for_this_thread(None);
     }
 
     /// The volume a carve leaves is whole 64 MiB units long, so that the

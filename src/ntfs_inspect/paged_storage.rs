@@ -249,12 +249,23 @@ impl SourceScratch {
             })
             .and_then(|n| n.checked_add(256))
             .context("scratch registry memory overflow")?;
+        // As `lease_ram`: caches are given up while this ledger has no room
+        // (they return what they hold to it), and the limit is the one its
+        // other needed memory is held to. Held to the bare budget, with
+        // caches in it, a run on a machine of 8 GiB refused here after the
+        // whole inspection of a 10 TB volume (2026-12-06).
+        while !self.has_room_for(ram)? {
+            if !n2r_win32::evict::evict_oldest() {
+                break;
+            }
+        }
         // Reserved before this ledger is borrowed: a reservation that finds
         // no room gives up caches, and those return what they hold here.
         let arena_ram = match self.artifact_group() {
             Some(permit) => Some(permit.arena().reserve_ram(ram)?),
             None => None,
         };
+        let limit = self.ram_limit();
         let mut ledger = self.0.borrow_mut();
         ensure!(
             !ledger.poisoned && !ledger.created.contains_key(&pin.path),
@@ -265,8 +276,9 @@ impl SourceScratch {
             .checked_add(ram)
             .context("scratch registry RAM overflow")?;
         ensure!(
-            total <= ledger.budget.ram_bytes,
-            "created scratch identity registry RAM exhausted"
+            total <= limit,
+            "created scratch identity registry RAM exhausted: active={}, requested={ram}, limit={limit}",
+            ledger.ram
         );
         ledger.ram = total;
         ledger.created.insert(
@@ -2214,5 +2226,55 @@ mod cache_tests {
         assert!(scratch.lease_ram_if_room(4096).is_ok());
         assert!(scratch.lease_ram(RAM - before + 100_000).is_ok());
         assert!(store.held().is_none());
+    }
+
+    /// The registry of the files a run creates is memory the run cannot do
+    /// without, as `lease_ram`'s is: caches are given up to make room for
+    /// it. Held to the bare budget with caches in it, a run on a machine of
+    /// 8 GiB refused after the whole inspection of a 10 TB volume (the
+    /// thin-clone rehearsal, 2026-12-06).
+    #[test]
+    fn a_created_file_is_registered_in_room_the_caches_give_up() {
+        let directory = tempfile::tempdir().unwrap();
+        const RAM: u64 = 8 * 1024 * 1024;
+        let scratch = scratch(RAM);
+        let bytes = vec![0x5a_u8; 400_000];
+        let pin = PagedMetadataRange::capture(
+            &directory.path().join("store"),
+            *b"N2RTEST1",
+            &mut bytes.as_slice(),
+            bytes.len() as u64,
+            &scratch,
+        )
+        .unwrap();
+        let store = PagedMetadataRange::open(&pin, &scratch).unwrap();
+        assert!(store.held().is_some());
+        let created = |name: &str| {
+            let path = directory.path().join(name);
+            fs::copy(&pin.path, &path).unwrap();
+            SourcePagePin {
+                path,
+                ..pin.clone()
+            }
+        };
+        // What the run cannot do without fills the ledger to within a few
+        // bytes; the cache holds the rest.
+        let before = scratch.0.borrow().ram;
+        let needed = scratch.lease_ram_if_room(RAM - before - 16).unwrap();
+        scratch.register_created(&created("one"), None).unwrap();
+        assert!(store.held().is_none(), "the cache made room for it");
+        // With nothing left to give up, it is refused, with the numbers.
+        let full = scratch.0.borrow().ram;
+        let rest = scratch.lease_ram_if_room(RAM - full - 16).unwrap();
+        let refused = scratch
+            .register_created(&created("two"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("registry RAM exhausted: active=")
+                && refused.contains(&format!("limit={RAM}")),
+            "{refused}"
+        );
+        drop((rest, needed));
     }
 }

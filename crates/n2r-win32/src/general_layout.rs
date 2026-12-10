@@ -11,6 +11,10 @@ pub const MAX_LIVE_PARTITION_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 /// read budget. Format, tree/data and exact journal-space checks remain separate.
 pub const MAX_EXPERIMENTAL_PARTITION_BYTES: u64 =
     crate::bitmap_streaming::MAX_STREAM_BITMAP_BYTES * 8 * 4096;
+/// A resource-bounded run (`ResourceProfile::ResourceBoundedV4` with a
+/// valid admission) sets no partition bound of its own: what it holds of the
+/// volume is bounded by its admission's budgets, not by the volume's size.
+pub const RESOURCE_BOUNDED_PARTITION_BYTES: u64 = i64::MAX as u64;
 
 /// Requested topology, never native exclusion or write authority. The Windows
 /// profile additionally requires fresh runtime checks that the entire physical
@@ -67,10 +71,28 @@ impl GeneralSourceShadowBinding {
         self.validate_with_resource_profile(None)
     }
 
+    /// The pair a resource-bounded run recorded (its resume intent): the
+    /// identities and geometry every pair is held to, and that run's bound
+    /// on the partition's size, [`RESOURCE_BOUNDED_PARTITION_BYTES`]. The
+    /// admission is not in the record; a resumed run admits its source again
+    /// and holds the pair to it before using it. Held to the live bound, a
+    /// Windows volume past 128 GiB stopped as the first checkpoint of its
+    /// preparation was written (a 10 TB volume's thin-clone rehearsal,
+    /// 2026-12-07).
+    pub fn validate_resource_bounded(&self) -> io::Result<()> {
+        self.validate_within(RESOURCE_BOUNDED_PARTITION_BYTES)
+    }
+
     pub fn validate_with_resource_profile(
         &self,
         resources: Option<crate::attestation::ResourceProfile>,
     ) -> io::Result<()> {
+        self.validate_within(resources.map_or(MAX_LIVE_PARTITION_BYTES, |profile| {
+            profile.maximum_partition_bytes()
+        }))
+    }
+
+    fn validate_within(&self, maximum_partition_bytes: u64) -> io::Result<()> {
         self.source.validate()?;
         self.shadow.validate()?;
         require(
@@ -90,10 +112,7 @@ impl GeneralSourceShadowBinding {
             s.partition_bytes == t.partition_bytes
                 && s.logical_sector_bytes == t.logical_sector_bytes
                 && s.physical_sector_bytes == t.physical_sector_bytes
-                && s.partition_bytes
-                    <= resources.map_or(MAX_LIVE_PARTITION_BYTES, |profile| {
-                        profile.maximum_partition_bytes()
-                    }),
+                && s.partition_bytes <= maximum_partition_bytes,
             "source and shadow geometry exceeds comparison profile",
         )
     }
@@ -400,5 +419,44 @@ mod pair_tests {
         let mut mismatch = pair;
         mismatch.shadow.identity.partition_bytes += 4096;
         assert!(mismatch.validate().is_err());
+    }
+
+    /// A resource-bounded run's record of its pair (its resume intent) is
+    /// held to that run's bound, not the live one: a Windows volume of
+    /// 10 TB (the thin-clone rehearsal, 2026-12-07) stopped as the first
+    /// checkpoint of its preparation was written. What every pair is held
+    /// to still holds.
+    #[test]
+    fn a_resource_bounded_pair_of_ten_terabytes_is_recorded() {
+        let mut pair = GeneralSourceShadowBinding {
+            source: disk(
+                1,
+                "11111111-1111-1111-1111-111111111111",
+                "22222222-2222-2222-2222-222222222222",
+                "33333333-3333-3333-3333-333333333333",
+            ),
+            shadow: disk(
+                2,
+                "44444444-4444-4444-4444-444444444444",
+                "55555555-5555-5555-5555-555555555555",
+                "66666666-6666-6666-6666-666666666666",
+            ),
+        };
+        for data in [&mut pair.source, &mut pair.shadow] {
+            data.identity.disk_bytes = 10_995_116_277_760;
+            data.identity.partition_offset = 227_540_992;
+            data.identity.partition_bytes = 10_953_173_237_760;
+        }
+        assert!(pair.validate().is_err(), "past the live bound");
+        pair.validate_resource_bounded().unwrap();
+        let mut mismatch = pair.clone();
+        mismatch.shadow.identity.partition_bytes -= 4096;
+        assert!(mismatch.validate_resource_bounded().is_err());
+        let mut sectors = pair.clone();
+        sectors.shadow.identity.physical_sector_bytes = 512;
+        assert!(sectors.validate_resource_bounded().is_err());
+        let mut alias = pair;
+        alias.shadow.volume_guid = alias.source.volume_guid.clone();
+        assert!(alias.validate_resource_bounded().is_err());
     }
 }

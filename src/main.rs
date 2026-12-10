@@ -56,7 +56,7 @@ fn output(value: &impl Serialize, destination: Option<&Path>) -> Result<()> {
         file.write_all(b"\n")?;
         file.sync_all()?;
     } else {
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = n2r_win32::console::stdout();
         serde_json::to_writer_pretty(&mut stdout, value)?;
         stdout.write_all(b"\n")?;
     }
@@ -399,14 +399,23 @@ fn run() -> Result<u8> {
     Ok(0)
 }
 fn main() -> ExitCode {
-    // Before anything else, whatever was asked: see DISCLAIMER.md.
+    // From here on no line is written by the thread that prints it: a
+    // window that holds its output (text selected in it) holds no step of a
+    // run (`n2r_win32::console`, the output pump).
+    n2r_win32::console::unblock_output();
+    // Before anything else, whatever was asked: see DISCLAIMER.md. Written
+    // before the arguments are read: what refuses them prints by itself.
     ntfs2refs::disclaimer::print();
-    match run() {
+    n2r_win32::console::flush(None);
+    let code = match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             n2r_win32::console::finish();
-            eprintln!("error: {error:#}");
+            n2r_win32::console::err(&format!("error: {error:#}"));
             ExitCode::FAILURE
         }
-    }
+    };
+    // What was printed is written, and the console is as it was found.
+    n2r_win32::console::end();
+    code
 }

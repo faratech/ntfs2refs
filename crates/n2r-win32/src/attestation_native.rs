@@ -29,8 +29,13 @@ use windows_sys::Win32::{
 
 // winnt.h 10.0.26100.0: PROCESS_TRUST_LABEL_SECURITY_INFORMATION is 0x80.
 // SYSTEM_PROCESS_TRUST_LABEL_ACE is omitted by the older 0x1f projection.
-// Query it explicitly in both API views; preservation comparisons remain exact.
-const COMPLETE_SECURITY_INFORMATION: u32 = 0x1f | 0x80;
+// So are a SACL's resource-attribute ACEs (ATTRIBUTE_SECURITY_INFORMATION,
+// 0x20) and scoped-policy ACEs (SCOPE_SECURITY_INFORMATION, 0x40): Windows 11
+// puts an IMAGELOAD resource attribute on Downloads, which what is saved
+// there inherits (`S:AI(RA;ID;;;;WD;("IMAGELOAD",TU,0x0,1))`, 2026-12-06),
+// and without 0x20 Windows answered their SACL empty. Query them explicitly
+// in both API views; preservation comparisons remain exact.
+const COMPLETE_SECURITY_INFORMATION: u32 = 0x1f | 0x20 | 0x40 | 0x80;
 
 /// A failure while observing one source object, with its MFT record. The
 /// source is observed by file reference, before any path is resolved.
@@ -1799,6 +1804,86 @@ pub(crate) fn metadata_refreshed_cached_volume_header(
 #[cfg(test)]
 mod source_record_tests {
     use super::*;
+
+    /// A file's resource-attribute ACE (Windows 11's IMAGELOAD, on what is
+    /// saved in Downloads) is in Windows' answer only where 0x20 is asked
+    /// for: without it the SACL came back empty and the stored and kernel
+    /// views of 14 objects of a Windows volume differed (2026-12-06).
+    #[test]
+    fn a_resource_attribute_is_answered_only_when_it_is_asked_for() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SetKernelObjectSecurity,
+        };
+        const ATTRIBUTE: u32 = 0x20;
+        assert_eq!(COMPLETE_SECURITY_INFORMATION & 0x60, 0x60);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("downloaded.bin");
+        std::fs::write(&path, b"saved from a browser")?;
+        // READ_CONTROL | WRITE_DAC: a resource attribute is set and read
+        // with these; no SACL right is needed.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x0002_0000 | 0x0004_0000)
+            .open(&path)?;
+        let sddl: Vec<u16> = "S:(RA;;;;;WD;(\"IMAGELOAD\",TU,0x0,1))\0"
+            .encode_utf16()
+            .collect();
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: NUL-terminated SDDL; the out-pointer lives through the call.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: live handle opened with WRITE_DAC; the descriptor is the
+        // one just converted, freed below.
+        let set = unsafe { SetKernelObjectSecurity(raw(&file), ATTRIBUTE, descriptor) };
+        let error = io::Error::last_os_error();
+        // SAFETY: allocated by the conversion above.
+        unsafe { LocalFree(descriptor) };
+        if set == 0 {
+            return Err(error);
+        }
+        let ask = |information: u32| -> io::Result<Vec<u8>> {
+            let mut bytes = vec![0u64; 512];
+            let mut used = 0;
+            // SAFETY: live handle; bounded aligned output.
+            if unsafe {
+                GetKernelObjectSecurity(
+                    raw(&file),
+                    information,
+                    bytes.as_mut_ptr().cast(),
+                    4096,
+                    &mut used,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the call initialized `used` bytes of the buffer.
+            Ok(
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), used as usize) }
+                    .to_vec(),
+            )
+        };
+        // The SACL, and its first ACE's type: 0x12, a resource attribute.
+        let first_sacl_ace = |sd: &[u8]| {
+            let offset = u32::from_le_bytes(sd[12..16].try_into().unwrap()) as usize;
+            (offset != 0 && u16::from_le_bytes([sd[offset + 4], sd[offset + 5]]) > 0)
+                .then(|| sd[offset + 8])
+        };
+        assert_eq!(first_sacl_ace(&ask(ATTRIBUTE)?), Some(0x12));
+        // Owner, group and DACL only: no SACL, so no resource attribute.
+        assert_eq!(first_sacl_ace(&ask(0x07)?), None);
+        Ok(())
+    }
 
     #[test]
     fn a_source_observation_failure_names_its_file_record() {

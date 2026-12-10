@@ -2,8 +2,19 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use ntfs2refs::resource_partition_alpha::PreparedOfflineOutcome;
+    // No line is written by the thread that prints it, and a click in this
+    // window starts no selection: a window that held its output held a
+    // conversion for 17 hours (2026-12-08). The start script restarts the
+    // machine when this program ends, so its end does not wait for a window
+    // that still holds output.
+    n2r_win32::console::unblock_output();
+    n2r_win32::console::selection_off();
+    n2r_win32::console::end_within(std::time::Duration::from_secs(5));
     // On the console of the minimal Windows, before anything else.
     ntfs2refs::disclaimer::print();
+    n2r_win32::console::flush(Some(std::time::Duration::from_secs(5)));
+    // A whole line every few seconds, as chkdsk shows it, for every step.
+    n2r_win32::console::set_mode(Some(n2r_win32::console::Mode::Text));
     let outcome = std::thread::Builder::new()
         .name("cold-prepared-conversion".into())
         .stack_size(ntfs2refs::resource_partition_alpha::WORKER_STACK_BYTES)
@@ -14,18 +25,21 @@ fn main() -> std::process::ExitCode {
                 anyhow::anyhow!("offline worker panicked; keep recovery boot and all artifacts")
             })?
         });
+    n2r_win32::console::finish();
     // The start script of the recovery image restarts the machine on these
     // two codes and keeps its console open on every other.
-    match outcome {
+    let code = match outcome {
         Ok(PreparedOfflineOutcome::Finished) => std::process::ExitCode::SUCCESS,
         Ok(PreparedOfflineOutcome::ReturnedToNtfs) => {
             std::process::ExitCode::from(n2r_win32::recovery_image::RUNNER_EXIT_RETURNED_TO_NTFS)
         }
         Err(error) => {
-            eprintln!("Error: {error:?}");
+            n2r_win32::console::err(&format!("Error: {error:?}"));
             std::process::ExitCode::FAILURE
         }
-    }
+    };
+    n2r_win32::console::end();
+    code
 }
 #[cfg(not(windows))]
 fn main() {

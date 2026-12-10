@@ -758,7 +758,9 @@ pub(crate) fn ordinary_user_issues_windows(
     resources: n2r_win32::tree_resources::SourceResourceAdmission,
     aliases: &crate::boot_alias::WindowsAliasDomain,
 ) -> Result<Vec<String>> {
-    ordinary_user_issues_scoped(source, file, resources, Some(aliases), None, None, false)
+    // A Windows volume's System Volume Information below its immediate
+    // folders is not carried over, as a dedicated data volume's is not.
+    ordinary_user_issues_scoped(source, file, resources, Some(aliases), None, None, true)
 }
 
 fn require_inspection_budget(
@@ -815,15 +817,15 @@ fn ordinary_user_issues_scoped(
     } else {
         user_paths(source, file).ok()
     };
-    // What a data volume carries of System Volume Information, decided
-    // here, where the check before the freeze and the admission at it both
-    // see it, and not first by the native construction after the freeze.
-    // An object below its immediate folders is not carried over: what it
-    // holds is not asked about, only whether Data Deduplication's files
-    // still need it. (A Windows volume's system folders are the boot
-    // route's own.)
+    // What a volume carries of System Volume Information, decided here,
+    // where the check before the freeze and the admission at it both see
+    // it, and not first by the native construction after the freeze. An
+    // object below its immediate folders is not carried over: what it holds
+    // is not asked about, only whether Data Deduplication's files still need
+    // it. A Windows volume's paths are its canonical ones, and such an
+    // object's short names are not carried either (`boot_alias`).
     let mut split_system_names = None;
-    if let Some(paths) = paths.as_deref().filter(|_| aliases.is_none()) {
+    if let Some(paths) = paths.as_deref() {
         match super::system_not_carried(paths, file) {
             Ok(false) => {}
             Ok(true) if leaves_system_out => {

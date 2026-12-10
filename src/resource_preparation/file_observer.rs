@@ -569,7 +569,7 @@ impl PreparationObserver for FilePreparationObserver {
                 .unwrap_or_else(|| "unknown".into())
         };
         let allocated = sample.map(|sample| sample.backing_file.allocation_bytes);
-        let mut out = std::io::stdout().lock();
+        let mut out = n2r_win32::console::stdout();
         // Human progress is advisory, not an additional refusal/write gate.
         let _ = writeln!(
             out,

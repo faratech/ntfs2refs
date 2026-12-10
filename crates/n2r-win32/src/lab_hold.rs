@@ -134,7 +134,7 @@ pub fn reached(point: &'static str) {
         return;
     }
     {
-        let mut out = io::stdout().lock();
+        let mut out = crate::console::stdout();
         let _ = writeln!(
             out,
             "{{\"kind\":\"lab-hold-v1\",\"point\":\"{point}\",\"pid\":{}}}",

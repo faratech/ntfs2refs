@@ -376,8 +376,17 @@ impl NativeRequestDomain for PagedObservationRequest<'_> {
                 "Windows object-ID selector does not belong to the retained Windows source"
             );
             self.source.with_file(index as u64, |file| {
-                if file.record_number < 16 {
-                    return Ok(None);
+                use crate::object_id_disposition::{Holder, holder};
+                // `$Volume`'s is the volume's own identity, matched against
+                // the index alone; the root directory's is observed like a
+                // file's.
+                match holder(file) {
+                    None | Some(Ok(Holder::Volume)) => return Ok(None),
+                    Some(Ok(Holder::Root | Holder::Ordinary)) => {}
+                    Some(Err(why)) => anyhow::bail!(
+                        "FILE {} has an object ID that is not carried over or kept: {why}",
+                        file.record_number
+                    ),
                 }
                 let mut attributes = file
                     .attributes
@@ -387,10 +396,7 @@ impl NativeRequestDomain for PagedObservationRequest<'_> {
                     return Ok(None);
                 };
                 ensure!(
-                    file.base_file_reference == 0
-                        && file.metadata_role
-                            == crate::ntfs_inspect::MetadataRole::OutsideExtendCandidate
-                        && attributes.next().is_none()
+                    attributes.next().is_none()
                         && attribute.resident
                         && attribute.name_utf16.is_empty()
                         && attribute.flags == 0
@@ -814,18 +820,15 @@ fn compare_domain_with_header(
                 .after
                 .as_ref()
                 .context("native metadata after absent")?;
-            let check_metadata = if windows_paths {
-                crate::ntfs_source_view::check_metadata_windows_with_limit
-            } else {
-                crate::ntfs_source_view::check_metadata_with_limit
-            };
-            timestamps = Some(check_metadata(
-                file_view,
+            // The projection holds the object again to the same view.
+            timestamps = Some(crate::ntfs_source_view::check_observed_metadata(
+                &file,
                 geometry.serial_number,
                 &descriptor,
                 before,
                 after,
                 admission.budget.max_row_bytes,
+                windows_paths,
             )?);
             security_view = Some(crate::ntfs_source_view::check_security_views_with_limit(
                 &descriptor,

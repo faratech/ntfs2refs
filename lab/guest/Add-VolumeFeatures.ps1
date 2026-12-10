@@ -43,6 +43,31 @@ function ObjectId([string]$path) {
     $text = & fsutil.exe objectid query $path 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and $text -match 'Object ID\s*:\s*([0-9a-fA-F]+)') { $Matches[1] } else { $null }
 }
+# Gives a file or a directory (the root too, which fsutil cannot open) an
+# object ID, as link tracking does.
+function New-ObjectId([string]$path) {
+    if (-not ('N2RLabObjectId' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class N2RLabObjectId {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputSize, byte[] output, uint outputSize, out uint returned, IntPtr overlapped);
+    public static void Create(string path) {
+        // GENERIC_WRITE, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS; FSCTL_CREATE_OR_GET_OBJECT_ID.
+        using (SafeFileHandle handle = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "opening " + path);
+            byte[] output = new byte[64]; uint returned;
+            if (!DeviceIoControl(handle, 0x000900C0, IntPtr.Zero, 0, output, 64, out returned, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "giving " + path + " an object ID");
+        }
+    }
+}
+'@
+    }
+    [N2RLabObjectId]::Create($path)
+}
 function Write-DenseFixture([string]$Path, [long]$Bytes, [switch]$Compressed) {
     if (-not ('N2RLabDenseFile' -as [type])) {
         # Windows PowerShell's .NET File.Open rejects named stream paths.
@@ -208,37 +233,23 @@ foreach ($feature in $Features) {
             # (fsutil cannot open a directory to give it one; a shortcut may.)
             $null = New-Item -ItemType Directory -Path "$dir\shortcut target directory" -Force
             $link = $shell.CreateShortcut("$dir\shortcut to a directory.lnk"); $link.TargetPath = "$dir\shortcut target directory"; $link.Save()
+            # The root directory gets one when a shortcut points at the
+            # drive (a Windows 11 volume's C:\, 2026-12-06).
+            New-ObjectId "$drive\"
             $made[$feature] = [ordered]@{ explicit = (ObjectId "$dir\has-object-id.bin"); shortcut_target_before = $before
-                shortcut_target_after = (ObjectId "$dir\shortcut-target.txt"); shortcut_directory_after = (ObjectId "$dir\shortcut target directory") }
+                shortcut_target_after = (ObjectId "$dir\shortcut-target.txt"); shortcut_directory_after = (ObjectId "$dir\shortcut target directory")
+                root = (ObjectId "$drive\") }
         }
         'manyobjectids' {
             # Enough object IDs for the volume's object-ID index to outgrow
             # its root: what a volume has after years of shortcuts.
-            Add-Type -TypeDefinition @'
-using System; using System.ComponentModel; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
-public static class N2RLabObjectId {
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputSize, byte[] output, uint outputSize, out uint returned, IntPtr overlapped);
-    public static void Create(string path) {
-        // GENERIC_WRITE, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS; FSCTL_CREATE_OR_GET_OBJECT_ID.
-        using (SafeFileHandle handle = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "opening " + path);
-            byte[] output = new byte[64]; uint returned;
-            if (!DeviceIoControl(handle, 0x000900C0, IntPtr.Zero, 0, output, 64, out returned, IntPtr.Zero))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "giving " + path + " an object ID");
-        }
-    }
-}
-'@
             $null = New-Item -ItemType Directory -Path $dir -Force
             $small = Bytes 24
             foreach ($i in 0..($DirectoryEntries - 1)) {
                 $path = '{0}\with-id-{1:d6}.dat' -f $dir, $i
-                [IO.File]::WriteAllBytes($path, $small); [N2RLabObjectId]::Create($path)
+                [IO.File]::WriteAllBytes($path, $small); New-ObjectId $path
             }
-            foreach ($i in 0..49) { $sub = '{0}\directory-{1:d2}' -f $dir, $i; $null = New-Item -ItemType Directory -Path $sub -Force; [N2RLabObjectId]::Create($sub) }
+            foreach ($i in 0..49) { $sub = '{0}\directory-{1:d2}' -f $dir, $i; $null = New-Item -ItemType Directory -Path $sub -Force; New-ObjectId $sub }
             $made[$feature] = "$DirectoryEntries files and 50 directories with object IDs; one is $(ObjectId ('{0}\with-id-{1:d6}.dat' -f $dir, 0))"
         }
         'security' {

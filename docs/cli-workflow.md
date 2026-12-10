@@ -494,10 +494,12 @@ plain silently. This version converts:
   the reads may hold the volume open: the run asks for it to be closed and
   waits up to 5 minutes for the lock, naming what holds it.
 
-What a data volume keeps in `System Volume Information` below that folder's
-own folders (a chkdsk log, Data Deduplication's chunk store) is Windows' own,
-and is not carried over: the folder, its own files and the folders directly
-in it are made, those folders empty. It is not a conversion and needs no
+What a data volume or a Windows volume keeps in `System Volume Information`
+below that folder's own folders (a chkdsk log, Data Deduplication's chunk
+store, System Restore's caches under `SPP`) is Windows' own, and is not
+carried over: the folder, its own files and the folders directly in it are
+made, those folders empty. On a Windows volume such an object's 8.3 names
+are not carried either. It is not a conversion and needs no
 answer. The check says how many such objects there are, and their bytes; the
 conversion records each in `plain-conversions.json`
 (`system_volume_information_not_carried`: its names, what it counted, and
@@ -794,6 +796,16 @@ leaves the boot order and the machine starts the converted Windows.
   environment, which recovers the same way.
 - **If the volume needs a person:** the environment keeps its entry first and
   stops at a command prompt that says so.
+- **The window while it runs:** a click in a Windows console selects text,
+  and a console holds its output for as long as text is selected in it. A
+  conversion once stood still for 17 hours behind such a click, its output
+  backed up through the pipes to the converter. The run now turns selection
+  by a click off for its length, and nothing it prints is written by the
+  thread that prints it: a window that takes no output (a selection begun
+  from its menu, Pause) holds no step of the run. When the window takes
+  output again it says for how long it was held, and how many progress lines
+  it did not show; the run's files have every line, and `status.json` there
+  carries `output_held_seconds` meanwhile.
 - **`--diagnose`:** works the same way and leaves the volume NTFS.
 - **Files WOF keeps compressed** (CompactOS, `compact /exe`, and some of
   servicing's logs): ReFS has no WOF. Before it changes anything the run asks
@@ -848,8 +860,12 @@ anything changes it says how much it needs and asks:
   has no geometry shrink to make, and `--diagnose` can run).
   Its size follows the number of file records of `C:` (44 KiB each and
   10 GiB; about 17 GiB for a volume of 150,000 files with `--verify fast`), not
-  the bytes in use. `C:` must keep free besides what the new file system needs
-  on it (`--check` of a data volume shows the rule).
+  the bytes in use. That holds a volume whose files lie close together. The
+  run also reads `C:`'s file layout: every write into the new file system's
+  image takes the 1 MiB block around it, so where files are spread out (their
+  partial last clusters in many blocks) it may need more, and it takes up to
+  that where `C:` can spare it, saying so. `C:` must keep free besides what the
+  new file system needs on it (`--check` of a data volume shows the rule).
 - It starts the recovery environment from the machine's own EFI partition:
   two entries in Windows' boot store (the environment's image on the working
   partition, and a loader for it as the boot manager's default, with no
@@ -1065,7 +1081,7 @@ differences it accepts.
 | `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
 | `--target-cluster-bytes 4096\|65536` | ReFS cluster size |
 | `--target-format dev-drive\|standard` | How Windows formats the new file system; standard is the default on Windows Server, dev-drive elsewhere |
-| `--progress auto\|bar\|json\|none` | How progress is shown: at a console a bar with the time left, redrawn in place (a range at first, one figure once the run's pace is known); where the output is redirected one JSON row every two seconds, as before. `auto`, the default, chooses between the two. Under the bar the run's timing lines are left out; `N2R_TIMING=1` prints them |
+| `--progress auto\|bar\|json\|text\|none` | How progress is shown: at a console a bar with the time left, redrawn in place (a range at first, one figure once the run's pace is known); where the output is redirected one JSON row every two seconds, as before. `auto`, the default, chooses between the two. `text` prints one whole line every five seconds and whenever the step changes, as chkdsk does, for example `ntfs2refs [2/13] Inspecting NTFS` then `Scanning the MFT: 1,040,000 of 9,000,000 records (11%), 52,000/s, about 3 min left` and the time elapsed; the running-Windows route uses it in its recovery environment, whose console is behind a pipe. Each long step counts what it does (MFT records, files, ranges, bytes) and its time left comes from its own rate; Windows' shrink of the volume before the restart, which reports nothing, shows a time estimated from the disk's measured read speed and says it is an estimate. In every mode the console's title carries the same line. Under the bar the run's timing lines are left out; `N2R_TIMING=1` prints them |
 | `--explain` | Says why as well as what before the question: what the verification proves, what is left to Windows, where the recovery records are. Without it the run prints the volume, the target, the mode, the verification and the way back only |
 | `--defender-exclusion add\|skip` | Excludes this program's process from Microsoft Defender scanning until the run ends, or not; without it a run at a terminal asks. See "Microsoft Defender" |
 | `--short-names refuse\|drop` | What to do with a data volume's 8.3 short names: convert without them and keep a list (the default; said before the question), or refuse the volume |
@@ -1170,7 +1186,12 @@ plain").
   The converted volume is verified in full after the changes are written, in
   both modes. A diagnosis (`--diagnose`) leaves nothing out: it stops before
   the new volume is examined, which is where a conversion makes the checks it
-  leaves out earlier. A partition on the disk of the running Windows never
+  leaves out earlier. The one exception is the placement of the new volume's
+  extents, which a diagnosis of a `--verify fast` run makes as that
+  conversion does: the comparison of each file's complete mapping that ends
+  placement is made in a diagnosis too, and recording every file's whole
+  mapping with every move of it took 87 GB and 72 minutes on a 10 TB volume
+  of fragmented files. A partition on the disk of the running Windows never
   leaves anything out either. A recovery (`--recover`) makes every check a
   recovery makes, and makes an identical one once while it holds what it
   checks: it hashes the journal and its working files in full once, reads
@@ -1303,6 +1324,11 @@ listings in memory. The path enumeration also grows with the file count.
 It costs two full reads of the volume. What a conversion is meant to change
 is accepted and counted (the NTFS compression flag, what Windows keeps in
 `System Volume Information`, whether carried over or not, and on a Windows volume each 8.3 name as a link).
+What the run said it leaves behind is counted apart when it is gone, and
+nothing else: 8.3 names with `--short-names drop`, and App Control's origin
+claims with `--drop-origin-claims` (the listing hashes those claims apart
+from the other extended attributes, which must still be equal; by hand,
+`lab-volume-manifest compare ... --origin-claims-dropped`).
 A program that writes to the volume between the first listing and the start
 of the conversion shows as a difference, so close what uses the volume first.
 

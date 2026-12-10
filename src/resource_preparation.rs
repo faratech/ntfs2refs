@@ -347,14 +347,14 @@ pub(crate) trait PreparationObserver {
         Ok(())
     }
     fn note(&mut self, value: &serde_json::Value) -> Result<()> {
-        let mut out = std::io::stdout().lock();
+        let mut out = n2r_win32::console::stdout();
         serde_json::to_writer(&mut out, value)?;
         out.write_all(b"\n")?;
         out.flush()?;
         Ok(())
     }
     fn incomplete_events(&mut self, phase: &'static str, events: &mut Vec<NativeEvent>) {
-        let mut out = std::io::stderr().lock();
+        let mut out = n2r_win32::console::stderr();
         let written = serde_json::to_writer(&mut out, &serde_json::json!({
             "kind":"resource-preparation-incomplete-native-events", "phase":phase,"events":events
         })).and_then(|_| out.write_all(b"\n").map_err(serde_json::Error::io))
@@ -367,7 +367,7 @@ pub(crate) trait PreparationObserver {
 pub(crate) struct StdoutObserver;
 impl PreparationObserver for StdoutObserver {
     fn native_events(&mut self, phase: &'static str, events: &mut Vec<NativeEvent>) -> Result<()> {
-        let mut out = std::io::stdout().lock();
+        let mut out = n2r_win32::console::stdout();
         serde_json::to_writer(
             &mut out,
             &serde_json::json!({"kind":"resource-native-events","phase":phase,"events":events}),

@@ -479,10 +479,23 @@ pub fn hash_next(
     let mut hash = Hasher::new(algorithm)?;
     let mut buffer = vec![0; length.min(BLAKE3_BUFFER as u64) as usize];
     let mut left = length;
+    // A long read is shown live where nothing else counts the whole.
+    let shown = (length >= 32 << 20)
+        .then(|| {
+            crate::progress::activity_if_idle(
+                "Reading and hashing",
+                crate::progress::Unit::Bytes,
+                Some(length),
+            )
+        })
+        .flatten();
     while left > 0 {
         let count = left.min(buffer.len() as u64) as usize;
         reader.read_exact(&mut buffer[..count])?;
         hash.update(&buffer[..count])?;
+        if let Some(shown) = &shown {
+            shown.advance(count as u64);
+        }
         left -= count as u64;
     }
     hash.finish()

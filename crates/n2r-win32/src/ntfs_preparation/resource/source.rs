@@ -379,7 +379,10 @@ impl OpenedFile<'_> {
     ) -> io::Result<LeasedMoveObservation> {
         let source = &mut self.source;
         require(!source.poisoned, "NTFS source poisoned; no retry")?;
-        source.revalidate()?;
+        {
+            let _timed = crate::perf::scope(crate::perf::Point::MoveRoute);
+            source.revalidate()?;
+        }
         let count = u64::from(request.cluster_count);
         let cluster = u64::from(source.geometry.cluster_bytes);
         let end = request
@@ -422,11 +425,13 @@ impl OpenedFile<'_> {
         let memory = source
             .payer
             .reserve(memory::move_bytes(source.budget, window)?)?;
+        let timed = crate::perf::scope(crate::perf::Point::MoveMap);
         let id = file_storage::file_id_info(&self.file)?;
         identity_matches(&id, &self.identity, source.geometry.ntfs_serial)?;
         let info = information(&self.file)?;
         ordinary(info, self.eof, source.binding.identity.partition_bytes)?;
         let before_map = capture(&self.file, source.budget)?;
+        drop(timed);
         validate(&before_map, info, source.geometry, source.budget)?;
         require(
             maps_to(
@@ -437,6 +442,7 @@ impl OpenedFile<'_> {
             ),
             "actual complete NTFS map differs from requested source LCN",
         )?;
+        let timed = crate::perf::scope(crate::perf::Point::MoveWindow);
         let destination = bitmap_window_native::capture(
             &source.volume,
             bitmap_window::Request {
@@ -447,6 +453,7 @@ impl OpenedFile<'_> {
             &[0; 8],
             window,
         )?;
+        drop(timed);
         require(
             destination.allocated_clusters() == 0,
             "actual NTFS destination window is not entirely free",
@@ -460,13 +467,19 @@ impl OpenedFile<'_> {
             }),
             errors: Vec::new(),
         };
-        before_submit(memory::complete_proof_bound(
-            source.budget,
-            request,
-            &before,
-            destination.proof(),
-        )?)?;
-        source.revalidate()?;
+        {
+            let _timed = crate::perf::scope(crate::perf::Point::MoveSpace);
+            before_submit(memory::complete_proof_bound(
+                source.budget,
+                request,
+                &before,
+                destination.proof(),
+            )?)?;
+        }
+        {
+            let _timed = crate::perf::scope(crate::perf::Point::MoveRoute);
+            source.revalidate()?;
+        }
         let mut input = [0u8; 32];
         input[..8].copy_from_slice(&(self.file.as_raw_handle() as usize as u64).to_le_bytes());
         input[8..16].copy_from_slice(&request.starting_vcn.to_le_bytes());
@@ -477,8 +490,11 @@ impl OpenedFile<'_> {
         source.poisoned = true;
         // The sole mutation is NTFS-owned FSCTL_MOVE_FILE. No raw WriteFile,
         // retry, manual undo, formatter or source-admission path exists here.
+        let timed = crate::perf::scope(crate::perf::Point::MoveSubmit);
         let moved = stream_native::ioctl(&source.volume, MOVE_FILE, &input, 0);
+        drop(timed);
         let flush_error = if moved.native_error.is_none() {
+            let _timed = crate::perf::scope(crate::perf::Point::MoveFlush);
             self.file
                 .sync_all()
                 .err()
@@ -486,13 +502,18 @@ impl OpenedFile<'_> {
         } else {
             None
         };
+        let timed = crate::perf::scope(crate::perf::Point::MoveMap);
         let after_id = file_storage::file_id_info(&self.file);
         let after_info = information(&self.file);
         let after_map = capture(&self.file, source.budget);
-        let route = source
-            .revalidate()
-            .err()
-            .map(|e| bounded_error("route", &e));
+        drop(timed);
+        let route = {
+            let _timed = crate::perf::scope(crate::perf::Point::MoveRoute);
+            source
+                .revalidate()
+                .err()
+                .map(|e| bounded_error("route", &e))
+        };
         let identity_ok = after_id.as_ref().is_ok_and(|v| {
             v == &id && identity_matches(v, &self.identity, source.geometry.ntfs_serial).is_ok()
         }) && after_info.as_ref().is_ok_and(|v| {

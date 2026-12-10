@@ -359,7 +359,7 @@ fn progress(
 /// (`audit_recovered_maps`), from the files' current native mappings and both
 /// complete bitmaps, whichever form the records were written in.
 fn per_move_retrieval_scope(resource: bool) -> &'static str {
-    if resource && crate::verify_policy::verifies_once() {
+    if resource && crate::verify_policy::places_once() {
         "moved-range-v1"
     } else {
         "complete-file-mapping"
@@ -2714,6 +2714,63 @@ pub(super) fn audit_recovered_maps(tree: &PrivateTree, bytes: u64, moves: usize)
 /// tracked pieces holds open and compares at a time.
 const FINAL_COMPARISON_ROUND: usize = 4096;
 
+/// The final comparisons of `files` that helper threads make, in the files'
+/// order ([`paid_at_once`]): each under the query workspace reserved for it
+/// here (`check_placements_prepaid`). `None` for a file whose workspace was
+/// not granted: the caller compares it on its own thread.
+fn final_comparisons_paid(
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    files: &[(usize, super::placeholders::Held)],
+    batch: usize,
+) -> Vec<Option<io::Result<()>>> {
+    paid_at_once(
+        payer,
+        files,
+        batch,
+        |(_, file)| file.mapping_workspace_bytes(),
+        |(_, file)| file.check_placements_prepaid(),
+    )
+}
+
+/// `work` for `items`, `batch` at a time, on helper threads (`each_at_once`)
+/// where the ledger grants as spare memory what each item's work reserves
+/// (`workspace`; `None` is nothing): that is reserved here, on the calling
+/// thread, item by item, up to the first refusal, and held while the batch
+/// is worked on. An item whose workspace was refused or could not be told,
+/// and the rest of its batch, are `None`: the caller works on them on its
+/// own thread, where what the run holds can be given up to make room.
+fn paid_at_once<T: Sync, U: Send>(
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    items: &[T],
+    batch: usize,
+    workspace: impl Fn(&T) -> io::Result<Option<u64>>,
+    work: impl Fn(&T) -> U + Sync,
+) -> Vec<Option<U>> {
+    let mut results = Vec::with_capacity(items.len());
+    for batch in items.chunks(batch.max(1)) {
+        let mut paid = Vec::new();
+        for item in batch {
+            let Ok(bytes) = workspace(item) else {
+                break;
+            };
+            match payer.reserve_spare(bytes.unwrap_or(0)) {
+                Ok(lease) => paid.push(lease),
+                Err(_) => {
+                    crate::perf::add_call(crate::perf::Point::BatchCut);
+                    break;
+                }
+            }
+        }
+        let made =
+            super::super::each_at_once(Some(payer), &batch[..paid.len()], |_| Some(0), &work);
+        drop(paid);
+        let unpaid = batch.len() - made.len();
+        results.extend(made.into_iter().map(Some));
+        results.extend(std::iter::repeat_with(|| None).take(unpaid));
+    }
+    results
+}
+
 /// How many files' first mapping queries [`TrackingQueries`] makes at a
 /// time: their runs wait here until the files are tracked.
 const TRACKING_ROUND: usize = 4096;
@@ -3213,9 +3270,10 @@ fn run_domain_inner(
         payer.as_deref(),
         "deferred holes",
     );
-    let mut queried = TrackingQueries::new(payer.as_deref().filter(|_| {
-        limits.resource && recovered.is_none() && crate::verify_policy::verifies_once()
-    }));
+    let mut queried =
+        TrackingQueries::new(payer.as_deref().filter(|_| {
+            limits.resource && recovered.is_none() && crate::verify_policy::places_once()
+        }));
     for (position, index) in indexes.iter().enumerate() {
         queried.ahead(tree, &indexes, position);
         let file = tree.file_by_slot_mut(*index)?;
@@ -3343,7 +3401,7 @@ fn run_domain_inner(
         };
         let skip_reopen_for_evacuation = counters.evacuation_drift_replans == 0
             && deferred_after_evacuation
-            && crate::verify_policy::verifies_once()
+            && crate::verify_policy::places_once()
             && recovered.is_none();
         let mut eligible = Vec::new();
         for index in &indexes {
@@ -3395,7 +3453,7 @@ fn run_domain_inner(
             }
             let file = tree.file_by_slot(*index)?;
             if counters.evacuation_drift_replans != 0
-                || !(deferred_after_evacuation && crate::verify_policy::verifies_once())
+                || !(deferred_after_evacuation && crate::verify_policy::places_once())
             {
                 file.check_placements()?;
             }
@@ -3844,7 +3902,7 @@ fn run_domain_inner(
     // takes the views once, after the flush: the views before it and the
     // two summaries of the barrier are a diagnosis only, and each is a full
     // read of both views (2 x 335 MB at 10 TB).
-    let fast_barrier = counters.evacuation_submissions > 0 && crate::verify_policy::verifies_once();
+    let fast_barrier = counters.evacuation_submissions > 0 && crate::verify_policy::places_once();
     let (mut legacy, mut metadata) = if fast_barrier {
         let flushed = (|| -> io::Result<(resource::Bitmap, resource::Bitmap)> {
             tree.require_source_excluded()?;
@@ -4486,77 +4544,47 @@ fn run_domain_inner(
     // stream of the tree open at once.
     // No more than the placeholders' window may hold open at once.
     let round_streams = FINAL_COMPARISON_ROUND.min(tree.files.round_limit());
+    // Where extents are placed once, helper threads make the comparisons
+    // whose query workspaces were paid for here, as spare memory, a batch at
+    // a time (`final_comparisons_paid`). A helper never makes a reservation
+    // the pass cannot do without (`check_placements_prepaid`): what this
+    // thread could give up to make room for one, its caches, is not given up
+    // on a helper's behalf. Eight helpers each reserving a fragmented file's
+    // workspace ended a diagnosis of the 10 TB Windows volume with the run's
+    // memory exhausted and 474 MB of caches still held. A stream whose
+    // workspace is refused is compared on this thread in its turn.
+    let helper_payer = if crate::verify_policy::places_once() {
+        payer.as_deref()
+    } else {
+        None
+    };
     for round in indexes.chunks(round_streams) {
         let files: Vec<(usize, super::placeholders::Held)> = round
             .iter()
             .map(|&index| tree.file_by_slot(index).map(|file| (index, file)))
             .collect::<io::Result<_>>()?;
-        let workers = if crate::verify_policy::verifies_once() && files.len() >= 32 {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(8)
-        } else {
-            1
-        };
-        if workers > 1 {
-            let chunk_size = files.len().div_ceil(workers);
-            let first_error: Option<io::Error> = std::thread::scope(|scope| {
-                let handles: Vec<_> = files
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        crate::perf::add_call(crate::perf::Point::ThreadStarts);
-                        scope.spawn(move || {
-                            for (index, file) in chunk {
-                                let index = *index;
-                                if let Err(error) = file.check_placements() {
-                                    return Some(io::Error::new(
-                                        error.kind(),
-                                        format!(
-                                            "extent placement, final comparison of the complete mapping: stream slot \
-                                             {index}, {} ({} tracked pieces): {error}",
-                                            file.path,
-                                            file.tracked_mappings().len()
-                                        ),
-                                    ));
-                                }
-                            }
-                            None
-                        })
-                    })
-                    .collect();
-                let mut first = None;
-                let mut panic = None;
-                for handle in handles {
-                    match handle.join() {
-                        Ok(Some(err)) if first.is_none() => first = Some(err),
-                        Ok(_) => {}
-                        Err(payload) if panic.is_none() => panic = Some(payload),
-                        Err(_) => {}
-                    }
-                }
-                if let Some(payload) = panic {
-                    std::panic::resume_unwind(payload);
-                }
-                first
-            });
-            if let Some(err) = first_error {
-                return Err(err);
-            }
+        let mut compared = match helper_payer.filter(|_| files.len() >= 32) {
+            Some(payer) => final_comparisons_paid(payer, &files, super::super::PARALLEL_BATCH),
+            None => Vec::new(),
         }
+        .into_iter();
         for (index, file) in files {
-            if workers <= 1 {
-                file.check_placements().map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!(
-                            "extent placement, final comparison of the complete mapping: stream slot \
-                             {index}, {} ({} tracked pieces): {error}",
-                            file.path,
-                            file.tracked_mappings().len()
-                        ),
-                    )
-                })?;
-            }
+            // Errors are reported in slot order, the first one ending the run.
+            let comparison = match compared.next().flatten() {
+                Some(made) => made,
+                None => file.check_placements(),
+            };
+            comparison.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "extent placement, final comparison of the complete mapping: stream slot \
+                         {index}, {} ({} tracked pieces): {error}",
+                        file.path,
+                        file.tracked_mappings().len()
+                    ),
+                )
+            })?;
             let tracked = file.tracked_mappings();
             // The owning file records native tracking in VCN order and sorts and
             // coalesces each successful move. Check the entire in-memory ordering
@@ -5463,5 +5491,55 @@ mod deferred_batch_tests {
                 at += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod final_comparison_tests {
+    use super::*;
+    use crate::shadow_native::report_memory::test_payer::Counted;
+
+    /// Helpers work only under a workspace paid on the calling thread; what
+    /// the ledger refuses is left to the caller, and nothing stays held.
+    #[test]
+    fn helpers_compare_only_what_the_calling_thread_paid_for() {
+        // Workspaces: three small, one the ledger refuses, one small again.
+        let items: Vec<(usize, Option<u64>)> = vec![
+            (0, Some(10)),
+            (1, None),
+            (2, Some(10)),
+            (3, Some(1000)),
+            (4, Some(10)),
+        ];
+        let payer = Counted::with_limit(100);
+        let workspace = |item: &(usize, Option<u64>)| Ok(item.1);
+        // Each item's work finds its workspace held, and reserves nothing.
+        let work = |item: &(usize, Option<u64>)| {
+            assert!(payer.held() >= item.1.unwrap_or(0));
+            item.0
+        };
+        // One batch: cut at the refused workspace, the rest of it left over.
+        assert_eq!(
+            paid_at_once(&payer, &items, 8, workspace, work),
+            vec![Some(0), Some(1), Some(2), None, None]
+        );
+        assert_eq!(payer.held(), 0);
+        // Batches of two: only the refused one's batch is cut.
+        assert_eq!(
+            paid_at_once(&payer, &items, 2, workspace, work),
+            vec![Some(0), Some(1), Some(2), None, Some(4)]
+        );
+        assert_eq!(payer.held(), 0);
+        // A workspace that cannot be told is left to the caller, as refused.
+        let unknown = |item: &(usize, Option<u64>)| match item.0 {
+            1 => Err(invalid("no workspace")),
+            _ => Ok(item.1),
+        };
+        assert_eq!(
+            paid_at_once(&payer, &items[..3], 8, unknown, work),
+            vec![Some(0), None, None]
+        );
+        assert_eq!(payer.held(), 0);
+        assert!(payer.peak() <= 100);
     }
 }

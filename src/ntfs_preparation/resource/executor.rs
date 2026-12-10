@@ -228,6 +228,24 @@ fn run(
         maximum_clusters > 0,
         "NTFS move budget cannot contain one cluster"
     );
+    // The pass shows itself, with its own step and count: on a 10 TB
+    // Windows volume it ran for an hour (141,955 moves, 51.3 GB) under the
+    // words of the step before it, "close inspection" (2026-12-08).
+    n2r_win32::perf::step("NTFS: move files into place");
+    let planned_bytes = plan.summary()?["proposed_move_bytes"].as_u64();
+    println!(
+        "Moving {} range(s) of files{} to where the new file system leaves them in place: what stays in place is not copied to the recovery storage.",
+        plan.move_count(),
+        planned_bytes.map_or_else(String::new, |bytes| format!(
+            " ({:.1} GB)",
+            bytes as f64 / 1e9
+        )),
+    );
+    let shown = n2r_win32::progress::activity(
+        "Moving files into place",
+        n2r_win32::progress::Unit::Bytes,
+        planned_bytes,
+    );
     let mut cursor = 0u64;
     let mut previous_file = None;
     while cursor < plan.move_count() {
@@ -280,6 +298,7 @@ fn run(
                     add(&mut counters.skipped_missing_or_busy_plan_moves, 1)?;
                     add(&mut counters.skipped_missing_or_busy_bytes, bytes)?;
                     add(&mut counters.complete_plan_moves, 1)?;
+                    shown.advance(bytes);
                     cursor += 1;
                 }
             }
@@ -415,6 +434,7 @@ fn run(
                                 }
                                 add(&mut counters.verified_moves, 1)?;
                                 add(&mut counters.verified_bytes, request.length_bytes)?;
+                                shown.advance(request.length_bytes);
                             }
                         }
                         completed += clusters;

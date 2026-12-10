@@ -358,6 +358,9 @@ struct State {
 struct Inner {
     capped_ram: u64,
     commit_ceiling: std::sync::atomic::AtomicU64,
+    // Whether `--memory-limit`, not what Windows can still commit, set
+    // `commit_ceiling` when the machine was last sampled.
+    ceiling_is_the_limit: std::sync::atomic::AtomicBool,
     backing_ceiling: std::sync::atomic::AtomicU64,
     // Only fresh conversions lend unused metadata reservations. Reopened
     // publications keep their recorded allocation protocol.
@@ -1552,6 +1555,7 @@ impl ArtifactArena {
         let arena = Self(Arc::new(Inner {
             capped_ram,
             commit_ceiling: std::sync::atomic::AtomicU64::new(u64::MAX),
+            ceiling_is_the_limit: std::sync::atomic::AtomicBool::new(false),
             backing_ceiling: std::sync::atomic::AtomicU64::new(0),
             borrowing_reserve,
             cache_basis_bytes: (available.available_physical_bytes
@@ -2273,9 +2277,26 @@ impl ArtifactArena {
                         .saturating_add(state.beyond_budget_bytes)
                         .max(self.speed_budget())
                 {
-                    " (set by what Windows can still commit)"
+                    if self
+                        .0
+                        .ceiling_is_the_limit
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        // Windows could commit more: the run's own limit
+                        // set it (a rehearsal's 2.5 GB cap was taken for
+                        // Windows' commit, with 14 GB of it free).
+                        " (set by --memory-limit)".to_string()
+                    } else {
+                        // Who holds the commit: this process, or others.
+                        match n2r_win32::resource_native::commit_holders() {
+                            Some(holders) => {
+                                format!(" (set by what Windows can still commit: {holders})")
+                            }
+                            None => " (set by what Windows can still commit)".to_string(),
+                        }
+                    }
                 } else {
-                    ""
+                    String::new()
                 }
             },
             state.ram_poisoned,
@@ -2738,10 +2759,12 @@ impl ArtifactArena {
         } else {
             self.0.capped_ram
         };
-        let commit_limit = held
-            .saturating_add(commit.saturating_sub(512 << 20))
-            .min(hard);
+        let committable = held.saturating_add(commit.saturating_sub(512 << 20));
+        let commit_limit = committable.min(hard);
         self.0.commit_ceiling.store(commit_limit, Relaxed);
+        self.0
+            .ceiling_is_the_limit
+            .store(committable > hard, Relaxed);
         self.0.backing_ceiling.store(
             held.saturating_add(available - available / 3)
                 .min(commit_limit)

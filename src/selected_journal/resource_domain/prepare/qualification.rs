@@ -1038,8 +1038,11 @@ impl<'journal, 'domain, 'capture, 'proof, 'scope, 'expected>
             &path.with_file_name(n2r_win32::plain_ledger::RECOVERY_FACTS_FILE),
         )?;
         ensure!(
-            transformations.is_some() == !windows_source,
-            "dedicated recovery transformation facts do not match the live source route"
+            super::super::source_scope::transformation_facts_fit(
+                windows_source,
+                transformations.is_some()
+            ),
+            "a data volume's recovery records need its transformation facts, and this run has none"
         );
         let (schema_version, kind) = if transformations.is_some() {
             super::super::source_scope::TRANSFORMATION_ENVELOPE

@@ -90,6 +90,10 @@ impl TrustRepairAllocation {
 
 pub(crate) struct TrustLabelRecipes {
     values: Vec<TrustLabelPlaceholder>,
+    // What the new volume's Object Table and Security Table hold rows for:
+    // a table for each directory, and each distinct security descriptor.
+    directories: u64,
+    descriptors: u64,
     _payments: Vec<ArenaRamLease>,
 }
 impl TrustLabelRecipes {
@@ -98,6 +102,32 @@ impl TrustLabelRecipes {
     }
     pub(crate) fn len(&self) -> usize {
         self.values.len()
+    }
+
+    /// The most pages the repair's plan may read of the new volume
+    /// (`refs_security_patch`): for each of its two checkpoints, both Object
+    /// Table roots, each with the Security Table below it. The Object Table
+    /// has a row for each directory's table and for some dozens of the file
+    /// system's own, at least sixteen to a leaf (each well under a
+    /// kilobyte); the Security Table one for each distinct descriptor, at
+    /// least one to a leaf (none is larger than a page). The levels above
+    /// the leaves add a sixteenth, and each tree its depth. Never fewer than
+    /// the 4,096 pages that were the bound before: 1,024 a walk, which the
+    /// thin clone of a 10 TB Windows volume (84,648 directories) exhausted
+    /// ("trust-label graph page budget exhausted").
+    pub(crate) fn graph_pages(&self) -> u32 {
+        const SYSTEM_TABLES: u64 = 64;
+        const LEVELS: u64 = 9;
+        let leaves = self
+            .directories
+            .saturating_add(SYSTEM_TABLES)
+            .div_ceil(16)
+            .saturating_add(self.descriptors);
+        let walk = leaves
+            .saturating_add(leaves / 16)
+            .saturating_add(2 * LEVELS);
+        let pages = walk.saturating_mul(4).saturating_add(2);
+        u32::try_from(pages).unwrap_or(u32::MAX).max(GRAPH_PAGES)
     }
 }
 
@@ -115,9 +145,13 @@ pub(crate) fn collect_recipes(
     let mut seen = BTreeSet::<[u8; 32]>::new();
     let mut values = Vec::new();
     let mut payments = Vec::new();
+    let mut directories = 0u64;
     for index in 0..inputs.len() {
         let object = inputs.object(index)?;
         let input = object.input();
+        if input.directory {
+            directories += 1;
+        }
         ensure!(
             input.security.len() as u64 <= maximum,
             "trust-repair source SD exceeds its admitted row"
@@ -145,6 +179,8 @@ pub(crate) fn collect_recipes(
     }
     Ok(TrustLabelRecipes {
         values,
+        directories,
+        descriptors: seen.len() as u64,
         _payments: payments,
     })
 }
@@ -175,7 +211,7 @@ pub(crate) fn repair_constructor_shadow(
         &hex::encode(Sha256::digest(vbr)),
         geometry.volume_serial,
         &recipes.values,
-        GRAPH_PAGES,
+        recipes.graph_pages(),
         CHANGED_CLUSTERS,
         &mut |bytes| {
             graph_memory.push(main_arena.reserve_ram(bytes)?);
@@ -220,4 +256,32 @@ pub(crate) fn repair_constructor_shadow(
     drop(plan);
     drop(graph_memory);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recipes(directories: u64, descriptors: u64) -> TrustLabelRecipes {
+        TrustLabelRecipes {
+            values: Vec::new(),
+            directories,
+            descriptors,
+            _payments: Vec::new(),
+        }
+    }
+
+    /// The plan may read what the new volume's tables can hold, four walks
+    /// of them; a volume with few directories keeps the bound it had.
+    #[test]
+    fn the_plan_reads_as_many_pages_as_the_volume_s_tables_can_hold() {
+        assert_eq!(recipes(1_000, 200).graph_pages(), GRAPH_PAGES);
+        // The thin clone of the 10 TB Windows volume, which 4,096 pages did
+        // not hold.
+        let pages = recipes(84_648, 10_000).graph_pages();
+        assert!(pages > 4 * (84_648 / 16 + 10_000), "{pages}");
+        assert!(recipes(200_000, 10_000).graph_pages() > pages);
+        assert!(recipes(84_648, 20_000).graph_pages() > pages);
+        assert_eq!(recipes(u64::MAX, u64::MAX).graph_pages(), u32::MAX);
+    }
 }

@@ -17,6 +17,17 @@ pub(crate) fn dedicated_envelope_version(version: u32, kind: &str) -> bool {
     (version, kind) == (1, "resource-allocation-recovery-envelope-v1")
         || (version, kind) == TRANSFORMATION_ENVELOPE
 }
+
+/// Whether a dedicated publication's transformation facts fit its source.
+/// A data volume's run always keeps them: they are how its recovery counts
+/// what the new tree leaves out. A Windows volume's run keeps them as well
+/// where it has any (the files WOF keeps compressed that it makes plain, and
+/// what System Volume Information holds below its folders, which is not
+/// carried over); its recovery needs them for the same count. A Windows run
+/// made before it kept them has none, and is still admitted.
+pub(crate) fn transformation_facts_fit(windows_source: bool, present: bool) -> bool {
+    present || windows_source
+}
 const BASIC_TYPE: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,5 +548,27 @@ impl ResourceRecoverySourceScope {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_volume_s_records_carry_its_transformation_facts_and_a_data_volume_s_need_them() {
+        // A Windows volume that makes WOF files plain or leaves System Volume
+        // Information's contents out keeps its facts, as a data volume does.
+        assert!(transformation_facts_fit(true, true));
+        // A Windows run made before it kept them is still admitted.
+        assert!(transformation_facts_fit(true, false));
+        assert!(transformation_facts_fit(false, true));
+        // A data volume's recovery counts what its tree leaves out from them.
+        assert!(!transformation_facts_fit(false, false));
+        // And a Windows publication with them is read as one.
+        assert!(dedicated_envelope_version(
+            TRANSFORMATION_ENVELOPE.0,
+            TRANSFORMATION_ENVELOPE.1
+        ));
     }
 }

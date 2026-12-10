@@ -615,6 +615,7 @@ impl Write for InterruptingGeneralTarget<'_> {
                 eprintln!(
                     "Controlled general target interruption; source stays offline, recover using the pinned ticket."
                 );
+                n2r_win32::console::flush(Some(std::time::Duration::from_secs(5)));
                 std::process::exit(86);
             }
         }

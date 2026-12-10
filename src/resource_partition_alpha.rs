@@ -880,7 +880,7 @@ fn run_inner(
                         let text=|v:Option<u64>|v.map(|n|n.to_string()).unwrap_or_else(||"unknown".into());
                         let allocated=sample.map(|s|s.backing_file.allocation_bytes);
                         use std::io::Write as _;
-                        let _=writeln!(std::io::stdout().lock(),
+                        let _=writeln!(n2r_win32::console::stdout(),
                             "Before apply: backing allocation {} bytes; capture literal {} bytes, index {} bytes; encoded journal {} bytes (allocation {}); admitted RAM {} bytes.",
                             text(allocated),text(preparation["capture_literal_file_bytes"].as_u64()),
                             text(preparation["capture_index_wire_bytes"].as_u64()),text(preparation["encoded_journal_bytes"].as_u64()),

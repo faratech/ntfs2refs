@@ -150,6 +150,33 @@ pub fn verifies_once() -> bool {
     VERIFY_ONCE.load(SeqCst)
 }
 
+static PLACE_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Selects, for a diagnosis of a `--verify fast` conversion, the placement
+/// of the shadow's extents that the conversion makes: a move held to the
+/// mapping of the range it moved, and each file's complete mapping compared
+/// once, when placement ends ([`verify_once`]'s item). Every other check of
+/// the diagnosis is kept.
+///
+/// A diagnosis keeps every check because it stops before the frozen
+/// volume is examined, where a conversion makes the checks it leaves out
+/// earlier. The comparison of each file's complete mapping is not one of
+/// those: it ends placement, which a diagnosis runs. Placed as a thorough
+/// run places, a diagnosis recorded the file's whole mapping with every
+/// move, which grows with a file's moves times its pieces. For the thin
+/// clone of the 10 TB Windows volume those proofs were 87 GB, more than
+/// the working storage carved from the volume's own disk, and placement
+/// took 72 minutes. The conversion the diagnosis stands for makes neither.
+pub fn place_once() {
+    PLACE_ONCE.store(true, SeqCst);
+}
+
+/// Whether the shadow's extents are placed as a run that verifies each
+/// thing once places them: after [`verify_once`] or [`place_once`].
+pub fn places_once() -> bool {
+    VERIFY_ONCE.load(SeqCst) || PLACE_ONCE.load(SeqCst)
+}
+
 static REPEAT_ONCE: AtomicBool = AtomicBool::new(false);
 
 /// Selects "an identical check is made once" for the rest of the process:

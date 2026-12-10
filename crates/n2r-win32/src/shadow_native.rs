@@ -7613,15 +7613,22 @@ fn run_role_content_domain_accounted(
             wide_directory.then_some(h),
         ))
     };
+    let shown_walk = crate::progress::activity(
+        "Walking the new ReFS volume",
+        crate::progress::Unit::Objects,
+        Some(input.len() as u64),
+    );
     // Many of the checks above return a bare reason. Whatever fails for one
     // object is reported with that object's path.
     let observe = |i: &Input<'_>| -> io::Result<ObjectReport> {
+        shown_walk.advance(1);
         observe_object(i, &[])
             .map(|(row, _, _)| row)
             .map_err(|error| at_walk_object(i, error))
     };
     let observe_with_residuals =
         |(i, residuals): &(Input<'_>, &[LayoutResidualExpectation])| -> io::Result<WalkedRow> {
+            shown_walk.advance(1);
             observe_object(i, residuals).map_err(|error| at_walk_object(i, error))
         };
     let objects = if let Some(legacy) = legacy_input {

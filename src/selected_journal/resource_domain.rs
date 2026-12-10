@@ -350,7 +350,13 @@ impl<'a> ResourceJournalDomain<'a> {
         file.write_all(&head)?;
         hash.update(head);
         let mut position = add(f.body_offset, HEADER as u64)?;
+        let shown_journal = n2r_win32::progress::activity(
+            "Writing the recovery journal",
+            n2r_win32::progress::Unit::Ranges,
+            Some((u64::from(f.range_count)) as u64),
+        );
         for ordinal in 0..u64::from(f.range_count) {
+            shown_journal.set(ordinal as u64);
             let row = capture.index().range(ordinal)?;
             let bytes = position.to_le_bytes();
             file.write_all(&bytes)?;

@@ -30,6 +30,21 @@ entry are in the pull request named beside it and in `docs/performance.md`.
 
 ## 0.0.6
 
+- **A window that holds its output no longer holds the run**: the first
+  conversion of a 10 TB Windows volume on its own disk took 21 h 40 min, of
+  which 17 h 11 min it stood still. A click in the recovery environment's
+  window had selected text, a console holds its output while text is
+  selected, the session's relay waited for the window before it read on,
+  the converter's two pipes filled, and the converter waited at its next
+  line (the work itself took 4 h 28 min). Now nothing the converter or the
+  session prints is written by the thread that prints it: one writer thread
+  takes it from a bounded queue, and what a window does not take delays
+  neither a step of the run, nor what is kept of its output, nor the
+  restart at its end. When the window takes output again it says how long
+  it was held and how many progress lines it did not show; `status.json`
+  carries `output_held_seconds` meanwhile. For the length of a run a click
+  in its console window starts no selection (QuickEdit is put back at its
+  end).
 - **Memory**: every phase of a run follows `--memory-limit`; open handles are
   windowed, so two million files convert on a machine with 2 GiB. A run
   short of working storage by its own growth says so at once instead of
@@ -37,7 +52,143 @@ entry are in the pull request named beside it and in `docs/performance.md`.
 - **Progress**: at a console a run shows one line with its step, the time so
   far and the time left (a range at first, one figure once its pace is
   known), covering the whole run. Redirected output keeps the JSON rows.
-  `--progress auto|bar|json|none` chooses; auto is the default.
+  `--progress auto|bar|json|text|none` chooses; auto is the default.
+- **Live readout**: each long step counts what it does (MFT records, files,
+  ranges, bytes) with its rate and time left, in the bar, the console's
+  title, and with `--progress text` one whole line every five seconds, as
+  chkdsk shows it. The running-Windows route uses text in its recovery
+  environment, shows the converter's notes and timing lines as they come
+  rather than after it ends, and keeps `status.json` current beside the
+  run's records, so a long step is never silent. Every step gives a time
+  left: Windows' shrink of the volume, which reports nothing, an estimate
+  from the disk's measured speed, said to be one.
+- **App execution aliases with object IDs**: a reparse point that Windows
+  gave an object ID (Windows Terminal's `wt.exe` alias) no longer stops a
+  Windows conversion in its recovery environment; the object ID is kept in
+  the run's records like every other.
+- **An object ID on the root directory**: a volume whose root has one (a
+  shortcut to the drive leaves it; a Windows 11 `C:\` had) converts, as a
+  data volume and as a Windows volume; the ID is kept in the run's records
+  like a file's. Before, `--check` of such a data volume said the volume
+  had changed while it was read, and a Windows conversion stopped in its
+  recovery environment.
+- **Windows' markers in the recovery environment**: the memory set aside
+  for what Windows says of each TxF marker and object ID is what is kept
+  (about 2 KiB each, not 512 KiB: 28,199 markers were 14 GB on a machine
+  with 8); a refusal names every file that fails, the first twenty by
+  record, not the first alone.
+- **Shadow copies of the running Windows**: a restore point or a backup's
+  shadow copy is found before the restart, not after it. The empty storage
+  association Windows keeps once any shadow copy has been made holds
+  nothing, and is not refused before the restart.
+- **Rehearsed on a copy, without a restart**: `lab\Invoke-ThinCloneRehearsal.ps1`
+  runs the converter's Windows route on a copy of the running Windows'
+  volume that keeps every structure and none of the large files' data
+  (`lab\README.md`). On a 10 TB Windows 11 volume it found, and these are
+  fixed:
+  - Windows 11's `IMAGELOAD` resource attribute (on `Downloads` and below
+    it) was not asked of Windows, so the security of every such file
+    differed from what Windows answered;
+  - the registry of the files a run creates was held to the bare memory
+    budget, with caches in it, and refused after the whole inspection on a
+    machine of 8 GB;
+  - a diagnosis, or a `--verify thorough` run, of a Windows volume with
+    files WOF keeps compressed stopped with "native reparse tag/attribute
+    differs from raw source": the second check of each object held it to
+    its raw record, the first to WOF's view of it;
+  - a Windows volume larger than 128 GiB stopped as the first resume
+    checkpoint of its preparation was written ("source and shadow geometry
+    exceeds comparison profile"): the checkpoint's record of the volume was
+    held to an older size bound that the rest of the run does not have;
+  - a Windows that had made a restore point stopped as its new tree was
+    made ("system namespace exceeds ordinary root files and empty immediate
+    directories"): System Restore keeps caches two folders down in `System
+    Volume Information` (`SPP\OnlineMetadataCache`, `SPP\SppGroupCache`).
+    What lies below that folder's own folders is now left out of a Windows
+    volume as it is of a data volume, with its 8.3 names, and recorded in
+    the run's records; before, only a data volume's was;
+  - a diagnosis placed the new volume's extents as a `--verify thorough`
+    run does, recording each file's whole mapping with every move of it:
+    87 GB of proofs and 72 minutes for the volume's fragmented files, more
+    than the working storage carved from the volume's own disk. A
+    diagnosis of a `--verify fast` run now places them as the conversion
+    does, each file's complete mapping compared once when placement ends;
+    every other check of the diagnosis is kept;
+  - a refusal for memory that what Windows can still commit set now says
+    how much of the commit this process holds and how much other programs
+    and the system hold; one that `--memory-limit` set says so, where it
+    was taken for Windows' commit;
+  - a volume whose sparse files or large named streams are built in
+    carriers stopped as its metadata was completed with only "The
+    parameter is incorrect. (os error 87)": a carrier closed to keep the
+    run's open files within its memory was opened again by its file ID,
+    and Windows refuses to delete a file through such a handle when the
+    carrier is retired. A carrier is now found by its file ID and opened
+    by its path, and a failure there names the stream;
+  - the comparison of every file's complete mapping when placement ends
+    ran on helper threads that each reserved their file's query workspace,
+    and stopped the run as out of memory with 474 MB of caches held that
+    only the placing thread could give up. The workspaces are now paid
+    for on that thread, as spare memory, and a file whose workspace is
+    refused is compared there;
+  - a Windows volume whose TxF log containers have 8.3 names (Windows
+    makes them where short-name creation is on) stopped as its short-name
+    links were made ("Windows alias canonical source object is absent from
+    the expected tree"): the links were planned for NTFS's own objects,
+    which the new tree leaves out. They have none now, and such a refusal
+    names the link and its MFT record;
+  - the working storage carved from a Windows volume's own disk was sized
+    from its file records alone, which holds a volume whose files lie
+    close together. Every write into the new file system's image takes the
+    1 MiB block around it, and on the 10 TB volume, whose files are spread
+    out, the image outgrew it (48 GiB before its capture, 38 GiB carved).
+    The run now reads the volume's file layout before the restart (the
+    blocks that hold its streams' partial last clusters, what may make way
+    for the new file system's metadata, what is written whole) and carves
+    up to what that bounds where the volume can spare it, never less than
+    before;
+  - a clean diagnosis said its temporary shadow could not be removed: the
+    working-storage readout still held the image's file, which outlived its
+    deletion. The readout now lets go first, as it does when a conversion
+    gives the image up after its capture.
+  - a Windows volume with many directories stopped as the new volume's
+    trust labels were restored ("trust-label graph page budget exhausted"):
+    the plan read at most 4,096 pages of the new volume's Object and
+    Security Tables, four walks of them, where one with 84,648 directories
+    needs more. The bound now follows the volume's directories and
+    distinct security descriptors; the pages read are paid for as before;
+  - a `--verify fast` conversion of a volume with a hard-linked file
+    without the ARCHIVE attribute (a catalog of `WinSxS\Catalogs`, linked
+    into `System32\CatRoot`) stopped at its capture: ReFS marks a file
+    ARCHIVE when the handle its security was changed through closes,
+    unless that handle has set its attributes since, and such files were
+    given their attributes only through their names. Every file is given
+    them through its own handle last, as a diagnosis already did;
+  - a Windows volume with files WOF keeps compressed that the conversion
+    makes plain, or with System Volume Information below its folders,
+    stopped as its recovery records were written ("dedicated recovery
+    transformation facts do not match the live source route"): the records
+    took only a data volume to have a conversion ledger. A Windows volume's
+    records now carry it too, and its recovery counts what the new tree
+    leaves out from it, as a data volume's does;
+  - restoring the trust labels of that volume set aside 7.8 GB it could not
+    do without, more than a recovery environment of 8 GB has: each byte of
+    ReFS's bootstrap read was charged 64 bytes, and each page of the
+    Object and Security Tables 64 KiB for as long as the walk ran. The
+    bootstrap of the 10 TB volume read 122.8 MB and held 12.8 MB at its
+    peak; a byte read is now charged 2, a page what its indexes keep
+    (1 KiB), and a changed cluster its two copies when it is kept: about
+    300 MB in all. A walk that pays for its pages reads as many as the
+    volume's tables hold, past the 65,536 it was held to;
+  - The thin clone of the 10 TB Windows 11 volume (383,341 objects,
+    286,052 short-name links) now diagnoses clean: every object examined,
+    no failures, the source unchanged.
+- **The report after a run on its own disk**: the report opens at logon
+  from `ProgramData\ntfs2refs\runs`, where the records are kept once the
+  working partition is gone; a record too large to keep whole keeps its
+  first 4 MiB, and an earlier run's copy is never left in its place. A
+  refusal shows its reason on the screen, its native evidence in the
+  run's files.
 - **Shorter start**: the explanations printed before the question appear only
   with `--explain`; the volume, target, mode, verification and the way back
   to NTFS are always printed.

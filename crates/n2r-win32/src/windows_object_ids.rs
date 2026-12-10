@@ -171,7 +171,7 @@ impl fmt::Display for VerifiedRefusal {
             f,
             "Windows object-ID protected collection refused: {}; retained native evidence: {}",
             self.reason,
-            serde_json::to_string(self.witness.audit()).map_err(|_| fmt::Error)?
+            evidence(self.witness.audit())
         )
     }
 }
@@ -200,7 +200,7 @@ impl fmt::Display for Refusal {
             f,
             "Windows object-ID marker observation refused: {}; retained native evidence: {}",
             self.reason,
-            serde_json::to_string(&self.audit).map_err(|_| fmt::Error)?
+            evidence(&self.audit)
         )
     }
 }
@@ -249,36 +249,7 @@ impl PendingWindowsObjectIds {
             selected: Vec::new(),
             leases: vec![base],
         };
-        let selection = (|| -> io::Result<()> {
-            for index in 0..selectors.len() {
-                if let Some(identity) = selectors.windows_object_id_identity(index)? {
-                    if identity != selectors.identity(index)?
-                        || identity.record_number < 16
-                        || result.selected.last().is_some_and(|(_, previous)| {
-                            previous.record_number >= identity.record_number
-                        })
-                    {
-                        return Err(invalid(
-                            "Windows object-ID marker selector identity/order differs",
-                        ));
-                    }
-                    // Covers both retained64KiB query replies, all fixed native
-                    // identity fields, vector growth and bounded error audit.
-                    let retained_bytes = (512 * 1024u64)
-                        .checked_add(payer.lease_heap_bytes())
-                        .and_then(|bytes| {
-                            bytes.checked_add(4 * mem::size_of::<WindowsObjectIdRow>() as u64)
-                        })
-                        .ok_or_else(|| invalid("Windows object-ID marker retained RAM overflow"))?;
-                    let lease = payer.reserve(retained_bytes)?;
-                    result.selected.try_reserve(1).map_err(io::Error::other)?;
-                    result.leases.try_reserve(1).map_err(io::Error::other)?;
-                    result.leases.push(lease);
-                    result.selected.push((index, identity));
-                }
-            }
-            Ok(())
-        })();
+        let selection = select(selectors, payer, &mut result.selected, &mut result.leases);
         if let Err(error) = selection {
             return Err(result.refuse(error));
         }
@@ -345,6 +316,105 @@ impl PendingWindowsObjectIds {
         })
     }
 }
+/// The markers `selectors` names, in record order, each paid for before it
+/// is kept.
+fn select(
+    selectors: &impl NativeRequestDomain,
+    payer: &Arc<dyn ReportMemoryAccountant>,
+    selected: &mut Vec<(usize, FileIdentity)>,
+    leases: &mut Vec<Box<dyn ReportMemoryLease>>,
+) -> io::Result<()> {
+    for index in 0..selectors.len() {
+        if let Some(identity) = selectors.windows_object_id_identity(index)? {
+            // The root directory (record 5) is the one record below 16
+            // whose object ID is observed.
+            if identity != selectors.identity(index)?
+                || (identity.record_number != 5 && identity.record_number < 16)
+                || selected
+                    .last()
+                    .is_some_and(|(_, previous)| previous.record_number >= identity.record_number)
+            {
+                return Err(invalid(
+                    "Windows object-ID marker selector identity/order differs",
+                ));
+            }
+            let lease = payer.reserve(marker_bytes(payer.lease_heap_bytes()))?;
+            selected.try_reserve(1).map_err(io::Error::other)?;
+            leases.try_reserve(1).map_err(io::Error::other)?;
+            leases.push(lease);
+            selected.push((index, identity));
+        }
+    }
+    Ok(())
+}
+
+/// What one marker keeps for as long as the witness lives: its row in each
+/// of the two passes (the row and its seven answers, 176 bytes in all, each
+/// in an allocation of its own), its place in the selection and its lease,
+/// with room for those two vectors to grow. It was 512 KiB a marker, which
+/// 28,199 TxF markers made 14 GB on a machine with 8 (2026-12-06).
+fn marker_bytes(lease_heap: u64) -> u64 {
+    const ANSWERS: u64 = 2 * (24 + 24 + 8) + 64;
+    const QUERIES: u64 = 7;
+    // The heap's header and rounding for one allocation.
+    const ALLOCATION: u64 = 32;
+    let row = mem::size_of::<WindowsObjectIdRow>() as u64 + ANSWERS + QUERIES * ALLOCATION;
+    2 * row
+        + 3 * mem::size_of::<(usize, FileIdentity)>() as u64
+        + 3 * mem::size_of::<Box<dyn ReportMemoryLease>>() as u64
+        + lease_heap
+        + ALLOCATION
+}
+
+/// At most this many failing rows are named in a refusal.
+const NAMED_FAILURES: usize = 20;
+
+/// The rows of a pass that are not as `validate_row` requires, as
+/// `FILE n: reason`, and how many there are.
+fn failures(pass: &WindowsObjectIdPass, serial: u64) -> (Vec<String>, usize) {
+    let mut named = Vec::new();
+    let mut count = 0;
+    for row in &pass.rows {
+        let reason = match row.open_error {
+            Some(code) => io::Error::from_raw_os_error(code).to_string(),
+            None => match validate_row(row, serial) {
+                Ok(()) => continue,
+                Err(error) => error.to_string(),
+            },
+        };
+        count += 1;
+        if named.len() < NAMED_FAILURES {
+            named.push(format!("FILE {}: {reason}", row.identity.record_number));
+        }
+    }
+    (named, count)
+}
+
+/// What a refusal shows of the audit: its scope, how many rows each pass
+/// observed, and the rows that failed (the first `NAMED_FAILURES`) whole.
+/// Every row of a Windows volume's audit on one line was tens of megabytes.
+fn evidence(audit: &WindowsObjectIdAudit) -> String {
+    fn failing(pass: &Option<WindowsObjectIdPass>, serial: u64) -> Vec<&WindowsObjectIdRow> {
+        pass.iter()
+            .flat_map(|pass| &pass.rows)
+            .filter(|row| row.open_error.is_some() || validate_row(row, serial).is_err())
+            .take(NAMED_FAILURES)
+            .collect()
+    }
+    let failing = |pass| failing(pass, audit.ntfs_serial);
+    serde_json::json!({
+        "kind": audit.kind,
+        "binding": audit.binding,
+        "source_inspection_sha256": audit.source_inspection_sha256,
+        "ntfs_serial": audit.ntfs_serial,
+        "rows_before": audit.before.as_ref().map(|pass| pass.rows.len()),
+        "rows_after": audit.after.as_ref().map(|pass| pass.rows.len()),
+        "failing_rows_before": failing(&audit.before),
+        "failing_rows_after": failing(&audit.after),
+    })
+    .to_string()
+}
+
 fn same(a: &Option<WindowsObjectIdQuery>, b: &Option<WindowsObjectIdQuery>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => {
@@ -465,6 +535,11 @@ fn capture(
             ));
         }
         binding.validate_volume_extent(&ext.bytes)?;
+        pass.rows
+            .try_reserve_exact(selected.len())
+            .map_err(io::Error::other)?;
+        // Every row is observed, so that a refusal names all that fail and
+        // not the first alone (one restart for each, 2026-12-06).
         for (_, identity) in selected {
             let mut row = WindowsObjectIdRow {
                 identity: identity.clone(),
@@ -497,10 +572,9 @@ fn capture(
                 )
             };
             if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                let error = io::Error::last_os_error();
-                row.open_error = error.raw_os_error();
+                row.open_error = Some(io::Error::last_os_error().raw_os_error().unwrap_or(31));
                 pass.rows.push(row);
-                return Err(error);
+                continue;
             }
             // SAFETY: unique ownership of the new native file handle.
             let file = unsafe { File::from_raw_handle(handle) };
@@ -512,11 +586,29 @@ fn capture(
             row.standard_after = Some(info(&file, 1, 24, "FileStandardInfo"));
             row.attributes_after = Some(info(&file, 9, 8, "FileAttributeTagInfo"));
             pass.rows.push(row);
-            validate_row(pass.rows.last().unwrap(), serial)?;
         }
         Ok(())
     })();
+    let status = status.and_then(|()| all_rows_valid(&pass, serial));
     (pass, status)
+}
+
+/// `Ok` where every row of the pass is as `validate_row` requires; else the
+/// rows that are not, named.
+fn all_rows_valid(pass: &WindowsObjectIdPass, serial: u64) -> io::Result<()> {
+    let (named, count) = failures(pass, serial);
+    if count == 0 {
+        return Ok(());
+    }
+    let more = match count - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Err(invalid(format!(
+        "{count} of {} object(s) with an object ID are not as the converter requires: {}{more}",
+        pass.rows.len(),
+        named.join("; ")
+    )))
 }
 fn bytes(query: &Option<WindowsObjectIdQuery>, length: usize) -> io::Result<&[u8]> {
     let q = query
@@ -534,12 +626,17 @@ fn validate_row(row: &WindowsObjectIdRow, serial: u64) -> io::Result<()> {
     let id = bytes(&row.file_id_before, 24)?;
     let standard = bytes(&row.standard_before, 24)?;
     let attrs = bytes(&row.attributes_before, 8)?;
+    // A reparse point may hold an object ID (Windows gave one to an app
+    // execution alias, `wt.exe`, 2026-12-06): the handle is the point's own
+    // (opened without following it), the object ID is archived and not
+    // carried over, and the point is converted by its own policy. Its flag
+    // and its tag have to agree.
+    let reparse = u32_at(attrs, 0)? & 0x400 != 0;
     if u64_at(id, 0)? != serial
         || u64_at(id, 8)? != row.identity.reference()
         || u64_at(id, 16)? != 0
         || standard[20] != 0
-        || u32_at(attrs, 0)? & 0x400 != 0
-        || u32_at(attrs, 4)? != 0
+        || reparse != (u32_at(attrs, 4)? != 0)
         || !same(&row.file_id_before, &row.file_id_after)
         || !same(&row.standard_before, &row.standard_after)
         || !same(&row.attributes_before, &row.attributes_after)
@@ -554,7 +651,232 @@ fn validate_row(row: &WindowsObjectIdRow, serial: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::info;
+    use super::{
+        Arc, FileIdentity, NativeRequestDomain, ReportMemoryAccountant, WindowsObjectIdPass,
+        WindowsObjectIdQuery, WindowsObjectIdRow, all_rows_valid, info, io, marker_bytes, mem,
+        select, validate_row,
+    };
+
+    fn answer(bytes: &[u8]) -> Option<WindowsObjectIdQuery> {
+        Some(WindowsObjectIdQuery {
+            operation: "test",
+            code_or_class: 0,
+            succeeded: true,
+            native_error: None,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// The row the 10 TB Windows' run refused on (2026-12-06): `wt.exe`, an
+    /// app execution alias (a reparse point, tag 0x8000001B) with an object
+    /// ID, its bytes as the protected collection read them.
+    fn wt_alias(attributes: [u8; 8]) -> WindowsObjectIdRow {
+        let file_id = [
+            212, 18, 169, 14, 59, 169, 14, 88, 230, 143, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let standard = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut object_id = [0u8; 64];
+        object_id[..48].copy_from_slice(&[
+            250, 51, 221, 250, 230, 240, 241, 17, 133, 30, 255, 204, 100, 40, 203, 82, 140, 109,
+            25, 48, 56, 90, 45, 65, 191, 33, 207, 125, 211, 213, 234, 104, 250, 51, 221, 250, 230,
+            240, 241, 17, 133, 30, 255, 204, 100, 40, 203, 82,
+        ]);
+        WindowsObjectIdRow {
+            identity: FileIdentity {
+                record_number: 167_910,
+                sequence_number: 2,
+            },
+            open_error: None,
+            file_id_before: answer(&file_id),
+            standard_before: answer(&standard),
+            attributes_before: answer(&attributes),
+            object_id: answer(&object_id),
+            file_id_after: answer(&file_id),
+            standard_after: answer(&standard),
+            attributes_after: answer(&attributes),
+        }
+    }
+    const SERIAL: u64 = 6_345_194_996_125_733_588;
+
+    #[test]
+    fn a_reparse_point_with_an_object_id_is_observed_when_its_flag_and_tag_agree() {
+        // ARCHIVE | REPARSE_POINT, IO_REPARSE_TAG_APPEXECLINK.
+        validate_row(&wt_alias([32, 4, 0, 0, 27, 0, 0, 128]), SERIAL).unwrap();
+        // A plain file: neither the flag nor a tag.
+        validate_row(&wt_alias([32, 0, 0, 0, 0, 0, 0, 0]), SERIAL).unwrap();
+    }
+
+    #[test]
+    fn a_reparse_flag_without_a_tag_or_a_tag_without_the_flag_is_refused() {
+        for attributes in [[32, 4, 0, 0, 0, 0, 0, 0], [32, 0, 0, 0, 27, 0, 0, 128]] {
+            let error = validate_row(&wt_alias(attributes), SERIAL).unwrap_err();
+            assert!(
+                error.to_string().contains("identity/type changed"),
+                "{error}"
+            );
+        }
+        // Another volume's file, and one whose attributes moved meanwhile.
+        assert!(validate_row(&wt_alias([32, 4, 0, 0, 27, 0, 0, 128]), SERIAL + 1).is_err());
+        let mut moved = wt_alias([32, 4, 0, 0, 27, 0, 0, 128]);
+        moved.attributes_after = answer(&[32, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(validate_row(&moved, SERIAL).is_err());
+    }
+
+    /// The root directory's row (a Windows 11 volume's `C:\`, 2026-12-06):
+    /// record 5, a directory, HIDDEN | SYSTEM | DIRECTORY, no reparse tag.
+    #[test]
+    fn the_root_directorys_row_is_observed() {
+        let mut root = wt_alias([0x16, 0, 0, 0, 0, 0, 0, 0]);
+        root.identity = FileIdentity {
+            record_number: 5,
+            sequence_number: 5,
+        };
+        let mut file_id = SERIAL.to_le_bytes().to_vec();
+        file_id.extend(root.identity.reference().to_le_bytes());
+        file_id.extend([0; 8]);
+        // One link, not delete-pending, a directory.
+        let mut standard = [0u8; 24];
+        standard[16] = 1;
+        standard[21] = 1;
+        (root.file_id_before, root.file_id_after) = (answer(&file_id), answer(&file_id));
+        (root.standard_before, root.standard_after) = (answer(&standard), answer(&standard));
+        validate_row(&root, SERIAL).unwrap();
+        // Delete-pending is refused, for the root as for a file.
+        standard[20] = 1;
+        (root.standard_before, root.standard_after) = (answer(&standard), answer(&standard));
+        assert!(validate_row(&root, SERIAL).is_err());
+    }
+
+    struct Holders(crate::attestation::Request);
+    impl NativeRequestDomain for Holders {
+        fn header(&self) -> &crate::attestation::Request {
+            &self.0
+        }
+        fn len(&self) -> usize {
+            self.0.files.len()
+        }
+        fn row(
+            &self,
+            index: usize,
+        ) -> io::Result<std::borrow::Cow<'_, crate::attestation::NativeRequestRow>> {
+            Ok(std::borrow::Cow::Owned(
+                crate::attestation::NativeRequestRow {
+                    identity: self.0.files[index].clone(),
+                    extent_identity_streams: Vec::new(),
+                },
+            ))
+        }
+        fn windows_object_id_identity(&self, index: usize) -> io::Result<Option<FileIdentity>> {
+            Ok(Some(self.0.files[index].clone()))
+        }
+        fn revalidate(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn holders(records: &[u64]) -> Holders {
+        Holders(crate::attestation::Request {
+            schema_version: 1,
+            resource_profile: None,
+            source_inspection_sha256: "0".repeat(64),
+            volume: String::new(),
+            disk_number: 0,
+            partition_offset: 0,
+            partition_length: 0,
+            ntfs_serial: SERIAL,
+            files: records
+                .iter()
+                .map(|record| FileIdentity {
+                    record_number: *record,
+                    sequence_number: 1,
+                })
+                .collect(),
+            extent_identity_streams: Vec::new(),
+        })
+    }
+    /// What `select` keeps of `records` with room for `markers` of them.
+    fn selected(records: &[u64], markers: u64) -> (io::Result<()>, usize, u64) {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let counted = Arc::new(Counted::with_limit(markers * marker_bytes(32)));
+        let payer: Arc<dyn ReportMemoryAccountant> = counted.clone();
+        let (mut kept, mut leases) = (Vec::new(), Vec::new());
+        let status = select(&holders(records), &payer, &mut kept, &mut leases);
+        (status, kept.len(), counted.held())
+    }
+
+    #[test]
+    fn the_root_is_selected_and_each_marker_is_paid_for_before_it_is_kept() {
+        // The root directory and two files.
+        let (status, kept, held) = selected(&[5, 40, 41], 3);
+        status.unwrap();
+        assert_eq!((kept, held), (3, 3 * marker_bytes(32)));
+        // The fourth has no room: it is refused and not kept.
+        let (status, kept, held) = selected(&[5, 40, 41, 42], 3);
+        assert_eq!(status.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!((kept, held), (3, 3 * marker_bytes(32)));
+        // `$Volume`, NTFS's other files and markers out of order are not.
+        for records in [&[3][..], &[11], &[41, 40], &[40, 40]] {
+            let (status, kept, _) = selected(records, 8);
+            assert!(status.is_err() && kept < records.len(), "{records:?}");
+        }
+        // 28,199 markers were 14 GB of reservation (2026-12-06).
+        assert!(28_199 * marker_bytes(32) < 64 << 20);
+        // What a row keeps is within what is paid for it.
+        let row = wt_alias([32, 4, 0, 0, 27, 0, 0, 128]);
+        let answers: usize = [
+            &row.file_id_before,
+            &row.standard_before,
+            &row.attributes_before,
+            &row.object_id,
+            &row.file_id_after,
+            &row.standard_after,
+            &row.attributes_after,
+        ]
+        .iter()
+        .map(|query| query.as_ref().unwrap().bytes.len())
+        .sum();
+        assert_eq!(answers, 176);
+        assert!(2 * (mem::size_of::<WindowsObjectIdRow>() + answers) as u64 <= marker_bytes(0));
+    }
+
+    #[test]
+    fn every_failing_row_is_named_up_to_twenty() {
+        const ALIAS: [u8; 8] = [32, 4, 0, 0, 27, 0, 0, 128];
+        let pass = |rows| WindowsObjectIdPass {
+            volume_open_error: None,
+            volume_extents: None,
+            ntfs_volume_data: None,
+            rows,
+        };
+        // A reparse flag without a tag, under another record's number.
+        let bad = |record| {
+            let mut row = wt_alias([32, 4, 0, 0, 0, 0, 0, 0]);
+            row.identity.record_number = record;
+            row
+        };
+        let mut unopened = bad(77);
+        unopened.open_error = Some(5);
+        let five = pass(vec![
+            wt_alias(ALIAS),
+            bad(41),
+            wt_alias(ALIAS),
+            unopened,
+            wt_alias(ALIAS),
+        ]);
+        let error = all_rows_valid(&five, SERIAL).unwrap_err().to_string();
+        assert!(error.starts_with("2 of 5 object(s)"), "{error}");
+        assert!(
+            error.contains("FILE 41: ") && error.contains("FILE 77: ") && !error.contains(" more"),
+            "{error}"
+        );
+        let many = pass((0..25).map(|n| bad(100 + n)).collect());
+        let error = all_rows_valid(&many, SERIAL).unwrap_err().to_string();
+        assert!(error.starts_with("25 of 25 object(s)"), "{error}");
+        assert_eq!(error.matches("FILE ").count(), 20, "{error}");
+        assert!(error.ends_with(" and 5 more"), "{error}");
+        all_rows_valid(&pass(vec![wt_alias(ALIAS), wt_alias(ALIAS)]), SERIAL).unwrap();
+    }
 
     #[test]
     fn each_information_class_is_answered_in_full_from_the_aligned_buffer() {

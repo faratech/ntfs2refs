@@ -437,7 +437,13 @@ impl<'j, 'd, 'c, 'p, 's, 'e> PartitionFreshApply<'j, 'd, 'c, 'p, 's, 'e> {
             "partition native AP transition changed source geometry or actual shadow"
         );
         checkpoint_native_events(events, checkpoint)?;
+        let shown = n2r_win32::progress::activity(
+            "Writing ReFS in place",
+            n2r_win32::progress::Unit::Ranges,
+            Some(u64::from(ticket.range_count)),
+        );
         for ordinal in 0..u64::from(ticket.range_count) {
+            shown.set(ordinal);
             let row = p.domain.row(ordinal)?;
             let skip = if row.capture.offset == 0 { GRANULE } else { 0 };
             let length = row
@@ -455,6 +461,7 @@ impl<'j, 'd, 'c, 'p, 's, 'e> PartitionFreshApply<'j, 'd, 'c, 'p, 's, 'e> {
                 &mut buffers,
             )?;
         }
+        drop(shown);
         writer
             .sync_all()
             .context("partition apply: non-discovery pending source flush/readback")?;

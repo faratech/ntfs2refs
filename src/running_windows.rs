@@ -841,21 +841,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     // Staged here, in Windows, before anything is converted: the report opens
     // at the first logon afterwards, from the working disk.
     let report = directory.join(RESULT_FILE);
-    let opened = tool(
-        "reg.exe",
-        &[
-            "add",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
-            "/v",
-            "ntfs2refs",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &format!("cmd.exe /c start \"\" notepad.exe \"{}\"", report.display()),
-            "/f",
-        ],
-    );
-    if let Err(error) = opened {
+    if let Err(error) = open_report_at_logon(&report, false) {
         println!("Note: the report will not open by itself at the next logon ({error:#}).");
     }
     match boot {
@@ -876,6 +862,33 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     )?;
     println!("Restarting in 10 seconds. `shutdown /a` stops it.");
     Ok(())
+}
+
+const REPORT_AT_LOGON: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
+
+/// The next logon opens `report` in Notepad. `if_pending`: only where that
+/// logon has not come yet (the entry is still there): the report is named
+/// again where it is kept, its first place (the working partition) going
+/// away before the logon (2026-12-06).
+pub(crate) fn open_report_at_logon(report: &Path, if_pending: bool) -> Result<()> {
+    if if_pending && tool("reg.exe", &["query", REPORT_AT_LOGON, "/v", "ntfs2refs"]).is_err() {
+        return Ok(());
+    }
+    tool(
+        "reg.exe",
+        &[
+            "add",
+            REPORT_AT_LOGON,
+            "/v",
+            "ntfs2refs",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &format!("cmd.exe /c start \"\" notepad.exe \"{}\"", report.display()),
+            "/f",
+        ],
+    )
+    .map(|_| ())
 }
 
 /// A staging that failed before the restart was armed: its directory, which
@@ -973,7 +986,6 @@ fn run_converter(
     session: &Session,
     note: &mut dyn FnMut(String),
 ) -> u8 {
-    use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
         .args(["--drive", &letter.to_string()])
@@ -988,13 +1000,9 @@ fn run_converter(
         .args(&session.converter_args)
         .args(same_disk_args(directory, session))
         .args(running_windows_build_args(session))
+        .args(live_progress_args(directory))
         .stdout(Stdio::piped())
-        .stderr(
-            match fs::File::create(directory.join("converter-errors.txt")) {
-                Ok(file) => Stdio::from(file),
-                Err(_) => Stdio::inherit(),
-            },
-        )
+        .stderr(Stdio::piped())
         .spawn();
     let mut child = match child {
         Ok(child) => child,
@@ -1005,28 +1013,22 @@ fn run_converter(
     };
     // What it prints is shown as it comes; the line that says how to recover
     // is kept on the working disk, for a run cut off before it ends.
-    let mut transcript = fs::File::create(directory.join("converter-output.txt")).ok();
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-            println!("{line}");
-            if let Some(file) = transcript.as_mut() {
-                use std::io::Write;
-                let _ = writeln!(file, "{line}");
-            }
-            if let Some(command) = recover_command_in(&line) {
-                if let Ok(bytes) = serde_json::to_vec_pretty(&command) {
-                    let _ = fs::write(directory.join(RECOVER_FILE), bytes);
-                }
+    let transcript = fs::File::create(directory.join("converter-output.txt")).ok();
+    let errors = fs::File::create(directory.join("converter-errors.txt")).ok();
+    forward(&mut child, transcript, errors, |line| {
+        if let Some(command) = recover_command_in(line) {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&command) {
+                let _ = fs::write(directory.join(RECOVER_FILE), bytes);
             }
         }
-    }
+    });
     match child.wait() {
         Ok(status) => {
             note(format!("The converter ended with {status}."));
             if !status.success() {
                 if let Ok(errors) = fs::read_to_string(directory.join("converter-errors.txt")) {
                     for line in errors.lines().filter(|l| !l.trim().is_empty()) {
-                        note(format!("  {line}"));
+                        note(format!("  {}", readable(line, "converter-errors.txt")));
                     }
                 }
             }
@@ -1139,6 +1141,7 @@ fn recover_from(
             "--yes",
         ]);
         process.args(same_disk_args(directory, session));
+        process.args(live_progress_args(directory));
         if let Some(mib) = limit {
             process.args(["--memory-limit", mib]);
         }
@@ -1260,7 +1263,6 @@ fn rebased(recorded: &str, here: &Path) -> String {
 /// Runs a process, shows what it prints and keeps it in `kept`; whether it
 /// succeeded.
 fn tee(mut process: Command, kept: &Path) -> bool {
-    use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let Ok(mut child) = process
         .stdout(Stdio::piped())
@@ -1269,32 +1271,132 @@ fn tee(mut process: Command, kept: &Path) -> bool {
     else {
         return false;
     };
-    let mut file = fs::File::create(kept).ok();
-    let errors = child.stderr.take().map(|stderr| {
+    let file = fs::File::create(kept).ok();
+    let errors = file.as_ref().and_then(|file| file.try_clone().ok());
+    forward(&mut child, file, errors, |_| {});
+    child.wait().is_ok_and(|status| status.success())
+}
+
+/// The converter's live progress: a whole line every few seconds (its
+/// stdout here is a pipe, so a bar redrawn in place would never show), and
+/// `status.json` kept current in `directory`, on the working disk.
+pub(crate) fn live_progress_args(directory: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "--progress".into(),
+        "text".into(),
+        "--status-directory".into(),
+        directory.as_os_str().to_owned(),
+    ]
+}
+
+/// Keeps what a child prints, both streams, line by line, each stream in
+/// its file (`errors` may be a clone of `output`'s), and shows it as it
+/// comes; `each` sees every line of stdout. Stderr is shown live as well: a
+/// long step's notes and timing lines are seen while it runs, not after.
+///
+/// A line is kept before it is shown, and showing it does not wait
+/// (`console::out`, the output pump). A relay that waited for its window
+/// stopped reading when the window held its output (text selected in it),
+/// the child's two pipes filled behind it, and the child stood still at
+/// its next line: a conversion for 17 hours (2026-12-08).
+fn forward(
+    child: &mut std::process::Child,
+    output: Option<fs::File>,
+    errors: Option<fs::File>,
+    each: impl FnMut(&str),
+) {
+    forward_shown(
+        child,
+        output,
+        errors,
+        each,
+        std::sync::Arc::new(|error: bool, line: &str| {
+            if error {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        }),
+    );
+}
+
+/// How a relayed line is shown: `true` for one of stderr.
+type Show = std::sync::Arc<dyn Fn(bool, &str) + Send + Sync>;
+
+/// [`forward`], showing each line through `show`.
+fn forward_shown(
+    child: &mut std::process::Child,
+    mut output: Option<fs::File>,
+    errors: Option<fs::File>,
+    mut each: impl FnMut(&str),
+    show: Show,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    // Bytes that are not UTF-8 are a line all the same: a relay that
+    // stopped at them would leave the pipe to fill.
+    fn lines(stream: impl std::io::Read, mut line: impl FnMut(&str)) {
+        let mut stream = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match stream.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            line(text.trim_end_matches(['\r', '\n']));
+        }
+    }
+    let stderr = child.stderr.take().map(|stderr| {
+        let show = std::sync::Arc::clone(&show);
         std::thread::spawn(move || {
-            BufReader::new(stderr)
-                .lines()
-                .map_while(|l| l.ok())
-                .collect::<Vec<_>>()
+            let mut errors = errors;
+            lines(stderr, |line| {
+                if let Some(file) = errors.as_mut() {
+                    let _ = writeln!(file, "{line}");
+                }
+                show(true, &readable(line, "converter-errors.txt"));
+            });
         })
     });
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-            println!("{line}");
-            if let Some(file) = file.as_mut() {
+        lines(stdout, |line| {
+            if let Some(file) = output.as_mut() {
                 let _ = writeln!(file, "{line}");
             }
-        }
+            each(line);
+            show(false, &readable(line, "converter-output.txt"));
+        });
     }
-    if let Some(lines) = errors.and_then(|handle| handle.join().ok()) {
-        for line in lines {
-            eprintln!("{line}");
-            if let Some(file) = file.as_mut() {
-                let _ = writeln!(file, "{line}");
-            }
-        }
+    if let Some(handle) = stderr {
+        let _ = handle.join();
     }
-    child.wait().is_ok_and(|status| status.success())
+}
+
+/// What a person reads of a line the converter printed: a refusal carries
+/// its native evidence on the same line, tens of kilobytes of it, which
+/// buried its reason on the recovery environment's screen (2026-12-06). The
+/// reason is kept and the rest is named, whole in `file`.
+fn readable<'a>(line: &'a str, file: &str) -> std::borrow::Cow<'a, str> {
+    const LONGEST: usize = 1000;
+    if line.len() <= LONGEST {
+        return line.into();
+    }
+    let cut = line
+        .find("; retained native evidence")
+        .filter(|at| *at <= LONGEST)
+        .unwrap_or_else(|| {
+            (0..=600)
+                .rev()
+                .find(|at| line.is_char_boundary(*at))
+                .unwrap_or(0)
+        });
+    format!(
+        "{} ... ({} more characters, in {file})",
+        &line[..cut],
+        line.len() - cut
+    )
+    .into()
 }
 
 /// The file system of a volume, from `fsutil`.
@@ -1697,6 +1799,12 @@ fn drive_letter_of(path: &str) -> Option<char> {
 /// the session names, then puts the boot menu back. Returns the converter's
 /// exit code.
 pub fn run_session(session_path: &Path) -> Result<u8> {
+    // A click in this window starts no selection, and the session's end
+    // (the machine restarts on it) does not wait for a window that still
+    // holds output: text selected in the recovery environment's window held
+    // a conversion for 17 hours (2026-12-08).
+    n2r_win32::console::selection_off();
+    n2r_win32::console::end_within(std::time::Duration::from_secs(5));
     match run_session_inner(session_path) {
         Ok(code) => Ok(code),
         // Before the run's records are read nothing says whether the Windows
@@ -1914,8 +2022,149 @@ fn bcdboot_args(os_windows_directory: &Path, boot: char) -> [String; 6] {
 }
 
 #[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    /// A refusal's reason is read on the screen, its evidence named.
+    #[test]
+    fn a_long_refusal_shows_its_reason_and_names_where_the_rest_is() {
+        let evidence = format!("{{\"rows\":[{}]}}", "0,".repeat(20_000));
+        let line = format!(
+            "Source preparation refused before apply: Windows object-ID marker native identity/type changed; retained native evidence: {evidence}"
+        );
+        let shown = readable(&line, "converter-errors.txt");
+        assert!(shown.starts_with(
+            "Source preparation refused before apply: Windows object-ID marker native identity/type changed ... ("
+        ));
+        assert!(shown.ends_with("more characters, in converter-errors.txt)"));
+        assert!(shown.len() < 200);
+        // Without the marker, the first 600 bytes, never inside a character.
+        let plain = "é".repeat(1000);
+        let shown = readable(&plain, "converter-output.txt");
+        assert!(shown.starts_with(&"é".repeat(300)));
+        // A line of ordinary length is shown as it is.
+        assert_eq!(
+            readable("Verifying ReFS metadata", "x"),
+            "Verifying ReFS metadata"
+        );
+    }
+
+    /// Both streams of the converter are shown and kept as they come, and
+    /// every stdout line is seen (the recovery command is found in them).
+    #[test]
+    fn both_streams_are_shown_and_kept_and_stdout_is_seen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "echo out-line& echo err-line 1>&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = fs::File::create(directory.path().join("out.txt")).ok();
+        let errors = fs::File::create(directory.path().join("err.txt")).ok();
+        let mut seen = Vec::new();
+        forward(&mut child, output, errors, |line| {
+            seen.push(line.trim().to_owned())
+        });
+        assert!(child.wait().unwrap().success());
+        assert_eq!(seen, ["out-line"]);
+        let read = |name: &str| fs::read_to_string(directory.path().join(name)).unwrap();
+        assert_eq!(read("out.txt").trim(), "out-line");
+        assert_eq!(read("err.txt").trim(), "err-line");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The run of 2026-12-08: text selected in the recovery environment's
+    /// window held its output, the relay waited for it, the converter's
+    /// pipes filled and it stood still for 17 hours. A window that takes
+    /// nothing now delays neither the child nor what is kept of its output.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_that_holds_its_output_holds_neither_the_child_nor_its_files() {
+        use n2r_win32::console::{Pump, Sink, is_live_line};
+        use std::os::windows::process::CommandExt;
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        const LINES: usize = 3000;
+
+        type Gate = Arc<(Mutex<bool>, Condvar)>;
+        struct Held(Gate);
+        impl Sink for Held {
+            fn write(&mut self, _error: bool, _bytes: &[u8]) {
+                let (open, opened) = &*self.0;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+            }
+        }
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let window = Pump::start(Box::new(Held(Arc::clone(&gate))), 64 * 1024);
+
+        // 170 KiB on each stream: more than twice what a pipe holds.
+        let mut child = Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c \"for /l %i in (1,1,{LINES}) do @(echo out %i {0}& echo err %i {0} 1>&2)\"",
+                "0123456789".repeat(4)
+            ))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (output, errors) = (
+            directory.path().join("converter-output.txt"),
+            directory.path().join("converter-errors.txt"),
+        );
+        let files = (
+            fs::File::create(&output).unwrap(),
+            fs::File::create(&errors).unwrap(),
+        );
+        // On a thread of its own: a relay that waited for the window would
+        // not end; the test fails instead.
+        let (done, finished) = mpsc::channel();
+        let shown = Arc::clone(&window);
+        std::thread::spawn(move || {
+            let mut seen = 0usize;
+            forward_shown(
+                &mut child,
+                Some(files.0),
+                Some(files.1),
+                |_| seen += 1,
+                Arc::new(move |error, line| shown.line(error, is_live_line(line), line)),
+            );
+            let ended = child.wait().is_ok_and(|status| status.success());
+            let _ = done.send((ended, seen));
+        });
+        let (ended, seen) = finished
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the relay waited for the window that held its output");
+        assert!(ended);
+        assert_eq!(seen, LINES);
+        // The window still holds its first line; both files are whole.
+        assert!(!window.flush(Some(std::time::Duration::from_millis(50))));
+        for (path, stream) in [(&output, "out"), (&errors, "err")] {
+            let kept = fs::read_to_string(path).unwrap();
+            let lines: Vec<&str> = kept.lines().collect();
+            assert_eq!(lines.len(), LINES, "{stream}");
+            assert!(
+                lines[0].starts_with(&format!("{stream} 1 ")),
+                "{}",
+                lines[0]
+            );
+            assert!(
+                lines[LINES - 1].starts_with(&format!("{stream} {LINES} ")),
+                "{}",
+                lines[LINES - 1]
+            );
+        }
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(window.flush(Some(std::time::Duration::from_secs(60))));
+    }
 
     /// The session of the run of 2026-12-05, which the recovery environment
     /// refused for want of the Windows build: with the record, the converter

@@ -3,6 +3,31 @@
 What changed for someone who runs the converter. The measurements behind each
 entry are in the pull request named beside it and in `docs/performance.md`.
 
+## 0.0.7
+
+- **Working storage on the same disk**: a data volume converts without a
+  second disk. File data may stay in the zone ReFS keeps for its metadata,
+  working storage is carved from the source's own disk, and placement is
+  paged (#380).
+- **The running Windows (C:)**: its build reaches the converter in the
+  recovery environment, so an updated Windows is no longer refused there.
+  Boot profile file stamps compare by build number alone. The boot default
+  is kept by its identifier, and a staging that failed before the restart
+  is taken away.
+- **CompactOS and WOF**: before anything is changed, the running Windows'
+  route finds every file WOF keeps compressed, says what they take expanded,
+  and with a yes expands them. The files it cannot expand it names, and with
+  a yes the conversion makes them plain.
+- **Full volumes in use**: a 10 TB Windows volume 95% full gets through
+  source preparation. The paged resolver assembles `$Extend` members behind
+  an attribute list.
+- **Fixed**: `ntfs2refs.exe` did not start in the recovery environment,
+  because it imported `cldapi.dll` and `rstrtmgr.dll` statically. They are
+  now loaded when first used (#351). `--recheck-everything` compared a
+  re-derived projection by the wrong digest and always stopped before
+  publication (#352). The free-space check refused every volume with less
+  than 4 GiB free (#381).
+
 ## 0.0.6
 
 - **Memory**: every phase of a run follows `--memory-limit`; open handles are

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.0.6" src="https://img.shields.io/badge/version-0.0.6-0078D6">
+  <img alt="version 0.0.7" src="https://img.shields.io/badge/version-0.0.7-0078D6">
   <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
   <img alt="Windows 11 | Windows Server 2025" src="https://img.shields.io/badge/Windows-11%20%7C%20Server%202025-0078D6">
   <img alt="licence: evaluation only" src="https://img.shields.io/badge/licence-evaluation%20only-red">
@@ -85,5 +85,5 @@ Rust 1.100.1, Windows x64 (MSVC). Contributors: [AGENTS.md](AGENTS.md) and the [
 
 ## Licence
 
-Version 0.0.6 · © 2026 Fara Technologies LLC · temporary evaluation licence,
+Version 0.0.7 · © 2026 Fara Technologies LLC · temporary evaluation licence,
 all rights reserved: see [LICENSE](LICENSE). Not affiliated with Microsoft.

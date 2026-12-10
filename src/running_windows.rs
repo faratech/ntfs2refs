@@ -1289,36 +1289,84 @@ pub(crate) fn live_progress_args(directory: &Path) -> Vec<std::ffi::OsString> {
     ]
 }
 
-/// Shows what a child prints as it comes, both streams, line by line, and
-/// keeps each stream in its file (`errors` may be a clone of `output`'s);
-/// `each` sees every line of stdout. Stderr is shown live as well: a long
-/// step's notes and timing lines are seen while it runs, not after.
+/// Keeps what a child prints, both streams, line by line, each stream in
+/// its file (`errors` may be a clone of `output`'s), and shows it as it
+/// comes; `each` sees every line of stdout. Stderr is shown live as well: a
+/// long step's notes and timing lines are seen while it runs, not after.
+///
+/// A line is kept before it is shown, and showing it does not wait
+/// (`console::out`, the output pump). A relay that waited for its window
+/// stopped reading when the window held its output (text selected in it),
+/// the child's two pipes filled behind it, and the child stood still at
+/// its next line: a conversion for 17 hours (2026-12-08).
 fn forward(
+    child: &mut std::process::Child,
+    output: Option<fs::File>,
+    errors: Option<fs::File>,
+    each: impl FnMut(&str),
+) {
+    forward_shown(
+        child,
+        output,
+        errors,
+        each,
+        std::sync::Arc::new(|error: bool, line: &str| {
+            if error {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        }),
+    );
+}
+
+/// How a relayed line is shown: `true` for one of stderr.
+type Show = std::sync::Arc<dyn Fn(bool, &str) + Send + Sync>;
+
+/// [`forward`], showing each line through `show`.
+fn forward_shown(
     child: &mut std::process::Child,
     mut output: Option<fs::File>,
     errors: Option<fs::File>,
     mut each: impl FnMut(&str),
+    show: Show,
 ) {
     use std::io::{BufRead, BufReader, Write};
+    // Bytes that are not UTF-8 are a line all the same: a relay that
+    // stopped at them would leave the pipe to fill.
+    fn lines(stream: impl std::io::Read, mut line: impl FnMut(&str)) {
+        let mut stream = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match stream.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            line(text.trim_end_matches(['\r', '\n']));
+        }
+    }
     let stderr = child.stderr.take().map(|stderr| {
+        let show = std::sync::Arc::clone(&show);
         std::thread::spawn(move || {
             let mut errors = errors;
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("{}", readable(&line, "converter-errors.txt"));
+            lines(stderr, |line| {
                 if let Some(file) = errors.as_mut() {
                     let _ = writeln!(file, "{line}");
                 }
-            }
+                show(true, &readable(line, "converter-errors.txt"));
+            });
         })
     });
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            println!("{}", readable(&line, "converter-output.txt"));
+        lines(stdout, |line| {
             if let Some(file) = output.as_mut() {
                 let _ = writeln!(file, "{line}");
             }
-            each(&line);
-        }
+            each(line);
+            show(false, &readable(line, "converter-output.txt"));
+        });
     }
     if let Some(handle) = stderr {
         let _ = handle.join();
@@ -1751,6 +1799,12 @@ fn drive_letter_of(path: &str) -> Option<char> {
 /// the session names, then puts the boot menu back. Returns the converter's
 /// exit code.
 pub fn run_session(session_path: &Path) -> Result<u8> {
+    // A click in this window starts no selection, and the session's end
+    // (the machine restarts on it) does not wait for a window that still
+    // holds output: text selected in the recovery environment's window held
+    // a conversion for 17 hours (2026-12-08).
+    n2r_win32::console::selection_off();
+    n2r_win32::console::end_within(std::time::Duration::from_secs(5));
     match run_session_inner(session_path) {
         Ok(code) => Ok(code),
         // Before the run's records are read nothing says whether the Windows
@@ -2023,6 +2077,94 @@ mod forward_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The run of 2026-12-08: text selected in the recovery environment's
+    /// window held its output, the relay waited for it, the converter's
+    /// pipes filled and it stood still for 17 hours. A window that takes
+    /// nothing now delays neither the child nor what is kept of its output.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_that_holds_its_output_holds_neither_the_child_nor_its_files() {
+        use n2r_win32::console::{Pump, Sink, is_live_line};
+        use std::os::windows::process::CommandExt;
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        const LINES: usize = 3000;
+
+        type Gate = Arc<(Mutex<bool>, Condvar)>;
+        struct Held(Gate);
+        impl Sink for Held {
+            fn write(&mut self, _error: bool, _bytes: &[u8]) {
+                let (open, opened) = &*self.0;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+            }
+        }
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let window = Pump::start(Box::new(Held(Arc::clone(&gate))), 64 * 1024);
+
+        // 170 KiB on each stream: more than twice what a pipe holds.
+        let mut child = Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c \"for /l %i in (1,1,{LINES}) do @(echo out %i {0}& echo err %i {0} 1>&2)\"",
+                "0123456789".repeat(4)
+            ))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (output, errors) = (
+            directory.path().join("converter-output.txt"),
+            directory.path().join("converter-errors.txt"),
+        );
+        let files = (
+            fs::File::create(&output).unwrap(),
+            fs::File::create(&errors).unwrap(),
+        );
+        // On a thread of its own: a relay that waited for the window would
+        // not end; the test fails instead.
+        let (done, finished) = mpsc::channel();
+        let shown = Arc::clone(&window);
+        std::thread::spawn(move || {
+            let mut seen = 0usize;
+            forward_shown(
+                &mut child,
+                Some(files.0),
+                Some(files.1),
+                |_| seen += 1,
+                Arc::new(move |error, line| shown.line(error, is_live_line(line), line)),
+            );
+            let ended = child.wait().is_ok_and(|status| status.success());
+            let _ = done.send((ended, seen));
+        });
+        let (ended, seen) = finished
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the relay waited for the window that held its output");
+        assert!(ended);
+        assert_eq!(seen, LINES);
+        // The window still holds its first line; both files are whole.
+        assert!(!window.flush(Some(std::time::Duration::from_millis(50))));
+        for (path, stream) in [(&output, "out"), (&errors, "err")] {
+            let kept = fs::read_to_string(path).unwrap();
+            let lines: Vec<&str> = kept.lines().collect();
+            assert_eq!(lines.len(), LINES, "{stream}");
+            assert!(
+                lines[0].starts_with(&format!("{stream} 1 ")),
+                "{}",
+                lines[0]
+            );
+            assert!(
+                lines[LINES - 1].starts_with(&format!("{stream} {LINES} ")),
+                "{}",
+                lines[LINES - 1]
+            );
+        }
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(window.flush(Some(std::time::Duration::from_secs(60))));
+    }
 
     /// The session of the run of 2026-12-05, which the recovery environment
     /// refused for want of the Windows build: with the record, the converter

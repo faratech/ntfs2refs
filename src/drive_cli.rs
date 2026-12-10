@@ -660,6 +660,11 @@ pub fn run(args: DriveArgs) -> Result<u8> {
         // Says once if Windows' drive optimization runs during a conversion (#132).
         if args.drive.is_some() || args.recover.is_some() {
             n2r_win32::maintenance_watch::start();
+            // A click in the console window starts no selection while a
+            // volume is checked, converted or recovered: a selection holds
+            // the window's output until a key ends it. The mode is put back
+            // when the program ends (`console::end`).
+            n2r_win32::console::selection_off();
         }
         std::thread::Builder::new()
             .name("ntfs2refs-drive".to_owned())

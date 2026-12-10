@@ -339,6 +339,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
         // Every move asks for the disk's state; its Windows roles are
         // checked every fifteen seconds meanwhile, not at every move.
         n2r_win32::verify_policy::roles_by_time(true);
+        // Its own words on the live line and its own timing lines: the pass
+        // ran for an hour of a 10 TB volume's conversion under the last
+        // step of the inspection before it (2026-12-08).
+        let _timed = n2r_win32::perf::prephase("file-placement");
         let prepass = (|| -> Result<()> {
             let available = n2r_win32::resource_native::observe_available_resources(run)?;
             let scratch = aligned(

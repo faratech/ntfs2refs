@@ -8,7 +8,10 @@ use std::{fs::File, path::Component, time::SystemTime};
 
 fn announce_recovery_phase(operation: ExperimentalCompactOperation, message: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "Recovery {operation:?}: {message}");
+    let _ = writeln!(
+        n2r_win32::console::stderr(),
+        "Recovery {operation:?}: {message}"
+    );
 }
 
 /// Whether a recovery finishes on the mounted volume instead of on the

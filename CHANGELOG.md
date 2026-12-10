@@ -5,6 +5,21 @@ entry are in the pull request named beside it and in `docs/performance.md`.
 
 ## 0.0.6
 
+- **A window that holds its output no longer holds the run**: the first
+  conversion of a 10 TB Windows volume on its own disk took 21 h 40 min, of
+  which 17 h 11 min it stood still. A click in the recovery environment's
+  window had selected text, a console holds its output while text is
+  selected, the session's relay waited for the window before it read on,
+  the converter's two pipes filled, and the converter waited at its next
+  line (the work itself took 4 h 28 min). Now nothing the converter or the
+  session prints is written by the thread that prints it: one writer thread
+  takes it from a bounded queue, and what a window does not take delays
+  neither a step of the run, nor what is kept of its output, nor the
+  restart at its end. When the window takes output again it says how long
+  it was held and how many progress lines it did not show; `status.json`
+  carries `output_held_seconds` meanwhile. For the length of a run a click
+  in its console window starts no selection (QuickEdit is put back at its
+  end).
 - **Memory**: every phase of a run follows `--memory-limit`; open handles are
   windowed, so two million files convert on a machine with 2 GiB. A run
   short of working storage by its own growth says so at once instead of

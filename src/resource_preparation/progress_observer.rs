@@ -108,7 +108,7 @@ impl ConsoleProgress {
             state.last_emitted_update = Some(update);
             return;
         }
-        let mut out = io::stdout().lock();
+        let mut out = n2r_win32::console::stdout();
         // No explicit flush/sync or evidence-ledger append per progress row.
         if serde_json::to_writer(&mut out, &display)
             .map_err(io::Error::other)

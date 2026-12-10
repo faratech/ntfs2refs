@@ -43,9 +43,8 @@ pub fn banner() -> String {
 /// warning is not worth stopping a recovery for.
 pub fn print() {
     use std::io::Write;
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = n2r_win32::console::stderr();
     let _ = stderr.write_all(banner().as_bytes());
-    let _ = stderr.flush();
 }
 
 #[cfg(test)]

@@ -7,6 +7,28 @@
 /// shadow with its short-name aliases issues more controls between drains than
 /// any data-volume path did.
 pub const MAX_BATCH_EVENTS: usize = 1024;
+// What this crate prints goes where the converter's lines go
+// (`console::out`, `console::err`): with the progress bar out of its way,
+// and, once a program has asked for it, never written by the thread that
+// prints it. Defined before the modules, so that theirs are these.
+macro_rules! println {
+    () => {
+        $crate::console::out("")
+    };
+    ($($arg:tt)*) => {{
+        let text = ::std::format!($($arg)*);
+        $crate::console::out(&text)
+    }};
+}
+macro_rules! eprintln {
+    () => {
+        $crate::console::err("")
+    };
+    ($($arg:tt)*) => {{
+        let text = ::std::format!($($arg)*);
+        $crate::console::err(&text)
+    }};
+}
 pub mod attestation;
 #[cfg(windows)]
 mod attestation_native;

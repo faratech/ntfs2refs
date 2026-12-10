@@ -796,6 +796,16 @@ leaves the boot order and the machine starts the converted Windows.
   environment, which recovers the same way.
 - **If the volume needs a person:** the environment keeps its entry first and
   stops at a command prompt that says so.
+- **The window while it runs:** a click in a Windows console selects text,
+  and a console holds its output for as long as text is selected in it. A
+  conversion once stood still for 17 hours behind such a click, its output
+  backed up through the pipes to the converter. The run now turns selection
+  by a click off for its length, and nothing it prints is written by the
+  thread that prints it: a window that takes no output (a selection begun
+  from its menu, Pause) holds no step of the run. When the window takes
+  output again it says for how long it was held, and how many progress lines
+  it did not show; the run's files have every line, and `status.json` there
+  carries `output_held_seconds` meanwhile.
 - **`--diagnose`:** works the same way and leaves the volume NTFS.
 - **Files WOF keeps compressed** (CompactOS, `compact /exe`, and some of
   servicing's logs): ReFS has no WOF. Before it changes anything the run asks

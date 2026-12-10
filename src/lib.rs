@@ -2,38 +2,40 @@
 //!
 //! The experimental ReFS writer is deliberately unavailable until native-driver
 //! validation establishes a complete format profile and commit protocol.
-// What the converter prints clears a progress bar first and lets it be drawn
-// again after (`n2r_win32::console`); without a bar it prints as std does.
+// What the converter prints goes through `n2r_win32::console`: a progress
+// bar is cleared first and drawn again after, and in a program that asked
+// for it (`console::unblock_output`) no line is written by the thread that
+// prints it, so a window that holds its output holds no step of a run.
 // Defined before the modules, so that theirs are these.
 macro_rules! println {
     () => {
-        n2r_win32::console::around(false, || ::std::println!())
+        n2r_win32::console::out("")
     };
     ($($arg:tt)*) => {{
         // Formatted first: the arguments may use `?`.
         let text = ::std::format!($($arg)*);
-        n2r_win32::console::around(false, || ::std::println!("{text}"))
+        n2r_win32::console::out(&text)
     }};
 }
 macro_rules! eprintln {
     () => {
-        n2r_win32::console::around(false, || ::std::eprintln!())
+        n2r_win32::console::err("")
     };
     ($($arg:tt)*) => {{
         // Formatted first: the arguments may use `?`.
         let text = ::std::format!($($arg)*);
-        n2r_win32::console::around(false, || ::std::eprintln!("{text}"))
+        n2r_win32::console::err(&text)
     }};
 }
 // A prompt: the bar stays off until the next whole line.
 macro_rules! print {
     () => {
-        n2r_win32::console::around(true, || ::std::print!())
+        n2r_win32::console::prompt("")
     };
     ($($arg:tt)*) => {{
         // Formatted first: the arguments may use `?`.
         let text = ::std::format!($($arg)*);
-        n2r_win32::console::around(true, || ::std::print!("{text}"))
+        n2r_win32::console::prompt(&text)
     }};
 }
 

@@ -110,7 +110,10 @@ impl SnapshotFile {
     }
 
     fn warn(error: &dyn std::fmt::Display) {
-        let _ = writeln!(std::io::stderr(), "journal progress unavailable: {error}");
+        let _ = writeln!(
+            n2r_win32::console::stderr(),
+            "journal progress unavailable: {error}"
+        );
     }
 
     pub(crate) fn report(&mut self, progress: Progress) {

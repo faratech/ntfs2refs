@@ -98,6 +98,17 @@ points! {
     // A batch that ended before its size because its next object could not
     // be paid for: one call per batch cut short.
     BatchCut => "batches cut short for memory",
+    // What one move of the file-placement pass before a conversion
+    // (`ntfs_preparation`) is made of: the check of the disk's route (three
+    // a move), the file's identity and whole map before and after, the
+    // destination's window of the volume bitmap, the space observation and
+    // the receipt, the move itself (FSCTL_MOVE_FILE), and the file's flush.
+    MoveRoute => "file move: route check",
+    MoveMap => "file move: file identity and map",
+    MoveWindow => "file move: destination check",
+    MoveSpace => "file move: space observation and receipt",
+    MoveSubmit => "file move: the move",
+    MoveFlush => "file move: flush",
     // Windows' own counts for this process, written as running totals just
     // before every snapshot taken at a phase or step boundary (`sample_os`),
     // so that a phase's line prints what the phase added. Operations are

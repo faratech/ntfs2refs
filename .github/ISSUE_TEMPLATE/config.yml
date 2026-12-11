@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ask a question, or talk about an idea
+    url: https://github.com/faratech/ntfs2refs/discussions
+    about: Questions about using ntfs2refs go to Discussions.
+  - name: Report a security vulnerability
+    url: https://github.com/faratech/ntfs2refs/security/advisories/new
+    about: Privately. SECURITY.md says what counts.

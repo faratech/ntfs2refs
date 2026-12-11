@@ -1,0 +1,87 @@
+name: Report a result
+description: You ran the trial, a check, a conversion or a recovery. Say how it ended, whether it worked or not.
+title: "Report: "
+labels: ["field report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Every conversion so far was run in the project's own laboratory, so a report from anywhere else is worth having, and "it worked" is as useful as "it did not". A line in each field is enough.
+
+        This page is public. Leave out anything you would not publish.
+  - type: dropdown
+    id: ran
+    attributes:
+      label: What did you run?
+      options:
+        - The trial on a virtual disk (Try-Ntfs2Refs.ps1)
+        - A check of one of my volumes (--check)
+        - A conversion of a data volume
+        - A conversion of a partition on the Windows disk
+        - A conversion of an installed Windows, or of the running one
+        - A recovery (--recover), finishing or rolling back
+    validations:
+      required: true
+  - type: dropdown
+    id: ended
+    attributes:
+      label: How did it end?
+      options:
+        - It worked
+        - The converter refused the volume
+        - It failed or stopped
+        - It was interrupted, and recovery finished the conversion
+        - It was interrupted, and recovery put NTFS back
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `ntfs2refs --version` prints.
+      placeholder: ntfs2refs 0.0.7
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows edition and build
+      description: "`winver` shows both."
+      placeholder: Windows 11 Pro, build 26100
+    validations:
+      required: true
+  - type: dropdown
+    id: disk
+    attributes:
+      label: What kind of disk was the volume on?
+      options:
+        - A virtual disk (a VHD or VHDX file, or a virtual machine's disk)
+        - An internal NVMe disk
+        - An internal SATA disk (SSD or hard disk)
+        - A USB or other external disk
+        - A RAID or storage controller's volume, or Storage Spaces
+        - I am not sure
+    validations:
+      required: true
+  - type: input
+    id: size
+    attributes:
+      label: Size of the volume, and roughly how many files
+      placeholder: 500 GB, about 200,000 files
+  - type: input
+    id: took
+    attributes:
+      label: How long it took
+      placeholder: 12 minutes
+  - type: textarea
+    id: printed
+    attributes:
+      label: What the converter printed
+      description: |
+        The last screen is usually enough: the refusal, the error, or the lines from "Conversion completed" on. The converter's output can name your files and folders, so read it before you paste it. Do not attach `listing-before.jsonl` or `listing-after.jsonl`: they list every file on the volume.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else

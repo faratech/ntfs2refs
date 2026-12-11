@@ -10,7 +10,8 @@ A release is what this script makes from a clean checkout of a tagged commit:
       ntfs2refs.exe, ntfs2refs-recovery.exe, lab-volume-manifest.exe,
       capabilities.json (what this
       executable says it admits), README.md, the guide, the feature matrix,
-      the recovery matrix, RELEASE-NOTES.md, and, with -Qualification,
+      the recovery matrix, Try-Ntfs2Refs.ps1 (a trial on a virtual disk),
+      RELEASE-NOTES.md, and, with -Qualification,
       QUALIFICATION.json and QUALIFICATION.md
   ntfs2refs-<version>-windows-x64.zip.sha256
   ntfs2refs-<version>-source.zip          (git archive of the commit)

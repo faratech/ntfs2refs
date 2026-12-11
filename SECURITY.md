@@ -1,0 +1,32 @@
+# Security
+
+ntfs2refs runs as an administrator and writes to disks, so a flaw in it can
+matter beyond the volume it converts.
+
+## Reporting a vulnerability
+
+Report it privately: on this repository's **Security** tab, choose
+[**Report a vulnerability**](https://github.com/faratech/ntfs2refs/security/advisories/new).
+Do not open a public issue for it.
+
+Say which version it is (`ntfs2refs --version`), what you did and what
+happened.
+
+What counts:
+
+- the converter can be made to write outside the volume it was told to
+  convert and its working directory;
+- it can be made to run something it was not told to run, or to give a user
+  rights they did not have;
+- a release's executables are not the signed ones its release notes name.
+
+## What is not a vulnerability
+
+A conversion that fails, refuses a volume or loses data is a fault, and a
+serious one, but not a security report:
+[report it as a result](https://github.com/faratech/ntfs2refs/issues/new?template=report.yml).
+
+## Versions
+
+Only the latest release is looked at. The software is experimental and comes
+with no warranty: see [DISCLAIMER.md](DISCLAIMER.md).

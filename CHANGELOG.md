@@ -3,6 +3,17 @@
 What changed for someone who runs the converter. The measurements behind each
 entry are in the pull request named beside it and in `docs/performance.md`.
 
+## Unreleased
+
+- **A trial on a virtual disk**: `Try-Ntfs2Refs.ps1`, in the release beside
+  the converter, makes a virtual disk with an NTFS volume, fills it, converts
+  it and compares every file with what it was, so that a first conversion
+  needs none of your drives. The guide has it under "Try it on a virtual disk
+  first".
+- **The guide** says why `--compare-listing` can exit 6 over
+  `System Volume Information` alone on a volume made a moment ago, and how to
+  compare such a volume cleanly.
+
 ## 0.0.7
 
 - **Working storage on the same disk**: a data volume converts without a

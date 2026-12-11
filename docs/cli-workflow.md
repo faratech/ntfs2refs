@@ -42,6 +42,56 @@ directories, took 28 minutes, about 30 GB of working storage and 2.1 GB of
 memory in a machine with 24 GB. These are measurements of that volume, not
 bounds: see [how large a volume can be](#how-large-a-volume-can-be).
 
+## Try it on a virtual disk first
+
+`Try-Ntfs2Refs.ps1`, beside the converter in the release, runs a whole
+conversion with none of your drives in it. An archive made before the script
+was added does not carry it: save it from the repository beside
+`ntfs2refs.exe`. From an elevated PowerShell, in the folder the release was
+unpacked to:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Try-Ntfs2Refs.ps1
+```
+
+It makes a virtual disk file in a folder `trial` beside itself (`-Folder`
+names another; it wants 12 GB free, on an internal drive) with a 50 GB NTFS
+volume on it, and writes a few hundred files there: of sizes around the edges
+of a cluster, in nested folders, one with a named stream, one under two names,
+a sparse one, links and a junction, and read-only, hidden and old ones. It
+records each file's SHA-256, runs `--list` and `--check`, and then the
+conversion with `--compare-listing`, which stops at the converter's own
+question. Afterwards it reads the volume again and compares names, sizes,
+times, attributes, contents, streams and links with what it recorded. That
+comparison is the script's own, beside the converter's.
+
+The volume is 50 GB because Windows makes a Dev Drive of nothing smaller, and
+a Dev Drive is what a conversion makes on Windows 11. The file takes what is
+written to it: under 1 GB in the lab. Before the conversion the script waits
+until Windows has written its own files to the new volume, for the reason
+given under
+[your own before-and-after comparison](#your-own-before-and-after-comparison).
+
+| Exit code | Meaning |
+| ---: | --- |
+| 0 | Converted, and every file is as it was |
+| 1 | The check, the conversion or a comparison did not pass; nothing is removed |
+| 2 | The trial could not start: no elevation, an older Windows, no room, or a trial already there |
+
+`-Remove` detaches the virtual disk and deletes it with its working storage.
+`-Unattended` answers as a script does: `--yes --volume-serial`, and
+`--defender-exclusion skip`.
+
+The only disk a trial converts is the one it made: it goes on only when the
+drive letter leads back to its own file.
+
+The lab ran it with the 0.0.7 release on Windows 11 (build 26300), where the
+volume became a Dev Drive, and on Windows Server 2025 (build 26100), where it
+became standard ReFS. The conversion of its 220 files took 14 and 17 seconds,
+the whole trial 30 and 135 (on the server most of that was the wait for
+Windows' own files), and in both the two comparisons found every file as it
+was.
+
 ## Look first: `--list`
 
 ```powershell
@@ -1331,6 +1381,21 @@ from the other extended attributes, which must still be equal; by hand,
 `lab-volume-manifest compare ... --origin-claims-dropped`).
 A program that writes to the volume between the first listing and the start
 of the conversion shows as a difference, so close what uses the volume first.
+
+**A volume made a moment ago** can show one difference that is Windows' own.
+Windows writes files into `System Volume Information` when a volume arrives:
+the storage service's `WPSettings.dat`, the search indexer's
+`IndexerVolumeGuid` and, on a volume with junctions, the mount manager's
+`MountPointManagerRemoteDatabase`. A volume in use has them already. One that
+was formatted and filled a moment ago can get the last of them only when it
+next mounts, which is when the converted volume comes online. The comparison
+accepts what is in that folder but not a change of the folder's own times, so
+the run then exits 6 and names `\System Volume Information` and nothing else.
+The lab saw exactly that on a volume converted 15 seconds after it was
+formatted. To compare such a volume cleanly, mount it afresh first
+(`Set-Disk -Number <n> -IsOffline $true`, then `$false`) and give Windows a
+few seconds: the lab does that before every conversion of a volume it has
+just made, and so does `Try-Ntfs2Refs.ps1`.
 
 Objects the run converted to plain files, as agreed (see "Converted to
 plain"), are not accepted as differences. They are left out of the listing

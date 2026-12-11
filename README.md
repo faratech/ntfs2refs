@@ -44,6 +44,11 @@ ntfs2refs --drive E --scratch-directory S:\runs --check  # read-only: what it re
 ntfs2refs --drive E --scratch-directory S:\runs          # convert
 ```
 
+To watch a whole conversion first with none of your drives in it, run
+`Try-Ntfs2Refs.ps1` from the release in an elevated PowerShell. It makes a
+virtual disk, converts it and compares every file:
+[try it on a virtual disk first](docs/cli-workflow.md#try-it-on-a-virtual-disk-first).
+
 ## Requirements
 
 - Windows 11 24H2 or Windows Server 2025 (build 26100 or later), x64, as administrator

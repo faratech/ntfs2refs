@@ -55,4 +55,5 @@ mod rollback_completion_faults;
 mod shadow_tree;
 mod source_volume_label;
 mod startup_imports;
+mod trial_script;
 mod volume_manifest_cli;

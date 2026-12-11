@@ -18,7 +18,11 @@ What counts:
   convert and its working directory;
 - it can be made to run something it was not told to run, or to give a user
   rights they did not have;
-- a release's executables are not the signed ones its release notes name.
+- a release's executables are not the signed ones its release notes name;
+- `ntfs2refs update` installs anything that is not a release's executable,
+  signed by Fara Technologies LLC through Microsoft Trusted Signing, at
+  exactly the version it names, newer than the one running (the guide's
+  "Update" lists what it checks).
 
 ## What is not a vulnerability
 

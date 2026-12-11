@@ -5,6 +5,15 @@ entry are in the pull request named beside it and in `docs/performance.md`.
 
 ## Unreleased
 
+- **`ntfs2refs update`**: installs the newest release, pre-releases included,
+  in the folder the converter is in. Only executables signed by Fara
+  Technologies LLC through Microsoft Trusted Signing whose version resource
+  names them and the release's exact version are installed, from an archive
+  that matches its published SHA-256; while another ntfs2refs process runs
+  nothing is changed. `--check` and `--list` say when a newer release is out.
+  The checks are htop-win's, from the same publisher. Every executable now has
+  a version resource, which the update needs: releases before this one cannot
+  be installed by it.
 - **A trial on a virtual disk**: `Try-Ntfs2Refs.ps1`, in the release beside
   the converter, makes a virtual disk with an NTFS volume, fills it, converts
   it and compares every file with what it was, so that a first conversion

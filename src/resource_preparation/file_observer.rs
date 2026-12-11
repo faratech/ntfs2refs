@@ -517,7 +517,9 @@ impl PreparationObserver for FilePreparationObserver {
             } else {
                 "Verifying ReFS metadata"
             };
-            println!("{label}");
+            // Which native-event phase this is: a progress bar shows the
+            // phase already, so the name is a line beside the timing lines.
+            n2r_win32::perf::print_line(label);
             self.phase = Some(phase);
         }
         // Sample the existing current-process counters at this already-required

@@ -18,6 +18,16 @@ const MEASURING: &[&str] = &[
     "Capture file lengths: ",
     "Temporary capture payload kept in RAM",
     "Temporary capture packed on disk",
+    "placement-drift: ",
+];
+
+/// The names a native-event boundary printed as lines of their own, over
+/// the bar that already shows the phase.
+const PHASE_NAMES: &[&str] = &[
+    "Applying conversion",
+    "Preparing recovery records",
+    "Inspecting NTFS",
+    "Verifying ReFS metadata",
 ];
 
 /// How a line is printed only where the timing lines are.
@@ -114,6 +124,23 @@ fn measuring_lines_are_printed_only_beside_the_timing_lines() {
             }
         }
     }
+    // The observer picks one of the phase names and prints the one it
+    // picked: that print is beside the timing lines.
+    let observer = product_code(&root.join("src/resource_preparation/file_observer.rs"));
+    let at = observer
+        .find("fn native_events(")
+        .expect("the observer's native_events");
+    let body = &observer[at..at + observer[at..].find("\n    }\n").unwrap()];
+    for name in PHASE_NAMES {
+        assert!(
+            body.contains(name),
+            "the observer no longer names \"{name}\""
+        );
+    }
+    assert!(
+        body.contains("print_line(label)") && !ALWAYS.iter().any(|call| body.contains(call)),
+        "the observer prints the phase name over a progress bar:\n{body}"
+    );
     for (start, count) in MEASURING.iter().zip(&seen) {
         assert!(
             *count > 0,

@@ -425,7 +425,7 @@ function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction) {
         $null = Wait-Volume 'NTFS'
     }
     $inventory = { Select-String -LiteralPath $path -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object Line }
-    & $afresh; $remount = (Get-Date).AddSeconds(20); $deadline = (Get-Date).AddSeconds(150); $previous = $null
+    & $afresh; $arrived = Get-Date; $remount = $arrived.AddSeconds(20); $deadline = $arrived.AddSeconds(150); $previous = $null
     do {
         Start-Sleep -Seconds 2
         Capture $path
@@ -436,10 +436,17 @@ function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction) {
         # populate it on the next mount. Its presence and the entry count can
         # remain unchanged throughout that transition.
         $populated = [bool]($records | Where-Object { $_.path -eq '\System Volume Information\WPSettings.dat' -and $_.bytes -gt 0 })
+        # Not every Windows writes it: Windows 11 on ARM64 (the windows-11-arm
+        # image, build 26200) never did in 150 s and seven mounts, and wrote
+        # BitLocker's folders instead (FveDecryptedVolumeFolder and three
+        # others). Where it is still absent 45 s and two mounts after the
+        # volume arrived, it is not waited for: two listings in a row must
+        # agree all the same, and the comparison after the run is unchanged.
+        $settings = $populated -or (-not (& $has 'WPSettings.dat') -and ((Get-Date) - $arrived).TotalSeconds -ge 45)
         $current = ($own | Sort-Object -CaseSensitive) -join "`n"
         # Search may be available without indexing this volume. Its records
         # still participate in both comparisons whenever Windows writes them.
-        $initialized = $populated -and (-not $hasJunction -or (& $has 'MountPointManagerRemoteDatabase'))
+        $initialized = $settings -and (-not $hasJunction -or (& $has 'MountPointManagerRemoteDatabase'))
         $settled = $initialized -and $current -ceq $previous
         $previous = $current
         $now = Get-Date

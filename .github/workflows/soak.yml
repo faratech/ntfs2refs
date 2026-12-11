@@ -120,6 +120,9 @@ jobs:
           name: ${{ inputs.binaries || 'soak-binaries' }}
           path: ${{ runner.temp }}/bin
 
+      - name: Keep the BitLocker service off the test volumes
+        run: ./.github/scripts/Stop-BitLockerService.ps1
+
       - name: Soak
         env:
           MINUTES: ${{ inputs.minutes || '240' }}

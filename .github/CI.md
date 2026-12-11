@@ -8,7 +8,11 @@ checks run on `windows-2025`, Windows Server 2025 build 26100. A
 ARM64, starts the converter with `--version`, and the deterministic native
 cases then run on those executables on `windows-11-arm`, Windows 11 on ARM64,
 as they run on the x64 ones (`arm64-native`). All tests run there too,
-natively (`tests on ARM64`). A release builds, signs,
+natively (`tests on ARM64`). The native cases and the soak stop the runner's BitLocker
+service first (`Stop-BitLockerService.ps1`): on `windows-11-arm` it changes a
+folder in every volume's System Volume Information at each mount, which an
+exact comparison of a volume given back as NTFS would report. The comparison
+itself is unchanged. A release builds, signs,
 qualifies and publishes both. Both jobs use the Rust version pinned in
 `rust-toolchain.toml` through `scripts/Install-Toolchain.ps1`.
 

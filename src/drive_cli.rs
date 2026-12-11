@@ -2097,12 +2097,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             );
         }
         let verification_policy = args.verification_policy()?;
+        // How the run compares and writes; said where why is asked for. On
+        // its own, "free space is not verified" read as a warning.
         if explain {
             println!(
                 "Mode: allocation-bounded (compares and writes only the ranges the new ReFS allocates; free space is not verified)"
             );
-        } else {
-            println!("Mode: allocation-bounded (free space is not verified)");
         }
         println!("{}", describe_verification(verification_policy));
         if explain

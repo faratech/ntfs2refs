@@ -113,3 +113,14 @@ fn the_documents_send_a_reader_to_the_trial_as_it_is_run() {
     );
     assert!(read("README.md").contains(SCRIPT), "the README");
 }
+
+#[test]
+fn the_trial_and_the_readme_report_to_a_form_that_exists() {
+    let form = "issues/new?template=report.yml";
+    assert!(read(SCRIPT).contains(form), "the trial's last line");
+    assert!(read("README.md").contains(form), "the README");
+    assert!(
+        root().join(".github/ISSUE_TEMPLATE/report.yml").is_file(),
+        "the form itself"
+    );
+}

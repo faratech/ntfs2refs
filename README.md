@@ -80,6 +80,15 @@ The converter drops NTFS object IDs and NTFS compression. ReFS starts a fresh
 change journal. On a data drive, the converter drops 8.3 short names by default
 and can refuse volumes that have them. See the [conversion guide](docs/cli-workflow.md).
 
+## Tell us what happened
+
+Every conversion so far was run in the project's own lab. If you ran the
+trial, a `--check` or a conversion,
+[report the result](https://github.com/faratech/ntfs2refs/issues/new?template=report.yml),
+whether it worked or not: a line is enough. Questions go to
+[Discussions](https://github.com/faratech/ntfs2refs/discussions), and a
+security flaw goes privately: see [SECURITY.md](SECURITY.md).
+
 ## Build
 
 ```powershell

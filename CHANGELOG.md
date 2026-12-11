@@ -10,6 +10,9 @@ entry are in the pull request named beside it and in `docs/performance.md`.
   it and compares every file with what it was, so that a first conversion
   needs none of your drives. The guide has it under "Try it on a virtual disk
   first".
+- **Where a result goes**: a "Report a result" form for whoever ran the
+  trial, a check, a conversion or a recovery, and `SECURITY.md` for what is
+  reported privately. The README and the trial's last line point to the form.
 - **The guide** says why `--compare-listing` can exit 6 over
   `System Volume Information` alone on a volume made a moment ago, and how to
   compare such a volume cleanly.

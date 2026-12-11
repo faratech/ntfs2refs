@@ -562,14 +562,15 @@ impl<'journal, 'domain, 'capture, 'proof, 'scope, 'expected>
             // How much the ranges that follow one another were merged: the
             // writes made against those one range and a megabyte at a time
             // makes.
-            eprintln!(
+            // Beside the timing lines: not over a progress bar.
+            n2r_win32::perf::print_line(&format!(
                 "apply-writes: {} changed ranges, {:.2} GB in {} writes of up to {} MiB ({} one range at a time), read and written on two threads",
                 written.ranges,
                 written.bytes as f64 / (1u64 << 30) as f64,
                 written.writes,
                 n2r_win32::BorrowedPagedWriter::MAX_WRITE >> 20,
                 written.serial
-            );
+            ));
         } else {
             let shown = n2r_win32::progress::activity(
                 "Writing ReFS in place",

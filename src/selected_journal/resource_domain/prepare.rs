@@ -2115,7 +2115,8 @@ fn write_journal<R: ReadSeek, S: ReadSeek, J: DurableIo>(
         );
     }
     revalidate_preparation_domain(domain, capture_witness)?;
-    eprintln!("{}", paths.line());
+    // Beside the timing lines: not over a progress bar.
+    n2r_win32::perf::print_line(&paths.line());
     Ok((ticket, whole))
 }
 

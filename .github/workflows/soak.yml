@@ -31,12 +31,21 @@ on:
         description: Minutes each profile goes on starting rounds
         type: string
         default: '5'
+      runner:
+        description: The runner each profile soaks on (windows-11-arm for the ARM64 executables)
+        type: string
+        default: windows-2025
+      evidence:
+        description: What each profile's records are called, before the profile's name
+        type: string
+        default: soak-records
 
 permissions:
   contents: read
 
 concurrency:
-  group: soak-${{ github.ref }}
+  # The x64 and ARM64 soaks of one release run side by side.
+  group: soak-${{ github.ref }}-${{ inputs.evidence || 'soak-records' }}
   cancel-in-progress: false
 
 env:
@@ -81,10 +90,10 @@ jobs:
           retention-days: 7
 
   soak:
-    name: soak (${{ matrix.profile }})
+    name: ${{ (inputs.evidence || 'soak-records') == 'soak-records' && 'soak' || inputs.evidence }} (${{ matrix.profile }})
     needs: build
     if: ${{ !cancelled() && (needs.build.result == 'success' || (inputs.binaries && needs.build.result == 'skipped')) }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.runner || 'windows-2025' }}
     timeout-minutes: 340
     strategy:
       fail-fast: false
@@ -111,6 +120,9 @@ jobs:
           name: ${{ inputs.binaries || 'soak-binaries' }}
           path: ${{ runner.temp }}/bin
 
+      - name: Keep the BitLocker service off the test volumes
+        run: ./.github/scripts/Stop-BitLockerService.ps1
+
       - name: Soak
         env:
           MINUTES: ${{ inputs.minutes || '240' }}
@@ -126,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: soak-records-${{ matrix.profile }}
+          name: ${{ inputs.evidence || 'soak-records' }}-${{ matrix.profile }}
           path: ${{ runner.temp }}/soak
           retention-days: 30
           if-no-files-found: ignore

@@ -1129,7 +1129,8 @@ differences it accepts.
 `update` asks GitHub for the releases of ntfs2refs and takes the newest by
 version, pre-releases included (GitHub's "latest" leaves those out). If it is
 newer than the one running, it downloads its archive
-(`ntfs2refs-<version>-windows-x64.zip`) and the SHA-256 published beside it,
+for this machine (`ntfs2refs-<version>-windows-x64.zip`, or `-windows-arm64.zip`
+on ARM64) and the SHA-256 published beside it,
 and installs it in the folder this `ntfs2refs.exe` is in. `--check` only says
 what is published. `--force` installs the same version again; nothing installs
 an older one.
@@ -1144,8 +1145,9 @@ What it checks, and refuses on, before anything in the folder changes:
    along its chain, and its primary signer is Fara Technologies LLC, issued
    through Microsoft's Trusted Signing hierarchy. The names are checked, not a
    certificate's thumbprint, which changes every few days.
-4. Each executable's version resource names the product ntfs2refs, that
-   executable by name, and exactly the release's version.
+4. Each executable is for this machine (its PE header names x64 or ARM64,
+   as this `ntfs2refs.exe` is), and its version resource names the product
+   ntfs2refs, that executable by name, and exactly the release's version.
 
 These are the checks htop-win's updater makes, from the same publisher.
 

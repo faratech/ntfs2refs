@@ -275,14 +275,17 @@ if (Test-Path -LiteralPath $manifest -PathType Leaf) {
     $look = Join-Path $Folder 'settle.jsonl'
     $mountAfresh = { Set-Disk -Number $on.Number -IsOffline $true; Set-Disk -Number $on.Number -IsOffline $false }
     & $mountAfresh
-    $remount = (Get-Date).AddSeconds(20); $deadline = (Get-Date).AddSeconds(150); $previous = -1
+    $arrived = Get-Date; $remount = $arrived.AddSeconds(20); $deadline = $arrived.AddSeconds(150); $previous = -1
     do {
         Start-Sleep -Seconds 2
         & $manifest capture --root $root --output $look | Out-Null
         if ($LASTEXITCODE -ne 0) { break }
         $own = @(Select-String -LiteralPath $look -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object Line)
         $has = { param($leaf) [bool]($own | Where-Object { $_ -like "*$leaf*" }) }
-        $settled = (& $has 'WPSettings.dat') -and (-not $indexer -or (& $has 'IndexerVolumeGuid')) -and (& $has 'MountPointManagerRemoteDatabase') -and $own.Count -eq $previous
+        # Not every Windows writes WPSettings.dat (Windows 11 on ARM64 did not):
+        # still absent 45 s after the volume arrived, it is not waited for.
+        $settings = (& $has 'WPSettings.dat') -or ((Get-Date) - $arrived).TotalSeconds -ge 45
+        $settled = $settings -and (-not $indexer -or (& $has 'IndexerVolumeGuid')) -and (& $has 'MountPointManagerRemoteDatabase') -and $own.Count -eq $previous
         $previous = $own.Count
         if (-not $settled -and (Get-Date) -ge $remount) { & $mountAfresh; $remount = (Get-Date).AddSeconds(20); $previous = -1 }
     } until ($settled -or (Get-Date) -gt $deadline)

@@ -3289,7 +3289,14 @@ pub(crate) const BACKUP_INTENT: u32 = 0x0200_0000;
 /// Creates a private file, or a named stream on one, that must not exist yet.
 ///
 /// A whole file is created with CREATE_NEW. A named stream is asked for with
-/// OPEN_ALWAYS and refused if Windows reports that it was already there. ReFS
+/// OPEN_ALWAYS and refused if it was already there. Where the path is in the
+/// extended-length form (every private object's is), the stream is made by
+/// `NtCreateFile` ([`create_stream_held`]), whose status block says whether
+/// it created the stream or opened one; the last error `CreateFileW` leaves
+/// is not that answer everywhere: natively on ARM64 (Windows 11, build
+/// 26200) it was ERROR_ALREADY_EXISTS for the first create of every named
+/// stream of a conversion's private files, which were refused as existing,
+/// while the x64 executable on the same machine was told 0. ReFS
 /// does not let an administrator CREATE_NEW a stream on a file whose
 /// descriptor admits SYSTEM alone, even with the restore privilege and backup
 /// intent (error 5), while the same caller may create it with OPEN_ALWAYS;
@@ -3307,6 +3314,9 @@ pub(crate) fn create_fresh(
     const ERROR_ALREADY_EXISTS: i32 = 183;
     if path.last() != Some(&0) {
         return Err(invalid("private object path is not NUL-terminated"));
+    }
+    if named_stream && let Some(file) = create_stream_held(path, access, security, flags)? {
+        return Ok(file);
     }
     crate::perf::add_call(crate::perf::Point::Opens);
     // SAFETY: NUL-terminated path, live descriptor, no sharing, no template.
@@ -3340,7 +3350,123 @@ pub(crate) fn create_fresh(
     Ok(file)
 }
 
-/// OBJECT_ATTRIBUTES, for [`create_directory_held`].
+/// A new named stream, made by `NtCreateFile` as `CreateFileW` would make it
+/// with OPEN_ALWAYS (FILE_OPEN_IF), and refused unless the status block says
+/// it was created (FILE_CREATED); one that was there (FILE_OPENED) is
+/// refused as existing. `CreateFileW`'s flags are translated as it
+/// translates them; one this does not know is refused, never guessed.
+///
+/// `None` where `path` (NUL-terminated) is not in the extended-length form
+/// (`\\?\`), the only one whose NT name is the path itself: the caller then
+/// makes the stream through `CreateFileW`.
+fn create_stream_held(
+    path: &[u16],
+    access: u32,
+    security: &SECURITY_ATTRIBUTES,
+    flags: u32,
+) -> io::Result<Option<File>> {
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const FILE_OPEN_IF: u32 = 3;
+    const FILE_OPENED: usize = 1;
+    const FILE_CREATED: usize = 2;
+    // What CreateFileW adds to every access it asks for.
+    const SYNCHRONIZE_AND_READ_ATTRIBUTES: u32 = 0x0010_0000 | 0x80;
+    // FILE_ATTRIBUTE_* (the low word) and the flags this translates.
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const KNOWN: u32 = 0xffff
+        | FILE_FLAG_WRITE_THROUGH
+        | FILE_FLAG_BACKUP_SEMANTICS
+        | FILE_FLAG_OPEN_REPARSE_POINT;
+    let text = path.strip_suffix(&[0]).unwrap_or(path);
+    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let Some(rest) = text.strip_prefix(prefix.as_slice()) else {
+        return Ok(None);
+    };
+    if flags & !KNOWN != 0 {
+        return Err(invalid(&format!(
+            "a private named stream's flags {flags:#x} include one this does not translate"
+        )));
+    }
+    let mut options = 0x20; // FILE_SYNCHRONOUS_IO_NONALERT
+    if flags & FILE_FLAG_WRITE_THROUGH != 0 {
+        options |= 0x2; // FILE_WRITE_THROUGH
+    }
+    if flags & FILE_FLAG_BACKUP_SEMANTICS != 0 {
+        options |= 0x4000; // FILE_OPEN_FOR_BACKUP_INTENT
+    } else {
+        options |= 0x40; // FILE_NON_DIRECTORY_FILE
+    }
+    if flags & FILE_FLAG_OPEN_REPARSE_POINT != 0 {
+        options |= 0x0020_0000; // FILE_OPEN_REPARSE_POINT
+    }
+    let name: Vec<u16> = r"\??\".encode_utf16().chain(rest.iter().copied()).collect();
+    let bytes = name
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .ok_or_else(|| invalid("a private named stream's path exceeds a native name"))?;
+    let object_name = windows_sys::Win32::Foundation::UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = ObjectAttributes {
+        length: mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: security.lpSecurityDescriptor,
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = windows_sys::Win32::System::IO::IO_STATUS_BLOCK::default();
+    crate::perf::add_call(crate::perf::Point::Opens);
+    // SAFETY: the name, its counted string and the attributes are live for
+    // the synchronous call; the descriptor is the caller's; no sharing; the
+    // handle is written only on success.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE_AND_READ_ATTRIBUTES,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            flags & 0xffff,
+            0,
+            FILE_OPEN_IF,
+            options,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: a pure status translation.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(invalid(
+            "a private named stream's create returned no handle",
+        ));
+    }
+    // SAFETY: unique ownership of the handle just returned.
+    let file = unsafe { File::from_raw_handle(handle) };
+    match status_block.Information {
+        FILE_CREATED => Ok(Some(file)),
+        FILE_OPENED => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the private named stream already exists",
+        )),
+        other => Err(invalid(&format!(
+            "a private named stream's create answered {other}, neither created nor opened"
+        ))),
+    }
+}
+
+/// OBJECT_ATTRIBUTES, for [`create_directory_held`] and [`create_stream_held`].
 #[repr(C)]
 struct ObjectAttributes {
     length: u32,
@@ -8587,8 +8713,30 @@ mod tests {
 
     #[test]
     fn a_fresh_file_or_stream_is_created_once_and_an_existing_one_is_refused() {
+        fresh_and_existing(false);
+    }
+
+    /// The same through the extended-length form, every private object's:
+    /// a named stream is then made by `NtCreateFile` (`create_stream_held`),
+    /// with the flags the shadow's placeholders use.
+    #[test]
+    fn a_fresh_stream_by_its_extended_length_path_is_created_once_and_an_existing_one_is_refused() {
+        fresh_and_existing(true);
+    }
+
+    fn fresh_and_existing(extended: bool) {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("placeholder.bin");
+        let file = if extended {
+            std::path::PathBuf::from(format!(r"\\?\{}", file.display()))
+        } else {
+            file
+        };
+        let flags = if extended {
+            0x80200080 | BACKUP_INTENT
+        } else {
+            0x80
+        };
         let stream = format!("{}:tag", file.display());
         let path = |text: &str| wide(text);
         let security = SECURITY_ATTRIBUTES {
@@ -8597,7 +8745,7 @@ mod tests {
             bInheritHandle: 0,
         };
         let create = |text: &str, named_stream: bool| {
-            create_fresh(&path(text), named_stream, 0xc002_0000, &security, 0x80)
+            create_fresh(&path(text), named_stream, 0xc002_0000, &security, flags)
         };
         // A whole file: created, then refused as existing (ERROR_FILE_EXISTS),
         // also while it is held.

@@ -2,6 +2,11 @@ name: Release
 
 # Dispatch from main for an existing version tag on main. Qualify the exact
 # signed executables before packaging. Publish only on explicit request.
+#
+# Two releases of one tag: for x64 and for ARM64. Each architecture is built
+# on a runner of its own, signed the same way, qualified by the same native
+# cases and soak on a runner of its own architecture, judged by the same gate
+# (Confirm-ReleaseQualification.ps1) and packed into its own archive.
 on:
   workflow_dispatch:
     inputs:
@@ -163,6 +168,148 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-arm64:
+    if: github.ref == 'refs/heads/main'
+    name: build for ARM64
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.built.outputs.commit }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Install the pinned ARM64 toolchain
+        run: ./.github/scripts/Install-Toolchain.ps1 -HostArchitecture aarch64
+
+      - name: Build
+        id: built
+        run: |
+          cargo build --locked --release --target aarch64-pc-windows-msvc --bin ntfs2refs --bin ntfs2refs-recovery --bin lab-volume-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\arm64\bin"
+          $built = 'target\aarch64-pc-windows-msvc\release'
+          Copy-Item "$built\ntfs2refs.exe", "$built\ntfs2refs-recovery.exe", "$built\lab-volume-manifest.exe" -Destination $bin
+          "commit=$((git rev-parse HEAD).Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Keep the unsigned build for signing
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: unsigned-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm64/bin/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-arm64:
+    name: sign the ARM64 build
+    needs: [build, build-arm64]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      candidate: signed-candidate-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check that it is the tag's build
+        env:
+          BUILT: ${{ needs.build-arm64.outputs.commit }}
+          COMMIT: ${{ needs.build.outputs.sha }}
+        run: if ($env:BUILT -cne $env:COMMIT) { throw "The ARM64 build is of $env:BUILT, the release of $env:COMMIT" }
+
+      - name: Fetch the unsigned build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: unsigned-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist/bin
+
+      - name: Sign with Fara Technologies LLC
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: 'https://eus.codesigning.azure.net/'
+          trusted-signing-account-name: 'faraCodeSigningBusiness'
+          certificate-profile-name: 'Faratech'
+          files: |
+            ${{ runner.temp }}\dist\bin\ntfs2refs.exe
+            ${{ runner.temp }}\dist\bin\ntfs2refs-recovery.exe
+            ${{ runner.temp }}\dist\bin\lab-volume-manifest.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Add the signature of Mike Fara
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: 'https://eus.codesigning.azure.net/'
+          trusted-signing-account-name: 'fara-codesigning'
+          certificate-profile-name: 'MikeFara'
+          files: |
+            ${{ runner.temp }}\dist\bin\ntfs2refs.exe
+            ${{ runner.temp }}\dist\bin\ntfs2refs-recovery.exe
+            ${{ runner.temp }}\dist\bin\lab-volume-manifest.exe
+          append-signature: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify both signatures and the architecture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $tool) { throw 'signtool.exe not found' }
+          foreach ($file in Get-ChildItem "$env:RUNNER_TEMP\dist\bin\*.exe") {
+            & $tool.FullName verify /pa /all $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signature verification failed: $file" }
+            & $tool.FullName verify /pa /ds 1 $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "the second signature is missing or invalid: $file" }
+            $bytes = [IO.File]::ReadAllBytes($file.FullName)
+            $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4)
+            if ($machine -ne 0xAA64) { throw ("$($file.Name) is not an ARM64 executable (machine 0x{0:x4})" -f $machine) }
+          }
+
+      - name: Record the signed candidate
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.sha }}
+        run: |
+          $hashes = [ordered]@{}
+          foreach ($exe in Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/dist/bin" -Filter *.exe) { $hashes[$exe.Name] = (Get-FileHash -LiteralPath $exe.FullName).Hash.ToLowerInvariant() }
+          if ($hashes.Count -ne 3) { throw 'Expected three executables' }
+          @{ schema = 1; tag = $env:TAG; commit = $env:COMMIT; request = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"; architecture = 'arm64'; hashes = $hashes } |
+            ConvertTo-Json | Set-Content -LiteralPath "$env:RUNNER_TEMP/dist/candidate.json" -Encoding utf8
+      - name: Keep the signed candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signed-candidate-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 30
+      - name: Keep executable inputs for hosted qualification
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signed-binaries-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist/bin/*.exe
+          if-no-files-found: error
+          retention-days: 30
+
   native:
     needs: build
     uses: ./.github/workflows/native-regression.yml
@@ -179,6 +326,26 @@ jobs:
       binaries: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
       source: ${{ needs.build.outputs.sha }}
       minutes: '5'
+
+  # The same cases and soak for the ARM64 executables, on Windows 11 on ARM64.
+  native-arm64:
+    needs: [build, sign-arm64]
+    uses: ./.github/workflows/native-regression.yml
+    with:
+      binaries: signed-binaries-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+      source: ${{ needs.build.outputs.sha }}
+      runner: windows-11-arm
+      evidence: arm64-native
+
+  soak-arm64:
+    needs: [build, sign-arm64]
+    uses: ./.github/workflows/soak.yml
+    with:
+      binaries: signed-binaries-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+      source: ${{ needs.build.outputs.sha }}
+      minutes: '5'
+      runner: windows-11-arm
+      evidence: arm64-soak-records
 
   package:
     needs: [build, native, soak]
@@ -236,9 +403,67 @@ jobs:
           path: ${{ runner.temp }}/dist/release
           retention-days: 90
 
+  # On ARM64: packing runs the converter (--version, capabilities).
+  package-arm64:
+    needs: [build, sign-arm64, native-arm64, soak-arm64]
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.sign-arm64.outputs.candidate }}
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: '{arm64-native-*,arm64-soak-records-*}'
+          path: ${{ runner.temp }}/evidence
+      - name: Verify qualifying evidence and pack
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.sha }}
+        run: |
+          # The gate reads the evidence by the names the x64 evidence has.
+          Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/evidence" -Directory | ForEach-Object { Rename-Item -LiteralPath $_.FullName -NewName ($_.Name -replace '^arm64-', '') }
+          if (-not (Get-Command ./lab/New-Release.ps1).Parameters.ContainsKey('Architecture')) {
+            throw "Tag $env:TAG predates ARM64 releases: its lab/New-Release.ps1 has no -Architecture"
+          }
+          Add-Content -LiteralPath .git/info/exclude -Value '/gate/'
+          ./gate/.github/scripts/Confirm-ReleaseQualification.ps1 -Candidate "$env:RUNNER_TEMP/dist" -Evidence "$env:RUNNER_TEMP/evidence" -Tag $env:TAG -Commit $env:COMMIT -Request "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -Output "$env:RUNNER_TEMP/qualification" -WithoutLab
+          ./.github/scripts/Install-Toolchain.ps1 -HostArchitecture aarch64
+          ./lab/New-Release.ps1 -Binaries "$env:RUNNER_TEMP/dist/bin" -Output "$env:RUNNER_TEMP/dist/release" -Qualification "$env:RUNNER_TEMP/qualification" -Architecture arm64
+          ./.github/scripts/Confirm-ReleaseArchive.ps1 -Archive "$env:RUNNER_TEMP/dist/release/ntfs2refs-$env:TAG-windows-arm64.zip" -Candidate "$env:RUNNER_TEMP/dist" -Qualification "$env:RUNNER_TEMP/qualification"
+
+      - name: Attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist/release/*.zip
+            ${{ runner.temp }}/dist/bin/*.exe
+
+      - name: Keep the release
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-arm64-${{ needs.build.outputs.tag }}
+          path: ${{ runner.temp }}/dist/release
+          retention-days: 90
+
   verify-package:
     name: verify uploaded release package
-    needs: [build, package]
+    needs: [build, package, package-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -249,7 +474,13 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-${{ needs.build.outputs.tag }}
-          path: release
+          path: release/x64
+
+      - name: Fetch the ARM64 release
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-arm64-${{ needs.build.outputs.tag }}
+          path: release/arm64
 
       - name: Verify the uploaded release
         working-directory: release
@@ -258,21 +489,25 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
-          archive="ntfs2refs-$TAG-windows-x64.zip"
-          if ! sha256sum --binary -- "$archive" | sed 's/ \*/  /' | cmp -s -- "$archive.sha256" -; then
-            echo "The uploaded ZIP differs from its published checksum." >&2
-            exit 1
-          fi
-          for report in QUALIFICATION.json QUALIFICATION.md RELEASE-NOTES.md; do
-            if ! unzip -p "$archive" "$report" | cmp -s -- "$report" -; then
-              echo "The uploaded $report differs from the verified archive." >&2
+          for architecture in x64 arm64; do
+            cd "$architecture"
+            archive="ntfs2refs-$TAG-windows-$architecture.zip"
+            if ! sha256sum --binary -- "$archive" | sed 's/ \*/  /' | cmp -s -- "$archive.sha256" -; then
+              echo "The uploaded $architecture ZIP differs from its published checksum." >&2
               exit 1
             fi
-          done
-          for zip in "$archive" "ntfs2refs-$TAG-source.zip"; do
-            gh attestation verify "$zip" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+            for report in QUALIFICATION.json QUALIFICATION.md RELEASE-NOTES.md; do
+              if ! unzip -p "$archive" "$report" | cmp -s -- "$report" -; then
+                echo "The uploaded $architecture $report differs from the verified archive." >&2
+                exit 1
+              fi
+            done
+            for zip in "$archive" "ntfs2refs-$TAG-source.zip"; do
+              gh attestation verify "$zip" --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+            done
+            cd ..
           done
 
   publish:
@@ -290,6 +525,12 @@ jobs:
           name: release-${{ needs.build.outputs.tag }}
           path: release
 
+      - name: Fetch the ARM64 release
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-arm64-${{ needs.build.outputs.tag }}
+          path: release-arm64
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -297,21 +538,33 @@ jobs:
           PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
           set -euo pipefail
+          # The ARM64 archive and its qualification, beside the x64 ones.
+          cp "release-arm64/ntfs2refs-$TAG-windows-arm64.zip" "release-arm64/ntfs2refs-$TAG-windows-arm64.zip.sha256" release/
+          cp release-arm64/QUALIFICATION.json release/QUALIFICATION-arm64.json
+          cp release-arm64/QUALIFICATION.md release/QUALIFICATION-arm64.md
           cd release
           {
             cat RELEASE-NOTES.md
+            echo
+            echo '## Downloads'
+            echo
+            echo "- Windows on x64: \`ntfs2refs-$TAG-windows-x64.zip\`"
+            echo "- Windows on ARM64: \`ntfs2refs-$TAG-windows-arm64.zip\`, built, signed and qualified the same way on Windows 11 on ARM64 (\`QUALIFICATION-arm64.md\`)"
             echo
             cat QUALIFICATION.md
             echo
             echo '## Verify the download'
             echo
-            echo 'The executables are signed by Fara Technologies LLC and by Mike Fara (Azure Artifact Signing), and the ZIP and executables carry a build-provenance attestation of this repository'"'"'s release workflow:'
+            echo 'The executables are signed by Fara Technologies LLC and by Mike Fara (Azure Artifact Signing), and the ZIPs and executables carry a build-provenance attestation of this repository'"'"'s release workflow:'
             echo
             echo '```'
-            echo "gh attestation verify ntfs2refs-$TAG-windows-x64.zip --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml"
+            for architecture in x64 arm64; do
+              echo "gh attestation verify ntfs2refs-$TAG-windows-$architecture.zip --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml"
+            done
             echo '```'
           } > notes.md
           flags=()
           if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); else flags+=(--latest); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "ntfs2refs $TAG" --notes-file notes.md "${flags[@]}" \
-            "ntfs2refs-$TAG-windows-x64.zip" "ntfs2refs-$TAG-windows-x64.zip.sha256" QUALIFICATION.json QUALIFICATION.md
+            "ntfs2refs-$TAG-windows-x64.zip" "ntfs2refs-$TAG-windows-x64.zip.sha256" QUALIFICATION.json QUALIFICATION.md \
+            "ntfs2refs-$TAG-windows-arm64.zip" "ntfs2refs-$TAG-windows-arm64.zip.sha256" QUALIFICATION-arm64.json QUALIFICATION-arm64.md

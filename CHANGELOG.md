@@ -5,6 +5,12 @@ entry are in the pull request named beside it and in `docs/performance.md`.
 
 ## Unreleased
 
+- **Windows on ARM64**: every release has an ARM64 archive beside the x64 one
+  (`ntfs2refs-<version>-windows-arm64.zip`), built on Windows 11 on ARM64,
+  signed as the x64 executables are, and qualified by the same native cases
+  and soak on ARM64 runners. CI runs the native cases on ARM64 for every pull
+  request. `ntfs2refs update` installs the archive for its own machine and
+  refuses executables for another.
 - **`ntfs2refs update`**: installs the newest release, pre-releases included,
   in the folder the converter is in. Only executables signed by Fara
   Technologies LLC through Microsoft Trusted Signing whose version resource

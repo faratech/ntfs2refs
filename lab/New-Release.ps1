@@ -6,14 +6,14 @@ the source archive and the notes.
 .DESCRIPTION
 A release is what this script makes from a clean checkout of a tagged commit:
 
-  ntfs2refs-<version>-windows-x64.zip
+  ntfs2refs-<version>-windows-<architecture>.zip   (x64 or arm64)
       ntfs2refs.exe, ntfs2refs-recovery.exe, lab-volume-manifest.exe,
       capabilities.json (what this
       executable says it admits), README.md, the guide, the feature matrix,
       the recovery matrix, Try-Ntfs2Refs.ps1 (a trial on a virtual disk),
       RELEASE-NOTES.md, and, with -Qualification,
       QUALIFICATION.json and QUALIFICATION.md
-  ntfs2refs-<version>-windows-x64.zip.sha256
+  ntfs2refs-<version>-windows-<architecture>.zip.sha256
   ntfs2refs-<version>-source.zip          (git archive of the commit)
   RELEASE-NOTES.md                        (also inside the ZIP)
 
@@ -46,7 +46,11 @@ param(
     # signed (the release workflow's): packed as they are, not built again.
     [Alias('Binaries')][string]$SignedBinaries,
     # The qualification record validated by the release workflow.
-    [string]$Qualification
+    [string]$Qualification,
+    # The machine the executables are for: x64 (built here, or signed) or
+    # arm64 (signed, from the release workflow's ARM64 build). The archive
+    # is named for it, and each executable's PE header has to say it.
+    [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64'
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
@@ -124,6 +128,7 @@ try {
         $binaries = $names | ForEach-Object { Join-Path $SignedBinaries $_ }
         foreach ($binary in $binaries) { if (-not (Test-Path -LiteralPath $binary)) { throw "$binary does not exist" } }
     } else {
+        if ($Architecture -ne 'x64') { throw "an $Architecture release is packed from signed executables (-Binaries), not built here" }
         & (& $tool 'cargo') build --locked --release --bin ntfs2refs --bin ntfs2refs-recovery --bin lab-volume-manifest
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
         # Where cargo built them: CARGO_TARGET_DIR where it is set. The lab's
@@ -139,6 +144,16 @@ try {
         if ($signature.Status -eq 'NotSigned') { 'not signed' }
         elseif ($signature.Status -ne 'Valid') { throw "$path has a signature that is $($signature.Status): $($signature.StatusMessage)" }
         else { ($signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)) }
+    }
+    # Each executable is for the machine the archive is named for: the
+    # Machine field of its COFF header (IMAGE_FILE_MACHINE_AMD64, _ARM64).
+    $machine = @{ x64 = 0x8664; arm64 = 0xAA64 }[$Architecture]
+    foreach ($binary in $binaries) {
+        $head = [IO.File]::ReadAllBytes($binary)
+        $pe = [BitConverter]::ToInt32($head, 0x3c)
+        if ([BitConverter]::ToUInt16($head, $pe + 4) -ne $machine) {
+            throw ("{0} is not an {1} executable (machine 0x{2:x4})" -f (Split-Path -Leaf $binary), $Architecture, [BitConverter]::ToUInt16($head, $pe + 4))
+        }
     }
     $reported = (& $binaries[0] --version).Trim()
     if ($reported -ne "ntfs2refs $version") { throw "the executable reports '$reported', not 'ntfs2refs $version'" }
@@ -172,7 +187,7 @@ try {
     }
 
     $null = New-Item -ItemType Directory -Path $Output
-    $stage = Join-Path $Output "ntfs2refs-$version-windows-x64"
+    $stage = Join-Path $Output "ntfs2refs-$version-windows-$Architecture"
     $null = New-Item -ItemType Directory -Path $stage, (Join-Path $stage 'docs')
     Copy-Item -LiteralPath $binaries -Destination $stage
     foreach ($document in Get-ReleaseArchiveSourceDocuments $workspace) {
@@ -202,7 +217,7 @@ try {
     $warning = (Get-Content -Raw -LiteralPath 'DISCLAIMER.md') -split '```' | Select-Object -Index 1
     $notes.Add('```'); foreach ($line in ($warning.Trim() -split "`r?`n")) { $notes.Add($line) }; $notes.Add('```')
     $notes.Add('')
-    $notes.Add("Built by ``lab\New-Release.ps1`` from commit ``$commit``$(if (-not $tagged) { ' (not tagged: a rehearsal)' }) with $((& (& $tool 'rustc') --version).Trim()).")
+    $notes.Add("Built by ``lab\New-Release.ps1`` from commit ``$commit``$(if (-not $tagged) { ' (not tagged: a rehearsal)' }) with $((& (& $tool 'rustc') --version).Trim()), for Windows on $(@{ x64 = 'x64'; arm64 = 'ARM64' }[$Architecture]).")
     $notes.Add('')
     $notes.Add('| File | SHA-256 | Signed by |')
     $notes.Add('|---|---|---|')
@@ -248,7 +263,7 @@ try {
     [IO.File]::WriteAllLines((Join-Path $stage 'RELEASE-NOTES.md'), $notes, [Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath (Join-Path $stage 'RELEASE-NOTES.md') -Destination $Output
 
-    $zip = Join-Path $Output "ntfs2refs-$version-windows-x64.zip"
+    $zip = Join-Path $Output "ntfs2refs-$version-windows-$Architecture.zip"
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
     [IO.File]::WriteAllText("$zip.sha256", "$(& $hash $zip)  $(Split-Path -Leaf $zip)`n", [Text.UTF8Encoding]::new($false))
     $source = Join-Path $Output "ntfs2refs-$version-source.zip"

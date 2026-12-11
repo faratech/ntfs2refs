@@ -49,9 +49,35 @@ pub struct Release {
     pub prerelease: bool,
 }
 
+/// The architecture of this build, as a release names its archives, and
+/// the PE machine its executables carry (IMAGE_FILE_MACHINE_ARM64, _AMD64).
+const ARCHITECTURE: (&str, u16) = if cfg!(target_arch = "aarch64") {
+    ("arm64", 0xAA64)
+} else {
+    ("x64", 0x8664)
+};
+
 /// The archive a release of `version` publishes for this machine.
 fn archive_name(version: &str) -> String {
-    format!("ntfs2refs-{version}-windows-x64.zip")
+    format!("ntfs2refs-{version}-windows-{}.zip", ARCHITECTURE.0)
+}
+
+/// The PE machine of the executable `file` holds (htop-win checks the same
+/// before it installs).
+fn pe_machine(file: &mut File) -> Result<u16> {
+    use std::io::{Seek, SeekFrom};
+    let mut dos = [0u8; 0x40];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut dos)
+        .context("too short to be an executable")?;
+    ensure!(&dos[..2] == b"MZ", "not a Windows executable");
+    let pe = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]);
+    let mut header = [0u8; 6];
+    file.seek(SeekFrom::Start(u64::from(pe)))?;
+    file.read_exact(&mut header).context("no PE header")?;
+    ensure!(&header[..4] == b"PE\0\0", "no PE signature");
+    file.seek(SeekFrom::Start(0))?;
+    Ok(u16::from_le_bytes([header[4], header[5]]))
 }
 
 /// The newest published release in GitHub's answer to `GET .../releases`:
@@ -200,12 +226,19 @@ fn unpack(archive: &[u8], staging: &Path) -> Result<Vec<PathBuf>> {
 fn open_verified(staged: &Path, name: &str, rule: VersionRule<'_>) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
-    let file = fs::OpenOptions::new()
+    let mut file = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(staged)
         .with_context(|| format!("opening {name} to verify it"))?;
     let refuse = |why: String| anyhow::anyhow!("{name} of the release is refused: {why}");
+    let machine = pe_machine(&mut file).map_err(|error| refuse(error.to_string()))?;
+    if machine != ARCHITECTURE.1 {
+        return Err(refuse(format!(
+            "it is for another machine (PE machine {machine:#06x}), and this ntfs2refs is for {}",
+            ARCHITECTURE.0
+        )));
+    }
     let chain =
         n2r_win32::update_native::authenticode_signer_chain(staged, &file).map_err(refuse)?;
     update_trust::check_signer_chain(&chain).map_err(refuse)?;
@@ -593,12 +626,12 @@ mod tests {
         assert!(
             chosen
                 .archive_url
-                .ends_with("/ntfs2refs-0.0.7-windows-x64.zip")
+                .ends_with(&format!("/{}", archive_name("0.0.7")))
         );
         assert!(
             chosen
                 .checksum_url
-                .ends_with("/ntfs2refs-0.0.7-windows-x64.zip.sha256")
+                .ends_with(&format!("/{}.sha256", archive_name("0.0.7")))
         );
         // Order in the list does not matter; drafts are not releases.
         let list = json!([
@@ -617,12 +650,12 @@ mod tests {
     #[test]
     fn the_newest_release_must_publish_its_archive_and_checksum_over_https() {
         let mut missing = release("0.0.8", false, false);
-        missing["assets"] = json!([asset("ntfs2refs-0.0.8-windows-x64.zip")]);
+        missing["assets"] = json!([asset(&archive_name("0.0.8"))]);
         let error = newest(json!([missing, release("0.0.7", false, false)])).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("publishes no ntfs2refs-0.0.8-windows-x64.zip.sha256"),
+                .contains(&format!("publishes no {}.sha256", archive_name("0.0.8"))),
             "{error}"
         );
 
@@ -630,7 +663,7 @@ mod tests {
         doubled["assets"]
             .as_array_mut()
             .unwrap()
-            .push(asset("ntfs2refs-0.0.8-windows-x64.zip"));
+            .push(asset(&archive_name("0.0.8")));
         assert!(
             newest(json!([doubled]))
                 .unwrap_err()
@@ -640,7 +673,7 @@ mod tests {
 
         let mut plain = release("0.0.8", false, false);
         plain["assets"][0]["browser_download_url"] =
-            json!("http://example.com/ntfs2refs-0.0.8-windows-x64.zip");
+            json!(format!("http://example.com/{}", archive_name("0.0.8")));
         assert!(
             newest(json!([plain]))
                 .unwrap_err()
@@ -856,6 +889,45 @@ mod tests {
         assert_eq!(cached(&cache, 999_000), None, "from the future");
         fs::write(&cache, "not json").unwrap();
         assert_eq!(cached(&cache, 1_000_000), None);
+    }
+
+    #[test]
+    fn an_executable_for_another_machine_is_refused_before_its_signature() {
+        let folder = tempfile::tempdir().unwrap();
+        let staged = folder.path().join("ntfs2refs.exe");
+        let mut bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+        let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+        // This test executable's own machine, then the other one.
+        let own = u16::from_le_bytes([bytes[pe + 4], bytes[pe + 5]]);
+        assert_eq!(own, ARCHITECTURE.1);
+        let other: u16 = if own == 0x8664 { 0xAA64 } else { 0x8664 };
+        bytes[pe + 4..pe + 6].copy_from_slice(&other.to_le_bytes());
+        fs::write(&staged, &bytes).unwrap();
+        let error =
+            open_verified(&staged, "ntfs2refs.exe", VersionRule::Release("9.9.9")).unwrap_err();
+        assert!(error.to_string().contains("another machine"), "{error}");
+        fs::write(&staged, b"not an executable at all").unwrap();
+        assert!(open_verified(&staged, "ntfs2refs.exe", VersionRule::Release("9.9.9")).is_err());
+    }
+
+    #[test]
+    fn the_archive_for_this_machine_is_the_one_chosen() {
+        let mut list = release("0.0.9", false, false);
+        let other = if ARCHITECTURE.0 == "x64" {
+            "arm64"
+        } else {
+            "x64"
+        };
+        list["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(asset(&format!("ntfs2refs-0.0.9-windows-{other}.zip")));
+        let chosen = newest(json!([list])).unwrap().unwrap();
+        assert!(
+            chosen
+                .archive_url
+                .ends_with(&format!("-windows-{}.zip", ARCHITECTURE.0))
+        );
     }
 
     #[test]

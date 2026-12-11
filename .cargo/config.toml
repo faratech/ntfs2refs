@@ -2,6 +2,11 @@
 # The recovery environment and a fresh guest need no VC++ redistributable.
 rustflags = ["-C", "target-feature=+crt-static"]
 
+[target.aarch64-pc-windows-msvc]
+# The same for ARM64: without it the ARM64 executables imported
+# vcruntime140.dll and the UCRT's api-ms-win-crt-* (startup_imports).
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [build]
 # The user-level cargo config points target-dir at another project. Keep this
 # workspace's output in its own target directory.

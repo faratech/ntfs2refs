@@ -4,10 +4,17 @@
 when the repository became public and hosted runners became free for it). A
 pull request is merged when its checks have passed on its head. The x64
 checks run on `windows-2025`, Windows Server 2025 build 26100. A
-`windows-11-arm` job builds all workspace executables in release mode and
-starts the ARM64 converter with `--version`. Conversion and recovery on
-ARM64 still require a separate lab qualification. Both jobs use the Rust
-version pinned in `rust-toolchain.toml` through `scripts/Install-Toolchain.ps1`.
+`windows-11-arm` job builds all workspace executables in release mode for
+ARM64, starts the converter with `--version`, and the deterministic native
+cases then run on those executables on `windows-11-arm`, Windows 11 on ARM64,
+as they run on the x64 ones (`arm64-native`). All tests run there too,
+natively (`tests on ARM64`). The native cases and the soak stop the runner's BitLocker
+service first (`Stop-BitLockerService.ps1`): on `windows-11-arm` it changes a
+folder in every volume's System Volume Information at each mount, which an
+exact comparison of a volume given back as NTFS would report. The comparison
+itself is unchanged. A release builds, signs,
+qualifies and publishes both. Both jobs use the Rust version pinned in
+`rust-toolchain.toml` through `scripts/Install-Toolchain.ps1`.
 
 `lab\Invoke-Checks.ps1 -Commit <commit>` runs the x64 checks locally, in a
 worktree of its own, for a machine without the hosted runners.
@@ -16,9 +23,9 @@ worktree of its own, for a machine without the hosted runners.
 
 | Workflow | When | What |
 |---|---|---|
-| `workflows/ci.yml` | every push to main, every pull request, by hand | formatting and Clippy, all tests, x64 and ARM64 builds, and deterministic x64 conversions and recovery: the native executables are built with the quick `ci` profile, and the two many-file cases are left to releases (owner, 2026-12-10) |
+| `workflows/ci.yml` | every push to main, every pull request, by hand | formatting and Clippy, all tests, x64 and ARM64 builds, and deterministic conversions and recovery on both: the x64 native executables are built with the quick `ci` profile, and the two many-file cases are left to releases (owner, 2026-12-10) |
 | `workflows/soak.yml` | every night at 03:17 UTC, by hand | real conversions on the runners, round after round (below) |
-| `workflows/release.yml` | dispatch from main for an existing version tag | builds, signs, qualifies, packages and optionally publishes |
+| `workflows/release.yml` | dispatch from main for an existing version tag | builds, signs, qualifies, packages and optionally publishes, for x64 and for ARM64, each qualified on its own executables on a runner of its own architecture |
 
 Clippy uses the repository's lint severities: warnings stay visible, an
 error fails the job. It is not a zero-warning gate.

@@ -51,7 +51,7 @@ virtual disk, converts it and compares every file:
 
 ## Requirements
 
-- Windows 11 24H2 or Windows Server 2025 (build 26100 or later), x64, as administrator
+- Windows 11 24H2 or Windows Server 2025 (build 26100 or later), as administrator, on x64 or ARM64: each release has an archive for each (`ntfs2refs-<version>-windows-x64.zip`, `-windows-arm64.zip`)
 - Working storage on a second disk; `--check` says how much
 - A backup you have restored from
 
@@ -113,7 +113,7 @@ security flaw goes privately: see [SECURITY.md](SECURITY.md).
 cargo build --locked --release --bin ntfs2refs --bin ntfs2refs-recovery
 ```
 
-Rust 1.100.1, Windows x64 (MSVC). Contributors: [AGENTS.md](AGENTS.md) and the [lab guide](lab/README.md).
+Rust 1.100.1, Windows x64 or ARM64 (MSVC; `--target aarch64-pc-windows-msvc` for ARM64). Contributors: [AGENTS.md](AGENTS.md) and the [lab guide](lab/README.md).
 
 ## Licence
 

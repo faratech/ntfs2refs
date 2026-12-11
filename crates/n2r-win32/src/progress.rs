@@ -310,7 +310,21 @@ impl Snapshot {
     }
 }
 
-/// The innermost open activity, or else the last reported update.
+/// The run has moved to another phase ([`crate::console::phase`]): what the
+/// phase before it last reported is no longer what the run is doing. Kept, it
+/// stood on a progress bar for a minute after its last report, so a run whose
+/// last phases take less than that showed "Preparing recovery records 0"
+/// through the writes, the verification and bringing the volume online.
+pub fn forget_reported() {
+    *REPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// The innermost open activity, or else the last reported update. A report
+/// that has counted nothing and knows no total says nothing a progress bar
+/// can show, and is not shown: the bar keeps the run's own share instead
+/// of "Inspecting NTFS 0".
 pub fn current() -> Option<Snapshot> {
     if let Some(state) = open().last() {
         return Some(Snapshot {
@@ -338,6 +352,9 @@ pub fn current() -> Option<Snapshot> {
     reported
         .as_ref()
         .filter(|(_, _, came)| came.elapsed() <= REPORTED_FOR)
+        .filter(|(update, _, _)| {
+            update.completed > 0 || update.total.is_some_and(|total| total > 0)
+        })
         .map(|(update, started, _)| Snapshot {
             label: update.phase.label().to_owned(),
             unit: update.unit,
@@ -393,6 +410,38 @@ mod activity_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(current().unwrap().completed, 99);
         drop(quick);
+    }
+
+    #[test]
+    fn a_report_that_counted_nothing_is_not_shown_and_a_new_phase_forgets_the_last() {
+        let _held = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        note_reported(Update::new(
+            Phase::RecoveryJournal,
+            Unit::Operations,
+            0,
+            None,
+        ));
+        assert_eq!(current(), None, "a count of nothing, of no known total");
+        note_reported(Update::new(
+            Phase::TargetCapture,
+            Unit::Bytes,
+            0,
+            Some(4096),
+        ));
+        assert_eq!(
+            current().unwrap().fraction(),
+            Some(0.0),
+            "a total says how far"
+        );
+        note_reported(Update::new(
+            Phase::MetadataRestoration,
+            Unit::Objects,
+            12,
+            None,
+        ));
+        assert_eq!(current().unwrap().label, "Restoring ReFS metadata");
+        forget_reported();
+        assert_eq!(current(), None);
     }
 
     #[test]

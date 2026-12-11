@@ -268,6 +268,10 @@ pub fn phase(name: &str) {
         // A phase is never gone back to: a recheck marked again later
         // keeps the bar where it is.
         if state.phase.is_none_or(|(current, _)| at >= current) {
+            // A step's report belongs to the phase it was made in.
+            if state.phase.is_some_and(|(current, _)| at > current) {
+                crate::progress::forget_reported();
+            }
             state.phase = Some((at, now));
             state.label = PHASES[at].1;
         }

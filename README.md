@@ -55,6 +55,24 @@ virtual disk, converts it and compares every file:
 - Working storage on a second disk; `--check` says how much
 - A backup you have restored from
 
+## Update
+
+```powershell
+ntfs2refs update --check   # is a newer release published?
+ntfs2refs update           # install it in the folder this ntfs2refs is in
+```
+
+`update` installs only executables that carry a valid Authenticode signature
+from Fara Technologies LLC through Microsoft Trusted Signing, name themselves
+as ntfs2refs, and have exactly the release's version, newer than the one
+running (`--force` may install the same version again, never an older one).
+The release's archive must match the SHA-256 published beside it. Anything
+else is refused and nothing is replaced. It refuses while another ntfs2refs
+process runs. `--list` and `--check` say in one line when a newer release is
+published. Releases made before this command was added carry no version
+resource and cannot be installed this way: download those from the releases
+page. The guide has the details.
+
 ## Documentation
 
 - [Guide](docs/cli-workflow.md): every option, what is refused and why, recovery

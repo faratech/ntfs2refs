@@ -24,11 +24,16 @@ n2r-win32 = { path = "crates/n2r-win32" }
 tempfile = "3"
 # Only with the feature `mimalloc`, an allocator experiment (lab/README.md).
 mimalloc = { version = "0.1", optional = true, default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [features]
 # mimalloc as the global allocator of ntfs2refs.exe instead of the process
 # heap, for measuring. Off by default; no release is built with it.
 mimalloc = ["dep:mimalloc"]
+# `ntfs2refs update` reads a release from the folder N2R_UPDATE_TEST_SOURCE
+# names instead of GitHub: for the lab, which has no network. No release is
+# built with it.
+update-test-source = []
 
 [profile.release]
 overflow-checks = true
@@ -86,3 +91,6 @@ opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[build-dependencies]
+embed-resource = "3"

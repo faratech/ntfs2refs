@@ -1118,11 +1118,66 @@ extended attributes. `lab-volume-manifest.exe`, shipped beside the converter,
 is that tool; [the lab guide](../lab/README.md) says how it is used and which
 differences it accepts.
 
+## Update
+
+```powershell
+.\ntfs2refs.exe update --check
+.\ntfs2refs.exe update
+.\ntfs2refs.exe update --force
+```
+
+`update` asks GitHub for the releases of ntfs2refs and takes the newest by
+version, pre-releases included (GitHub's "latest" leaves those out). If it is
+newer than the one running, it downloads its archive
+(`ntfs2refs-<version>-windows-x64.zip`) and the SHA-256 published beside it,
+and installs it in the folder this `ntfs2refs.exe` is in. `--check` only says
+what is published. `--force` installs the same version again; nothing installs
+an older one.
+
+What it checks, and refuses on, before anything in the folder changes:
+
+1. The archive matches the published SHA-256.
+2. Its entries are plain file names at its top and in `docs/`, and its
+   executables are exactly `ntfs2refs.exe`, `ntfs2refs-recovery.exe` and
+   `lab-volume-manifest.exe`.
+3. Each executable's Authenticode signature verifies, with revocation checked
+   along its chain, and its primary signer is Fara Technologies LLC, issued
+   through Microsoft's Trusted Signing hierarchy. The names are checked, not a
+   certificate's thumbprint, which changes every few days.
+4. Each executable's version resource names the product ntfs2refs, that
+   executable by name, and exactly the release's version.
+
+These are the checks htop-win's updater makes, from the same publisher.
+
+Then the three executables are put in place, the one running included: what
+is there is renamed aside (`.ntfs2refs-old-...`) and the new one renamed in.
+The documents of the release follow. If one of these steps fails, everything
+replaced before it is put back. Files that are not the release's, such as a
+trial's folder or a run's working storage, are not touched. A file set aside
+that is still in use is deleted by the next `update`.
+
+`update` refuses in the recovery environment, and while another
+`ntfs2refs.exe`, `ntfs2refs-recovery.exe` or `lab-volume-manifest.exe` runs on
+the machine: a conversion or a recovery may be under way. A run that printed a
+recovery command can be recovered by a later version.
+
+After `--list` and `--check`, a run at a console says in one line on stderr
+when a newer release is published. It looks at most once a day (keeping what
+it found in `%LOCALAPPDATA%\ntfs2refs\update-check.json`), waits five seconds
+at most, and says nothing when GitHub cannot be reached. Output that is not a
+console never gets the line, and `N2R_NO_UPDATE_CHECK=1` turns it off. Nothing
+is downloaded or installed unless `update` is run.
+
+The license and the disclaimer that come with the release apply once it is
+installed. A release made before `update` existed carries no version resource
+and is refused by it: download that one from the releases page.
+
 ## Options
 
 | Option | What it does |
 |---|---|
 | `--list` | Lists disks and partitions, and whether each NTFS partition can be converted |
+| `update` `[--check]` `[--force]` | Installs the newest release in this executable's folder, once verified; see "Update" above |
 | `--drive <letter or disk>` `[--partition N]` | Selects the volume |
 | `--scratch-directory <dir>` | Working storage, on another disk |
 | `--memory-limit <MiB>` | Ceiling on tracked memory reservations |

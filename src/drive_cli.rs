@@ -1728,6 +1728,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     "The lab's Windows formatter refused standard ReFS on this build and edition. The default target here is Dev Drive (--target-format dev-drive)."
                 );
             }
+            // Last, on stderr: whether a newer release is published.
+            crate::update::notice();
             return Ok(super::list_exit_code(inventory.enumeration_complete));
         }
         let action = match mode {
@@ -1789,7 +1791,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             );
         }
         if args.check {
-            return check(
+            let exit = check(
                 &args,
                 &mut inventory,
                 &selected,
@@ -1797,6 +1799,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 target_cluster,
                 windows,
             );
+            // After the check's own lines, on stderr: whether a newer
+            // release is published.
+            crate::update::notice();
+            return exit;
         }
         ensure!(
             selected.partition.filesystem.as_deref() != Some("ReFS"),

@@ -152,6 +152,8 @@ pub use windows_txf::VerifiedWindowsTxfMarkers;
 pub mod windows_object_ids;
 #[cfg(windows)]
 pub use windows_object_ids::VerifiedWindowsObjectIds;
+pub mod update_native;
+pub mod update_trust;
 pub mod verify_policy;
 pub mod volume_label;
 pub mod volume_manifest;

@@ -57,4 +57,5 @@ mod shadow_tree;
 mod source_volume_label;
 mod startup_imports;
 mod trial_script;
+mod version_resource;
 mod volume_manifest_cli;

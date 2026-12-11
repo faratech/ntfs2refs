@@ -175,6 +175,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  tests-arm64:
+    name: tests on ARM64
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned ARM64 toolchain
+        run: ./.github/scripts/Install-Toolchain.ps1 -HostArchitecture aarch64
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests-arm64
+
+      # The executables run natively on ARM64: startup_imports, for one,
+      # found that they linked the C runtime dynamically there.
+      - name: Run workspace tests
+        run: |
+          cargo test --locked --workspace --all-targets --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   native-arm64:
     needs: arm64-build
     uses: ./.github/workflows/native-regression.yml

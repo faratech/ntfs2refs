@@ -7,7 +7,8 @@ checks run on `windows-2025`, Windows Server 2025 build 26100. A
 `windows-11-arm` job builds all workspace executables in release mode for
 ARM64, starts the converter with `--version`, and the deterministic native
 cases then run on those executables on `windows-11-arm`, Windows 11 on ARM64,
-as they run on the x64 ones (`arm64-native`). A release builds, signs,
+as they run on the x64 ones (`arm64-native`). All tests run there too,
+natively (`tests on ARM64`). A release builds, signs,
 qualifies and publishes both. Both jobs use the Rust version pinned in
 `rust-toolchain.toml` through `scripts/Install-Toolchain.ps1`.
 

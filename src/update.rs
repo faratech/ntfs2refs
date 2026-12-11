@@ -626,12 +626,12 @@ mod tests {
         assert!(
             chosen
                 .archive_url
-                .ends_with("/ntfs2refs-0.0.7-windows-x64.zip")
+                .ends_with(&format!("/{}", archive_name("0.0.7")))
         );
         assert!(
             chosen
                 .checksum_url
-                .ends_with("/ntfs2refs-0.0.7-windows-x64.zip.sha256")
+                .ends_with(&format!("/{}.sha256", archive_name("0.0.7")))
         );
         // Order in the list does not matter; drafts are not releases.
         let list = json!([
@@ -650,12 +650,12 @@ mod tests {
     #[test]
     fn the_newest_release_must_publish_its_archive_and_checksum_over_https() {
         let mut missing = release("0.0.8", false, false);
-        missing["assets"] = json!([asset("ntfs2refs-0.0.8-windows-x64.zip")]);
+        missing["assets"] = json!([asset(&archive_name("0.0.8"))]);
         let error = newest(json!([missing, release("0.0.7", false, false)])).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("publishes no ntfs2refs-0.0.8-windows-x64.zip.sha256"),
+                .contains(&format!("publishes no {}.sha256", archive_name("0.0.8"))),
             "{error}"
         );
 
@@ -663,7 +663,7 @@ mod tests {
         doubled["assets"]
             .as_array_mut()
             .unwrap()
-            .push(asset("ntfs2refs-0.0.8-windows-x64.zip"));
+            .push(asset(&archive_name("0.0.8")));
         assert!(
             newest(json!([doubled]))
                 .unwrap_err()
@@ -673,7 +673,7 @@ mod tests {
 
         let mut plain = release("0.0.8", false, false);
         plain["assets"][0]["browser_download_url"] =
-            json!("http://example.com/ntfs2refs-0.0.8-windows-x64.zip");
+            json!(format!("http://example.com/{}", archive_name("0.0.8")));
         assert!(
             newest(json!([plain]))
                 .unwrap_err()

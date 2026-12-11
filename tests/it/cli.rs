@@ -324,7 +324,7 @@ fn help_lists_the_product_and_capabilities_names_what_it_leaves_out() {
         .take_while(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(listed, ["capabilities", "help"], "{help}");
+    assert_eq!(listed, ["capabilities", "update", "help"], "{help}");
     for option in [
         "--list",
         "--drive",
@@ -452,4 +452,21 @@ fn every_run_starts_with_the_warning_on_the_error_stream_and_leaves_the_output_a
     let capabilities: serde_json::Value =
         serde_json::from_slice(&cli(&["capabilities"]).stdout).unwrap();
     assert!(capabilities.is_object());
+}
+
+#[test]
+fn update_takes_check_or_force_and_not_both() {
+    let help = String::from_utf8(cli(&["update", "--help"]).stdout).unwrap();
+    for said in [
+        "--check",
+        "--force",
+        "Fara Technologies LLC",
+        "Microsoft Trusted Signing",
+    ] {
+        assert!(help.contains(said), "{said}: {help}");
+    }
+    let both = cli(&["update", "--check", "--force"]);
+    assert!(!both.status.success());
+    // `update` is a subcommand, not an option of a conversion.
+    assert!(!cli(&["update", "--drive", "E"]).status.success());
 }

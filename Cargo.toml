@@ -30,6 +30,10 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 # mimalloc as the global allocator of ntfs2refs.exe instead of the process
 # heap, for measuring. Off by default; no release is built with it.
 mimalloc = ["dep:mimalloc"]
+# `ntfs2refs update` reads a release from the folder N2R_UPDATE_TEST_SOURCE
+# names instead of GitHub: for the lab, which has no network. No release is
+# built with it.
+update-test-source = []
 
 [profile.release]
 overflow-checks = true

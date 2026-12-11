@@ -20,7 +20,7 @@ Start with these, from an elevated terminal:
 checks a volume without writing to it. A conversion prints a recovery command
 before its first write to the volume; keep it. docs/cli-workflow.md is the
 guide. `ntfs2refs capabilities` prints what this executable admits and
-refuses.";
+refuses, and `ntfs2refs update` installs the newest release.";
 
 #[derive(Parser)]
 #[command(
@@ -36,13 +36,28 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
-/// `capabilities` is the one subcommand. The research tools for raw images
-/// and the request-file commands of earlier designs were removed with 0.0.1;
-/// the tag `archive/hidden-routes` keeps them.
+/// The subcommands. The research tools for raw images and the request-file
+/// commands of earlier designs were removed with 0.0.1; the tag
+/// `archive/hidden-routes` keeps them.
 #[derive(Subcommand)]
 enum Command {
     /// Print, as JSON, what this executable admits, refuses and does not carry over.
     Capabilities,
+    /// Install the newest release in this executable's folder, once its
+    /// signature and version are verified.
+    ///
+    /// Only an executable signed by Fara Technologies LLC through Microsoft
+    /// Trusted Signing, naming itself and exactly the release's version, newer
+    /// than this one, is installed. Nothing is changed while another ntfs2refs
+    /// process runs.
+    Update {
+        /// Say whether a newer release is published; change nothing.
+        #[arg(long)]
+        check: bool,
+        /// Install this version again (never an older one).
+        #[arg(long, conflicts_with = "check")]
+        force: bool,
+    },
 }
 
 fn output(value: &impl Serialize, destination: Option<&Path>) -> Result<()> {
@@ -72,6 +87,9 @@ fn run() -> Result<u8> {
         .command
         .context("use --list, --drive, or a subcommand")?
     {
+        Command::Update { check, force } => {
+            return ntfs2refs::update::run(ntfs2refs::update::Request { check, force });
+        }
         Command::Capabilities => {
             let registry = ntfs2refs::capability_evidence::Registry::embedded()?;
             let release_qualification = match ntfs2refs::capability_evidence::release_qualification(

@@ -172,6 +172,7 @@ pub(crate) mod short_name_disposition;
 #[cfg(windows)]
 pub(crate) mod source_fingerprint;
 pub mod source_volume_label;
+pub mod update;
 pub(crate) mod verification_policy;
 #[cfg(windows)]
 pub(crate) mod verify_first;

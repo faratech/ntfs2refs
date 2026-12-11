@@ -1022,7 +1022,7 @@ fn minutes(seconds: u64) -> String {
 /// The estimate as the lines a check prints.
 pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<String> {
     let (low, high) = estimate.seconds();
-    vec![
+    let mut text = vec![
         format!(
             "{} file(s), {} directories, {} data stream(s); {} of data.",
             estimate.files,
@@ -1062,23 +1062,31 @@ pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<St
             mib(estimate.memory_free_bytes)
         ),
         format!(
-            "Windows reports {} of available physical RAM and {} of available commit. The base reserve on the selected working volume is {}. Capture measures the durable journal requirement before apply.",
-            estimate
-                .physical_available_bytes
-                .map(mib)
-                .unwrap_or_else(|| "an unknown amount".into()),
-            estimate
-                .commit_available_bytes
-                .map(mib)
-                .unwrap_or_else(|| "an unknown amount".into()),
-            mib(super::resource::reserve(estimate.working_free_bytes))
-        ),
-        format!(
             "Time: planning estimate {} to {} for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.",
             minutes(low),
             minutes(high)
         ),
-    ]
+    ];
+    // What the memory and working-storage estimates rest on, for whoever
+    // asked why as well as what: the Memory line above says what a run needs.
+    if crate::explain::on() {
+        text.insert(
+            text.len() - 1,
+            format!(
+                "Windows reports {} of available physical RAM and {} of available commit. The base reserve on the selected working volume is {}. Capture measures the durable journal requirement before apply.",
+                estimate
+                    .physical_available_bytes
+                    .map(mib)
+                    .unwrap_or_else(|| "an unknown amount".into()),
+                estimate
+                    .commit_available_bytes
+                    .map(mib)
+                    .unwrap_or_else(|| "an unknown amount".into()),
+                mib(super::resource::reserve(estimate.working_free_bytes))
+            ),
+        );
+    }
+    text
 }
 
 /// The whole report as the lines a check prints after the volume's own.

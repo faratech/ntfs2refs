@@ -330,10 +330,11 @@ pub(super) fn write_ranges(
         Ok(written) => written?,
     };
     let read = read?;
-    eprintln!(
+    // Beside the timing lines: not over a progress bar.
+    n2r_win32::perf::print_line(&format!(
         "apply-journal-forward: {} file reads, {} bytes read, {} requests served from the window (excludes COPY reads)",
         journal.file_reads, journal.file_bytes, journal.window_hits
-    );
+    ));
     Ok(Written {
         ranges: read.ranges,
         bytes: read.bytes,
@@ -505,17 +506,18 @@ fn write_staged(
                 queue
                     .drain()
                     .context("apply: draining overlapped writes at end of pass")?;
-                eprintln!(
+                // Beside the timing lines: not over a progress bar.
+                n2r_win32::perf::print_line(&format!(
                     "apply-write-depth: {} writes in flight at the end, from {reported}, at most {}",
                     depth.depth(),
                     queue.slots()
-                );
+                ));
                 return Ok(writes);
             }
             Err(error) => {
-                eprintln!(
+                n2r_win32::perf::print_line(&format!(
                     "apply-write-depth: overlapped writer unavailable ({error}); using synchronous writes"
-                );
+                ));
             }
         }
     }

@@ -2175,7 +2175,10 @@ fn note_drift(phase: &str, slot: usize, step: usize, error: &io::Error) {
         Some(_) => "seen after the move failed",
         None => "seen by a placement check",
     };
-    eprintln!("placement-drift: {phase} step {step} slot {slot}, {when}: {error}");
+    // Beside the timing lines: not over a progress bar.
+    crate::perf::print_line(&format!(
+        "placement-drift: {phase} step {step} slot {slot}, {when}: {error}"
+    ));
 }
 
 pub(super) fn run(

@@ -528,11 +528,12 @@ fn hash_readers<A: Read + Seek + Send, B: Read + Seek + Send>(
         if panicked {
             anyhow::bail!("apply read-back: a reading thread panicked");
         }
-        eprintln!(
+        // Beside the timing lines: not over a progress bar.
+        n2r_win32::perf::print_line(&format!(
             "apply-read-back-depth: {count} handles, {} spans outstanding at the end, from {depth}, at most {}",
             outstanding.depth(),
             count * AHEAD
-        );
+        ));
         hashed.map(|()| None)
     })
 }

@@ -13,6 +13,7 @@ mod support;
 
 mod after_marker_durability;
 mod cli;
+mod console_lines;
 mod current_documents;
 mod feature_matrix;
 mod lab_native;

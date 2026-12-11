@@ -517,7 +517,9 @@ impl PreparationObserver for FilePreparationObserver {
             } else {
                 "Verifying ReFS metadata"
             };
-            println!("{label}");
+            // Which native-event phase this is: a progress bar shows the
+            // phase already, so the name is a line beside the timing lines.
+            n2r_win32::perf::print_line(label);
             self.phase = Some(phase);
         }
         // Sample the existing current-process counters at this already-required
@@ -569,24 +571,22 @@ impl PreparationObserver for FilePreparationObserver {
                 .unwrap_or_else(|| "unknown".into())
         };
         let allocated = sample.map(|sample| sample.backing_file.allocation_bytes);
-        let mut out = n2r_win32::console::stdout();
         // Human progress is advisory, not an additional refusal/write gate.
-        let _ = writeln!(
-            out,
+        // These are lines beside the timing lines: not over a progress bar.
+        n2r_win32::perf::print_line(&format!(
             "Before apply: staging backing allocation {} bytes; encoded recovery journal {} bytes; admitted preparation RAM {} bytes.",
             text(allocated),
             text(value["encoded_journal_bytes"].as_u64()),
             text(total_ram)
-        );
-        let _ = writeln!(
-            out,
+        ));
+        n2r_win32::perf::print_line(&format!(
             "Capture file lengths: literal {} bytes (recorded allocation {} bytes), index {} bytes (current allocation {} bytes). Logical source reads during capture: {} bytes; all-stage payload I/O totals unknown.",
             text(value["capture_literal_file_bytes"].as_u64()),
             text(value["capture_literal_recorded_allocation_bytes"].as_u64()),
             text(value["capture_index_wire_bytes"].as_u64()),
             text(value["capture_index_physical_allocation_bytes"].as_u64()),
             text(value["capture_source_logical_bytes"].as_u64())
-        );
+        ));
         let bytes = value["capture_literal_memory_prefix_bytes"]
             .as_u64()
             .unwrap_or(0)
@@ -594,19 +594,19 @@ impl PreparationObserver for FilePreparationObserver {
                 .as_u64()
                 .unwrap_or(0);
         if bytes != 0 {
-            let _ = writeln!(out, "Temporary capture payload kept in RAM: {bytes} bytes.");
+            n2r_win32::perf::print_line(&format!(
+                "Temporary capture payload kept in RAM: {bytes} bytes."
+            ));
         }
         if let (Some(logical), Some(stored)) = (
             value["capture_literal_disk_logical_bytes"].as_u64(),
             value["capture_literal_file_bytes"].as_u64(),
         ) && stored < logical
         {
-            let _ = writeln!(
-                out,
+            n2r_win32::perf::print_line(&format!(
                 "Temporary capture packed on disk: {logical} logical bytes in {stored} stored bytes."
-            );
+            ));
         }
-        let _ = out.flush();
         Ok(())
     }
     fn published(&mut self, path: &Path, sha: &str, locator_sha: [u8; 32]) -> Result<()> {

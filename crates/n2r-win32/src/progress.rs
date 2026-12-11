@@ -349,8 +349,12 @@ pub fn current() -> Option<Snapshot> {
     let reported = REPORTED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    shown_report(reported.as_ref())
+}
+
+/// What the live readout shows of the last reported update, if anything.
+fn shown_report(reported: Option<&(Update, Instant, Instant)>) -> Option<Snapshot> {
     reported
-        .as_ref()
         .filter(|(_, _, came)| came.elapsed() <= REPORTED_FOR)
         .filter(|(update, _, _)| {
             update.completed > 0 || update.total.is_some_and(|total| total > 0)
@@ -413,35 +417,68 @@ mod activity_tests {
     }
 
     #[test]
-    fn a_report_that_counted_nothing_is_not_shown_and_a_new_phase_forgets_the_last() {
-        let _held = ONE.lock().unwrap_or_else(|p| p.into_inner());
-        note_reported(Update::new(
-            Phase::RecoveryJournal,
-            Unit::Operations,
-            0,
-            None,
-        ));
-        assert_eq!(current(), None, "a count of nothing, of no known total");
-        note_reported(Update::new(
-            Phase::TargetCapture,
-            Unit::Bytes,
-            0,
-            Some(4096),
-        ));
+    fn a_report_that_counted_nothing_is_not_shown() {
+        // On the report alone: an activity another test opens meanwhile
+        // is shown before any report.
+        let now = Instant::now();
+        let shown = |update| shown_report(Some(&(update, now, now)));
         assert_eq!(
-            current().unwrap().fraction(),
+            shown(Update::new(
+                Phase::RecoveryJournal,
+                Unit::Operations,
+                0,
+                None
+            )),
+            None,
+            "a count of nothing, of no known total"
+        );
+        assert_eq!(
+            shown(Update::new(
+                Phase::TargetCapture,
+                Unit::Bytes,
+                0,
+                Some(4096)
+            ))
+            .unwrap()
+            .fraction(),
             Some(0.0),
             "a total says how far"
         );
+        assert_eq!(
+            shown(Update::new(
+                Phase::MetadataRestoration,
+                Unit::Objects,
+                12,
+                None
+            ))
+            .unwrap()
+            .label,
+            "Restoring ReFS metadata"
+        );
+        assert_eq!(shown_report(None), None);
+    }
+
+    #[test]
+    fn a_new_phase_forgets_the_last_report() {
+        // A count no other test reports: another test may report meanwhile,
+        // and only this one's report is looked for.
+        const MARK: u64 = 987_654_321;
+        let ours = || {
+            REPORTED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|(update, _, _)| update.completed == MARK)
+        };
         note_reported(Update::new(
             Phase::MetadataRestoration,
             Unit::Objects,
-            12,
+            MARK,
             None,
         ));
-        assert_eq!(current().unwrap().label, "Restoring ReFS metadata");
+        assert!(ours());
         forget_reported();
-        assert_eq!(current(), None);
+        assert!(!ours());
     }
 
     #[test]

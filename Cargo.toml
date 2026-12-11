@@ -24,6 +24,7 @@ n2r-win32 = { path = "crates/n2r-win32" }
 tempfile = "3"
 # Only with the feature `mimalloc`, an allocator experiment (lab/README.md).
 mimalloc = { version = "0.1", optional = true, default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [features]
 # mimalloc as the global allocator of ntfs2refs.exe instead of the process
@@ -86,3 +87,6 @@ opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[build-dependencies]
+embed-resource = "3"

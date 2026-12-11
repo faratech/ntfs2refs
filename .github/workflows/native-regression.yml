@@ -12,14 +12,22 @@ on:
         description: Leave out the two many-file cases (pull requests and pushes; releases run all)
         type: boolean
         default: false
+      runner:
+        description: The runner the cases run on (windows-11-arm for the ARM64 executables)
+        type: string
+        default: windows-2025
+      evidence:
+        description: What each case's records are called, before the case's name
+        type: string
+        default: native
 
 permissions:
   contents: read
 
 jobs:
   native:
-    name: Native (${{ matrix.case }})
-    runs-on: windows-2025
+    name: ${{ inputs.evidence == 'native' && 'Native' || inputs.evidence }} (${{ matrix.case }})
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -41,7 +49,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: native-${{ matrix.case }}
+          name: ${{ inputs.evidence }}-${{ matrix.case }}
           path: ${{ runner.temp }}/native
           if-no-files-found: error
           retention-days: 30

@@ -18,9 +18,14 @@ function Assert-WorkflowReferences([string]$Yaml, [string]$Name) {
 }
 
 function Assert-ReleaseDependencies([string]$Yaml) {
+    # The ARM64 release is signed from the tag's build only after the x64
+    # build has checked the tag, and packed only after its own native cases
+    # and soak; nothing is published before both archives are verified.
     $requiredDependencies = [ordered]@{
+        'sign-arm64' = 'build', 'build-arm64'
         package = 'build', 'native', 'soak'
-        'verify-package' = 'build', 'package'
+        'package-arm64' = 'build', 'sign-arm64', 'native-arm64', 'soak-arm64'
+        'verify-package' = 'build', 'package', 'package-arm64'
         publish = 'build', 'verify-package'
     }
     foreach ($job in $requiredDependencies.Keys) {
@@ -53,6 +58,14 @@ Assert-Fails { Assert-WorkflowReferences 'uses: ./.github/workflows/not-present.
 Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, native, soak]', '[build, native]')) } 'package must depend on soak'
 Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, verify-package]', '[build, package]')) } 'publish must depend on verify-package'
 Assert-Fails { Assert-ReleaseDependencies ($release.Replace('if: inputs.publish', 'if: always()')) } 'explicit publication input'
+Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, sign-arm64, native-arm64, soak-arm64]', '[build, sign-arm64, native-arm64]')) } 'package-arm64 must depend on soak-arm64'
+Assert-Fails { Assert-ReleaseDependencies ($release.Replace('[build, package, package-arm64]', '[build, package]')) } 'verify-package must depend on package-arm64'
+Assert-Fails { Assert-ReleaseDependencies ($release.Replace('needs: [build, build-arm64]', 'needs: [build-arm64]')) } 'sign-arm64 must depend on build'
+# Both qualifications run on the architecture they qualify.
+foreach ($job in 'native-arm64', 'soak-arm64') {
+    $block = [regex]::Match($release, "(?ms)^  ${job}:\r?\n(.*?)(?=^  [\w-]+:\r?$|\z)").Groups[1].Value
+    if ($block -notmatch '(?m)^      runner:[ \t]+windows-11-arm[ \t]*\r?$') { throw "$job must run on windows-11-arm" }
+}
 
 $coordinator = Join-Path $PSScriptRoot 'Invoke-PrivateQualification.ps1'
 $oldRunId = $env:GITHUB_RUN_ID

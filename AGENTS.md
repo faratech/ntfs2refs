@@ -198,8 +198,10 @@ mode (owner, 2026-11-18, when the repository became public; `.github/CI.md`).
 `lab\Invoke-Checks.ps1 -Commit <its head>` runs the same checks locally. The
 nightly soak (`soak.yml`) converts virtual disks on the runners; a failed
 round is a bug, filed with its seed. Dispatch `release.yml` from main for a
-version tag after CI passes. Publication requires qualification of the signed
-candidate by the native regressions and the seeded soak; the private Hyper-V
+version tag after CI passes. A release is two archives, x64 and ARM64 (owner,
+2026-12-11), each built, signed and qualified on a runner of its architecture.
+Publication requires qualification of each signed candidate by the native
+regressions and the seeded soak; the private Hyper-V
 lab qualification is no longer a release step (owner, 2026-11-30), and the
 release's QUALIFICATION.md says it was not run.
 

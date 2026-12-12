@@ -255,11 +255,21 @@ pub fn file_records(letter: char) -> io::Result<u64> {
         .read(true)
         .share_mode(7)
         .open(format!("\\\\.\\{letter}:"))?;
-    let bytes = control(&volume, GET_NTFS_VOLUME_DATA, &[], 128)?;
+    records_in_volume_data(&control(&volume, GET_NTFS_VOLUME_DATA, &[], 128)?)
+}
+
+/// Count FILE slots from the NTFS volume reply. The WOF census and the
+/// working-space calculation must agree for both record widths.
+pub(crate) fn records_in_volume_data(bytes: &[u8]) -> io::Result<u64> {
     require(bytes.len() >= 64, "short NTFS volume data")?;
-    let record = u64::from(u32_at(&bytes, 48)?);
+    let record = u64::from(u32_at(bytes, 48)?);
     require(record != 0, "NTFS volume data has no file record size")?;
-    Ok(u64_at(&bytes, 56)? / record)
+    let valid = u64_at(bytes, 56)?;
+    require(
+        valid >= record && valid <= i64::MAX as u64,
+        "invalid NTFS MFT valid length",
+    )?;
+    Ok(valid / record)
 }
 
 fn geometry(volume: &File, binding: &GeneralDiskBinding) -> io::Result<VolumeGeometry> {

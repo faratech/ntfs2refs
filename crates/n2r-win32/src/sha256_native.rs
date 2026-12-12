@@ -11,6 +11,9 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptHashData, BCryptOpenAlgorithmProvider, MS_PRIMITIVE_PROVIDER,
 };
 
+mod bitmap;
+pub(crate) use bitmap::BitmapHashes;
+
 fn check(status: i32, operation: &str) -> io::Result<()> {
     if status < 0 {
         Err(io::Error::other(format!(
@@ -30,7 +33,12 @@ fn check(status: i32, operation: &str) -> io::Result<()> {
 /// each hash object still belongs to one thread.
 fn provider() -> io::Result<BCRYPT_ALG_HANDLE> {
     static PROVIDER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(handle) = PROVIDER.get() {
+    provider_for(&PROVIDER, 0)
+}
+
+// CNG requires a separately opened provider for multi-hash objects.
+fn provider_for(slot: &std::sync::OnceLock<usize>, flags: u32) -> io::Result<BCRYPT_ALG_HANDLE> {
+    if let Some(handle) = slot.get() {
         return Ok(*handle as BCRYPT_ALG_HANDLE);
     }
     let mut handle: BCRYPT_ALG_HANDLE = ptr::null_mut();
@@ -41,17 +49,17 @@ fn provider() -> io::Result<BCRYPT_ALG_HANDLE> {
                 &mut handle,
                 BCRYPT_SHA256_ALGORITHM,
                 MS_PRIMITIVE_PROVIDER,
-                0,
+                flags,
             )
         },
         "open SHA-256 provider",
     )?;
-    if PROVIDER.set(handle as usize).is_err() {
+    if slot.set(handle as usize).is_err() {
         // Another thread opened it first; this one is not needed.
         // SAFETY: a provider handle this call opened and nothing else uses.
         unsafe { BCryptCloseAlgorithmProvider(handle, 0) };
     }
-    Ok(*PROVIDER.get().expect("provider stored above") as BCRYPT_ALG_HANDLE)
+    Ok(*slot.get().expect("provider stored above") as BCRYPT_ALG_HANDLE)
 }
 
 /// A single-use hash. Construct on its consuming thread; the hash object is

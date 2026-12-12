@@ -2159,12 +2159,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
             );
         }
-        if args.minimize_scratch {
+        if verification_policy.is_fast() && mode == crate::execution_mode::ExecutionMode::Convert {
             println!(
                 "Reduced scratch: rollback restores allocated NTFS data and metadata; unused-space contents may change. Volumes with VSS snapshots or hosted diff areas are refused."
             );
             if crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
-                .uses_live_prealignment(before.binding.layout_profile)
+                .uses_live_prealignment(before.binding.layout_profile, mode)
             {
                 println!(
                     "NTFS may move files before the source is frozen. Those moves survive cancellation and rollback."

@@ -331,13 +331,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // Reduced-scratch capture still requires a fresh frozen allocation and
     // VSS proof. A data disk can also avoid some collisions by moving files
     // through live NTFS before that certificate exists.
-    // A diagnose run changes nothing on the source: a same-disk run, which
-    // prealigns without being asked, diagnoses the volume as it lies.
-    let diagnose_same_disk = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose)
-        && n2r_win32::same_disk::active().is_some();
-    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile)
-        && !diagnose_same_disk
-    {
+    // Free-space accounting is the fast default, even in a diagnosis.
+    // Only a conversion may plan live moves.
+    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile, mode) {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");

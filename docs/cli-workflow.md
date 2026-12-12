@@ -175,15 +175,15 @@ A lab volume that had been in use (the conversion that followed took 2 min
 
 ```text
 Nothing was found that a conversion refuses.
-The reading took 11.0 s (shadow copies 0.0 s, file records 9.8 s, NTFS's own indexes 0.6 s, counting, and asking each directory 0.2 s, each file and directory 0.5 s, the volume's conditions 0.0 s).
-Note: 3 file(s) and directories have an object ID (Windows gives one to the target of a shortcut). ReFS has no object IDs: a conversion keeps them in its records and does not carry them over.
+The reading took 7.7 s (shadow copies 0.1 s, Windows writing out its cache 0.2 s, file records 5.6 s, NTFS's own indexes 0.6 s, counting, and asking each directory 0.4 s, each file and directory 0.8 s, the volume's conditions 0.0 s).
+Note: 4 file(s) and directories have an object ID (Windows gives one to the target of a shortcut). ReFS has no object IDs: a conversion keeps them in its records and does not carry them over.
 Decided only when the volume is frozen for a conversion: that the NTFS log closes cleanly, ...
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Room on the volume for the new file system: planning estimate 4.5 GiB; 112.4 GiB are free on it.
-  Working storage: planning estimate 11.0 GiB (for 23552 file records, plus copied data twice); 117.1 GiB are free there.
-  Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
+  Room on the volume for the new file system: planning estimate 4534 MiB; 49.5 GiB are free on it.
+  Working storage: planning estimate 15.0 GiB (for 23296 file records, plus copied data twice); 118.8 GiB are free there.
+  Memory: planning estimate 394 MiB free; 686 MiB counted for this run.
   Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```
 
@@ -211,6 +211,12 @@ file table, including unused slots. This count can exceed the number of
 files in the listing. The check, automatic choice of working volume and
 conversion use the selected volume's GUID, so a folder mount or a numeric
 partition selection gives the same count. A failed query stops planning.
+
+The time range uses the number of files and directories, logical bytes,
+and the cluster counts on the NTFS source and the proposed ReFS volume.
+Even a mostly empty multi-terabyte volume has large allocation maps to read.
+The [virtual-disk measurements](performance.md#checking-the-displayed-planning-range)
+explain the estimate. It does not decide whether a conversion can proceed.
 
 The working-storage figure helps plan capacity. The converter checks
 the actual space needed by the shadow, its working files, and the recovery

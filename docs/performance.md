@@ -421,12 +421,81 @@ contains different builds and workloads. The 500,511-object Windows 11
 case `completion-scale-client-500k-042355` printed 26 to 52 minutes and
 finished in 1,809.6 seconds.
 
-The 100,106-object Server pair did not run preflight. Applying the current
+The 100,106-object Server pair did not run preflight. Applying the original
 formula to its 236,418,908 logical bytes gives a displayed range of 6 to 11
 minutes. Its default and limited conversions took 769.1 and 994.8 seconds.
-The time estimate needs matched measurements across verification modes and
-memory limits before recalibration. The data harness records the displayed
+The data harness records the displayed
 range alongside a completed conversion's duration under `time_estimate`.
+
+The original formula gave the same 17 to 34 seconds for a 50 GiB and a
+10 TiB volume holding the same small fixture. To measure the cost of the
+volume itself, the following runs used a 2 GiB Windows 11 guest, fast
+verification and `-Content mixed -Check` on dynamic virtual disks. The
+source and target columns give bytes per cluster. Each conversion passed
+the independent listing comparison. The measurements include host load
+and exclude stack sampling.
+
+| Capacity | NTFS | ReFS | Seconds |
+|---|---:|---:|---:|
+| 50 GiB | 4,096 | 4,096 | 14.8 |
+| 1 TiB | 4,096 | 4,096 | 25.8 |
+| 1 TiB | 512 | 4,096 | 39.0 |
+| 5 TiB | 4,096 | 4,096 | 69.0 |
+| 5 TiB | 65,536 | 4,096 | 58.6 |
+| 5 TiB | 4,096 | 65,536 | 24.3 |
+| 5 TiB | 65,536 | 65,536 | 18.1 |
+| 10 TiB | 4,096 | 4,096 | 159.9 |
+
+The fixture contains 76 to 97 MiB of logical data depending on the source
+cluster size. These runs measure the cost of large allocation maps and
+metadata regions. They say little about throughput on a full disk.
+For each 268,435,456 clusters (1 TiB at 4 KiB), the planning model allows
+about two seconds for the source and nine for the target. It retains the
+object and payload terms. Verification mode, memory pressure, the storage
+device and the processor's hashing speed can all change the result.
+
+### Measuring bitmap work on large disks
+
+The stack profile of the 10 TiB fixture put most of the CPU time in
+extent placement under the four SHA-256 calculations for each bitmap
+reply. On x64 processors with AVX2 and without SHA instructions, a bitmap
+of at least one full page now uses the Windows
+[multi-hash API](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptcreatemultihash)
+when the provider supports it. The data, canonical bitmap, framed query
+transcript and individual page digests remain independent. Both modes
+check overlapping bytes and include the full reply in each page proof.
+
+Four fresh disks were created with `-PartitionMB 10485760 -Content mixed
+-Check` in the same 2 GiB guest, with 4 KiB clusters at both ends. The
+order was batched, serial, serial, batched. The independent listings
+matched in all four runs.
+
+| Hashing | Conversion seconds | Seconds placing extents |
+|---|---:|---:|
+| Serial | 121.3 and 150.0 | 21.9 and 29.1 |
+| Batched | 100.6 and 98.0 | 14.3 and 14.1 |
+
+The two averages were 135.7 and 99.3 seconds. Host CPU load at the start
+of each attempt ranged from 39% to 91%. These observations describe this
+sparse fixture on one machine. The independent digest check on 128 one-MiB
+replies took 1.19 and 1.23 seconds serially, 0.76 and 0.72 seconds batched.
+
+The first reply of each of the two volume bitmap walks stays in the
+source report. The two hex strings alone can exceed 4 MiB. The report
+now accounts for their actual lengths separately from a file row, within
+the same total evidence and memory limits. A 50 GiB 4Kn fixture that
+previously stopped while writing the report converted under
+`--memory-limit 256` with both fast and thorough verification. The peak
+reservations were 167 and 250 MiB respectively.
+
+### Planning file placement
+
+The prealignment planner walks physical ownership in disk order. For
+streams in logical order, one lookup counts both the collision and its
+movable part. A comparison over 100,000 extents and 4,096 hints made
+1,399,990 store reads, down from 2,799,980 for whole extents and from
+2,424,986 with clipped tails. The move sequences were identical in each
+comparison. These are lookup counts in a synthetic test.
 
 ## The cycle: checks and gates
 

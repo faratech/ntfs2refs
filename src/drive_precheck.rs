@@ -79,6 +79,7 @@ pub(super) struct Estimate {
     /// where file data may stay in the zone; a tenth of it and more without).
     pub records: u64,
     pub volume_bytes: u64,
+    pub source_clusters: u64,
     pub volume_free_bytes: u64,
     pub room_needed_bytes: u64,
 }
@@ -87,15 +88,25 @@ impl Estimate {
     pub(super) fn projected_handles(&self) -> std::io::Result<u64> {
         SourceResourceAdmission::handles_for(self.files, self.directories, self.streams)
     }
-    /// Planning range in seconds from the original virtual-disk measurements.
-    /// The model uses object counts and logical bytes. Verification mode,
-    /// memory pressure and storage throughput can shift the observed duration.
-    pub fn seconds(&self) -> (u64, u64) {
-        let objects = self.files.saturating_add(self.directories);
-        let model = 25_000u64
-            .saturating_add(objects.saturating_mul(5))
-            .saturating_add(self.logical_bytes / (1 << 20) * 45_000 / 1024);
-        (model * 6 / 10 / 1000, model * 12 / 10 / 1000)
+    /// The source bitmap scales with NTFS clusters. Placement, metadata
+    /// reads and verification scale mainly with ReFS clusters. The 1 and
+    /// 5 TiB cross-checks in docs/performance.md separate those costs even
+    /// on nearly empty volumes. Neither term affects admission.
+    fn seconds(&self, target_cluster_bytes: u64) -> (u64, u64) {
+        const CLUSTERS_PER_TIB_AT_4K: u128 = 1 << 28;
+        let target_clusters = self.volume_bytes.div_ceil(target_cluster_bytes);
+        let geometry_ms = (u128::from(self.source_clusters) * 2_000
+            + u128::from(target_clusters) * 9_000)
+            / CLUSTERS_PER_TIB_AT_4K;
+        // Use wide intermediates even when the independent counts and
+        // logical lengths are all at their maximum. Seconds fit in u64.
+        let objects = u128::from(self.files) + u128::from(self.directories);
+        let work_ms =
+            objects * 5 + u128::from(self.logical_bytes) * 45_000 / (1 << 30) + geometry_ms;
+        (
+            ((20_000 + work_ms) * 6 / 10_000) as u64,
+            ((25_000 + work_ms) * 12).div_ceil(10_000) as u64,
+        )
     }
 }
 
@@ -703,6 +714,7 @@ fn read(
         working_free_bytes: available.scratch_available_bytes,
         records,
         volume_bytes: binding.identity.partition_bytes,
+        source_clusters: header.geometry.total_clusters,
         volume_free_bytes: n2r_win32::discovery::observe_volume_space(&root)
             .with_context(|| format!("checking available space on {root}"))?
             .total_free_bytes,
@@ -1052,7 +1064,7 @@ fn minutes(seconds: u64) -> String {
 
 /// The estimate as the lines a check prints.
 pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<String> {
-    let (low, high) = estimate.seconds();
+    let (low, high) = estimate.seconds(target_cluster_bytes);
     let mut text = vec![
         format!(
             "{} file(s), {} directories, {} data stream(s); {} of data.",
@@ -1222,6 +1234,7 @@ mod tests {
             working_free_bytes: 100 << 30,
             records: 0,
             volume_bytes: 64 << 30,
+            source_clusters: (64 << 30) / 4096,
             volume_free_bytes: 20 << 30,
             room_needed_bytes: room_needed(64 << 30, 0),
         }
@@ -1238,12 +1251,44 @@ mod tests {
             (21_050, 331_114_474, 128),       // lived-in on Windows Server
             (191_101, 28_514_609_218, 1_650), // the lab's Windows volume
         ] {
-            let (low, high) = estimate(objects, 0, bytes).seconds();
+            let (low, high) = estimate(objects, 0, bytes).seconds(4096);
             assert!(
                 low <= measured && measured <= high,
                 "{objects} objects, {bytes} bytes: {measured} s is outside {low}..{high}"
             );
         }
+    }
+
+    #[test]
+    fn the_time_range_includes_work_on_large_nearly_empty_disks() {
+        // Capacity in GiB, NTFS and ReFS units, logical MiB and elapsed
+        // seconds in the 2 GiB guest. Each listing had 70 to 77 user objects.
+        for (gib, source, target, mib, measured) in [
+            (50, 4096, 4096, 76, 15),
+            (1024, 4096, 4096, 76, 26),
+            (1024, 512, 4096, 77, 39),
+            (5120, 4096, 4096, 76, 69),
+            (5120, 65536, 4096, 97, 59),
+            (5120, 4096, 65536, 76, 24),
+            (5120, 65536, 65536, 97, 18),
+            (10240, 4096, 4096, 76, 160),
+        ] {
+            let mut sample = estimate(56, 18, mib << 20);
+            sample.volume_bytes = gib << 30;
+            sample.source_clusters = sample.volume_bytes / source;
+            let (low, high) = sample.seconds(target);
+            assert!(
+                (low..=high).contains(&measured),
+                "{gib} GiB, {source} to {target}: {low}..{high}"
+            );
+        }
+        let mut huge = estimate(0, 0, u64::MAX);
+        huge.files = u64::MAX;
+        huge.directories = u64::MAX;
+        huge.source_clusters = u64::MAX;
+        huge.volume_bytes = u64::MAX;
+        let (low, high) = huge.seconds(4096);
+        assert!(low > 0 && high > low);
     }
 
     #[test]

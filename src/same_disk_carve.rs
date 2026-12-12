@@ -15,6 +15,8 @@
 //! stays for the next start.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+mod layout;
+pub(crate) use layout::Layout;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -41,6 +43,11 @@ pub(crate) struct CarveRecord {
     boot_volume: Option<String>,
     /// The run's working directory, as it was named when carved.
     run_directory: PathBuf,
+    /// A V1 record had only the old drive letters and volume paths.
+    #[serde(default)]
+    layout: Option<Layout>,
+    #[serde(default)]
+    returning: bool,
 }
 
 /// The folder of the carve record and of the copy of ntfs2refs.exe that the
@@ -354,63 +361,33 @@ fn free_letter(after: char) -> Result<char> {
     free_letter_from_mask(after, mask)
 }
 
-/// Captures `(disk_number, partition_numbers)` for the disk holding `letter:`
-/// so a partial `create partition` failure can remove an unlettered partition.
-fn disk_partitions_of(letter: char) -> Option<(u32, Vec<u32>)> {
-    let root = format!("{letter}:\\");
-    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
-    let disk = inventory.disks.iter().find(|disk| {
-        disk.partitions
-            .iter()
-            .any(|p| p.mount_paths.iter().any(|m| m.eq_ignore_ascii_case(&root)))
-    })?;
-    let numbers = disk.partitions.iter().map(|p| p.partition_number).collect();
-    Some((disk.disk_number, numbers))
-}
-
-/// The volume GUID path of a drive letter, as Windows lists it.
-fn volume_of(letter: char) -> Result<String> {
-    let root = format!("{letter}:\\");
-    n2r_win32::drive_inventory::inventory_drives_readonly()?
-        .volumes
-        .into_iter()
-        .find(|volume| {
-            volume
-                .mount_paths
-                .iter()
-                .any(|path| path.eq_ignore_ascii_case(&root))
-        })
-        .map(|volume| volume.volume_guid_path)
-        .with_context(|| format!("{root} is not a volume Windows lists"))
-}
-
-/// Shrinks the Windows volume `letter` by the working storage and the boot
-/// partition, makes both in the space freed, and has a task that starts with
-/// Windows give them back once the run has ended. Answers the run's working
-/// directory.
+/// Shrink the confirmed donor by exactly the checked amount. The layout
+/// is measured again after the prompt and after each partition operation.
 pub(crate) fn carve(
     _authority: &crate::execution_mode::SourceChangeAuthority,
     letter: char,
-    working: u64,
+    mut layout: Layout,
     os_root: &str,
 ) -> Result<PathBuf> {
     let home = home(os_root);
+    let path = home.join("carve.json");
     ensure!(
-        !home.join("carve.json").exists(),
-        "an earlier run's working storage on this disk is still there ({}): restart Windows so that it is given back, or run `ntfs2refs --give-back-working-storage`. Nothing was changed.",
+        !path.try_exists()?,
+        "an earlier run's working storage on this disk is still there ({}). Check that run before creating another working partition.",
         home.display()
     );
-    let working_mb = working.div_ceil(1 << 20);
-    // A little more, so that the volume left is whole 64 MiB units long.
-    let shrink = partition_size_of(letter).map_or(working_mb, |size| shrink_mb(size, working_mb));
+    let shrink = layout.bytes >> 20;
     let working_letter = free_letter('C')?;
-    let before_partitions = disk_partitions_of(letter);
+    ensure!(
+        !layout.observe(letter)?.shrunk,
+        "the donor {letter}: changed after confirmation"
+    );
     // Shrinking a full volume moves what is in the way: minutes to hours,
     // and Windows says nothing until it ends. Its time is estimated as every
     // byte of the shrunk part read and written once at the disk's measured
     // speed, which is what the most it moves takes.
     let label = format!("Shrinking {letter}: by {shrink} MB for the working partition");
-    let shown = match read_speed(letter) {
+    let shown = match read_speed(letter, layout.original_bytes) {
         Some(speed) => n2r_win32::progress::estimated(
             label,
             shrink_estimate(shrink.saturating_mul(1 << 20), speed),
@@ -427,29 +404,25 @@ pub(crate) fn carve(
         n2r_win32::progress::Unit::Operations,
         None,
     );
-    let made = diskpart(&format!(
-        "select volume {letter}\r\ncreate partition primary\r\nformat fs=ntfs quick label={WORKING_LABEL}\r\nassign letter={working_letter}\r\n"
-    ));
-    if let Err(error) = made {
-        // Whatever of it was made goes (even if formatting or drive-letter
-        // assignment failed, leaving an unlettered partition), and the volume
-        // grows back.
-        let _ = remove_partial(working_letter, letter, before_partitions.as_ref());
-        return Err(error.context("making the working partition; the volume was grown back"));
-    }
+    let mut recorded = false;
     let finish = (|| -> Result<PathBuf> {
+        layout.create(letter, working_letter)?;
+        let volume = layout.volume(letter, working_letter)?;
         let run_directory = PathBuf::from(format!("{working_letter}:\\ntfs2refs-runs"));
-        fs::create_dir_all(&run_directory)?;
+        fs::create_dir(&run_directory)?;
         let record = CarveRecord {
-            schema_version: 1,
+            schema_version: 2,
             kind: RECORD_KIND.to_owned(),
             windows_letter: letter,
-            working_volume: volume_of(working_letter)?,
+            working_volume: volume,
             boot_volume: None,
             run_directory: run_directory.clone(),
+            layout: Some(layout.clone()),
+            returning: false,
         };
         fs::create_dir_all(&home)?;
-        fs::write(home.join("carve.json"), serde_json::to_vec_pretty(&record)?)?;
+        crate::running_windows::write_record(&path, &record)?;
+        recorded = true;
         let exe = home.join("ntfs2refs.exe");
         fs::copy(std::env::current_exe()?, &exe)?;
         crate::running_windows::tool(
@@ -473,9 +446,19 @@ pub(crate) fn carve(
         Ok(run_directory)
     })();
     if let Err(error) = finish {
-        let _ = fs::remove_file(home.join("carve.json"));
-        let _ = remove(&[working_letter], letter);
-        return Err(error);
+        if let Err(cleanup) = layout.remove_and_restore(letter) {
+            return Err(error.context(format!(
+                "preparing the working partition for {letter}: failed, and its return could not be verified: {cleanup:#}"
+            )));
+        }
+        if recorded {
+            fs::remove_file(&path).with_context(|| {
+                format!("retiring {} after restoring {letter}:", path.display())
+            })?;
+        }
+        return Err(error.context(format!(
+            "making the working partition failed. Restored {letter}: to its original length"
+        )));
     }
     finish
 }
@@ -504,7 +487,6 @@ pub(crate) fn shrink_mb(size: u64, working_mb: u64) -> u64 {
     }
 }
 
-/// The length of the volume `letter`'s partition, as Windows lists it.
 /// The time a shrink by `bytes` is expected to take at most: each byte read
 /// and written once at `speed` bytes a second, and not less than a minute.
 fn shrink_estimate(bytes: u64, speed: f64) -> std::time::Duration {
@@ -513,10 +495,9 @@ fn shrink_estimate(bytes: u64, speed: f64) -> std::time::Duration {
 
 /// How fast the volume reads, in bytes a second: 256 MiB from its middle,
 /// where the cache is least likely to hold it. `None` where it cannot be read.
-fn read_speed(letter: char) -> Option<f64> {
+fn read_speed(letter: char, size: u64) -> Option<f64> {
     use std::io::{Read, Seek, SeekFrom};
     const SAMPLE: u64 = 256 << 20;
-    let size = partition_size_of(letter)?;
     let mut volume = std::fs::File::open(format!(r"\\.\{letter}:")).ok()?;
     let start = (size / 2) & !((1 << 20) - 1);
     volume.seek(SeekFrom::Start(start)).ok()?;
@@ -530,17 +511,6 @@ fn read_speed(letter: char) -> Option<f64> {
     Some(read as f64 / began.elapsed().as_secs_f64().max(0.001))
 }
 
-fn partition_size_of(letter: char) -> Option<u64> {
-    let root = format!("{letter}:\\");
-    n2r_win32::drive_inventory::inventory_drives_readonly()
-        .ok()?
-        .disks
-        .iter()
-        .flat_map(|disk| disk.partitions.iter())
-        .find(|p| p.mount_paths.iter().any(|m| m.eq_ignore_ascii_case(&root)))?
-        .size_bytes
-}
-
 /// Whether a run's partitions are on this machine's Windows disk now.
 pub(crate) fn is_carved() -> bool {
     n2r_win32::current_windows_directory()
@@ -550,49 +520,6 @@ pub(crate) fn is_carved() -> bool {
             Some(home(&root).join("carve.json").exists())
         })
         .unwrap_or(true)
-}
-
-/// Cleans up after a partial `create partition` / `format` / `assign` failure:
-/// if `working_letter` was not assigned yet, deletes any newly created
-/// partition on the same disk by partition number before extending `windows`.
-fn remove_partial(
-    working_letter: char,
-    windows: char,
-    before: Option<&(u32, Vec<u32>)>,
-) -> Result<()> {
-    if Path::new(&format!("{working_letter}:\\")).exists() {
-        return remove(&[working_letter], windows);
-    }
-    let mut script = String::new();
-    if let Some((disk_number, old_numbers)) = before
-        && let Some((after_disk, new_numbers)) = disk_partitions_of(windows)
-        && after_disk == *disk_number
-    {
-        for number in new_numbers {
-            if !old_numbers.contains(&number) {
-                script.push_str(&format!(
-                    "select disk {disk_number}\r\nselect partition {number}\r\ndelete partition override\r\n"
-                ));
-            }
-        }
-    }
-    script.push_str(&format!("select volume {windows}\r\nextend\r\n"));
-    diskpart(&script).map(|_| ())
-}
-
-/// Removes the partitions under these letters and grows `windows` over
-/// what they took.
-fn remove(letters: &[char], windows: char) -> Result<()> {
-    let mut script = String::new();
-    for letter in letters {
-        if Path::new(&format!("{letter}:\\")).exists() {
-            script.push_str(&format!(
-                "select volume {letter}\r\ndelete partition override\r\n"
-            ));
-        }
-    }
-    script.push_str(&format!("select volume {windows}\r\nextend\r\n"));
-    diskpart(&script).map(|_| ())
 }
 
 /// The letter a volume has now, by its GUID path.
@@ -672,7 +599,7 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
             });
     };
     let path = home.join("carve.json");
-    let record: CarveRecord = match fs::read(&path) {
+    let mut record: CarveRecord = match fs::read(&path) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?
         }
@@ -683,73 +610,69 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        record.schema_version == 1 && record.kind == RECORD_KIND,
+        matches!(record.schema_version, 1 | 2) && record.kind == RECORD_KIND,
         "{} is not a record of this version",
         path.display()
     );
-    let working = letter_of(&record.working_volume);
-    let boot = record.boot_volume.as_deref().and_then(letter_of);
+    let donor = n2r_win32::drive_inventory::parse_drive_letter(&os_root)?;
+    let layout = record.layout.as_ref().context(
+        "this earlier carve record lacks a verified partition layout. Its working storage has been preserved")?;
     ensure!(
-        working.is_some() && (record.boot_volume.is_none() || boot.is_some()),
-        "the recorded working or boot volume is not mounted under a drive letter. Keeping {}",
+        record.schema_version == 2 && record.boot_volume.is_none(),
+        "unrecognized working partition layout in {}",
         path.display()
     );
-    // The run's folders on the working partition, whatever its letter now.
-    let runs = working.map(|letter| {
-        let relative = record
-            .run_directory
-            .to_string_lossy()
-            .get(3..)
-            .unwrap_or("")
-            .to_owned();
-        PathBuf::from(format!("{letter}:\\{relative}"))
-    });
-    if let Some(runs) = &runs {
-        // The staging folder lies in the run directory itself (the lab's
-        // first built-in run), or in a folder of it.
-        if !releasable(runs, before_restart)? {
+    let located = layout.observe(donor)?;
+    if located.working.is_some() {
+        let letter = letter_of(&record.working_volume).with_context(|| {
+            format!(
+                "the working volume {} has no mounted letter. Keeping {}",
+                record.working_volume,
+                path.display()
+            )
+        })?;
+        ensure!(
+            layout
+                .volume(donor, letter)?
+                .eq_ignore_ascii_case(&record.working_volume),
+            "the working volume at {letter}: differs from {}",
+            path.display()
+        );
+        let runs = PathBuf::from(format!("{letter}:\\ntfs2refs-runs"));
+        if !releasable(&runs, before_restart)? {
             say(format!(
                 "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.",
                 runs.display()
             ));
             return Ok(crate::running_windows::NEEDS_ATTENTION);
         }
-        let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
-        copy_records(runs, &kept)?;
-        say(format!("The run's records are kept in {}.", kept.display()));
-        // The report the next logon opens was named on the working
-        // partition, which is about to go: it opens from the kept copy.
-        for staging in fs::read_dir(runs)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path().join(crate::running_windows::STAGING_DIRECTORY))
-            .chain([runs.join(crate::running_windows::STAGING_DIRECTORY)])
-        {
-            let Ok(relative) = staging.strip_prefix(runs) else {
-                continue;
-            };
-            let report = kept.join(relative).join("session-result.txt");
-            if report.exists() {
+        if !before_restart {
+            let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
+            copy_records(&runs, &kept)?;
+            say(format!("The run's records are kept in {}.", kept.display()));
+            let report = kept
+                .join(crate::running_windows::STAGING_DIRECTORY)
+                .join("session-result.txt");
+            if report.try_exists()? {
                 let _ = crate::running_windows::open_report_at_logon(&report, true);
             }
         }
+        // If the deletion succeeds and the extend fails, a later start can
+        // finish the exact extension without guessing why the volume is gone.
+        record.returning = true;
+        crate::running_windows::write_record(&path, &record)?;
+    } else {
+        ensure!(
+            record.returning,
+            "the working partition is missing before its release was recorded. Keeping {}",
+            path.display()
+        );
     }
-    let letters: Vec<char> = [working, boot].into_iter().flatten().collect();
-    remove(&letters, record.windows_letter).with_context(|| {
-        format!(
-            "removing the run's partitions and growing {}:",
-            record.windows_letter
-        )
-    })?;
+    layout
+        .remove_and_restore(donor)
+        .with_context(|| format!("giving the working space back to {donor}:"))?;
     say(format!(
-        "The {} removed and {}: grown over their space.",
-        if boot.is_some() {
-            "working and boot partitions were"
-        } else {
-            "working partition was"
-        },
-        record.windows_letter
+        "The working partition was removed and {donor}: restored to its original size."
     ));
     fs::remove_file(&path)?;
     let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);

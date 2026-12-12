@@ -2444,7 +2444,7 @@ mod forward_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The run of 2026-12-08: text selected in the recovery environment's
@@ -2712,7 +2712,7 @@ mod tests {
         assert!(source_letter("0", &mounts).is_err());
     }
 
-    fn data_inventory() -> n2r_win32::drive_inventory::DriveInventory {
+    pub(crate) fn data_inventory() -> n2r_win32::drive_inventory::DriveInventory {
         use n2r_win32::drive_inventory::*;
         let part = |number: u32, path: &str| PartitionInventory {
             disk_number: 2,

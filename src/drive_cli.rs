@@ -1398,7 +1398,9 @@ mod windows {
                     donor_free,
                     donor_source,
                 );
-                let carve = crate::same_disk_carve::chosen_carve(working, bound, spare);
+                let requested = crate::same_disk_carve::chosen_carve(working, bound, spare);
+                let planned = crate::same_disk_carve::Layout::plan(donor, requested)?;
+                let carve = planned.bytes;
                 crate::same_disk_carve::require_room(donor, carve, donor_free, donor_source)?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 if let (Ok(layout), true) = (&layout, bound > working) {
@@ -1420,9 +1422,10 @@ mod windows {
                     );
                 }
                 println!(
-                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
+                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB ({} MiB including alignment) and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
                     carve_source.records,
                     gib(carve),
+                    carve >> 20,
                     crate::same_disk_carve::WORKING_LABEL,
                 );
                 if !confirm(&format!("Shrink {donor}: for the run? [y/N]"))? {
@@ -1432,7 +1435,8 @@ mod windows {
                 let os_root = format!("{donor}:\\");
                 let authority =
                     mode.source_change_authority("carving same-disk working storage")?;
-                let directory = crate::same_disk_carve::carve(&authority, donor, carve, &os_root)?;
+                let directory =
+                    crate::same_disk_carve::carve(&authority, donor, planned, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;

@@ -141,6 +141,10 @@ pub struct DriveArgs {
     /// where the console is behind a pipe and a restart may come between).
     #[arg(long, hide = true)]
     pub status_directory: Option<PathBuf>,
+    /// A WinRE session's child saves the two recovery pins synchronously
+    /// beside its session file, independently of any progress output.
+    #[arg(long, hide = true, requires_all = ["drive", "volume_serial", "yes", "scratch_directory", "status_directory"], conflicts_with = "recover")]
+    pub winre_converter: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -2280,6 +2284,18 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // way the run returns; a process that is ended leaves it to
         // --recover, by the record in that folder.
         let mut exclusion = None;
+        let winre = if args.winre_converter {
+            Some(crate::running_windows::RecoveryDelivery::open(
+                args.status_directory
+                    .as_deref()
+                    .context("WinRE staging directory missing")?,
+                args.scratch_directory
+                    .as_deref()
+                    .context("WinRE working directory missing")?,
+            )?)
+        } else {
+            None
+        };
         let result = convert_selected(
             args.scratch_directory,
             before,
@@ -2294,6 +2310,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             defender,
             &mut exclusion,
             args.running_windows_build.as_ref(),
+            winre,
         );
         if let Some(exclusion) = exclusion {
             exclusion.finish();
@@ -2903,6 +2920,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // The running Windows' record of its build, where this is that
         // Windows converted in its recovery environment.
         running_windows_build: Option<&crate::boot_profile::RunningWindowsBuild>,
+        winre: Option<crate::running_windows::RecoveryDelivery>,
     ) -> Result<u8> {
         // Room on the volume for the new file system itself, before anything
         // is made: a volume short of it was found out only while the new
@@ -3147,6 +3165,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             mode,
             observed_handles,
             release_shadow,
+            winre,
         );
         // `None`: the image was given up when the capture ended.
         let staged = staged.borrow_mut().take();
@@ -3714,6 +3733,7 @@ mod tests {
                 .collect();
         let mut conversion: Vec<String> = [
             "ntfs2refs",
+            "--winre-converter",
             "--drive",
             "C",
             "--windows-boot-volume",
@@ -3721,12 +3741,13 @@ mod tests {
             "--volume-serial",
             "1234-ABCD",
             "--scratch-directory",
-            "D:/n2r-running/conversion",
+            "D:/conversion",
         ]
         .map(String::from)
         .to_vec();
         conversion.extend(live.iter().cloned());
         let parsed = Cli::try_parse_from(&conversion).unwrap().drive;
+        assert!(parsed.winre_converter);
         assert_eq!(parsed.progress, Some(ProgressMode::Text));
         assert!(parsed.status_directory.is_some());
         for rollback in [false, true] {

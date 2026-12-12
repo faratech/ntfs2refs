@@ -158,6 +158,7 @@ pub(crate) fn convert_owned(
         crate::execution_mode::ExecutionMode::Convert,
         None,
         None,
+        None,
     )
     .map(|_| ())
 }
@@ -176,6 +177,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     mode: crate::execution_mode::ExecutionMode,
     observed_handles: Option<u64>,
     release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
+    winre: Option<crate::running_windows::RecoveryDelivery>,
 ) -> Result<ConversionOutcome> {
     // The run's rule for file data in the new file system's zone, beside its
     // records: a recovery of this run follows it, whatever it is told.
@@ -314,6 +316,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
         keep,
     )?;
     observer.attach_staging_meter(Ok(staging_meter));
+    if let Some(delivery) = winre {
+        observer.attach_winre(delivery, run.join("conversion"));
+    }
     if let Some(guard) = backing_guard {
         observer.note(
             &serde_json::json!({"kind":"native-shadow-backing-admission-v1",
@@ -460,8 +465,6 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // continue to recover using their recorded apply-time handoff lifecycle.
     if mode == crate::execution_mode::ExecutionMode::Convert {
         crate::verify_first::choose();
-        // No recovery command on this line: the recovery environment of
-        // the running-Windows route takes one from any line that has it.
         if crate::explain::on() {
             println!(
                 "The conversion is committed only after the converted volume has passed its \

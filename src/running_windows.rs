@@ -961,9 +961,8 @@ fn volume_serial_of(letter: char) -> Option<String> {
 const RECOVER_FILE: &str = "recover-command.json";
 const RECOVERED_FILE: &str = "recover-command.done.json";
 
-/// The recovery command the converter printed last: the directory and the
-/// checksum its `--recover` line names, and whether that line undoes the
-/// conversion (a preparation can only be rolled back).
+/// The command a session uses after an interruption. Keep the same format
+/// as earlier sessions, which took their commands from printed lines.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoverCommand {
     pub directory: String,
@@ -977,7 +976,17 @@ fn pending_command(directory: &Path) -> Result<Option<RecoverCommand>> {
     let path = directory.join(RECOVER_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let partial = path.with_extension("json.next");
+            ensure!(
+                !partial
+                    .try_exists()
+                    .with_context(|| format!("checking {}", partial.display()))?,
+                "incomplete recovery command {} has no previous record",
+                partial.display()
+            );
+            return Ok(None);
+        }
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
     let command: RecoverCommand = serde_json::from_slice(&bytes)
@@ -1013,22 +1022,91 @@ fn converter_exit(status: std::process::ExitStatus, diagnose: bool) -> Converter
     }
 }
 
-/// The `--recover "<dir>" --recovery-sha256 <hex> [--rollback]` of a line
-/// the converter printed.
-fn recover_command_in(line: &str) -> Option<RecoverCommand> {
-    let after = line.split_once("--recover \"")?.1;
-    let (directory, rest) = after.split_once('"')?;
-    let sha256 = rest
-        .split_once("--recovery-sha256 ")?
-        .1
-        .split_whitespace()
-        .next()?
-        .to_owned();
-    (!directory.is_empty() && sha256.len() == 64).then(|| RecoverCommand {
-        directory: directory.to_owned(),
-        sha256,
-        rollback_only: rest.contains("--rollback"),
+/// Commit a complete file before the caller can advance a disk transition.
+/// A failed replacement leaves the previous command intact. An incomplete
+/// first write stays visible to the session's reader.
+pub(crate) fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec_pretty(record)?;
+    let next = path.with_extension("json.next");
+    let persist = || -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&next)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        n2r_win32::same_disk::replace_record(&next, path)?;
+        ensure!(fs::read(path)? == bytes, "the record read back differs");
+        Ok(())
+    };
+    persist().with_context(|| {
+        format!(
+            "saving and checking {} through {}",
+            path.display(),
+            next.display()
+        )
     })
+}
+
+/// Only the converter launched from the session's own staging directory
+/// publishes these records. A progress directory alone does not opt in.
+pub(crate) struct RecoveryDelivery(PathBuf);
+
+impl RecoveryDelivery {
+    pub(crate) fn open(directory: &Path, scratch: &Path) -> Result<Self> {
+        let parent = directory.parent().context("WinRE session has no parent")?;
+        ensure!(
+            directory == parent.join(STAGING_DIRECTORY)
+                && scratch == parent.join("conversion")
+                && directory.is_absolute()
+                && fs::canonicalize(directory.join("ntfs2refs.exe"))?
+                    == fs::canonicalize(std::env::current_exe()?)?,
+            "WinRE staging directory {} differs from the running converter or its working directory",
+            directory.display()
+        );
+        let path = directory.join(SESSION_FILE);
+        let _: Session = serde_json::from_slice(
+            &fs::read(&path)
+                .with_context(|| format!("reading WinRE session {}", path.display()))?,
+        )?;
+        ensure!(
+            pending_command(directory)?.is_none()
+                && !directory.join(RECOVERED_FILE).try_exists()?,
+            "WinRE session {} already has a recovery record",
+            directory.display()
+        );
+        Ok(Self(directory.to_owned()))
+    }
+
+    pub(crate) fn save(&self, output: &Path, sha: &str, rollback_only: bool) -> Result<()> {
+        let directory = output
+            .to_str()
+            .context("Unicode WinRE recovery directory required")?;
+        ensure!(
+            output.is_absolute() && sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid recovery pin for {}",
+            output.display()
+        );
+        let previous = pending_command(&self.0)?;
+        ensure!(
+            match previous {
+                None => rollback_only,
+                Some(old) => !rollback_only && old.rollback_only && old.directory == directory,
+            },
+            "unexpected WinRE recovery command transition for {}",
+            output.display()
+        );
+        write_record(
+            &self.0.join(RECOVER_FILE),
+            &RecoverCommand {
+                directory: directory.to_owned(),
+                sha256: sha.to_owned(),
+                rollback_only,
+            },
+        )
+    }
 }
 
 fn run_converter(
@@ -1040,6 +1118,7 @@ fn run_converter(
 ) -> ConverterExit {
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
+        .arg("--winre-converter")
         .args(["--drive", &letter.to_string()])
         .args((!session.data_volume).then_some("--windows-boot-volume"))
         .args([
@@ -1063,17 +1142,11 @@ fn run_converter(
             return ConverterExit::Failed;
         }
     };
-    // What it prints is shown as it comes; the line that says how to recover
-    // is kept on the working disk, for a run cut off before it ends.
+    // Output is for the person and the transcript. The child itself saves
+    // both commands through its preparation observer.
     let transcript = fs::File::create(directory.join("converter-output.txt")).ok();
     let errors = fs::File::create(directory.join("converter-errors.txt")).ok();
-    forward(&mut child, transcript, errors, |line| {
-        if let Some(command) = recover_command_in(line) {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&command) {
-                let _ = fs::write(directory.join(RECOVER_FILE), bytes);
-            }
-        }
-    });
+    forward(&mut child, transcript, errors, |_| {});
     match child.wait() {
         Ok(status) => {
             note(format!("The converter ended with {status}."));
@@ -1163,8 +1236,43 @@ fn new_sessions_keep_the_limit_across_recovery_failures() {
     }
 }
 
-/// Runs the recovery command the converter printed: forward where the command
-/// allows it, and back to NTFS where that fails.
+/// The guard can already have delegated when a cut leaves the earlier
+/// command on disk. In that interval the converter has not entered apply.
+/// Only a delegation authenticated by the original preparation pin can
+/// supply the publication checksum. Keep the requested direction (cancel).
+fn cancellation_pin(directory: &Path, command: &mut RecoverCommand) -> Result<()> {
+    if !command.rollback_only {
+        return Ok(());
+    }
+    let output = PathBuf::from(rebased(&command.directory, directory));
+    if !output.join("recovery-envelope.json").try_exists()? {
+        return Ok(());
+    }
+    let pin = hex::decode(&command.sha256)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid preparation checksum"))?;
+    let intent = output.join("preparation-intent.json");
+    let routes =
+        crate::resource_preparation::early_guard::inspect_routes(&intent, pin, 1024 * 1024)
+            .with_context(|| {
+                format!(
+                    "checking the preparation delegation in {}",
+                    intent.display()
+                )
+            })?;
+    let publication = routes.delegated.with_context(|| {
+        format!(
+            "the publication in {} has no authenticated preparation delegation",
+            output.display()
+        )
+    })?;
+    // Recovery independently opens the envelope in this very directory
+    // and holds it to this checksum and the actual journal.
+    command.sha256 = publication.sha256;
+    Ok(())
+}
+
+/// Recover in the saved direction. Never switch direction on failure.
 fn recover_from(
     directory: &Path,
     command: &RecoverCommand,
@@ -1466,11 +1574,8 @@ fn file_system_of(letter: char) -> Option<String> {
     })
 }
 
-/// A first start runs the conversion. A start where an earlier one printed a
-/// recovery command and did not end (the power went, the machine was reset)
-/// recovers instead. A conversion that fails is recovered at once, from the
-/// command it printed last. 0: converted; 1: it did not convert and the
-/// volume is NTFS as it was; `NEEDS_ATTENTION`: a person has to look.
+/// A restart with a saved command recovers the earlier run. A child that
+/// fails after publishing a command is recovered immediately.
 fn run_or_recover(
     directory: &Path,
     scratch: &Path,
@@ -1479,7 +1584,7 @@ fn run_or_recover(
     session: &Session,
     note: &mut dyn FnMut(String),
 ) -> Result<u8> {
-    let command = if let Some(command) = pending {
+    let mut command = if let Some(command) = pending {
         note(format!(
             "An earlier start of this run was cut off. Recovering from {}",
             command.directory
@@ -1522,6 +1627,7 @@ fn run_or_recover(
         note(format!("Recovering from {}", command.directory));
         command
     };
+    cancellation_pin(directory, &mut command)?;
     Ok(match recover_from(directory, &command, session, note) {
         // A recovery without --rollback finishes a run that had
         // started writing, and cancels one cut off before that
@@ -2432,18 +2538,39 @@ mod tests {
     }
 
     #[test]
-    fn the_recovery_command_is_found_in_what_the_converter_prints() {
-        let sha = "8df4f61a6b299dd8113dbdaa88827f27a05bd516f61725ba19effe65815a5180";
-        let line = format!(
-            "If this run is cut off while it prepares: ntfs2refs --recover \"E:\\runs\\conversion\" --recovery-sha256 {sha} --rollback"
-        );
-        let found = recover_command_in(&line).unwrap();
-        assert_eq!(found.directory, "E:\\runs\\conversion");
-        assert_eq!(found.sha256, sha);
-        assert!(found.rollback_only);
-        let forward = format!("To recover: ntfs2refs --recover \"E:\\x\" --recovery-sha256 {sha}");
-        assert!(!recover_command_in(&forward).unwrap().rollback_only);
-        assert_eq!(recover_command_in("Verifying ReFS metadata"), None);
+    fn the_converter_publishes_both_commands_without_printing() {
+        let dir = tempfile::tempdir().unwrap();
+        let delivery = RecoveryDelivery(dir.path().into());
+        let output = dir.path().join("conversion");
+        let early = "a".repeat(64);
+        let published = "b".repeat(64);
+        assert!(delivery.save(&output, &published, false).is_err());
+        delivery.save(&output, &early, true).unwrap();
+        let first = pending_command(dir.path()).unwrap().unwrap();
+        assert!(first.rollback_only);
+        assert_eq!(first.sha256, early);
+        assert!(delivery.save(dir.path(), &published, false).is_err());
+        let partial = dir.path().join(RECOVER_FILE).with_extension("json.next");
+        fs::write(&partial, b"{").unwrap();
+        assert!(delivery.save(&output, &published, false).is_err());
+        assert_eq!(pending_command(dir.path()).unwrap().unwrap(), first);
+        fs::remove_file(&partial).unwrap();
+        delivery.save(&output, &published, false).unwrap();
+        let last = pending_command(dir.path()).unwrap().unwrap();
+        assert_eq!(last.sha256, published);
+        assert!(!last.rollback_only);
+        assert!(delivery.save(&output, &early, true).is_err());
+    }
+
+    #[test]
+    fn a_cut_during_initial_delivery_is_not_a_fresh_start() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(RECOVER_FILE).with_extension("json.next"),
+            b"{",
+        )
+        .unwrap();
+        assert!(pending_command(dir.path()).is_err());
     }
 
     #[test]

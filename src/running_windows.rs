@@ -20,6 +20,7 @@ use std::{
 pub const STAGING_DIRECTORY: &str = "n2r-running";
 const SESSION_FILE: &str = "session.json";
 const RESULT_FILE: &str = "session-result.txt";
+const COMPLETION_FILE: &str = "session-completed.json";
 /// The record of the source's exclusion where the working directory is on
 /// the Windows disk itself (`n2r_win32::same_disk`), beside the session.
 const SAME_DISK_RECORD: &str = "same-disk-exclusion.json";
@@ -579,7 +580,12 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         Err(_) => (winre_image()?, "1".to_owned()),
     };
     let directory = absolute.join(STAGING_DIRECTORY);
-    if directory.exists() {
+    if directory.try_exists()? {
+        ensure!(
+            fs::read_dir(&directory)?.next().is_none() || session_completed(&directory)?,
+            "preserving {} because the previous session has no confirmed completion. Check its recovery records or choose a different working directory",
+            directory.display()
+        );
         let mount_dir = directory.join("mount");
         let unmount_args = dism_discard_unmount_args(&mount_dir);
         let _ = Command::new("dism.exe").args(&unmount_args).output();
@@ -838,7 +844,9 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     })();
     if let Err(error) = armed {
         if let Some(own) = &own_boot {
-            let _ = own.restore();
+            if let Err(restore) = own.restore() {
+                return Err(error.context(format!("WinRE staging failed and the boot store could not be restored: {restore:#}. Keep {}", directory.display())));
+            }
         } else {
             remove_firmware_entry(&firmware_entry);
         }
@@ -876,7 +884,17 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     } else {
         "ntfs2refs: converting this Windows"
     };
-    tool("shutdown.exe", &["/r", "/t", "10", "/c", reason])?;
+    if let Err(error) = tool("shutdown.exe", &["/r", "/t", "10", "/c", reason]) {
+        if let Some(own) = &own_boot {
+            if let Err(restore) = own.restore() {
+                return Err(error.context(format!("requesting restart failed and the boot store could not be restored: {restore:#}. Keep {}", directory.display())));
+            }
+        } else {
+            remove_firmware_entry(&firmware_entry);
+        }
+        discard_staging(&directory);
+        return Err(error.context("requesting the WinRE restart"));
+    }
     println!("Restarting in 10 seconds. `shutdown /a` stops it.");
     Ok(())
 }
@@ -1029,6 +1047,56 @@ pub(crate) fn check_source_route(
 
 const RECOVER_FILE: &str = "recover-command.json";
 const RECOVERED_FILE: &str = "recover-command.done.json";
+
+/// The human-readable report is also written when intervention is needed.
+/// Only this separate receipt, bound to the exact staged session, permits
+/// the next Windows start to give back a working partition.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    session_sha256: String,
+    exit: u8,
+}
+
+fn session_digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn record_completion(directory: &Path, session: &[u8], code: u8, report: &str) -> Result<()> {
+    use std::io::Write;
+    ensure!(matches!(code, 0 | 1), "unconfirmed WinRE result {code}");
+    let path = directory.join(RESULT_FILE);
+    let mut file = fs::File::create(&path)
+        .with_context(|| format!("creating the WinRE report {}", path.display()))?;
+    file.write_all(report.as_bytes())
+        .and_then(|_| file.sync_all())
+        .with_context(|| format!("saving the WinRE report {}", path.display()))?;
+    write_record(
+        &directory.join(COMPLETION_FILE),
+        &Completion {
+            session_sha256: session_digest(session),
+            exit: code,
+        },
+    )
+}
+
+pub(crate) fn session_completed(directory: &Path) -> Result<bool> {
+    if pending_command(directory)?.is_some() {
+        return Ok(false);
+    }
+    let receipt = directory.join(COMPLETION_FILE);
+    let bytes = match fs::read(&receipt) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", receipt.display())),
+    };
+    let completion: Completion = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decoding {}", receipt.display()))?;
+    let path = directory.join(SESSION_FILE);
+    let session = fs::read(&path).with_context(|| format!("checking {}", path.display()))?;
+    Ok(matches!(completion.exit, 0 | 1) && completion.session_sha256 == session_digest(&session))
+}
 
 /// The command a session uses after an interruption. Keep the same format
 /// as earlier sessions, which took their commands from printed lines.
@@ -2184,6 +2252,12 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
     let pending = pending_command(&directory)?;
+    ensure!(
+        !directory.join(RECOVERED_FILE).try_exists()?
+            && !directory.join(COMPLETION_FILE).try_exists()?,
+        "the session at {} already finished or retired its recovery command. It cannot start a second conversion",
+        directory.display()
+    );
     let record = directory.join(SAME_DISK_RECORD);
     if session.same_disk.is_some() && pending.is_some() {
         // The Windows disk is the working disk, online already: its volume,
@@ -2245,9 +2319,10 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     }
     let saved = directory.join(RECOVER_FILE);
     if saved.try_exists()? {
-        fs::rename(&saved, directory.join(RECOVERED_FILE)).with_context(|| {
-            format!("retiring the finished recovery command {}", saved.display())
-        })?;
+        n2r_win32::same_disk::replace_record(&saved, &directory.join(RECOVERED_FILE))
+            .with_context(|| {
+                format!("retiring the finished recovery command {}", saved.display())
+            })?;
     }
     // Windows' boot store as it was, where the run's entries are in it.
     if let Some(own) = &session.own_boot {
@@ -2260,7 +2335,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
                 own.put_back_lines().join("; ")
             )),
         }
-        let _ = fs::write(directory.join(RESULT_FILE), &report);
+        if restored_ok && matches!(code, 0 | 1) {
+            record_completion(&directory, &session_bytes, code, &report)?;
+        } else {
+            let _ = fs::write(directory.join(RESULT_FILE), &report);
+        }
         return Ok(if !restored_ok && code == 0 { 1 } else { code });
     }
     // The firmware's boot order as it was: Windows' own entry first again.
@@ -2284,7 +2363,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             "The firmware's boot order could not be put back ({error:#}). Choose Windows in the firmware's boot menu, or disconnect the boot partition."
         )),
     }
-    let _ = fs::write(directory.join(RESULT_FILE), &report);
+    if restored_ok && matches!(code, 0 | 1) {
+        record_completion(&directory, &session_bytes, code, &report)?;
+    } else {
+        let _ = fs::write(directory.join(RESULT_FILE), &report);
+    }
     Ok(if !restored_ok && code == 0 { 1 } else { code })
 }
 
@@ -2785,6 +2868,27 @@ mod tests {
         assert_eq!(last.sha256, published);
         assert!(!last.rollback_only);
         assert!(delivery.save(&output, &early, true).is_err());
+    }
+
+    #[test]
+    fn a_completion_receipt_is_bound_to_the_session_and_has_no_pending_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path();
+        let session = b"session A";
+        fs::write(directory.join(SESSION_FILE), session).unwrap();
+        assert!(record_completion(directory, session, NEEDS_ATTENTION, "stop").is_err());
+        assert!(!session_completed(directory).unwrap());
+        record_completion(directory, session, 0, "converted").unwrap();
+        assert!(session_completed(directory).unwrap());
+        fs::write(directory.join(SESSION_FILE), b"session B").unwrap();
+        assert!(!session_completed(directory).unwrap());
+        record_completion(directory, b"session B", 1, "NTFS restored").unwrap();
+        assert!(session_completed(directory).unwrap());
+        let delivery = RecoveryDelivery(directory.to_path_buf());
+        delivery
+            .save(&directory.join("output"), &"a".repeat(64), true)
+            .unwrap();
+        assert!(!session_completed(directory).unwrap());
     }
 
     #[test]

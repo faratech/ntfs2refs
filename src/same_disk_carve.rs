@@ -2,17 +2,16 @@
 //! carved out of its own free space.
 //!
 //! Without `--scratch-directory`, the running-Windows route shrinks the
-//! Windows volume and makes two partitions in the space it frees on the same
-//! disk: an NTFS working partition (`N2R_WORK`) for the run's folder and a
-//! FAT32 boot partition (`N2R_BOOT`) the machine starts the recovery
-//! environment from. The recovery environment then keeps the disk online and
+//! Windows volume and makes an NTFS working partition (`N2R_WORK`) for the
+//! run's folder. Windows starts the recovery environment from its own EFI
+//! partition. The recovery environment then keeps the disk online and
 //! excludes the Windows volume alone (`n2r_win32::same_disk`).
 //!
 //! When Windows is back, a task that starts with Windows
 //! (`--give-back-working-storage`) keeps the run's records on the Windows
-//! volume, removes both partitions and grows the Windows volume over the
+//! volume, removes the working partition and grows the Windows volume over the
 //! space again, whether it is ReFS (converted) or NTFS (rolled back). A run
-//! that has not ended (no session result yet) is left as it is, and the task
+//! that has no matching completion receipt is left as it is, and the task
 //! stays for the next start.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -616,6 +615,42 @@ fn letter_of(volume: &str) -> Option<char> {
 /// the Windows volume, the working and boot partitions removed, the Windows
 /// volume grown back. Nothing while the run has not ended.
 pub(crate) fn give_back() -> Result<u8> {
+    give_back_inner(false)
+}
+
+/// Only the process that made this partition and is returning before
+/// staging a restart can release it without a completed session.
+pub(crate) fn give_back_unstarted() -> Result<u8> {
+    give_back_inner(true)
+}
+
+fn releasable(runs: &Path, before_restart: bool) -> Result<bool> {
+    let staging = runs.join(crate::running_windows::STAGING_DIRECTORY);
+    let mut found = false;
+    let mut directories = vec![staging];
+    for entry in fs::read_dir(runs)
+        .with_context(|| format!("checking working storage {}", runs.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path().join(crate::running_windows::STAGING_DIRECTORY));
+        }
+    }
+    for directory in directories {
+        if directory
+            .try_exists()
+            .with_context(|| format!("checking session {}", directory.display()))?
+        {
+            if before_restart || !crate::running_windows::session_completed(&directory)? {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(before_restart || found)
+}
+
+fn give_back_inner(before_restart: bool) -> Result<u8> {
     let windows = n2r_win32::current_windows_directory()?;
     let os_root = format!(
         "{}\\",
@@ -654,6 +689,11 @@ pub(crate) fn give_back() -> Result<u8> {
     );
     let working = letter_of(&record.working_volume);
     let boot = record.boot_volume.as_deref().and_then(letter_of);
+    ensure!(
+        working.is_some() && (record.boot_volume.is_none() || boot.is_some()),
+        "the recorded working or boot volume is not mounted under a drive letter. Keeping {}",
+        path.display()
+    );
     // The run's folders on the working partition, whatever its letter now.
     let runs = working.map(|letter| {
         let relative = record
@@ -667,20 +707,12 @@ pub(crate) fn give_back() -> Result<u8> {
     if let Some(runs) = &runs {
         // The staging folder lies in the run directory itself (the lab's
         // first built-in run), or in a folder of it.
-        let unfinished: Vec<_> = fs::read_dir(runs)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path().join(crate::running_windows::STAGING_DIRECTORY))
-            .chain([runs.join(crate::running_windows::STAGING_DIRECTORY)])
-            .filter(|staging| staging.exists() && !staging.join("session-result.txt").exists())
-            .collect();
-        if !unfinished.is_empty() {
+        if !releasable(runs, before_restart)? {
             say(format!(
-                "A run on the working partition has not ended ({}); its working storage stays until it has.",
-                unfinished[0].display()
+                "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.",
+                runs.display()
             ));
-            return Ok(0);
+            return Ok(crate::running_windows::NEEDS_ATTENTION);
         }
         let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
         copy_records(runs, &kept)?;
@@ -812,6 +844,25 @@ pub(crate) fn require_room(letter: char, carve: u64, free: u64, source: Source) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_report_even_after_failure_cannot_release_working_storage() {
+        let runs = tempfile::tempdir().unwrap();
+        assert!(super::releasable(runs.path(), true).unwrap());
+        assert!(!super::releasable(runs.path(), false).unwrap());
+        let staging = runs.path().join(crate::running_windows::STAGING_DIRECTORY);
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(
+            staging.join("session-result.txt"),
+            "The recovery did not finish.",
+        )
+        .unwrap();
+        for earlier in [true, false] {
+            assert!(!super::releasable(runs.path(), earlier).unwrap());
+        }
+        std::fs::write(staging.join("recover-command.json"), "{").unwrap();
+        assert!(super::releasable(runs.path(), false).is_err());
+    }
+
     /// The records kept of a run whose refusal outgrew the copy limit
     /// (2026-12-06): its reason is kept, an earlier run's copy is not.
     #[test]

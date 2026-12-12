@@ -999,7 +999,7 @@ mod windows {
             return result;
         }
         println!("The run ends before its restart, so the partitions it made are given back.");
-        let given_back = match crate::same_disk_carve::give_back() {
+        let given_back = match crate::same_disk_carve::give_back_unstarted() {
             Ok(_) if !crate::same_disk_carve::is_carved() => {
                 return match result {
                     Ok(code) => {

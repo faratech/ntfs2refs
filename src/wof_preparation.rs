@@ -117,6 +117,30 @@ fn display(path: &Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
+/// The census sorts paths. expand_all returns a subsequence in that same
+/// order. Keep the first error for each path even if new compressed files
+/// appeared or some failures disappeared before the final census.
+#[cfg(windows)]
+fn remaining_with_reasons(
+    files: Vec<n2r_win32::wof_files::WofFile>,
+    failed: Vec<(PathBuf, String)>,
+) -> Vec<(PathBuf, String)> {
+    let mut errors = failed.into_iter().peekable();
+    files
+        .into_iter()
+        .map(|file| {
+            while errors.peek().is_some_and(|(path, _)| *path < file.path) {
+                errors.next();
+            }
+            let why = match errors.peek() {
+                Some((path, error)) if *path == file.path => error.clone(),
+                _ => "still compressed".to_owned(),
+            };
+            (file.path, why)
+        })
+        .collect()
+}
+
 /// Finds the files WOF keeps compressed on the Windows volume `letter`
 /// and, if there are any and the user agrees (`confirm`), expands them all.
 /// Those it cannot expand in place (a trust label keeps the Store's
@@ -185,21 +209,11 @@ pub(crate) fn offer(
         .into_iter()
         .map(|(path, error)| (path, error.to_string()))
         .collect();
+    drop(remaining);
     let still = wof_files::census(&root);
     // What their plain copies take in the conversion's working storage.
     let copy_bytes = still.plain_bytes();
-    let left: Vec<(PathBuf, String)> = still
-        .files
-        .into_iter()
-        .map(|file| {
-            let why = failed
-                .iter()
-                .find(|(path, _)| *path == file.path)
-                .map(|(_, why)| why.clone())
-                .unwrap_or_else(|| "still compressed".to_owned());
-            (file.path, why)
-        })
-        .collect();
+    let left = remaining_with_reasons(still.files, failed);
     if !left.is_empty() {
         let expanded = found.files.len().saturating_sub(left.len());
         println!("{}", leftover_question(letter, &left, expanded));
@@ -261,6 +275,40 @@ fn offer_temporary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_final_wof_census_keeps_only_relevant_errors_in_path_order() {
+        let files = ["a", "c", "d", "f"]
+            .map(|name| n2r_win32::wof_files::WofFile {
+                path: name.into(),
+                plain_bytes: 1,
+            })
+            .to_vec();
+        let failures = [
+            ("b", "gone"),
+            ("c", "busy"),
+            ("c", "later"),
+            ("e", "gone"),
+            ("f", "access denied"),
+        ]
+        .map(|(path, why)| (PathBuf::from(path), why.to_owned()))
+        .to_vec();
+        let result = remaining_with_reasons(files.clone(), failures.clone());
+        let reference: Vec<_> = files
+            .into_iter()
+            .map(|file| {
+                let reason = failures
+                    .iter()
+                    .find(|(path, _)| *path == file.path)
+                    .map(|(_, why)| why.clone())
+                    .unwrap_or_else(|| "still compressed".into());
+                (file.path, reason)
+            })
+            .collect();
+        assert_eq!(result, reference);
+        assert!(remaining_with_reasons(vec![], failures).is_empty());
+    }
 
     #[test]
     fn compact_os_is_read_from_the_query() {

@@ -574,132 +574,130 @@ impl PreparationPlan {
         let (mut move_count, mut decision_count, mut required, mut proposed) =
             (0u64, 0u64, 0u64, 0u64);
         for ordinal in 0..inventory.raw.file_count() {
-            let _row_ram = scratch.lease_ram(
-                scratch
-                    .budget()
-                    .record_bytes
-                    .checked_mul(8)
-                    .context("prealignment FILE workspace overflow")?,
-            )?;
-            let file = inventory.raw.file(ordinal)?;
-            let mut file_move = 0u64;
-            for (stream_index, stream) in file.streams.iter().enumerate() {
-                let eligibility = eligibility::classify(&file, stream, cluster);
-                let eligible = eligibility == Eligibility::PlainInitializedUnnamedUserData;
-                let whole = stream.initialized_size / cluster * cluster;
-                let first = move_count;
-                let (mut collision, mut movable, mut moved) = (0u64, 0u64, 0u64);
-                for extent in &stream.extents {
-                    let Some(physical) = extent.physical_offset else {
-                        continue;
-                    };
-                    let end = physical
-                        .checked_add(extent.length)
-                        .filter(|e| *e <= domain)
-                        .context("source stream extent escapes reconciled domain")?;
-                    let movable_end = if eligible {
-                        physical
-                            + extent
-                                .length
-                                .min(whole.saturating_sub(extent.logical_offset))
+            inventory.raw.with_leased_file(ordinal, |file| {
+                let mut file_move = 0u64;
+                for (stream_index, stream) in file.streams.iter().enumerate() {
+                    let eligibility = eligibility::classify(file, stream, cluster);
+                    let eligible = eligibility == Eligibility::PlainInitializedUnnamedUserData;
+                    let whole = stream.initialized_size / cluster * cluster;
+                    let first = move_count;
+                    let (mut collision, mut movable, mut moved) = (0u64, 0u64, 0u64);
+                    for extent in &stream.extents {
+                        let Some(physical) = extent.physical_offset else {
+                            continue;
+                        };
+                        let end = physical
+                            .checked_add(extent.length)
+                            .filter(|e| *e <= domain)
+                            .context("source stream extent escapes reconciled domain")?;
+                        let movable_end = if eligible {
+                            physical
+                                + extent
+                                    .length
+                                    .min(whole.saturating_sub(extent.logical_offset))
+                        } else {
+                            physical
+                        };
+                        let (hit, possible) = intersections(
+                            leave.len(),
+                            |index| leave.get(index),
+                            physical,
+                            end,
+                            movable_end,
+                            |span| {
+                                let mut at = span.offset;
+                                while at < span.end()? {
+                                    let Some(destination) = destinations.take(span.end()? - at)?
+                                    else {
+                                        break;
+                                    };
+                                    let logical = extent
+                                        .logical_offset
+                                        .checked_add(at - physical)
+                                        .context("source VCN overflow")?;
+                                    ensure!(
+                                        logical.is_multiple_of(cluster)
+                                            && at.is_multiple_of(cluster)
+                                            && destination.offset.is_multiple_of(cluster)
+                                            && destination.length.is_multiple_of(cluster),
+                                        "noncluster prealignment proposal"
+                                    );
+                                    moves.push(
+                                        key(file.record_number, file_move),
+                                        &Move {
+                                            record_number: file.record_number,
+                                            sequence_number: file.sequence_number,
+                                            stream_index: stream_index as u64,
+                                            expected_logical_bytes: stream.logical_size,
+                                            starting_vcn: logical / cluster,
+                                            source_lcn: at / cluster,
+                                            destination_lcn: destination.offset / cluster,
+                                            cluster_count: u32::try_from(
+                                                destination.length / cluster,
+                                            )?,
+                                        },
+                                    )?;
+                                    move_count =
+                                        move_count.checked_add(1).context("move count overflow")?;
+                                    file_move += 1;
+                                    moved = moved
+                                        .checked_add(destination.length)
+                                        .context("move byte count overflow")?;
+                                    at += destination.length;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        collision = collision
+                            .checked_add(hit)
+                            .context("stream collision overflow")?;
+                        movable = movable
+                            .checked_add(possible)
+                            .context("movable collision overflow")?;
+                    }
+                    let outcome = if !eligible {
+                        Outcome::SkippedUnsupported
+                    } else if collision == 0 {
+                        Outcome::NoObservedCollision
+                    } else if movable == 0 {
+                        Outcome::CollisionOutsideInitializedWholeClusters
+                    } else if moved == movable {
+                        Outcome::AllEligibleCollisionsHaveSuggestions
                     } else {
-                        physical
+                        Outcome::SomeEligibleCollisionsLackOutsideHeadroom
                     };
-                    let (hit, possible) = intersections(
-                        leave.len(),
-                        |index| leave.get(index),
-                        physical,
-                        end,
-                        movable_end,
-                        |span| {
-                            let mut at = span.offset;
-                            while at < span.end()? {
-                                let Some(destination) = destinations.take(span.end()? - at)? else {
-                                    break;
-                                };
-                                let logical = extent
-                                    .logical_offset
-                                    .checked_add(at - physical)
-                                    .context("source VCN overflow")?;
-                                ensure!(
-                                    logical.is_multiple_of(cluster)
-                                        && at.is_multiple_of(cluster)
-                                        && destination.offset.is_multiple_of(cluster)
-                                        && destination.length.is_multiple_of(cluster),
-                                    "noncluster prealignment proposal"
-                                );
-                                moves.push(
-                                    key(file.record_number, file_move),
-                                    &Move {
-                                        record_number: file.record_number,
-                                        sequence_number: file.sequence_number,
-                                        stream_index: stream_index as u64,
-                                        expected_logical_bytes: stream.logical_size,
-                                        starting_vcn: logical / cluster,
-                                        source_lcn: at / cluster,
-                                        destination_lcn: destination.offset / cluster,
-                                        cluster_count: u32::try_from(destination.length / cluster)?,
-                                    },
-                                )?;
-                                move_count =
-                                    move_count.checked_add(1).context("move count overflow")?;
-                                file_move += 1;
-                                moved = moved
-                                    .checked_add(destination.length)
-                                    .context("move byte count overflow")?;
-                                at += destination.length;
-                            }
-                            Ok(())
+                    decisions.push(
+                        key(file.record_number, stream_index as u64),
+                        &Decision {
+                            record_number: file.record_number,
+                            sequence_number: file.sequence_number,
+                            stream_index: stream_index as u64,
+                            logical_bytes: stream.logical_size,
+                            allocated_bytes: stream.allocated_size,
+                            eligibility,
+                            outcome,
+                            observed_collision_bytes: collision,
+                            eligible_collision_bytes: movable,
+                            proposed_move_bytes: moved,
+                            unplanned_collision_bytes: collision
+                                .checked_sub(moved)
+                                .context("move exceeds collision")?,
+                            first_move_index: first,
+                            move_count: move_count - first,
                         },
                     )?;
-                    collision = collision
-                        .checked_add(hit)
-                        .context("stream collision overflow")?;
-                    movable = movable
-                        .checked_add(possible)
-                        .context("movable collision overflow")?;
+                    decision_count = decision_count
+                        .checked_add(1)
+                        .context("decision count overflow")?;
+                    required = required
+                        .checked_add(movable)
+                        .context("required headroom overflow")?;
+                    proposed = proposed
+                        .checked_add(moved)
+                        .context("proposal bytes overflow")?;
                 }
-                let outcome = if !eligible {
-                    Outcome::SkippedUnsupported
-                } else if collision == 0 {
-                    Outcome::NoObservedCollision
-                } else if movable == 0 {
-                    Outcome::CollisionOutsideInitializedWholeClusters
-                } else if moved == movable {
-                    Outcome::AllEligibleCollisionsHaveSuggestions
-                } else {
-                    Outcome::SomeEligibleCollisionsLackOutsideHeadroom
-                };
-                decisions.push(
-                    key(file.record_number, stream_index as u64),
-                    &Decision {
-                        record_number: file.record_number,
-                        sequence_number: file.sequence_number,
-                        stream_index: stream_index as u64,
-                        logical_bytes: stream.logical_size,
-                        allocated_bytes: stream.allocated_size,
-                        eligibility,
-                        outcome,
-                        observed_collision_bytes: collision,
-                        eligible_collision_bytes: movable,
-                        proposed_move_bytes: moved,
-                        unplanned_collision_bytes: collision
-                            .checked_sub(moved)
-                            .context("move exceeds collision")?,
-                        first_move_index: first,
-                        move_count: move_count - first,
-                    },
-                )?;
-                decision_count = decision_count
-                    .checked_add(1)
-                    .context("decision count overflow")?;
-                required = required
-                    .checked_add(movable)
-                    .context("required headroom overflow")?;
-                proposed = proposed
-                    .checked_add(moved)
-                    .context("proposal bytes overflow")?;
-            }
+                Ok(())
+            })?;
         }
         let moves = close(moves, scratch)?;
         let decisions = close(decisions, scratch)?;

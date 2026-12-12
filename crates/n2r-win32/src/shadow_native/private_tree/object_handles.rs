@@ -205,6 +205,21 @@ impl WindowedHandles {
     pub(in crate::shadow_native) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// After the last metadata pass the remaining ordinary files can
+    /// close in parallel, just as the tree's directory anchors do. Keep
+    /// the index, volume and memory lease alive until the workers join.
+    pub(in crate::shadow_native) fn take_open(&mut self) -> impl Iterator<Item = File> + Send + '_ {
+        let window = self
+            .window
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        window.order.clear();
+        window.reduced.clear();
+        std::mem::take(&mut window.open)
+            .into_values()
+            .filter_map(|(handle, _)| Arc::into_inner(handle))
+    }
     fn position(&self, index: usize) -> Option<usize> {
         let index = u32::try_from(index).ok()?;
         self.entries
@@ -455,6 +470,37 @@ impl WindowedHandles {
         identity: &[u8; 24],
         writable: bool,
     ) -> io::Result<(File, bool)> {
+        let volume = self.volume.as_ref().ok_or_else(|| {
+            invalid(&format!(
+                "metadata handle of object {index} was closed but cannot be opened again"
+            ))
+        })?;
+        Self::open_identity(volume, index, identity, self.narrow && !writable, false)
+    }
+
+    /// A fresh alias was created empty with the private descriptor. Only
+    /// the same file on this shadow volume, with full mutation access, may
+    /// receive its reparse point. Never reopen by walking its path.
+    pub(in crate::shadow_native) fn reopen_alias(
+        volume: &File,
+        index: usize,
+        identity: &[u8; 24],
+        directory: bool,
+    ) -> io::Result<File> {
+        let (file, reduced) = Self::open_identity(volume, index, identity, false, directory)?;
+        if reduced {
+            return Err(invalid("a reopened fresh alias lacks write access"));
+        }
+        Ok(file)
+    }
+
+    fn open_identity(
+        volume: &File,
+        index: usize,
+        identity: &[u8; 24],
+        narrow: bool,
+        directory: bool,
+    ) -> io::Result<(File, bool)> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{
             Foundation::INVALID_HANDLE_VALUE,
@@ -463,11 +509,6 @@ impl WindowedHandles {
                 OpenFileById,
             },
         };
-        let volume = self.volume.as_ref().ok_or_else(|| {
-            invalid(&format!(
-                "metadata handle of object {index} was closed but cannot be opened again"
-            ))
-        })?;
         let failed = |phase: &str, detail: String, kind: io::ErrorKind| {
             io::Error::new(
                 kind,
@@ -513,7 +554,7 @@ impl WindowedHandles {
             }
         };
         let mut reduced = false;
-        let file = if self.narrow && !writable {
+        let file = if narrow {
             reduced = true;
             open(crate::shadow_native::METADATA_FILE_ACCESS)
                 .map_err(|error| failed("reopen by file ID", error.to_string(), error.kind()))?
@@ -558,7 +599,7 @@ impl WindowedHandles {
                 error.kind(),
             )
         })?;
-        validate_open_type(&file, false)
+        validate_open_type(&file, directory)
             .map_err(|error| failed("type check after reopen", error.to_string(), error.kind()))?;
         Ok((file, reduced))
     }
@@ -587,4 +628,22 @@ impl HandleSource for WindowedHandles {
 
 fn poisoned() -> io::Error {
     invalid("metadata handle window lock poisoned")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_drains_all_remaining_files_and_does_not_reopen_evicted_ones() {
+        let opener = tempfile::tempfile().unwrap();
+        let mut files = WindowedHandles::new(20, Some(opener), 7, None, false).unwrap();
+        for index in 0..20 {
+            files
+                .insert(index, tempfile::tempfile().unwrap(), [index as u8; 24])
+                .unwrap();
+        }
+        assert_eq!(files.take_open().count(), 7);
+        assert_eq!(files.take_open().count(), 0);
+    }
 }

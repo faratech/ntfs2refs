@@ -279,13 +279,16 @@ fn complete_domain_inner(
     // above, as before; now beside one another (`close_at_once`), and before
     // the volume handle and the privileges the tree also holds, which no
     // close needs.
-    crate::perf::step("metadata: close the objects' handles");
+    crate::perf::step("metadata: close directory and anchor handles");
     let payer = tree.memory.as_ref().map(|memory| memory.payer());
     super::super::close_at_once(
         payer.as_deref(),
         std::mem::take(&mut tree.metadata_targets).into_values(),
     );
-    drop(tree.metadata_files.take());
+    if let Some(mut files) = tree.metadata_files.take() {
+        crate::perf::step("metadata: close file handles");
+        super::super::close_at_once(payer.as_deref(), files.take_open());
+    }
     match (result, closing, finish) {
         (Ok(value), Ok(()), Ok(())) => Ok(value),
         (Err(error), closing, finish) => {
@@ -549,7 +552,15 @@ fn complete_domain_body(
     } else {
         crate::shadow_native::METADATA_WRITE_ACCESS
     };
-    let handle_limit = tree.placeholder_handle_limit();
+    let mut handle_limit = tree.placeholder_handle_limit();
+    let alias_window = if let (Some(limit), Some(aliases)) = (handle_limit, aliases) {
+        let (files, window) =
+            super::super::windows_aliases::alias_handle_window(limit, file_objects, aliases.len())?;
+        handle_limit = Some(files);
+        window
+    } else {
+        None
+    };
     // A narrow window opens a file again with its data-write rights where a
     // pass asks for them (`held_writable`), by its file ID, whether or not
     // it ever closes one.
@@ -815,6 +826,7 @@ fn complete_domain_body(
             &handles,
             admission,
             &memory.payer(),
+            alias_window.map(|window| (&tree.volume, window)),
         )?)
     } else {
         None
@@ -902,11 +914,12 @@ fn complete_domain_body(
         report["derived_windows_aliases"] = stage.summary();
     }
     // Taking the links' ledger closes the handle held on each link.
-    crate::perf::step("metadata: close the objects' handles");
-    Ok((
-        report,
-        alias_stage
-            .map(super::super::windows_aliases::StagedWindowsAliases::finish)
-            .transpose()?,
-    ))
+    let aliases = if let Some(stage) = alias_stage {
+        crate::perf::step("metadata: close short-name link handles");
+        Some(stage.finish()?)
+    } else {
+        None
+    };
+    crate::perf::step("metadata: check closing storage boundaries");
+    Ok((report, aliases))
 }

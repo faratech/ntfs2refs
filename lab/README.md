@@ -98,6 +98,12 @@ A full run includes the original-disk-only boot and desktop observation:
 
 Supply `-Binary` and `-ManifestBinary` when verifying an already built package;
 otherwise the harness uses `target/release`. `-VmId` selects the second lab VM.
+`-NoInstallMedia` leaves the VM's DVD drive empty after restoring the
+checkpoint. Use it when the host cannot open the installer ISO. The image
+and the checkpoint stay intact. `-Acceptance` needs the media. If the
+booted guest times out before the desktop probe, the verdict records the
+last PowerShell Direct error and the stage reached.
+
 `-SampleStacks` requires the matching PDB beside the executable and writes
 `stacks.txt`: phase, step and stack per line, a hundred samples a second, helper
 and digest threads included. Use it to find where unnamed time goes before

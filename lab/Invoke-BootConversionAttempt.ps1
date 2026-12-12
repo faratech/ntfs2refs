@@ -44,6 +44,9 @@ param(
     [string]$ShapeSource,
     [switch]$Diagnose,
     [switch]$NoBoot,
+    # The checkpoint may name an installer ISO the VM cannot open. Only
+    # the optional servicing test needs it. The next restore puts it back.
+    [switch]$NoInstallMedia,
     [switch]$NoConvert,
     # Leave the scratch disk (and the control OS, if still up) for inspection.
     [switch]$KeepScratch,
@@ -125,6 +128,7 @@ param(
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
+if ($NoInstallMedia -and $Acceptance) { throw '-Acceptance requires installation media' }
 if ($RecoveryMemoryLimitMiB -and -not ($InterruptAt -and $RecoverMode -ne 'none')) {
     throw '-RecoveryMemoryLimitMiB requires an interrupted conversion that runs recovery'
 }
@@ -475,15 +479,22 @@ function Get-GuestCredential {
 }
 function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
     $deadline = (Get-Date).AddMinutes($Minutes); $credential = Get-GuestCredential; $tick = 0
+    $script:lastGuestError = $null
     while ((Get-Date) -lt $deadline) {
+        $probe = $null
         try {
-            $session = New-PSSession -VMId $vmId -Credential $credential -ErrorAction Stop
-            $null = Invoke-Command -Session $session -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
-            return $session
-        } catch { Start-Sleep -Seconds 10 }
+            $probe = New-PSSession -VMId $vmId -Credential $credential -ErrorAction Stop
+            $null = Invoke-Command -Session $probe -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
+            return $probe
+        } catch {
+            $script:lastGuestError = $_.Exception.Message
+            if ($probe) { Remove-PSSession $probe -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 10
+        }
         $tick++
         if ($EachMinute -and $tick % 6 -eq 0) { & $EachMinute ([int]($tick / 6)) }
     }
+    Say "PowerShell Direct timed out after $Minutes minutes. Last guest connection error was $script:lastGuestError"
     return $null
 }
 # Shuts the control OS down, detaches every disk but disk0 and boots it alone,
@@ -525,6 +536,7 @@ function Start-Disk0Alone {
     $null = Save-VmScreen (Join-Path $case 'boot-final.png')
     if (-not $booted) {
         $verdict.boot = @{ reached_windows = $false; vm_state = (Get-LabVm).State.ToString()
+            stopped_at = 'guest-session'; guest_connection_error = $script:lastGuestError; desktop_checked = $false
             heartbeat = (Get-VMIntegrationService -VM (Get-LabVm) -Name 'Heartbeat').PrimaryStatusDescription }
         return $null
     }
@@ -739,6 +751,11 @@ try {
     # For some five seconds after a drive is emptied the Hyper-V cmdlets still
     # hold its old state and refuse the new image ("object was not found").
     foreach ($dvd in @(Get-VMDvdDrive -VM $vm | Where-Object Path)) {
+        if ($NoInstallMedia) {
+            Say 'leaving the virtual DVD empty for this attempt'
+            $dvd | Set-VMDvdDrive -Path $null
+            continue
+        }
         $image = $dvd.Path; $number = $dvd.ControllerNumber; $location = $dvd.ControllerLocation
         if ((& icacls $image 2>$null) -match [regex]::Escape($vmId)) { continue }
         Say "giving the VM back its access to $image"

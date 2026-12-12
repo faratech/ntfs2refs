@@ -1049,16 +1049,37 @@ mod windows {
         } else {
             crate::same_disk_carve::Working::ImageReleased
         };
-        let letter = selected
-            .partition
-            .mount_paths
-            .iter()
-            .find_map(|path| path.chars().next().filter(|c| c.is_ascii_alphabetic()))
-            .context("the running Windows volume has no drive letter")?;
-        ensure!(
-            selected.partition.bitlocker != Some(true),
-            "this Windows is on a BitLocker volume, which the recovery environment cannot read without its key: it is not converted. Nothing was changed."
-        );
+        let letter = crate::running_windows::source_letter(
+            &selected.requested_drive,
+            &selected.partition.mount_paths,
+        )
+        .with_context(|| {
+            format!(
+                "selecting disk {} partition {} for WinRE",
+                selected.disk_number, selected.partition_number
+            )
+        })?;
+        crate::running_windows::check_source_route(selected, letter)?;
+        if data_volume {
+            // This is also the donor when no separate working disk was
+            // supplied. It has to start again after staging.
+            let mut os = inventory
+                .disks
+                .iter()
+                .flat_map(|disk| &disk.partitions)
+                .filter(|part| part.contains_running_windows == Some(true));
+            let windows = os.next().context(
+                "cannot identify the running Windows partition before WinRE preparation",
+            )?;
+            ensure!(
+                os.next().is_none() && windows.disk_number == selected.disk_number,
+                "the running Windows partition is ambiguous before WinRE preparation"
+            );
+            crate::running_windows::require_unencrypted(
+                windows,
+                drive_inventory::probe_partition_bitlocker,
+            )?;
+        }
         let serial = selected
             .partition
             .volume_serial
@@ -1415,20 +1436,28 @@ mod windows {
                 .and_then(crate::running_windows::disk_identity)
         };
         let scratch_letter_root = scratch_root.to_ascii_uppercase();
-        let scratch_disk = inventory
+        let scratch_partition = inventory
             .disks
             .iter()
-            .find(|disk| {
-                disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&scratch_letter_root))
-                })
+            .flat_map(|disk| &disk.partitions)
+            .find(|part| {
+                part.mount_paths
+                    .iter()
+                    .any(|path| path.eq_ignore_ascii_case(&scratch_letter_root))
             })
-            .map(|disk| disk.disk_number)
             .with_context(|| {
                 format!("the disk of {scratch_root} could not be found. Nothing was changed.")
             })?;
+        let scratch_disk = scratch_partition.disk_number;
+        let scratch_partition_offset = scratch_partition
+            .offset_bytes
+            .with_context(|| format!("the partition offset of {scratch_root} is unavailable"))?;
+        ensure!(
+            scratch_disk != selected.disk_number
+                || Some(scratch_partition_offset) != selected.partition.offset_bytes,
+            "the working directory {} is on the selected partition",
+            scratch.display()
+        );
         let scratch_disk_id = identity_of(scratch_disk)
             .with_context(|| format!("disk {scratch_disk} has neither a GPT GUID nor an MBR signature. Nothing was changed."))?;
         let windows_disk_id = identity_of(selected.disk_number).context(
@@ -1486,6 +1515,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             }
             return Ok(0);
         }
+        crate::running_windows::check_source_route(selected, letter)?;
         crate::running_windows::stage_and_restart(&crate::running_windows::Request {
             windows_drive: letter,
             os_windows_directory: &windows,
@@ -1499,6 +1529,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             memory_limit: args.memory_limit,
             boot_volume: boot,
             scratch_disk_id,
+            scratch_partition_offset,
             windows_disk_id,
             same_disk,
             data_volume,

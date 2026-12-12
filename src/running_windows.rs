@@ -53,6 +53,10 @@ pub struct Session {
     /// directory on its volume without the drive. The environment starts
     /// with every disk offline and brings these online itself.
     pub scratch_disk_id: String,
+    /// Recorded in new sessions so another partition with the same relative
+    /// directory cannot stand in for the working volume after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_partition_offset: Option<u64>,
     pub windows_disk_id: String,
     pub scratch_relative: String,
     /// Where the Windows partition starts on its disk, in bytes. A recovery
@@ -163,6 +167,7 @@ pub struct Request<'a> {
     /// stays online).
     pub boot_volume: Option<char>,
     pub scratch_disk_id: String,
+    pub scratch_partition_offset: u64,
     pub windows_disk_id: String,
     /// Where the Windows partition starts on its disk, in bytes.
     pub windows_partition_offset: Option<u64>,
@@ -700,6 +705,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             converter_args: converter_args(request),
             preserve_recovery_memory_limit: true,
             scratch_disk_id: request.scratch_disk_id.clone(),
+            scratch_partition_offset: Some(request.scratch_partition_offset),
             windows_disk_id: request.windows_disk_id.clone(),
             scratch_relative: prefix(&relative),
             windows_partition_offset: request.windows_partition_offset,
@@ -947,15 +953,68 @@ fn diagnostic_args(diagnose: bool, limit: Option<usize>) -> Vec<String> {
     args
 }
 
-fn volume_serial_of(letter: char) -> Option<String> {
-    let output = Command::new("cmd.exe")
-        .args(["/c", &format!("vol {letter}:")])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.lines()
-        .find(|line| line.contains("Serial Number"))
-        .and_then(|line| line.split_whitespace().last().map(str::to_owned))
+/// A directory mount names the host of the mount point, not this volume.
+pub(crate) fn source_letter(requested: &str, mounts: &[String]) -> Result<char> {
+    let requested = n2r_win32::drive_inventory::parse_drive_letter(requested).ok();
+    let mut roots = mounts
+        .iter()
+        .filter_map(|path| drive_letter_of(path))
+        .filter(|letter| requested.is_none_or(|wanted| wanted == *letter));
+    let letter = roots
+        .next()
+        .context("the selected volume needs an exact drive-letter root for WinRE")?;
+    ensure!(
+        roots.all(|other| other == letter),
+        "the selected volume has multiple drive letters; select one explicitly"
+    );
+    Ok(letter)
+}
+
+pub(crate) fn require_unencrypted(
+    partition: &n2r_win32::drive_inventory::PartitionInventory,
+    probe: impl FnOnce(&n2r_win32::drive_inventory::PartitionInventory) -> std::io::Result<bool>,
+) -> Result<()> {
+    let identity = format!(
+        r"\\.\PhysicalDrive{} partition {}",
+        partition.disk_number, partition.partition_number
+    );
+    let encrypted = probe(partition)
+        .with_context(|| format!("checking BitLocker on {identity} before WinRE preparation"))?;
+    ensure!(
+        !encrypted,
+        "{identity} is encrypted with BitLocker. Decrypt it fully before WinRE preparation."
+    );
+    Ok(())
+}
+
+/// Sizing or shrinking can change the length. These identities must stay
+/// the same from selection through the final confirmation.
+pub(crate) fn check_source_route(
+    selected: &n2r_win32::drive_inventory::PartitionSelection,
+    letter: char,
+) -> Result<()> {
+    use n2r_win32::drive_inventory::*;
+    let inventory = inventory_drives_readonly()?;
+    let current = resolve_selection(
+        &inventory,
+        &letter.to_string(),
+        Some(selected.partition_number),
+    )
+    .with_context(|| format!("checking the WinRE source under {letter}:"))?;
+    ensure!(
+        current.disk_number == selected.disk_number
+            && current.disk_guid == selected.disk_guid
+            && current.partition_guid == selected.partition_guid
+            && current.partition.offset_bytes == selected.partition.offset_bytes
+            && current.partition.volume_serial == selected.partition.volume_serial
+            && current
+                .volume_guid_path
+                .eq_ignore_ascii_case(&selected.volume_guid_path),
+        "the WinRE source under {letter}: changed since selection of disk {} partition {}",
+        selected.disk_number,
+        selected.partition_number
+    );
+    require_unencrypted(&current.partition, probe_partition_bitlocker)
 }
 
 const RECOVER_FILE: &str = "recover-command.json";
@@ -1699,12 +1758,25 @@ pub fn disk_identity(disk: &n2r_win32::drive_inventory::DiskInventory) -> Option
 /// The number of the attached disk with this identity.
 fn disk_number(identity: &str) -> Result<u32> {
     let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
-    let disk = inventory
+    Ok(unique_disk(&inventory, identity)?.disk_number)
+}
+
+fn unique_disk<'a>(
+    inventory: &'a n2r_win32::drive_inventory::DriveInventory,
+    identity: &str,
+) -> Result<&'a n2r_win32::drive_inventory::DiskInventory> {
+    let mut disks = inventory
         .disks
         .iter()
-        .find(|disk| disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(identity)))
+        .filter(|disk| disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(identity)));
+    let disk = disks
+        .next()
         .with_context(|| format!("no disk with identity {identity} is attached"))?;
-    Ok(disk.disk_number)
+    ensure!(
+        disks.next().is_none(),
+        "more than one disk has identity {identity}"
+    );
+    Ok(disk)
 }
 
 /// The first step of the recovery environment, before `wpeinit`: on one
@@ -1867,17 +1939,53 @@ fn activate_same_disk(
 }
 
 /// The staging directory on the working volume, once its letter is there.
-fn find_staging(relative: &str) -> Result<PathBuf> {
+fn find_staging(session: &Session, session_bytes: &[u8]) -> Result<PathBuf> {
+    let relative = &session.scratch_relative;
     for _ in 0..30 {
-        if let Some(found) = ('C'..='Z')
-            .map(|letter| PathBuf::from(format!("{letter}:\\{relative}{STAGING_DIRECTORY}")))
-            .find(|dir| dir.join(SESSION_FILE).exists())
-        {
+        let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+        let disk = unique_disk(&inventory, &session.scratch_disk_id)?;
+        let mut matched = None;
+        for part in &disk.partitions {
+            if session
+                .scratch_partition_offset
+                .is_some_and(|offset| part.offset_bytes != Some(offset))
+            {
+                continue;
+            }
+            let mut roots = part
+                .mount_paths
+                .iter()
+                .filter_map(|path| drive_letter_of(path));
+            let Some(letter) = roots.next() else { continue };
+            let directory = PathBuf::from(format!("{letter}:\\{relative}{STAGING_DIRECTORY}"));
+            let path = directory.join(SESSION_FILE);
+            match fs::read(&path) {
+                Ok(bytes) if bytes == session_bytes => {
+                    ensure!(
+                        matched.is_none(),
+                        "multiple copies of the WinRE session on disk {}",
+                        disk.disk_number
+                    );
+                    matched = Some(directory);
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("reading staged WinRE session {}", path.display())
+                    });
+                }
+            }
+        }
+        if let Some(found) = matched {
             return Ok(found);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    bail!("the working directory \\{relative}{STAGING_DIRECTORY} was not found on any volume")
+    bail!(
+        "the matching session in \\{relative}{STAGING_DIRECTORY} was not found on working disk {}",
+        session.scratch_disk_id
+    )
 }
 
 /// The Windows volume by its serial number, once its letter is there.
@@ -1890,17 +1998,7 @@ fn holds_target(letter: char, session: &Session) -> bool {
 }
 
 fn find_windows(session: &Session) -> Option<char> {
-    let serial = &session.volume_serial;
-    for _ in 0..30 {
-        if let Some(letter) = ('C'..='Z').find(|letter| {
-            volume_serial_of(*letter).is_some_and(|found| found.eq_ignore_ascii_case(serial))
-                && holds_target(*letter, session)
-        }) {
-            return Some(letter);
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-    None
+    find_by_place(session, true)
 }
 
 /// The Windows volume after a recovery, once its letter is there. A recovery
@@ -1912,8 +2010,14 @@ fn find_windows(session: &Session) -> Option<char> {
 /// the one partition of the disk with a Windows on it. None when that is not
 /// exactly one volume.
 fn find_windows_after_recovery(session: &Session) -> Option<char> {
+    find_by_place(session, false)
+}
+
+fn find_by_place(session: &Session, require_serial: bool) -> Option<char> {
     for _ in 0..30 {
-        if let Some(letter) = windows_by_place(session) {
+        if let Ok(inventory) = n2r_win32::drive_inventory::inventory_drives_readonly()
+            && let Some(letter) = windows_by_place(session, &inventory, require_serial)
+        {
             return Some(letter);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1921,14 +2025,22 @@ fn find_windows_after_recovery(session: &Session) -> Option<char> {
     None
 }
 
-fn windows_by_place(session: &Session) -> Option<char> {
-    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
-    let disk = inventory.disks.iter().find(|disk| {
-        disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(&session.windows_disk_id))
-    })?;
+fn windows_by_place(
+    session: &Session,
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    require_serial: bool,
+) -> Option<char> {
+    let disk = unique_disk(inventory, &session.windows_disk_id).ok()?;
     let mut letters: Vec<char> = disk
         .partitions
         .iter()
+        .filter(|partition| {
+            !require_serial
+                || partition.volume_serial.is_some_and(|serial| {
+                    crate::confirmation::format_volume_serial(serial)
+                        .eq_ignore_ascii_case(&session.volume_serial)
+                })
+        })
         .filter(|partition| {
             session
                 .windows_partition_offset
@@ -1948,10 +2060,12 @@ fn windows_by_place(session: &Session) -> Option<char> {
 
 /// The letter of a mount path that is a drive's root (`E:\`).
 fn drive_letter_of(path: &str) -> Option<char> {
-    let mut chars = path.chars();
-    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
-    (chars.next() == Some(':') && matches!(chars.as_str(), "" | "\\"))
-        .then(|| letter.to_ascii_uppercase())
+    match path.as_bytes() {
+        [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => {
+            Some(char::from(letter.to_ascii_uppercase()))
+        }
+        _ => None,
+    }
 }
 
 /// In the recovery environment: runs the conversion of the Windows volume
@@ -1980,7 +2094,9 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
 }
 
 fn run_session_inner(session_path: &Path) -> Result<u8> {
-    let session: Session = serde_json::from_slice(&fs::read(session_path)?)
+    let session_bytes =
+        fs::read(session_path).with_context(|| format!("reading {}", session_path.display()))?;
+    let session: Session = serde_json::from_slice(&session_bytes)
         .with_context(|| format!("reading {}", session_path.display()))?;
     // On one disk the Windows volume arrives with the working partition, and
     // may be half written by a run that was cut off: it arrives read-only, so
@@ -2031,7 +2147,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     fs::write(&policy, "san policy=OnlineAll\r\n")?;
     tool("diskpart.exe", &["/s", &policy.to_string_lossy()])
         .context("letting the run's own virtual disk come online")?;
-    let directory = find_staging(&session.scratch_relative)?;
+    let directory = find_staging(&session, &session_bytes)?;
     lab_note(same_disk_source, "session-staging-found");
     if lab_trace {
         // Added to, not replaced: each start of the run (the first, and the
@@ -2489,6 +2605,105 @@ mod tests {
             detach_after_recovery(Path::new(r"Z:\absent\shadow.vhdx")),
             None
         );
+    }
+
+    #[test]
+    fn winre_letters_exclude_directory_mounts_and_preserve_the_selection() {
+        let mut mounts = vec![r"C:\Mount\Data\".to_owned(), r"D:\".to_owned()];
+        assert_eq!(source_letter("d:", &mounts).unwrap(), 'D');
+        assert_eq!(source_letter("0", &mounts).unwrap(), 'D');
+        assert!(source_letter("C", &mounts).is_err());
+        assert!(source_letter("0", &mounts[..1]).is_err());
+        mounts.push(r"G:\".to_owned());
+        assert_eq!(source_letter("G", &mounts).unwrap(), 'G');
+        assert!(source_letter("0", &mounts).is_err());
+    }
+
+    fn data_inventory() -> n2r_win32::drive_inventory::DriveInventory {
+        use n2r_win32::drive_inventory::*;
+        let part = |number: u32, path: &str| PartitionInventory {
+            disk_number: 2,
+            partition_number: number,
+            partition_style: "GPT".into(),
+            offset_bytes: Some(u64::from(number) << 30),
+            size_bytes: Some(1 << 30),
+            partition_guid: Some(format!("partition-{number}")),
+            partition_type_guid: None,
+            gpt_name: None,
+            mbr_type: None,
+            mbr_active: None,
+            service_partition: None,
+            volume_guid_paths: vec![],
+            mount_paths: vec![path.into()],
+            filesystem: Some("NTFS".into()),
+            label: None,
+            volume_serial: Some(0x12345678),
+            bitlocker: None,
+            read_only: None,
+            offline: None,
+            contains_running_windows: Some(false),
+            is_system: None,
+            unsupported_reason: None,
+        };
+        DriveInventory {
+            schema_version: 1,
+            disks: vec![DiskInventory {
+                disk_number: 2,
+                device_path: "disk2".into(),
+                size_bytes: Some(8 << 30),
+                partition_style: Some("GPT".into()),
+                disk_guid: Some("disk-b".into()),
+                mbr_signature: None,
+                read_only: None,
+                offline: None,
+                contains_running_windows: Some(false),
+                is_system: None,
+                partitions: vec![part(1, r"C:\"), part(2, r"D:\")],
+                errors: vec![],
+            }],
+            volumes: vec![],
+            logical_drive_roots: vec![],
+            errors: vec![],
+            enumeration_complete: true,
+            source_authorized: false,
+            mutation_authorized: false,
+        }
+    }
+
+    #[test]
+    fn the_selected_partition_must_have_a_successful_encryption_probe() {
+        let inventory = data_inventory();
+        let part = &inventory.disks[0].partitions[1];
+        assert!(require_unencrypted(part, |_| Ok(false)).is_ok());
+        assert!(require_unencrypted(part, |_| Ok(true)).is_err());
+        let err =
+            require_unencrypted(part, |_| Err(std::io::Error::from_raw_os_error(5))).unwrap_err();
+        assert!(format!("{err:#}").contains("partition 2"));
+        assert!(format!("{err:#}").contains("os error 5"));
+    }
+
+    #[test]
+    fn a_serial_alone_cannot_redirect_a_session_to_a_different_partition() {
+        let mut inventory = data_inventory();
+        let mut session: Session = serde_json::from_str(
+            r#"{
+            "volume_serial":"1234-5678","firmware_entry":"","data_volume":true,
+            "converter_args":[],"scratch_disk_id":"disk-a","windows_disk_id":"disk-b",
+            "scratch_relative":"","windows_partition_offset":2147483648
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(windows_by_place(&session, &inventory, true), Some('D'));
+        inventory.disks[0].partitions[1].mount_paths = vec![r"E:\".to_owned()];
+        assert_eq!(windows_by_place(&session, &inventory, true), Some('E'));
+        session.windows_partition_offset = None;
+        assert_eq!(windows_by_place(&session, &inventory, true), None);
+        session.windows_partition_offset = Some(2 << 30);
+        inventory.disks[0].partitions[1].volume_serial = Some(123);
+        assert_eq!(windows_by_place(&session, &inventory, true), None);
+        assert_eq!(windows_by_place(&session, &inventory, false), Some('E'));
+        inventory.disks.push(inventory.disks[0].clone());
+        assert_eq!(windows_by_place(&session, &inventory, false), None);
     }
 
     #[test]

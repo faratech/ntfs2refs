@@ -41,6 +41,9 @@ param(
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][string]$VmId,
     [Parameter(Mandatory)][string]$Binary,
+    # A separate lab VM (for example Server 2025, for a data partition)
+    # uses its own saved credential, as in Invoke-DataVolumeAttempt.ps1.
+    [string]$CredentialPath,
     [int]$MemoryGB = 8,
     # How long Windows has to come back with the run's report: from the
     # restart, or from the power cut of -HoldAt.
@@ -160,18 +163,31 @@ $records = Join-Path $workspace ".lab\hyperv\attempts\$Name"
 if (Test-Path -LiteralPath $records) { throw "attempt $Name already has records; use a new name" }
 $null = New-Item -ItemType Directory -Path $records
 function Say([string]$Text) { $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $Text; Add-Content -LiteralPath (Join-Path $records 'progress.log') -Value $line -Encoding utf8; Write-Host $line }
-$saved = Import-Clixml -LiteralPath (Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml')
-$credential = [pscredential]::new('LabAdmin', $saved.Password)
+$credential = if ($CredentialPath) {
+    Import-Clixml -LiteralPath $CredentialPath
+} else {
+    $saved = Import-Clixml -LiteralPath (Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml')
+    [pscredential]::new('LabAdmin', $saved.Password)
+}
 function Get-LabVm { Get-VM -Id $VmId }
 function Wait-Guest([int]$Minutes) {
     $deadline = (Get-Date).AddMinutes($Minutes)
+    $lastGuestError = $null
     while ((Get-Date) -lt $deadline) {
+        $probe = $null
         try {
-            $session = New-PSSession -VMId $VmId -Credential $credential -ErrorAction Stop
-            $null = Invoke-Command -Session $session -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
-            return $session
-        } catch { Start-Sleep -Seconds 15 }
+            $probe = New-PSSession -VMId $VmId -Credential $credential -ErrorAction Stop
+            $null = Invoke-Command -Session $probe -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
+            return $probe
+        } catch {
+            $lastGuestError = $_.Exception.Message
+            if ($probe) { Remove-PSSession $probe -ErrorAction SilentlyContinue }
+            if ($lastGuestError -match 'credential is invalid|logon failure|username or password is incorrect') { break }
+            Start-Sleep -Seconds 15
+        }
     }
+    $script:verdict.guest_connection_error = $lastGuestError
+    Say "PowerShell Direct did not connect to the guest. Last error was $lastGuestError"
     return $null
 }
 $verdict = [ordered]@{ name = $Name; vm_id = $VmId; started = (Get-Date).ToString('o'); outcome = 'harness-error' }
@@ -768,7 +784,14 @@ try {
                 if (Test-Path -LiteralPath $p) { [pscustomobject]@{ staging = $staging; report = [string](Get-Content -LiteralPath $p -Raw) } }
             }
             if (-not $found -or -not $found.report) { Remove-PSSession $back; $back = $null }
-        } catch { $back = $null }
+        } catch {
+            if ($back) { Remove-PSSession $back -ErrorAction SilentlyContinue }
+            $back = $null
+            $verdict.last_return_error = $_.Exception.Message
+            if ($verdict.last_return_error -match 'credential is invalid|logon failure|username or password is incorrect') {
+                throw "PowerShell Direct could not log on after restart. $($verdict.last_return_error)"
+            }
+        }
         if ($back) { break }
     } while ((Get-Date) -lt $deadline)
     if (-not $back) {
@@ -779,7 +802,7 @@ try {
         try {
             [IO.File]::WriteAllText((Join-Path $records 'session-result.txt'), $report, [Text.UTF8Encoding]::new($false))
             # What the converter and its recovery said in the environment, kept on the working disk.
-            foreach ($leaf in 'converter-output.txt', 'converter-errors.txt', 'recover-forward-output.txt', 'recover-rollback-output.txt', 'recover-command.json', 'recover-command.done.json') {
+            foreach ($leaf in 'converter-output.txt', 'converter-errors.txt', 'recover-forward-output.txt', 'recover-rollback-output.txt', 'recover-command.json', 'recover-command.done.json', 'session.json', 'session-completed.json') {
                 try { Copy-Item -FromSession $back -LiteralPath "$($found.staging)\$leaf" -Destination $records -ErrorAction Stop } catch { }
             }
             $after = Invoke-Command -Session $back -ArgumentList (Split-Path -Parent $found.staging), $target -ScriptBlock {

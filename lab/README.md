@@ -104,6 +104,12 @@ and the checkpoint stay intact. `-Acceptance` needs the media. If the
 booted guest times out before the desktop probe, the verdict records the
 last PowerShell Direct error and the stage reached.
 
+`-BootScreensOnly -BootTimeoutMinutes 3` is for a disk0 installation
+without a usable lab login. The control OS records the converted
+partition and the two boot files' hashes and signatures. The harness starts
+disk0 alone and saves the console each minute without signing in.
+`boot-unverified` never passes a boot gate.
+
 `-SampleStacks` requires the matching PDB beside the executable and writes
 `stacks.txt`: phase, step and stack per line, a hundred samples a second, helper
 and digest threads included. Use it to find where unnamed time goes before
@@ -881,6 +887,9 @@ the boot harness keeps too).
   (`-Checkpoint` names another), after putting back the differencing disks an
   earlier attempt detached, so that Hyper-V discards them with that attempt's
   state. Without it the attempt starts from whatever the VM is.
+- `-CredentialPath` selects the saved credential of a separate lab VM,
+  for example when testing a data partition on Server 2025. The reference
+  Windows VM uses its usual lab credential by default.
 - Before the run, the folders earlier attempts left on the working volume
   are removed: `runs-*`, `ntfs2refs-preparation-cancel-*` and
   `ntfs2refs-recovery-*`, a virtual disk under one detached first. They are

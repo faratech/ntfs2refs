@@ -1114,6 +1114,16 @@ fn pending_command(directory: &Path) -> Result<Option<RecoverCommand>> {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                fs::metadata(directory)
+                    .with_context(|| format!(
+                        "opening the WinRE session directory {}",
+                        directory.display()
+                    ))?
+                    .is_dir(),
+                "WinRE session directory {} is unavailable",
+                directory.display()
+            );
             let partial = path.with_extension("json.next");
             ensure!(
                 !partial
@@ -1136,6 +1146,35 @@ fn pending_command(directory: &Path) -> Result<Option<RecoverCommand>> {
         path.display()
     );
     Ok(Some(command))
+}
+
+/// A cut while replacing the cancellation pin leaves both a valid command
+/// and a partial file. After successful recovery, retain that partial as
+/// evidence before retiring the valid command. Otherwise the next boot
+/// would mistake it for an interrupted first delivery.
+fn retire_command(directory: &Path) -> Result<()> {
+    if pending_command(directory)?.is_none() {
+        return Ok(());
+    }
+    let saved = directory.join(RECOVER_FILE);
+    let partial = saved.with_extension("json.next");
+    if partial
+        .try_exists()
+        .with_context(|| format!("checking {}", partial.display()))?
+    {
+        n2r_win32::same_disk::replace_record(
+            &partial,
+            &directory.join("recover-command.incomplete.json"),
+        )
+        .with_context(|| {
+            format!(
+                "retaining the interrupted command replacement {}",
+                partial.display()
+            )
+        })?;
+    }
+    n2r_win32::same_disk::replace_record(&saved, &directory.join(RECOVERED_FILE))
+        .with_context(|| format!("retiring the finished recovery command {}", saved.display()))
 }
 
 /// Windows reports exceptions and some terminated processes as negative
@@ -1749,6 +1788,12 @@ fn run_or_recover(
                     );
                     return Ok(1);
                 }
+            } else {
+                ensure!(
+                    saved.as_ref().is_some_and(|command| !command.rollback_only),
+                    "the converter exited successfully without a published recovery command in {}. Keep the working storage",
+                    directory.display()
+                );
             }
             return Ok(0);
         }
@@ -2317,13 +2362,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         let _ = fs::write(directory.join(RESULT_FILE), &report);
         return Ok(code);
     }
-    let saved = directory.join(RECOVER_FILE);
-    if saved.try_exists()? {
-        n2r_win32::same_disk::replace_record(&saved, &directory.join(RECOVERED_FILE))
-            .with_context(|| {
-                format!("retiring the finished recovery command {}", saved.display())
-            })?;
-    }
+    retire_command(&directory)?;
     // Windows' boot store as it was, where the run's entries are in it.
     if let Some(own) = &session.own_boot {
         let restored = own.restore();
@@ -2829,6 +2868,7 @@ pub(crate) mod tests {
     #[test]
     fn only_an_absent_pending_record_permits_a_new_start() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(pending_command(&dir.path().join("missing-staging")).is_err());
         let path = dir.path().join(RECOVER_FILE);
         assert!(pending_command(dir.path()).unwrap().is_none());
         for bad in [
@@ -2889,6 +2929,26 @@ pub(crate) mod tests {
             .save(&directory.join("output"), &"a".repeat(64), true)
             .unwrap();
         assert!(!session_completed(directory).unwrap());
+    }
+
+    #[test]
+    fn an_interrupted_replacement_is_retained_when_its_previous_command_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let delivery = RecoveryDelivery(dir.path().to_owned());
+        delivery
+            .save(&dir.path().join("conversion"), &"5".repeat(64), true)
+            .unwrap();
+        let saved = dir.path().join(RECOVER_FILE);
+        let old = fs::read(&saved).unwrap();
+        fs::write(saved.with_extension("json.next"), b"{").unwrap();
+        assert!(pending_command(dir.path()).unwrap().unwrap().rollback_only);
+        retire_command(dir.path()).unwrap();
+        assert!(pending_command(dir.path()).unwrap().is_none());
+        assert_eq!(fs::read(dir.path().join(RECOVERED_FILE)).unwrap(), old);
+        assert_eq!(
+            fs::read(dir.path().join("recover-command.incomplete.json")).unwrap(),
+            b"{"
+        );
     }
 
     #[test]

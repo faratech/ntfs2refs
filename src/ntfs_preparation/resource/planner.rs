@@ -173,6 +173,7 @@ struct OwnedInterval {
 struct Cursor<'a> {
     store: &'a SortedRecordStore,
     index: u64,
+    current: Option<Span>,
     cluster: u64,
     domain: u64,
     ownership: bool,
@@ -188,6 +189,7 @@ fn cursor(
     Cursor {
         store,
         index: 0,
+        current: None,
         cluster,
         domain,
         ownership,
@@ -234,9 +236,13 @@ impl Cursor<'_> {
         Ok(s)
     }
     fn peek(&mut self) -> Result<Option<Span>> {
+        if self.current.is_some() {
+            return Ok(self.current);
+        }
         while self.index < self.store.len() {
             let span = self.at(self.index)?;
             if span.length != 0 {
+                self.current = Some(span);
                 return Ok(Some(span));
             }
             self.index += 1;
@@ -244,6 +250,7 @@ impl Cursor<'_> {
         Ok(None)
     }
     fn advance(&mut self) {
+        self.current = None;
         self.index += 1;
     }
 }
@@ -299,47 +306,93 @@ fn union(
     }
     Ok(bytes)
 }
+/// Physical ownership and the union of target hints are both ordered by
+/// disk position. An interval that extends into the next owner is retained.
+fn ownership_collisions(
+    owners: impl Iterator<Item = Result<Span>>,
+    mut hints: impl Iterator<Item = Result<Span>>,
+) -> Result<u64> {
+    let mut current = hints.next().transpose()?;
+    let mut bytes = 0u64;
+    let mut previous_end = 0;
+    for owner in owners {
+        let owner = owner?;
+        ensure!(
+            owner.offset >= previous_end,
+            "prealignment physical ownership overlaps or regresses"
+        );
+        let end = owner.end()?;
+        previous_end = end;
+        while let Some(hint) = current {
+            if hint.offset >= end {
+                break;
+            }
+            let stop = hint.end()?;
+            let overlap = end.min(stop).saturating_sub(owner.offset.max(hint.offset));
+            bytes = bytes
+                .checked_add(overlap)
+                .context("source collisions overflow")?;
+            if stop > end {
+                break;
+            }
+            current = hints.next().transpose()?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Streams are in logical order, so each physical extent needs its own
+/// lookup. Count its whole collision and emit just the movable prefix in
+/// the same traversal. Destination exhaustion never changes either count.
 fn intersections(
-    store: &SortedRecordStore,
+    rows: u64,
+    mut read: impl FnMut(u64) -> Result<Span>,
     start: u64,
     end: u64,
+    movable_end: u64,
     mut emit: impl FnMut(Span) -> Result<()>,
-) -> Result<u64> {
-    ensure!(start <= end, "invalid collision interval");
-    let (mut lo, mut hi) = (0, store.len());
+) -> Result<(u64, u64)> {
+    ensure!(
+        start <= movable_end && movable_end <= end,
+        "invalid collision interval"
+    );
+    let (mut lo, mut hi) = (0, rows);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if store.get::<Span>(mid)?.end()? <= start {
+        if read(mid)?.end()? <= start {
             lo = mid + 1
         } else {
             hi = mid
         }
     }
     let mut bytes = 0u64;
-    while lo < store.len() {
-        let s: Span = store.get(lo)?;
+    let mut movable = 0u64;
+    while lo < rows {
+        let s = read(lo)?;
         if s.offset >= end {
             break;
         }
         let at = s.offset.max(start);
         let stop = s.end()?.min(end);
         if at < stop {
-            let span = Span {
-                offset: at,
-                length: stop - at,
-            };
             bytes = bytes
-                .checked_add(span.length)
+                .checked_add(stop - at)
                 .context("collision bytes overflow")?;
-            emit(span)?;
+            let stop = stop.min(movable_end);
+            if at < stop {
+                let length = stop - at;
+                movable = movable
+                    .checked_add(length)
+                    .context("movable collision overflow")?;
+                emit(Span { offset: at, length })?;
+            }
         }
         lo += 1;
     }
-    Ok(bytes)
+    Ok((bytes, movable))
 }
 struct Destinations<'a> {
-    blocked: &'a SortedRecordStore,
-    index: u64,
+    blocked: Cursor<'a>,
     cursor: u64,
     domain: u64,
     maximum: u64,
@@ -347,17 +400,13 @@ struct Destinations<'a> {
 impl Destinations<'_> {
     fn take(&mut self, wanted: u64) -> Result<Option<Span>> {
         while self.cursor < self.domain {
-            let next = if self.index == self.blocked.len() {
-                None
-            } else {
-                Some(self.blocked.get::<Span>(self.index)?)
-            };
-            if let Some(s) = next {
-                if s.offset <= self.cursor {
-                    self.cursor = self.cursor.max(s.end()?);
-                    self.index += 1;
-                    continue;
-                }
+            let next = self.blocked.peek()?;
+            if let Some(s) = next
+                && s.offset <= self.cursor
+            {
+                self.cursor = self.cursor.max(s.end()?);
+                self.blocked.advance();
+                continue;
             }
             let end = next.map_or(self.domain, |s| s.offset);
             let length = wanted.min(end - self.cursor).min(self.maximum);
@@ -508,16 +557,13 @@ impl PreparationPlan {
         let outside = domain
             .checked_sub(blocked_bytes)
             .context("NTFS outside-free count underflow")?;
-        let mut source_collisions = 0u64;
-        for i in 0..owned.len() {
-            let s = cursor(&owned, cluster, domain, true, false).at(i)?;
-            source_collisions = source_collisions
-                .checked_add(intersections(leave, s.offset, s.end()?, |_| Ok(()))?)
-                .context("source collisions overflow")?;
-        }
+        let ownership = cursor(&owned, cluster, domain, true, false);
+        let source_collisions = ownership_collisions(
+            (0..owned.len()).map(|index| ownership.at(index)),
+            (0..leave.len()).map(|index| leave.get(index)),
+        )?;
         let mut destinations = Destinations {
-            blocked: &blocked,
-            index: 0,
+            blocked: cursor(&blocked, cluster, domain, false, false),
             cursor: 0,
             domain,
             maximum: u64::from(u32::MAX) * cluster,
@@ -551,15 +597,21 @@ impl PreparationPlan {
                         .checked_add(extent.length)
                         .filter(|e| *e <= domain)
                         .context("source stream extent escapes reconciled domain")?;
-                    collision = collision
-                        .checked_add(intersections(leave, physical, end, |_| Ok(()))?)
-                        .context("stream collision overflow")?;
-                    if !eligible || extent.logical_offset >= whole {
-                        continue;
-                    }
-                    let end = physical + extent.length.min(whole - extent.logical_offset);
-                    movable = movable
-                        .checked_add(intersections(leave, physical, end, |span| {
+                    let movable_end = if eligible {
+                        physical
+                            + extent
+                                .length
+                                .min(whole.saturating_sub(extent.logical_offset))
+                    } else {
+                        physical
+                    };
+                    let (hit, possible) = intersections(
+                        leave.len(),
+                        |index| leave.get(index),
+                        physical,
+                        end,
+                        movable_end,
+                        |span| {
                             let mut at = span.offset;
                             while at < span.end()? {
                                 let Some(destination) = destinations.take(span.end()? - at)? else {
@@ -598,7 +650,13 @@ impl PreparationPlan {
                                 at += destination.length;
                             }
                             Ok(())
-                        })?)
+                        },
+                    )?;
+                    collision = collision
+                        .checked_add(hit)
+                        .context("stream collision overflow")?;
+                    movable = movable
+                        .checked_add(possible)
                         .context("movable collision overflow")?;
                 }
                 let outcome = if !eligible {
@@ -714,5 +772,102 @@ impl PreparationPlan {
         self.hints.revalidate()?;
         self.source_seal.revalidate()?;
         self._seal.revalidate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_ownership_and_stream_counts_match_independent_intersections() -> Result<()> {
+        let spans = |mask: u32| -> Vec<Span> {
+            (0..6)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| Span {
+                    offset: i * 5,
+                    length: 3,
+                })
+                .collect()
+        };
+        for mask in 0..64 {
+            let hints = spans(mask);
+            let reference = |start: u64, end: u64| -> Vec<(u64, u64)> {
+                hints
+                    .iter()
+                    .filter_map(|hint| {
+                        let at = start.max(hint.offset);
+                        let stop = end.min(hint.offset + hint.length);
+                        (at < stop).then(|| (at, stop - at))
+                    })
+                    .collect()
+            };
+            let total = |from, to| {
+                reference(from, to)
+                    .iter()
+                    .map(|&(_, length)| length)
+                    .sum::<u64>()
+            };
+            for start in 0..30 {
+                for end in start..=30 {
+                    for boundary in [start, (start + end) / 2, end] {
+                        let mut seen = Vec::new();
+                        let counts = intersections(
+                            hints.len() as u64,
+                            |index| Ok(hints[index as usize]),
+                            start,
+                            end,
+                            boundary,
+                            |span| {
+                                seen.push((span.offset, span.length));
+                                Ok(())
+                            },
+                        )?;
+                        assert_eq!(counts, (total(start, end), total(start, boundary)));
+                        assert_eq!(seen, reference(start, boundary));
+                    }
+                }
+            }
+            // Hints may span more than one file, with holes between files.
+            for width in [1, 2, 5, 9] {
+                let owners: Vec<_> = (0..30)
+                    .step_by(width + 1)
+                    .map(|offset| Span {
+                        offset,
+                        length: width as u64,
+                    })
+                    .collect();
+                let expected: u64 = owners
+                    .iter()
+                    .map(|s| total(s.offset, s.offset + s.length))
+                    .sum();
+                let mut decoded = 0;
+                let result = ownership_collisions(
+                    owners.into_iter().map(Ok),
+                    hints.iter().copied().map(|span| {
+                        decoded += 1;
+                        Ok(span)
+                    }),
+                )?;
+                assert_eq!(result, expected);
+                assert!(decoded <= hints.len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_sweep_rejects_regressing_ownership_and_a_failed_span_read() {
+        let range = Span {
+            offset: 2,
+            length: 4,
+        };
+        assert!(
+            ownership_collisions([Ok(range), Ok(range)].into_iter(), std::iter::empty()).is_err()
+        );
+        assert!(intersections(1, |_| anyhow::bail!("read failed"), 0, 7, 0, |_| Ok(())).is_err());
+        assert!(
+            intersections(1, |_| Ok(range), 0, 7, 6, |_| anyhow::bail!("write failed")).is_err()
+        );
     }
 }

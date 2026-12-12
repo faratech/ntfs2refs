@@ -33,6 +33,25 @@ function Test-RestartReceiptCount($Value) {
     return ($Value -is [int] -or $Value -is [long] -or $Value -is [uint32] -or $Value -is [uint64]) -and $Value -ge 0
 }
 
+function Get-RunningDataListingCount($ExitCode, $Summary, [long]$RequiredFiles) {
+    if (!(Test-RestartReceiptCount $ExitCode) -or $ExitCode -ne 0) { return $null }
+    try { $capture = ConvertFrom-Json -InputObject $Summary -ErrorAction Stop } catch { return $null }
+    if (!(Test-RestartReceiptCount $capture.objects) -or $capture.objects -lt $RequiredFiles) { return $null }
+    return $capture.objects
+}
+
+function Test-RunningDataListing($BeforeCount, $Listing, [long]$RequiredFiles) {
+    if (!(Test-RestartReceiptCount $BeforeCount) -or $BeforeCount -lt $RequiredFiles -or
+        !(Test-RestartReceiptCount $Listing.exit) -or $Listing.exit -ne 0) { return $false }
+    $afterCount = Get-RunningDataListingCount $Listing.capture_exit $Listing.after $RequiredFiles
+    if ($null -eq $afterCount) { return $false }
+    try { $report = ConvertFrom-Json -InputObject $Listing.summary -ErrorAction Stop } catch { return $false }
+    return $report.identical -is [bool] -and $report.identical -and
+        (Test-RestartReceiptCount $report.differences) -and $report.differences -eq 0 -and
+        (Test-RestartReceiptCount $report.before_objects) -and (Test-RestartReceiptCount $report.after_objects) -and
+        $report.before_objects -eq $BeforeCount -and $report.after_objects -eq $afterCount
+}
+
 function Test-RestartContentReceipt($Result, [string]$Verify) {
     return (Test-RestartReceiptCount $Result.readonly_streams_hashed) -and
         (Test-RestartReceiptCount $Result.readonly_streams_without_content_baseline) -and

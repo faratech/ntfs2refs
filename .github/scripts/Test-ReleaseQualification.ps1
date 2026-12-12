@@ -6,6 +6,30 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/../../lab/ReleaseArchiveDocuments.ps1"
 
+$fixtureCount = Get-RunningDataListingCount 0 '{"objects":12}' 10
+$dataListing = @{ capture_exit = 0; after = '{"objects":13}'; exit = 0
+    summary = '{"before_objects":12,"after_objects":13,"identical":true,"differences":0}' }
+if ($fixtureCount -ne 12 -or !(Test-RunningDataListing $fixtureCount $dataListing 10)) {
+    throw 'An identical WinRE data listing may include short-name links on ReFS'
+}
+if ((Get-RunningDataListingCount 1 '{"objects":12}' 10) -or
+    (Get-RunningDataListingCount 0 '{"objects":9}' 10) -or
+    (Test-RunningDataListing 11 $dataListing 10)) {
+    throw 'WinRE accepted a failed, short or mismatched baseline listing'
+}
+foreach ($change in @(
+    @{ capture_exit = 1 }, @{ exit = 2 }, @{ exit = $null }, @{ summary = '{' },
+    @{ after = '{"objects":12}' },
+    @{ summary = '{"before_objects":12,"after_objects":13,"identical":false,"differences":2}' },
+    @{ summary = '{"before_objects":12,"after_objects":13,"identical":true,"differences":1}' }
+)) {
+    $badListing = $dataListing.Clone()
+    foreach ($key in $change.Keys) { $badListing[$key] = $change[$key] }
+    if (Test-RunningDataListing $fixtureCount $badListing 10) {
+        throw "WinRE accepted incomplete or differing data evidence for $($change.Keys)"
+    }
+}
+
 $cut = @{ hold_at = 'apply-mid-ranges'; hold_reported = $true; recovered_after_it = $true
     recovery_mode = Get-RunningRecoveryMode 'The recovery finished: the volume is converted.' }
 $observed = Get-QualificationInterruption 'running' 'c-cut-apply-mid' @{ cut = $cut }

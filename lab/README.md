@@ -890,6 +890,16 @@ the boot harness keeps too).
 - `-CredentialPath` selects the saved credential of a separate lab VM,
   for example when testing a data partition on Server 2025. The reference
   Windows VM uses its usual lab credential by default.
+- With `-DataPartitionGB` and `-Listing`, Windows starts once with the new
+  NTFS partition before the baseline capture so it can create its tracking
+  log. The harness verifies the volume identity and partition bounds, then
+  waits for two listings to agree on Windows' own files, including
+  `WPSettings.dat`. It reports a timeout after 150 seconds and keeps the
+  full comparison. A missing or different listing fails the data test, even
+  when all payload hashes agree. A return to NTFS uses `compare --exact`.
+  The live Windows installation's own
+  listing remains advisory because Windows writes to it across a boot.
+  A power-cut run must also return the working space to Windows.
 - Before the run, the folders earlier attempts left on the working volume
   are removed: `runs-*`, `ntfs2refs-preparation-cancel-*` and
   `ntfs2refs-recovery-*`, a virtual disk under one detached first. They are

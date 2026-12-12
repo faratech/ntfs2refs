@@ -175,6 +175,27 @@ fn room_needed(volume: u64, records: u64) -> u64 {
     }
 }
 
+pub(super) fn file_record_count(source: &VolumeDiscovery) -> Result<u64> {
+    n2r_win32::ntfs_preparation::file_records_of(source).with_context(|| {
+        format!(
+            "counting MFT records on {} (disk {} partition {}) for space planning",
+            source.volume_guid_path,
+            source.binding.disk_number,
+            source.binding.identity.partition_number
+        )
+    })
+}
+
+/// The same minimum is enforced again just before conversion. The clear
+/// zone policy only has a planning estimate, so it has no refusal here.
+pub(super) fn room_refusal(root: &str, volume: u64, records: u64, free: u64) -> Option<String> {
+    let need = room_needed(volume, records);
+    (n2r_win32::zone_policy::data_in_zone() && free < need).then(|| format!(
+        "{root} has {} free. The new file system needs about {} on a volume of this size with {records} file records. Free space on it.",
+        mib(free), mib(need)
+    ))
+}
+
 fn push_unique(list: &mut Vec<String>, text: &str) {
     if !list.iter().any(|known| known == text) {
         list.push(text.to_owned());
@@ -431,7 +452,8 @@ fn read_in(
             .eq_ignore_ascii_case(&journal.disk.volume_path()?),
         "the check's working directory is not on the working volume"
     );
-    match read(source, resources, available, directory, &arena) {
+    let records = file_record_count(source)?;
+    match read(source, resources, available, directory, &arena, records) {
         Ok(report) => Ok(Ok(report)),
         Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => Err(error),
         Err(error) => Ok(Err(Failure {
@@ -447,6 +469,7 @@ fn read(
     available: AvailableResources,
     directory: &Path,
     arena: &ArtifactArena,
+    records: u64,
 ) -> Result<Report> {
     let binding = source.binding.clone();
     let mut events = Vec::new();
@@ -676,15 +699,23 @@ fn read(
             .ok()
             .map(|(free, _)| free),
         commit_available_bytes: n2r_win32::resource_native::committable_bytes().ok(),
-        working_needed_bytes: working_needed(raw.file_count(), logical_bytes),
+        working_needed_bytes: working_needed(records, logical_bytes),
         working_free_bytes: available.scratch_available_bytes,
-        records: raw.file_count(),
+        records,
         volume_bytes: binding.identity.partition_bytes,
         volume_free_bytes: n2r_win32::discovery::observe_volume_space(&root)
-            .map(|space| space.total_free_bytes)
-            .unwrap_or(0),
-        room_needed_bytes: room_needed(binding.identity.partition_bytes, raw.file_count()),
+            .with_context(|| format!("checking available space on {root}"))?
+            .total_free_bytes,
+        room_needed_bytes: room_needed(binding.identity.partition_bytes, records),
     };
+    if let Some(reason) = room_refusal(
+        &root,
+        estimate.volume_bytes,
+        records,
+        estimate.volume_free_bytes,
+    ) {
+        report.refusals.push(reason);
+    }
     if files == 0 {
         report.refusals.push(
             "the volume holds no file at all (an empty volume is formatted, not converted)"
@@ -1147,6 +1178,26 @@ pub(super) fn lines(outcome: &Outcome, target_cluster_bytes: u64) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_planning_charges_all_mft_slots_on_the_same_basis() {
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        let volume = 10_000_000_000_000;
+        for records in [421_376, 2_000_000] {
+            let need = room_needed(volume, records);
+            assert_eq!(need - room_needed(volume, 0), records * (8 << 10));
+            assert_eq!(
+                working_needed(records, 0),
+                (14 << 30) + records * (44 << 10)
+            );
+            assert!(room_refusal("source", volume, records, need).is_none());
+            let why = room_refusal("source", volume, records, need - 1).unwrap();
+            assert!(why.contains(&format!("{records} file records")), "{why}");
+        }
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
+        assert!(room_refusal("source", volume, 421_376, 0).is_none());
+        n2r_win32::zone_policy::rule_for_this_thread(None);
+    }
 
     fn estimate(files: u64, directories: u64, logical_bytes: u64) -> Estimate {
         Estimate {

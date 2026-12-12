@@ -2535,7 +2535,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 root.to_ascii_uppercase()
             }
-            None => choose_work_root(&os_root, source),
+            None => choose_work_root(
+                &os_root,
+                source,
+                super::precheck::file_record_count(source)?,
+            ),
         };
         let journal = discovery::discover(
             &work_root,
@@ -2561,14 +2565,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     /// that does. What it will need follows the source's file records
     /// (`same_disk_carve::working_bytes`); where no volume holds it, the
     /// Windows volume, and the run's own checks say what is short.
-    fn choose_work_root(os_root: &str, source: &discovery::VolumeDiscovery) -> String {
-        let records = source
-            .resolved_root
-            .chars()
-            .next()
-            .filter(|c| c.is_ascii_alphabetic())
-            .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
-            .unwrap_or(0);
+    fn choose_work_root(
+        os_root: &str,
+        source: &discovery::VolumeDiscovery,
+        records: u64,
+    ) -> String {
         let need = crate::same_disk_carve::working_bytes(
             crate::same_disk_carve::Source {
                 in_use: 0,
@@ -2579,7 +2580,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
         let free = |root: &str| {
             n2r_win32::discovery::observe_volume_space(root)
-                .map(|space| space.total_free_bytes)
+                .map(|space| space.available_bytes_to_caller)
                 .unwrap_or(0)
         };
         let Ok(inventory) = n2r_win32::drive_inventory::inventory_drives_readonly() else {
@@ -3057,26 +3058,16 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // "There is not enough space on the disk"). The measured rule holds
         // where file data may stay in the zone (`zone_policy`).
         if n2r_win32::zone_policy::data_in_zone() {
-            let records = before
-                .resolved_root
-                .chars()
-                .next()
-                .filter(|c| c.is_ascii_alphabetic())
-                .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
-                .unwrap_or(0);
+            let records = super::precheck::file_record_count(&before)?;
             let free = discovery::observe_volume_space(&before.volume_guid_path)?.total_free_bytes;
-            let need = crate::same_disk_carve::room_for_refs(
+            if let Some(reason) = super::precheck::room_refusal(
+                &before.resolved_root,
                 before.binding.identity.partition_bytes,
                 records,
-            );
-            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-            ensure!(
-                free >= need,
-                "{} has {:.1} GiB free, and the new file system needs about {:.1} GiB of it for itself on a volume of this size with {records} file records. Free space on it. Nothing was changed.",
-                before.resolved_root,
-                gib(free),
-                gib(need)
-            );
+                free,
+            ) {
+                anyhow::bail!("{reason}");
+            }
         }
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;

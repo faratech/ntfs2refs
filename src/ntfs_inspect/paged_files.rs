@@ -617,6 +617,9 @@ impl PagedRawFiles {
     pub(super) fn ordinal_wire_bytes(&self, ordinal: u64) -> Result<u64> {
         self.files.record_bytes(ordinal)
     }
+    pub(super) fn largest_wire_bytes(&self) -> u64 {
+        self.files.largest_record_bytes()
+    }
 
     /// A single pass over FILE rows can borrow a cached row or decode it
     /// under the same bound as canonical validation. The lease outlives the

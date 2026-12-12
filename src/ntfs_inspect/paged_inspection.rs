@@ -548,6 +548,9 @@ impl PagedInspection {
     pub(crate) fn metadata_scratch(&self) -> SourceScratch {
         self.scratch.clone()
     }
+    pub(crate) fn largest_file_wire_bytes(&self) -> u64 {
+        self.files.largest_wire_bytes()
+    }
     pub(crate) fn with_leased_file<T>(
         &self,
         ordinal: u64,

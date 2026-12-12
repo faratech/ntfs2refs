@@ -60,13 +60,7 @@ pub(crate) fn publish(
         "alias publication needs recovery-copy quota"
     );
     source.entries.revalidate()?;
-    let _working = scratch.lease_ram(
-        scratch
-            .budget()
-            .record_bytes
-            .checked_mul(4)
-            .context("alias publication row RAM overflow")?,
-    )?;
+    let _working = scratch.lease_ram(alias_workspace(source.entries.largest_record_bytes())?)?;
     let mut writer = SortedRecordWriter::new(base, PURPOSE, scratch)?;
     for ordinal in 0..source.len() {
         let row = source.alias(ordinal)?;
@@ -74,6 +68,7 @@ pub(crate) fn publish(
     }
     let original = source.pin();
     let pin = writer.finish()?;
+    drop(_working);
     ensure!(
         pin.records == original.records
             && pin.purpose == original.purpose
@@ -202,13 +197,7 @@ impl<'expected> ReopenedWindowsAliasNativeDomain<'expected> {
             "reopened alias canonical index is incomplete"
         );
         let length = usize::try_from(entries.len())?;
-        let _working = scratch.lease_ram(
-            admission
-                .budget
-                .max_row_bytes
-                .checked_mul(8)
-                .context("reopened alias row RAM overflow")?,
-        )?;
+        let working = scratch.lease_ram(alias_workspace(entries.largest_record_bytes())?)?;
         let mut previous_record = None;
         let mut next_alias = 0u64;
         for ordinal in 0..entries.len() {
@@ -236,6 +225,7 @@ impl<'expected> ReopenedWindowsAliasNativeDomain<'expected> {
                 "reopened complete Windows namespace exceeds original bound"
             );
         }
+        drop(working);
         // Duplicate aliases, aliases colliding with canonical names, and any
         // hash-key collision are hard refusals in the existing exact-key sort.
         let namespace = SortedRecordStore::open(&namespace_writer.finish()?, scratch)?;
@@ -344,13 +334,9 @@ impl<'expected> ReopenedWindowsAliasNativeDomain<'expected> {
             ordinal < self.length,
             "reopened alias ordinal exceeds complete plan"
         );
-        let ram = self.scratch.lease_ram(
-            self.admission
-                .budget
-                .max_row_bytes
-                .checked_mul(4)
-                .context("alias row RAM overflow")?,
-        )?;
+        let ram = self
+            .scratch
+            .lease_ram(alias_workspace(self.entries.record_bytes(ordinal as u64)?)?)?;
         let alias: WindowsPathAlias = self.entries.get(ordinal as u64)?;
         let (canonical_object_index, parent_object_index) =
             Self::validate_row(self.expected, &self.indices, &alias)?;

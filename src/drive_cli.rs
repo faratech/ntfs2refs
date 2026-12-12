@@ -1488,6 +1488,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             volume_serial: serial,
             scratch_directory: scratch,
             diagnose,
+            diagnose_limit: args.diagnose_limit,
             target_format: args.target_format.as_deref(),
             thorough,
             recheck_everything: args.recheck_everything,

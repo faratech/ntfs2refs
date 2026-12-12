@@ -171,6 +171,7 @@ pub struct Request<'a> {
     /// A data partition of the Windows disk, not the Windows volume.
     pub data_volume: bool,
     pub diagnose: bool,
+    pub diagnose_limit: Option<usize>,
     pub target_format: Option<&'a str>,
     /// `--verify thorough` in either spelling: the converter in the
     /// environment makes every check a thorough run makes.
@@ -902,10 +903,7 @@ fn discard_staging(directory: &Path) {
 }
 
 fn converter_args(request: &Request<'_>) -> Vec<String> {
-    let mut args = Vec::new();
-    if request.diagnose {
-        args.push("--diagnose".to_owned());
-    }
+    let mut args = diagnostic_args(request.diagnose, request.diagnose_limit);
     if let Some(format) = request.target_format {
         args.push("--target-format".to_owned());
         args.push(format.to_owned());
@@ -938,6 +936,17 @@ fn converter_args(request: &Request<'_>) -> Vec<String> {
     args
 }
 
+fn diagnostic_args(diagnose: bool, limit: Option<usize>) -> Vec<String> {
+    let mut args = Vec::new();
+    if diagnose {
+        args.push("--diagnose".to_owned());
+        if let Some(limit) = limit {
+            args.extend(["--diagnose-limit".to_owned(), limit.to_string()]);
+        }
+    }
+    args
+}
+
 fn volume_serial_of(letter: char) -> Option<String> {
     let output = Command::new("cmd.exe")
         .args(["/c", &format!("vol {letter}:")])
@@ -950,6 +959,7 @@ fn volume_serial_of(letter: char) -> Option<String> {
 }
 
 const RECOVER_FILE: &str = "recover-command.json";
+const RECOVERED_FILE: &str = "recover-command.done.json";
 
 /// The recovery command the converter printed last: the directory and the
 /// checksum its `--recover` line names, and whether that line undoes the
@@ -959,6 +969,48 @@ pub struct RecoverCommand {
     pub directory: String,
     pub sha256: String,
     pub rollback_only: bool,
+}
+
+/// Absence is the only indication that there is no pending command. A
+/// failed read or an incomplete replacement must never start a new run.
+fn pending_command(directory: &Path) -> Result<Option<RecoverCommand>> {
+    let path = directory.join(RECOVER_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let command: RecoverCommand = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decoding pending recovery command {}", path.display()))?;
+    ensure!(
+        Path::new(&command.directory).is_absolute()
+            && command.sha256.len() == 64
+            && command.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid recovery directory or checksum in {}",
+        path.display()
+    );
+    Ok(Some(command))
+}
+
+/// Windows reports exceptions and some terminated processes as negative
+/// signed exit codes. Only success is zero. A diagnostic can also finish
+/// normally with findings, after it has restored NTFS access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConverterExit {
+    Success,
+    DiagnosticFindings,
+    Failed,
+}
+
+fn converter_exit(status: std::process::ExitStatus, diagnose: bool) -> ConverterExit {
+    if status.success() {
+        ConverterExit::Success
+    } else if diagnose && status.code() == Some(i32::from(crate::drive_cli::EXIT_DIAGNOSE_FAILURES))
+    {
+        ConverterExit::DiagnosticFindings
+    } else {
+        ConverterExit::Failed
+    }
 }
 
 /// The `--recover "<dir>" --recovery-sha256 <hex> [--rollback]` of a line
@@ -985,7 +1037,7 @@ fn run_converter(
     letter: char,
     session: &Session,
     note: &mut dyn FnMut(String),
-) -> u8 {
+) -> ConverterExit {
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
         .args(["--drive", &letter.to_string()])
@@ -1008,7 +1060,7 @@ fn run_converter(
         Ok(child) => child,
         Err(error) => {
             note(format!("The converter did not start: {error}"));
-            return 1;
+            return ConverterExit::Failed;
         }
     };
     // What it prints is shown as it comes; the line that says how to recover
@@ -1032,11 +1084,14 @@ fn run_converter(
                     }
                 }
             }
-            status.code().unwrap_or(1).clamp(0, 255) as u8
+            converter_exit(
+                status,
+                session.converter_args.iter().any(|arg| arg == "--diagnose"),
+            )
         }
         Err(error) => {
             note(format!("The converter could not be waited for: {error}"));
-            1
+            ConverterExit::Failed
         }
     }
 }
@@ -1116,7 +1171,6 @@ fn recover_from(
     session: &Session,
     note: &mut dyn FnMut(String),
 ) -> Recovered {
-    let saved = directory.join(RECOVER_FILE);
     // The working volume may have another letter on this start than on the
     // one that printed the command: the directory is taken on this start's.
     let recovery_directory = rebased(&command.directory, directory);
@@ -1197,7 +1251,6 @@ fn recover_from(
         Recovered::Failed
     };
     if outcome != Recovered::Failed {
-        let _ = fs::rename(&saved, directory.join("recover-command.done.json"));
         // The recovery detaches the run's working volume itself; where that
         // did not succeed (#182) it is tried again here, its process gone
         // and every handle it held closed, before Windows starts and the run
@@ -1421,105 +1474,105 @@ fn file_system_of(letter: char) -> Option<String> {
 fn run_or_recover(
     directory: &Path,
     scratch: &Path,
-    letter: char,
+    letter: Option<char>,
+    pending: Option<RecoverCommand>,
     session: &Session,
     note: &mut dyn FnMut(String),
-) -> u8 {
-    let saved = directory.join(RECOVER_FILE);
-    let pending = || {
-        fs::read(&saved)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<RecoverCommand>(&bytes).ok())
-    };
-    let mut code = 0;
-    if let Some(command) = pending() {
+) -> Result<u8> {
+    let command = if let Some(command) = pending {
         note(format!(
             "An earlier start of this run was cut off. Recovering from {}",
             command.directory
         ));
+        command
     } else {
+        let letter = letter.context("cannot start the converter without the source drive")?;
         note(format!(
-            "Converting the Windows on {letter}: (serial {}), working in {}",
+            "Examining {letter}: (serial {}), working in {}",
             session.volume_serial,
             scratch.display()
         ));
-        code = run_converter(directory, scratch, letter, session, note);
-        if code == 0 {
-            // It ended on its own: nothing is left to recover from a cut.
-            let _ = fs::rename(&saved, directory.join("recover-command.done.json"));
-            return 0;
-        }
-    }
-    match pending() {
-        Some(command) => {
-            if code != 0 {
-                note(format!("Recovering from {}", command.directory));
+        let exit = run_converter(directory, scratch, letter, session, note);
+        let saved = pending_command(directory)?;
+        let diagnose = session.converter_args.iter().any(|arg| arg == "--diagnose");
+        if exit != ConverterExit::Failed {
+            if diagnose {
+                ensure!(
+                    file_system_of(letter).as_deref() == Some("NTFS"),
+                    "after diagnosis {letter}: could not be confirmed as NTFS"
+                );
+                if exit == ConverterExit::DiagnosticFindings {
+                    note(
+                        "Diagnosis finished with findings. The source is back as NTFS.".to_owned(),
+                    );
+                    return Ok(1);
+                }
             }
-            match recover_from(directory, &command, session, note) {
-                // A recovery without --rollback finishes a run that had
-                // started writing, and cancels one cut off before that
-                // (runc-cut-apply-11: cut before apply, back to NTFS). What
-                // the volume is now says which.
-                Recovered::Forward => match find_windows_after_recovery(session)
-                    .and_then(file_system_of)
-                    .as_deref()
-                {
-                    Some("ReFS") => {
-                        note("The recovery finished: the volume is converted.".to_owned());
-                        0
-                    }
-                    Some("NTFS") => {
-                        note(
+            return Ok(0);
+        }
+        let Some(command) = saved else {
+            // A failure before source exclusion can return to Windows only
+            // when the original volume is still available as NTFS.
+            ensure!(
+                file_system_of(letter).as_deref() == Some("NTFS"),
+                "the converter failed before a recovery command was available and {letter}: could not be confirmed as NTFS"
+            );
+            return Ok(1);
+        };
+        note(format!("Recovering from {}", command.directory));
+        command
+    };
+    Ok(match recover_from(directory, &command, session, note) {
+        // A recovery without --rollback finishes a run that had
+        // started writing, and cancels one cut off before that
+        // (runc-cut-apply-11: cut before apply, back to NTFS). What
+        // the volume is now says which.
+        Recovered::Forward => match find_windows_after_recovery(session)
+            .and_then(file_system_of)
+            .as_deref()
+        {
+            Some("ReFS") => {
+                note("The recovery finished: the volume is converted.".to_owned());
+                0
+            }
+            Some("NTFS") => {
+                note(
                             "The recovery finished: the run had not started writing, and the volume is NTFS as it was."
                                 .to_owned(),
                         );
-                        1
-                    }
-                    other => {
-                        note(format!(
-                            "The recovery finished, but the Windows volume is {}: it needs a person.",
-                            other.unwrap_or("not found")
-                        ));
-                        NEEDS_ATTENTION
-                    }
-                },
-                Recovered::BackToNtfs => {
-                    note("The recovery put the NTFS volume back.".to_owned());
-                    code.max(1)
-                }
-                Recovered::Failed => {
-                    // On this start's drive letter, as the recovery itself
-                    // was run: the printed one may name another.
-                    // On one disk the recovery takes up the Windows volume's
-                    // exclusion from its record (read-only until it holds
-                    // the lock), so the command names it.
-                    let same_disk = same_disk_args(directory, session)
-                        .iter()
-                        .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
-                        .collect::<String>()
-                        .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
-                    note(format!(
-                        "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
-                        rebased(&command.directory, directory),
-                        command.sha256
-                    ));
-                    NEEDS_ATTENTION
-                }
+                1
             }
-        }
-        // Nothing was printed to recover from: the converter stopped before
-        // it touched the volume, or it is not what the volume is now.
-        None => match file_system_of(letter).as_deref() {
-            Some("NTFS") => code.max(1),
             other => {
                 note(format!(
-                    "The converter failed and the volume is {}: it needs a person.",
-                    other.unwrap_or("unreadable")
+                    "The recovery finished, but the Windows volume is {}: it needs a person.",
+                    other.unwrap_or("not found")
                 ));
                 NEEDS_ATTENTION
             }
         },
-    }
+        Recovered::BackToNtfs => {
+            note("The recovery put the NTFS volume back.".to_owned());
+            1
+        }
+        Recovered::Failed => {
+            // On this start's drive letter, as the recovery itself
+            // was run: the printed one may name another.
+            // On one disk the recovery takes up the Windows volume's
+            // exclusion from its record (read-only until it holds
+            // the lock), so the command names it.
+            let same_disk = same_disk_args(directory, session)
+                .iter()
+                .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
+                .collect::<String>()
+                .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
+            note(format!(
+                "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
+                rebased(&command.directory, directory),
+                command.sha256
+            ));
+            NEEDS_ATTENTION
+        }
+    })
 }
 
 /// A disk's identity as `diskpart` prints it: its GPT GUID without braces,
@@ -1890,7 +1943,6 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         report.push_str(&line);
         report.push('\n');
     };
-    let windows: Option<char> = None;
     let scratch = directory
         .parent()
         .context("the staging directory has no parent")?;
@@ -1899,9 +1951,9 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // Its recovery command is what it is recovered from, never the letter
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
-    let pending = directory.join(RECOVER_FILE).exists();
+    let pending = pending_command(&directory)?;
     let record = directory.join(SAME_DISK_RECORD);
-    if session.same_disk.is_some() && pending {
+    if session.same_disk.is_some() && pending.is_some() {
         // The Windows disk is the working disk, online already: its volume,
         // half converted or not, is dismounted again before anything else.
         n2r_win32::same_disk::resume(&record)
@@ -1912,9 +1964,9 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         // its own process and sets the attribute through it.
         n2r_win32::same_disk::release_lock();
     }
-    let windows = if pending {
+    let windows = if pending.is_some() {
         // A recovery takes the Windows disk as it found it: offline.
-        windows
+        None
     } else {
         if session.same_disk.is_none() {
             online_disk(&session.windows_disk_id)
@@ -1930,7 +1982,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         }
         found
     };
-    if let (Some(same_disk), Some(letter), false) = (&session.same_disk, windows, pending) {
+    if let (Some(same_disk), Some(letter), None) = (&session.same_disk, windows, &pending) {
         // A conversion starts again from the volume as it is: an earlier
         // start's record goes, as a disk the environment brings online
         // starts again at 0.
@@ -1938,18 +1990,14 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         activate_same_disk(same_disk, letter, scratch, &record)
             .context("excluding the Windows volume on its own disk")?;
     }
-    let code = match (windows, pending) {
-        (Some(letter), _) => run_or_recover(&directory, scratch, letter, &session, &mut note),
-        // The letter is used only to convert, which a pending recovery
-        // never does.
-        (None, true) => run_or_recover(&directory, scratch, '?', &session, &mut note),
-        (None, false) => {
-            note(format!(
-                "No volume with serial {} and a Windows on it was found here; nothing was converted.",
-                session.volume_serial
-            ));
-            2
-        }
+    let code = if windows.is_none() && pending.is_none() {
+        note(format!(
+            "No matching volume with serial {} was found here. Nothing was converted.",
+            session.volume_serial
+        ));
+        2
+    } else {
+        run_or_recover(&directory, scratch, windows, pending, &session, &mut note)?
     };
     if code == NEEDS_ATTENTION {
         note(match &session.own_boot {
@@ -1962,6 +2010,12 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         });
         let _ = fs::write(directory.join(RESULT_FILE), &report);
         return Ok(code);
+    }
+    let saved = directory.join(RECOVER_FILE);
+    if saved.try_exists()? {
+        fs::rename(&saved, directory.join(RECOVERED_FILE)).with_context(|| {
+            format!("retiring the finished recovery command {}", saved.display())
+        })?;
     }
     // Windows' boot store as it was, where the run's entries are in it.
     if let Some(own) = &session.own_boot {
@@ -2329,6 +2383,52 @@ mod tests {
             detach_after_recovery(Path::new(r"Z:\absent\shadow.vhdx")),
             None
         );
+    }
+
+    #[test]
+    fn only_a_successful_windows_exit_finishes_a_conversion() {
+        use ConverterExit::*;
+        use std::os::windows::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw;
+        for diagnose in [false, true] {
+            assert_eq!(converter_exit(status(0), diagnose), Success);
+            for code in [1, 2, 101, 256, u32::MAX, 0xc0000005] {
+                assert_eq!(converter_exit(status(code), diagnose), Failed, "{code:#x}");
+            }
+        }
+        assert_eq!(converter_exit(status(3), false), Failed);
+        assert_eq!(converter_exit(status(3), true), DiagnosticFindings);
+    }
+
+    #[test]
+    fn an_explicit_diagnostic_limit_survives_the_restart() {
+        assert_eq!(diagnostic_args(true, None), ["--diagnose"]);
+        assert!(diagnostic_args(false, None).is_empty());
+        for limit in [0, 1, 729] {
+            assert_eq!(
+                diagnostic_args(true, Some(limit)),
+                ["--diagnose", "--diagnose-limit", &limit.to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_absent_pending_record_permits_a_new_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECOVER_FILE);
+        assert!(pending_command(dir.path()).unwrap().is_none());
+        for bad in [
+            "",
+            "{",
+            r#"{"directory":"S:\\run","sha256":"wrong","rollback_only":false}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            let error = pending_command(dir.path()).unwrap_err();
+            assert!(error.to_string().contains(RECOVER_FILE));
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(pending_command(dir.path()).is_err());
     }
 
     #[test]

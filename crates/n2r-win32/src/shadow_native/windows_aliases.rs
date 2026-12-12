@@ -1195,8 +1195,15 @@ fn alias_handles_share_the_file_window_even_when_a_batch_must_shrink() {
         assert!(file_limit > 0 && window.batch > 0);
         assert!(window.batch <= super::PARALLEL_BATCH);
         assert!(window.retained < aliases);
-        assert!(files.min(file_limit) + window.retained + window.batch + 1 <= limit);
+        assert!(files.min(file_limit) + window.retained + window.batch < limit);
     }
+}
+
+/// Only newly constructed links can use the file-ID window. A recovery
+/// must retain the handles issued by the native namespace audit.
+enum AliasHandles<'a> {
+    Fresh(Option<(&'a File, AliasHandleWindow)>),
+    Recovered(BTreeMap<Vec<String>, File>),
 }
 
 pub(super) struct StagedWindowsAliases {
@@ -1283,7 +1290,13 @@ impl StagedWindowsAliases {
         window: Option<(&File, AliasHandleWindow)>,
     ) -> io::Result<Self> {
         Self::create_inner(
-            input, aliases, pair, handles, admission, payer, None, window,
+            input,
+            aliases,
+            pair,
+            handles,
+            admission,
+            payer,
+            AliasHandles::Fresh(window),
         )
     }
     /// Existing aliases are actual held no-follow files from the complete
@@ -1304,8 +1317,7 @@ impl StagedWindowsAliases {
             handles,
             admission,
             payer,
-            Some(existing),
-            None,
+            AliasHandles::Recovered(existing),
         )
     }
     fn create_inner(
@@ -1315,9 +1327,12 @@ impl StagedWindowsAliases {
         handles: &dyn super::private_tree::object_handles::HandleSource,
         admission: SourceResourceAdmission,
         payer: &Arc<dyn report_memory::ReportMemoryAccountant>,
-        mut existing: Option<BTreeMap<Vec<String>, File>>,
-        window: Option<(&File, AliasHandleWindow)>,
+        source: AliasHandles<'_>,
     ) -> io::Result<Self> {
+        let (mut existing, window) = match source {
+            AliasHandles::Fresh(window) => (None, window),
+            AliasHandles::Recovered(held) => (Some(held), None),
+        };
         let recovering = existing.is_some();
         if pair.source.layout_profile
             != crate::general_layout::GeneralDiskLayoutProfile::OfflineWindows

@@ -856,7 +856,14 @@ leaves the boot order and the machine starts the converted Windows.
   output again it says for how long it was held, and how many progress lines
   it did not show; the run's files have every line, and `status.json` there
   carries `output_held_seconds` meanwhile.
-- **`--diagnose`:** works the same way and leaves the volume NTFS.
+- **`--diagnose`** leaves the volume NTFS. Supply existing working storage
+  with `--scratch-directory` and an eligible FAT32 boot partition. Before
+  restart the command reports any required shrink, hibernation change or
+  expansion of WOF files and stops with exit code 3 if preparation is
+  needed. Even with `--yes` it never performs those changes, creates a
+  working partition or relocates source files. On a ready volume, WinRE
+  honors `--diagnose-limit`, restores NTFS access and keeps the report on
+  the working volume. Open the report there after Windows returns.
 - **Files WOF keeps compressed** (CompactOS, `compact /exe`, and some of
   servicing's logs): ReFS has no WOF. Before it changes anything the run asks
   WOF about every file of the volume (WOF hides its reparse point from

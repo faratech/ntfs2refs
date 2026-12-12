@@ -848,25 +848,35 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     // Staged here, in Windows, before anything is converted: the report opens
     // at the first logon afterwards, from the working disk.
     let report = directory.join(RESULT_FILE);
-    if let Err(error) = open_report_at_logon(&report, false) {
+    if request.diagnose {
+        println!("The diagnosis report will be kept in {}.", report.display());
+    } else if let Err(error) = open_report_at_logon(&report, false) {
         println!("Note: the report will not open by itself at the next logon ({error:#}).");
     }
-    match boot {
-        Some(boot) => println!(
-            "The next start is the recovery environment, from {boot}: (firmware entry {firmware_entry}); the conversion runs there and Windows starts again. Keep {boot}: and the working directory connected. Staging: {}. The report opens at the next logon: {}",
-            directory.display(),
-            report.display()
-        ),
-        None => println!(
-            "The next start is the recovery environment, from this machine's own EFI partition (Windows' boot manager starts it by default until the run ends); the conversion runs there and Windows starts again. Staging: {}. The report opens at the next logon: {}",
-            directory.display(),
-            report.display()
-        ),
+    if request.diagnose {
+        println!(
+            "The next start runs diagnosis in the Windows recovery environment. Keep the working and boot volumes connected."
+        );
+    } else {
+        match boot {
+            Some(boot) => println!(
+                "The next start is the recovery environment, from {boot}: (firmware entry {firmware_entry}); the conversion runs there and Windows starts again. Keep {boot}: and the working directory connected. Staging: {}. The report opens at the next logon: {}",
+                directory.display(),
+                report.display()
+            ),
+            None => println!(
+                "The next start is the recovery environment, from this machine's own EFI partition (Windows' boot manager starts it by default until the run ends); the conversion runs there and Windows starts again. Staging: {}. The report opens at the next logon: {}",
+                directory.display(),
+                report.display()
+            ),
+        }
     }
-    tool(
-        "shutdown.exe",
-        &["/r", "/t", "10", "/c", "ntfs2refs: converting this Windows"],
-    )?;
+    let reason = if request.diagnose {
+        "ntfs2refs diagnosis"
+    } else {
+        "ntfs2refs: converting this Windows"
+    };
+    tool("shutdown.exe", &["/r", "/t", "10", "/c", reason])?;
     println!("Restarting in 10 seconds. `shutdown /a` stops it.");
     Ok(())
 }

@@ -129,6 +129,7 @@ fn display(path: &Path) -> String {
 #[cfg(windows)]
 pub(crate) fn offer(
     letter: char,
+    _authority: &crate::execution_mode::SourceChangeAuthority,
     confirm: &mut dyn FnMut(&str) -> Result<bool>,
 ) -> Result<(bool, u64)> {
     use n2r_win32::wof_files;

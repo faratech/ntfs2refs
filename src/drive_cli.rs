@@ -945,6 +945,44 @@ mod windows {
         print!("> ");
         Ok(crate::confirmation::answer()?)
     }
+    /// Prerequisites that a diagnosis cannot perform. Report all of them
+    /// while Windows is still running, before asking about a restart.
+    pub(super) fn winre_diagnosis_requirements(
+        scratch_supplied: bool,
+        partition_bytes: u64,
+        hibernating: bool,
+        wof: &n2r_win32::wof_files::WofCensus,
+    ) -> Result<Vec<String>> {
+        let mut required = Vec::new();
+        if !scratch_supplied {
+            required.push("Give --scratch-directory on an existing working volume and a FAT32 boot partition. Diagnosis never carves working space.".to_owned());
+        }
+        if let super::boot::GeometryDecision::Shrink { shrink_bytes, .. } =
+            super::boot::geometry_decision(partition_bytes)?
+        {
+            required.push(format!(
+                "The partition needs a {shrink_bytes}-byte shrink to a multiple of 64 MiB."
+            ));
+        }
+        if hibernating {
+            required.push(
+                "Hibernation is enabled. The conversion would need it turned off first.".to_owned(),
+            );
+        }
+        if !wof.files.is_empty() {
+            required.push(format!("Windows Overlay Filter (WOF) keeps {} file(s) compressed ({} bytes expanded). Conversion would require expansion or approved plain copies.", wof.files.len(), wof.plain_bytes()));
+        }
+        Ok(required)
+    }
+
+    fn run_source_preparation(
+        _authority: &crate::execution_mode::SourceChangeAuthority,
+        program: &str,
+        arguments: &[&str],
+    ) -> Result<String> {
+        crate::running_windows::tool(program, arguments)
+    }
+
     /// The Windows this machine runs: prepared here, converted in its own
     /// recovery environment after a restart.
     fn running_windows_route(
@@ -1124,6 +1162,46 @@ mod windows {
                 crate::cloud_roots::refusal(letter, &found)
             );
         }
+        let diagnose = mode == crate::execution_mode::ExecutionMode::Diagnose;
+        let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
+        let diagnostic_temporary = if diagnose {
+            let hibernating = !data_volume
+                && hibernation.try_exists().with_context(|| {
+                    format!("checking {} before diagnosis", hibernation.display())
+                })?;
+            let found = if data_volume {
+                n2r_win32::wof_files::WofCensus::default()
+            } else {
+                n2r_win32::wof_files::census(std::path::Path::new(&format!("{letter}:\\")))
+            };
+            let required = winre_diagnosis_requirements(
+                args.scratch_directory.is_some(),
+                selected
+                    .partition
+                    .size_bytes
+                    .context("WinRE source partition length unavailable")?,
+                hibernating,
+                &found,
+            )?;
+            if !required.is_empty() {
+                println!(
+                    "Diagnosis stopped before restarting. No source preparation ran on {letter}:."
+                );
+                for reason in required {
+                    println!("  {reason}");
+                }
+                return Ok(EXIT_DIAGNOSE_FAILURES);
+            }
+            if !found.temporary.is_empty() {
+                println!(
+                    "{}",
+                    crate::wof_preparation::temporary_question(letter, &found.temporary)
+                );
+            }
+            !found.temporary.is_empty()
+        } else {
+            false
+        };
         // Files WOF keeps compressed (CompactOS, and some of servicing's
         // logs) are refused in the recovery environment: ReFS has no WOF.
         // Found and, if the user agrees, expanded here, before the restart
@@ -1132,25 +1210,35 @@ mod windows {
         // the user agrees: the recovery environment is told so.
         // The plain copies of those are kept in the working storage, which
         // is given as much more (`wof_copy_bytes`).
-        let (plain_wof_files, wof_copy_bytes) = if data_volume {
-            (false, 0)
+        let (plain_wof_files, wof_copy_bytes) = if data_volume || diagnose {
+            (diagnostic_temporary, 0)
         } else {
-            crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?
+            let authority = mode.source_change_authority("expanding WOF files")?;
+            crate::wof_preparation::offer(letter, &authority, &mut |prompt| confirm(prompt))?
         };
         // App Control's origin claims, which only the kernel writes: said,
         // with a warning where something enforces them, and asked.
         let drop_origin_claims = if data_volume {
             false
         } else {
-            crate::app_control::offer(letter, &mut |prompt| confirm(prompt))?
+            crate::app_control::offer(letter, &mut |prompt| {
+                if diagnose {
+                    println!("Only the diagnostic shadow will omit these claims.");
+                    Ok(true)
+                } else {
+                    confirm(prompt)
+                }
+            })?
         };
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything
         // is changed, the run offers to turn hibernation off, which deletes
         // the file; `powercfg /hibernate on` turns it on again afterwards.
-        let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
-        if let (false, Ok(file)) = (data_volume, std::fs::metadata(&hibernation)) {
+        if !diagnose
+            && !data_volume
+            && let Ok(file) = std::fs::metadata(&hibernation)
+        {
             println!(
                 "Hibernation is on: {} holds {:.1} GiB, and the conversion cannot take a volume with a hibernation file. The run can turn hibernation (and Fast Startup with it) off with `powercfg /hibernate off`, which deletes the file; `powercfg /hibernate on` turns it on again after the conversion.",
                 hibernation.display(),
@@ -1160,7 +1248,8 @@ mod windows {
                 confirm("Turn hibernation off? [y/N]")?,
                 "hibernation stays on, and a volume with a hibernation file is not converted. Nothing was changed."
             );
-            crate::running_windows::tool("powercfg.exe", &["/hibernate", "off"])
+            let authority = mode.source_change_authority("turning off hibernation")?;
+            run_source_preparation(&authority, "powercfg.exe", &["/hibernate", "off"])
                 .context("turning hibernation off")?;
             ensure!(
                 !hibernation.exists(),
@@ -1189,7 +1278,10 @@ mod windows {
                 println!("Nothing was changed.");
                 return Ok(0);
             }
-            crate::running_windows::tool(
+            let authority = mode.source_change_authority("aligning the WinRE source")?;
+            crate::running_windows::check_source_route(selected, letter)?;
+            run_source_preparation(
+                &authority,
                 "powershell.exe",
                 &[
                     "-NoProfile",
@@ -1338,7 +1430,9 @@ mod windows {
                     return Ok(0);
                 }
                 let os_root = format!("{donor}:\\");
-                let directory = crate::same_disk_carve::carve(donor, carve, &os_root)?;
+                let authority =
+                    mode.source_change_authority("carving same-disk working storage")?;
+                let directory = crate::same_disk_carve::carve(&authority, donor, carve, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
@@ -1490,18 +1584,22 @@ mod windows {
                 .collect();
             crate::running_windows::SameDisk { boot_partitions }
         });
-        let diagnose = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose);
-        if data_volume {
+        if diagnose {
             println!(
-                "{letter}: is a data partition of the disk this Windows runs from. It is converted in Windows' own recovery environment, where nothing else uses that disk."
+                "Windows will restart into its recovery environment to build a diagnostic shadow of {letter}: on the working volume. The source will stay NTFS. Keep {} connected through the restart.",
+                scratch.display()
             );
-        }
-        println!(
+        } else {
+            if data_volume {
+                println!(
+                    "{letter}: is a data partition of the disk this Windows runs from. It is converted in Windows' own recovery environment, where nothing else uses that disk."
+                );
+            }
+            println!(
             "{letter}: is converted in the Windows Recovery Environment of the Windows this machine runs: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
 The machine restarts, possibly more than once. Do not switch it off while the conversion runs; keep {} connected.",
             scratch.display()
         );
-        if !diagnose {
             println!("{}", describe_verification(policy));
         }
         let prompt = if diagnose {
@@ -3755,6 +3853,49 @@ mod tests {
     /// The command lines the running-Windows route starts in its recovery
     /// environment, live progress included: a conversion, and a recovery
     /// (backward too), which must start for the volume to come back.
+    #[test]
+    #[cfg(windows)]
+    fn winre_diagnosis_collects_preparation_requirements_even_unattended() {
+        use n2r_win32::wof_files::{WofCensus, WofFile};
+        let mut files = WofCensus::default();
+        let aligned = 64u64 << 30;
+        assert!(
+            windows::winre_diagnosis_requirements(true, aligned, false, &files)
+                .unwrap()
+                .is_empty()
+        );
+        files.files.push(WofFile {
+            path: "C:\\file".into(),
+            plain_bytes: 1000,
+        });
+        for extra in [
+            vec!["--diagnose"],
+            vec!["--diagnose", "--yes", "--volume-serial", "1234-ABCD"],
+        ] {
+            let args = parse(&extra).unwrap();
+            let mode = args.execution_mode().unwrap();
+            assert!(mode.source_change_authority("WinRE preparation").is_err());
+            let requirements = windows::winre_diagnosis_requirements(
+                args.scratch_directory.is_some(),
+                aligned + 4096,
+                true,
+                &files,
+            )
+            .unwrap();
+            for text in [
+                "--scratch-directory",
+                "4096-byte shrink",
+                "Hibernation",
+                "WOF",
+            ] {
+                assert!(
+                    requirements.iter().any(|line| line.contains(text)),
+                    "{requirements:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_recovery_environment_command_lines_parse_with_live_progress() {
         let live: Vec<String> =

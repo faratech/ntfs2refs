@@ -389,7 +389,12 @@ fn volume_of(letter: char) -> Result<String> {
 /// partition, makes both in the space freed, and has a task that starts with
 /// Windows give them back once the run has ended. Answers the run's working
 /// directory.
-pub(crate) fn carve(letter: char, working: u64, os_root: &str) -> Result<PathBuf> {
+pub(crate) fn carve(
+    _authority: &crate::execution_mode::SourceChangeAuthority,
+    letter: char,
+    working: u64,
+    os_root: &str,
+) -> Result<PathBuf> {
     let home = home(os_root);
     ensure!(
         !home.join("carve.json").exists(),

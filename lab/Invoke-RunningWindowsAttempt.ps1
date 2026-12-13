@@ -692,8 +692,10 @@ try {
             if (-not (Test-Path -LiteralPath $manifestBinary)) { throw "Listing tool not found beside the converter: $manifestBinary" }
             $verdict.listing_tool_sha256 = (Get-FileHash -LiteralPath $manifestBinary).Hash.ToLowerInvariant()
             Copy-Item -ToSession $session -LiteralPath $manifestBinary -Destination "$($before.scratch)\lab-volume-manifest.exe"
-            $listed = Invoke-Command -Session $session -ArgumentList "$($before.scratch)\lab-volume-manifest.exe", "$($before.scratch)\listing-before-$Name.jsonl", "${target}:\", ($DataPartitionGB -gt 0) -ScriptBlock {
-                param($exe, $output, $listRoot, $dataFixture)
+            $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
+            $listed = Invoke-Command -Session $session -ArgumentList "$($before.scratch)\lab-volume-manifest.exe", "$($before.scratch)\listing-before-$Name.jsonl", "${target}:\", ($DataPartitionGB -gt 0), $listingState -ScriptBlock {
+                param($exe, $output, $listRoot, $dataFixture, $listingState)
+                $decide = [scriptblock]::Create($listingState)
                 # As on the separate-disk data harness, Windows can write
                 # WPSettings.dat well after the volume first mounts. The
                 # disk here also holds Windows and cannot be taken offline.
@@ -708,16 +710,15 @@ try {
                     $captures++
                     if ($code -ne 0 -or !$dataFixture) { break }
                     $own = @(Select-String -LiteralPath $output -SimpleMatch 'System Volume Information' |
-                        ForEach-Object { $_.Line } | Sort-Object)
-                    $paths = @($own | ForEach-Object { (ConvertFrom-Json -InputObject $_ -ErrorAction Stop).path })
+                        ForEach-Object { $_.Line })
                     $required = @('WPSettings.dat')
                     if ((Get-Service TrkWks -ErrorAction SilentlyContinue).Status -eq 'Running') { $required += 'tracking.log' }
                     if ((Get-Service WSearch -ErrorAction SilentlyContinue).Status -eq 'Running') { $required += 'IndexerVolumeGuid' }
-                    $missing = @($required | Where-Object { "\System Volume Information\$_" -notin $paths })
-                    $current = $own -join "`n"
-                    $settled = !$missing.Count -and $current -ceq $previous
-                    if ($settled -or (Get-Date) -ge $deadline) { break }
-                    $previous = $current
+                    $state = & $decide $own $required $previous ((Get-Date) -ge $deadline)
+                    $missing = $state.missing
+                    $settled = $state.settled
+                    if ($state.action -eq 'finish') { break }
+                    $previous = $state.current
                     Start-Sleep -Seconds 5
                 } while ($true)
                 [pscustomobject]@{ exit = $code; text = ($text -join ' '); captures = $captures

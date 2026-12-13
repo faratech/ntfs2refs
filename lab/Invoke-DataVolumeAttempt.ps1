@@ -1158,8 +1158,10 @@ public static class N2RLabNamedStreams {
     # again (the converter's freeze and return are such a remount, and so is
     # the one below); a volume in use is unlocked, so the lab unlocks it.
     $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
-    $listed = Invoke-Command -Session $session -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')) -ScriptBlock {
-        param($root, $unlock, $junctions)
+    $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
+    $listed = Invoke-Command -Session $session -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState -ScriptBlock {
+        param($root, $unlock, $junctions, $listingState)
+        $decide = [scriptblock]::Create($listingState)
         $unlock = [scriptblock]::Create($unlock)
         # Windows writes its own files into "System Volume Information" when a
         # volume arrives: the search indexer's IndexerVolumeGuid and, on a
@@ -1167,30 +1169,43 @@ public static class N2RLabNamedStreams {
         # has them already; one made a moment ago gets them when it next
         # mounts, which would be after it was converted, and the directory's
         # changed times would show as a difference. So the volume is mounted
-        # afresh first (again every 20 s: a guest that has just started has
-        # no indexer yet), and listed when those files are there and two
-        # listings in a row find as many entries in that directory. A Windows
+        # afresh first and again only while an expected file is missing.
+        # Two consecutive captures must agree on the Windows files before
+        # we report that the fixture has settled. A Windows
         # without the search service (Windows Server, unless the feature was
         # added) never writes the indexer's file, and is not waited for. What
         # every Windows writes is the storage service's WPSettings.dat, a
         # few seconds after the volume arrives: an attempt on Windows Server
         # that did not wait for it had it written under a check.
         $indexer = [bool](Get-Service -Name WSearch -ErrorAction SilentlyContinue | Where-Object { "$($_.StartType)" -ne 'Disabled' })
-        $deadline = (Get-Date).AddSeconds(150); $settled = $false; $previous = -1
+        $required = @('WPSettings.dat')
+        if ($indexer) { $required += 'IndexerVolumeGuid' }
+        if ($junctions) { $required += 'MountPointManagerRemoteDatabase' }
+        $deadline = (Get-Date).AddSeconds(150); $previous = $null; $captures = 0
         $mountAfresh = { $number = (Get-Partition -DriveLetter V).DiskNumber; Set-Disk -Number $number -IsOffline $true; Set-Disk -Number $number -IsOffline $false }
         & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
         do {
             Start-Sleep -Seconds 2
             & $unlock
             $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\manifest-before.jsonl" 2>&1
-            if ($LASTEXITCODE -ne 0) { break }
-            $own = @(Select-String -LiteralPath "$root\manifest-before.jsonl" -Pattern 'System Volume Information' -SimpleMatch)
-            $has = { param($leaf) [bool]($own | Where-Object { $_.Line -like "*$leaf*" }) }
-            $settled = (& $has 'WPSettings.dat') -and (-not $indexer -or (& $has 'IndexerVolumeGuid')) -and (-not $junctions -or (& $has 'MountPointManagerRemoteDatabase')) -and $own.Count -eq $previous
-            $previous = $own.Count
-            if (-not $settled -and (Get-Date) -ge $remount) { & $mountAfresh; $remount = (Get-Date).AddSeconds(20); $previous = -1 }
-        } until ($settled -or (Get-Date) -gt $deadline)
-        [pscustomobject]@{ exit = $LASTEXITCODE; text = ($text -join ' '); settled = $settled; indexer = $indexer }
+            $code = $LASTEXITCODE
+            $captures++
+            if ($code -ne 0) { break }
+            $own = @(Select-String -LiteralPath "$root\manifest-before.jsonl" -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object { $_.Line })
+            $now = Get-Date
+            $state = & $decide $own $required $previous ($now -ge $deadline) ($now -ge $remount)
+            if ($state.action -eq 'finish') { break }
+            $previous = $state.current
+            if ($state.action -eq 'remount') {
+                & $mountAfresh
+                $remount = (Get-Date).AddSeconds(20)
+                $previous = $null
+            }
+            # A remount always has a new capture, even if it took us past
+            # the deadline. Never use the listing taken before a remount.
+        } while ($true)
+        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer
+            captures = $captures; missing = $state.missing }
     }
     if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
     Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
@@ -1375,7 +1390,11 @@ public static class SiblingRaw {
         Say "siblings before the run: W: $($siblingsBefore.a_filesystem), listed; X: $($siblingsBefore.b_filesystem), write-protected; SHA-256 of the EFI system partition $($siblingsBefore.raw_sha256.efi.Substring(0, 12)), of X: $($siblingsBefore.raw_sha256.x.Substring(0, 12)), of the other system's partition $($siblingsBefore.raw_sha256.other.Substring(0, 12))"
     }
     $verdict.source.windows_files_settled = $listed.settled; $verdict.source.search_indexer = $listed.indexer
-    Say "listing before the run: $($listed.text)$(if (-not $listed.settled) { ' (Windows had not written its own files to the volume within 150 s)' })$(if (-not $listed.indexer) { ' (this Windows has no search indexer)' })"
+    $verdict.source.baseline_captures = $listed.captures
+    $verdict.source.windows_files_missing = @($listed.missing)
+    $note = if ($listed.missing.Count) { " (Windows files still missing: $($listed.missing -join ', '))" }
+        elseif (!$listed.settled) { " (Windows files present, stability unconfirmed after $($listed.captures) capture(s))" }
+    Say "listing before the run: $($listed.text)$note$(if (-not $listed.indexer) { ' (this Windows has no search indexer)' })"
 
     # Starts the guest worker (the one the boot harness uses) in a guest
     # folder with these converter arguments: as SYSTEM from a scheduled task,

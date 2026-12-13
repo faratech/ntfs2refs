@@ -99,6 +99,13 @@ pub(super) enum DesiredRuns {
     Paged { file: RecordFile, index: Vec<Entry> },
 }
 impl DesiredRuns {
+    /// Neither representation keeps an entry for a stream without runs.
+    pub(super) fn stream_count(&self) -> usize {
+        match self {
+            Self::Memory(desired) => desired.len(),
+            Self::Paged { index, .. } => index.len(),
+        }
+    }
     /// The runs wanted of the stream of `slot`: none where it has none.
     pub(super) fn get(&self, slot: usize) -> io::Result<Cow<'_, [SourceRun]>> {
         match self {
@@ -956,6 +963,7 @@ mod tests {
                 expected.insert(*slot, runs.clone());
             }
         }
+        assert_eq!(desired.stream_count(), expected.len());
         let fields = |runs: &[SourceRun]| -> Vec<(u64, Option<u64>, u64)> {
             runs.iter()
                 .map(|r| (r.logical_offset, r.physical_offset, r.length))

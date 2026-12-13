@@ -1497,6 +1497,29 @@ impl<'a> StepMemory<'a> {
             leases: Vec::new(),
         }
     }
+    /// One step per outstanding hole is a lower bound on the next plan.
+    /// Try that much as spare memory before reading the holes, stepping
+    /// down while the batch can be split. The ordinary admission still
+    /// covers a single fragmented hole that needs more steps.
+    fn fund_batch(&mut self, holes: usize, ceiling: usize) -> usize {
+        let mut steps = holes.min(ceiling);
+        if steps <= Self::FIRST {
+            return ceiling;
+        }
+        while steps > Self::FIRST {
+            if let Some(bytes) = (steps as u64)
+                .checked_mul(self.entry)
+                .and_then(|n| n.checked_add(65536))
+                && let Ok(lease) = self.payer.reserve_spare(bytes)
+            {
+                self.paid = steps;
+                self.leases.push(lease);
+                return steps;
+            }
+            steps /= 2;
+        }
+        Self::FIRST.min(ceiling)
+    }
     /// Pay for an index of `entries` before it holds that many; `limit` is
     /// the most it may hold.
     fn admit(&mut self, entries: usize, limit: usize) -> io::Result<()> {
@@ -1859,6 +1882,10 @@ fn allocate_deferred(
         Err(message) => return Err(refuse(tree, counters, message)),
     };
     counters.scratch_free_intervals = scratch.free.len();
+    let batch = match (batch, deferred_memory.as_mut()) {
+        (Some(ceiling), Some(memory)) => Some(memory.fund_batch(holes.len(), ceiling)),
+        _ => batch,
+    };
     // Holes a plan cut short did not take, planned before the next of
     // `holes`, the first not yet taken.
     let mut carry: Vec<(usize, u64, u64)> = Vec::new();
@@ -3034,6 +3061,33 @@ impl<'p> TrackingQueries<'p> {
     }
 }
 
+/// Pick the representation before building either index. A recovered
+/// placement still needs random access to each complete file's runs.
+fn fund_placement_index(
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    counts: &memory::PlacementIndex,
+    ceiling: usize,
+    storage: bool,
+    fresh: bool,
+) -> io::Result<(Box<dyn report_memory::ReportMemoryLease>, bool)> {
+    let charge = |paged: bool| {
+        memory::placement_index_bytes(counts, paged.then_some(paged_runs::INDEX_BYTES_A_STREAM))
+    };
+    if !storage || counts.ranges <= ceiling {
+        let bytes = charge(false)?;
+        // Below the break-even point the stores and their build buffer
+        // would take more memory than the resident index.
+        let overhead = paged_runs::BUILD_BYTES + 2 * super::paged_records::STORE_BYTES;
+        if !storage || !fresh || bytes.saturating_sub(charge(true)?) <= overhead {
+            return Ok((payer.reserve(bytes)?, false));
+        }
+        if let Ok(lease) = payer.reserve_if_room(bytes) {
+            return Ok((lease, false));
+        }
+    }
+    Ok((payer.reserve(charge(true)?)?, true))
+}
+
 fn run_domain_inner(
     tree: &mut PrivateTree,
     input: &impl InputDomain,
@@ -3104,41 +3158,30 @@ fn run_domain_inner(
                 .checked_add(key.name_utf16.len())
                 .ok_or_else(|| invalid("resource stream name count overflow"))?;
         }
-        if ranges > limits.desired {
-            spill = storage.as_deref();
-        }
-        // Paged runs hold an index entry a stream with runs; their stores
-        // and their build are paid for by themselves (`paged_runs`).
-        let bytes = memory::placement_index_bytes(&memory::PlacementIndex {
+        let counts = memory::PlacementIndex {
             streams: tree.slot_count().max(tree.files.len()),
-            ranges: if spill.is_some() { 0 } else { ranges },
+            streams_with_runs,
+            ranges,
             map_rows,
             map_name_units: name_units,
-        })?
-        .checked_add(if spill.is_some() {
-            (streams_with_runs as u64) * paged_runs::INDEX_BYTES_A_STREAM
-        } else {
-            0
-        })
-        .ok_or_else(|| invalid("resource placement index RAM overflow"))?;
-        Some(
-            payer
-                .as_deref()
-                .ok_or_else(|| invalid("resource placement payer absent"))?
-                .reserve(bytes)?,
-        )
+        };
+        let (lease, paged) = fund_placement_index(
+            payer.as_deref().ok_or_else(|| invalid("resource placement payer absent"))?,
+            &counts, limits.desired, storage.is_some(), recovered.is_none(),
+        ).map_err(|error| io::Error::new(error.kind(), format!(
+            "extent placement index for {} stream slots, {streams_with_runs} with {ranges} source runs: {error}", counts.streams
+        )))?;
+        if paged {
+            spill = storage.as_deref();
+        }
+        Some(lease)
     } else {
         None
     };
     validate_stream_slots(tree, input)?;
     let partition = tree.pair.shadow.identity.partition_bytes;
     let mut counters = Counters {
-        files: tree
-            .files
-            .keys()
-            .map(|key| key.object_index)
-            .collect::<BTreeSet<_>>()
-            .len(),
+        files: tree.files.object_count(),
         named_streams: tree
             .files
             .keys()
@@ -3213,7 +3256,7 @@ fn run_domain_inner(
     if paged {
         // Said, since it is what a volume beyond memory takes.
         eprintln!(
-            "placement: more data runs than the {} held in memory; they are kept in working storage and read a page at a time",
+            "placement: keeping runs in working storage and reading a page at a time (memory ceiling {} runs, subject to available RAM)",
             limits.desired
         );
     }
@@ -3327,14 +3370,16 @@ fn run_domain_inner(
     }
     tree.placement_started = true;
     progress(tree, "track-zero-vdl", 0, &evidence, None, &counters);
-    let mut indexes: Vec<_> = tree.slot_keys().map(|(slot, _)| slot).collect();
+    let mut indexes = Vec::with_capacity(tree.slot_count());
+    indexes.extend(tree.slot_keys().map(|(slot, _)| slot));
     // Where file data may stay in the zone the new file system keeps for its
     // metadata (`zone_policy`), the files that lie lowest are placed first:
     // the new file system puts the metadata it allocates while files are
     // placed at the lowest free clusters, and a file whose place it took
     // first has to be parked instead (lab: 24 to 33 refused moves a run).
     if crate::zone_policy::data_in_zone() {
-        indexes.sort_by_key(|slot| (desired.lowest(*slot), *slot));
+        // Slot IDs are unique, so this total order needs no stable-sort buffer.
+        indexes.sort_unstable_by_key(|slot| (desired.lowest(*slot), *slot));
     }
     // Bind existing allocated ownership of every file before any native move.
     // Tracking only reads a placeholder's own live retrieval map, a move never
@@ -4146,6 +4191,8 @@ fn run_domain_inner(
         (legacy, metadata) = views(tree, limits)?;
         counters.phase_bitmap_snapshots += 1;
     }
+    drop(holes);
+    drop(hole_memory);
     // Only actual post-flush/post-deferred views can make a destination eligible.
     let mut planner = resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
     // Pieces of unrelated files moved at once (`rounds`), where allowed:
@@ -4597,6 +4644,9 @@ fn run_domain_inner(
             }
         }
     }
+    drop(planner);
+    drop(legacy);
+    drop(metadata);
     // Derive every final original-coordinate reference from live tracked
     // mappings, including data already correctly placed before this operation.
     // Planned destinations and bitmap bits alone never count as ownership.
@@ -4623,14 +4673,15 @@ fn run_domain_inner(
         // are gathered, and the store's pages.
         let bytes = if paged {
             memory::placement_coordinates_bytes(
-                indexes.len(),
+                desired.stream_count(),
                 name_units,
-                pieces.min(limits.desired),
+                // The first piece beyond the ceiling triggers the spill.
+                pieces.min(limits.desired.saturating_add(1)),
             )?
             .checked_add(super::paged_records::STORE_BYTES)
             .ok_or_else(|| invalid("coordinate RAM overflow"))?
         } else {
-            memory::placement_coordinates_bytes(indexes.len(), name_units, pieces)?
+            memory::placement_coordinates_bytes(desired.stream_count(), name_units, pieces)?
         };
         Some(
             payer
@@ -4779,12 +4830,8 @@ fn run_domain_inner(
         let retained = retained_streams.retained_bytes()?;
         // All local planner indexes/JSON are gone before their guard is
         // narrowed to the state which remains inside the live PrivateTree.
-        drop(planner);
-        drop(legacy);
-        drop(metadata);
         drop(desired);
         drop(avoid);
-        drop(holes);
         drop(indexes);
         let receipt = evidence
             .sink
@@ -4867,6 +4914,59 @@ mod tests {
         assert_eq!(recovered_retrieval_bytes(row, 1 << 40, 1 << 40), row);
         assert_eq!(recovered_retrieval_bytes(row, u64::MAX, u64::MAX), row);
         assert_eq!(recovered_retrieval_bytes(65536, 1 << 30, 1 << 30), 65536);
+    }
+
+    #[test]
+    fn two_million_stream_slots_pay_only_for_populated_runs_and_page_under_pressure() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let counts = memory::PlacementIndex {
+            streams: 2_000_003,
+            streams_with_runs: 200_000,
+            ranges: 200_014,
+            map_rows: 0,
+            map_name_units: 0,
+        };
+        let ceiling = 250_000;
+        let payer = Counted::with_limit(80 << 20);
+        let (lease, paged) = fund_placement_index(&payer, &counts, ceiling, true, true).unwrap();
+        assert!(!paged);
+        let in_memory = payer.held();
+        assert!(in_memory > 50 << 20 && in_memory < 80 << 20);
+        drop(lease);
+        assert_eq!(payer.held(), 0);
+        let low = Counted::with_limit(32 << 20);
+        let (lease, paged) = fund_placement_index(&low, &counts, ceiling, true, true).unwrap();
+        assert!(paged);
+        assert!(low.held() > 2_000_003 * 8 + 200_000 * paged_runs::INDEX_BYTES_A_STREAM);
+        drop(lease);
+        assert!(fund_placement_index(&low, &counts, ceiling, false, true).is_err());
+        assert!(fund_placement_index(&low, &counts, ceiling, true, false).is_err());
+        assert!(
+            fund_placement_index(&payer, &counts, 100, true, true)
+                .unwrap()
+                .1
+        );
+        assert!(memory::placement_coordinates_bytes(200_000, 0, 400_014).unwrap() < 40 << 20);
+    }
+
+    #[test]
+    fn a_deferred_batch_steps_down_and_still_funds_each_hole() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let room = 4096 * StepMemory::STEP + 65536;
+        let payer = Counted::with_limit(room);
+        let mut memory = StepMemory::new(&payer, StepMemory::STEP);
+        assert_eq!(memory.fund_batch(100_000, 32_768), 4096);
+        memory.admit(4096, 32_768).unwrap();
+        assert_eq!(payer.held(), room);
+        assert!(memory.admit(4097, 32_768).is_err());
+        drop(memory);
+        assert_eq!(payer.held(), 0);
+
+        let mut memory = StepMemory::new(&payer, StepMemory::STEP);
+        assert_eq!(memory.fund_batch(1, 32_768), 32_768);
+        assert_eq!(payer.held(), 0);
+        memory.admit(1, 32_768).unwrap();
+        assert!(payer.held() > 0);
     }
 
     #[test]

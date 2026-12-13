@@ -821,6 +821,11 @@ impl Placeholders {
     pub(super) fn len(&self) -> usize {
         self.keys.len()
     }
+    /// The keys are sorted by object first, including objects whose only
+    /// placeholders are for named streams.
+    pub(super) fn object_count(&self) -> usize {
+        self.keys.chunk_by(|a, b| a.object == b.object).count()
+    }
     pub(super) fn contains_key(&self, key: &StreamKey) -> bool {
         self.view().position(key).is_ok()
     }
@@ -1405,7 +1410,7 @@ pub(super) struct Coordinates {
     stored: Option<super::paged_records::RecordFile>,
 }
 #[derive(Clone, Copy)]
-struct CoordinateEntry {
+pub(super) struct CoordinateEntry {
     object: u32,
     name: u32,
     start: u32,

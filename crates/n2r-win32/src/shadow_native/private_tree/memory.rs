@@ -449,37 +449,14 @@ pub(super) fn object_bytes(
 pub(super) fn original_coordinates_bytes(tree: &PrivateTree) -> io::Result<u64> {
     tree.original_coordinates.retained_bytes()
 }
-// What a map of coordinates by stream would hold; the tree keeps them in
-// `placeholders::Coordinates`, and the reservation test still holds the
-// placement's to it, which is more.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn coordinate_map_bytes(
-    coordinates: &BTreeMap<StreamKey, Vec<(u64, u64, u64)>>,
-) -> io::Result<u64> {
-    coordinates
-        .iter()
-        .try_fold(65536u64, |n, (stream, ranges)| {
-            add(
-                n,
-                add(
-                    node::<StreamKey, Vec<(u64, u64, u64)>>()?,
-                    add(key(stream)?, vec_bytes(ranges)?)?,
-                )?,
-            )
-        })
-}
 /// What the placement step's own indexes take while it runs.
 ///
-/// They were prepaid at 8,192 bytes for every stream, run and island: 4.5 GB
-/// for a volume of 500,000 small files, nine tenths of which hold their data
-/// in the file record and have nothing to place; that request is what
-/// stopped it on a machine with 16 GB (#129). What is charged now is what
-/// the structures are: a map entry and a slot for a stream, 96 bytes for a
-/// run, a JSON object for a row of the two coordinate maps written before
-/// the first move.
+/// Only the order of work has a slot for every placeholder. Most files on
+/// the many-file fixture hold their data in the file record. Charging those
+/// streams a desired-run map entry apiece cost over 300 MiB (#422).
 pub(super) struct PlacementIndex {
-    /// Streams with a placeholder: an entry of `desired`, a slot of `indexes`.
     pub streams: usize,
+    pub streams_with_runs: usize,
     /// The source runs wanted between them.
     pub ranges: usize,
     /// Rows of the sparse-carrier and named-stream maps.
@@ -487,16 +464,25 @@ pub(super) struct PlacementIndex {
     /// UTF-16 units of the stream names in those maps.
     pub map_name_units: usize,
 }
-pub(super) fn placement_index_bytes(counts: &PlacementIndex) -> io::Result<u64> {
+pub(super) fn placement_index_bytes(
+    counts: &PlacementIndex,
+    paged_entry: Option<u64>,
+) -> io::Result<u64> {
     use crate::shadow_native::SourceRun;
-    let streams = add(
-        tree::<usize, Vec<SourceRun>>(counts.streams)?,
-        mul(counts.streams as u64, 2 * mem::size_of::<usize>() as u64)?,
-    )?;
-    // A run in `desired`, and its pair in `avoid`: a Vec that doubles (the
-    // old and the new buffer exist together while it grows) and is then
-    // sorted with a buffer of its own length.
-    let range = (mem::size_of::<SourceRun>() + 4 * mem::size_of::<(u64, u64)>()) as u64;
+    // The work order is allocated once and sorted in place.
+    let slots = mul(counts.streams as u64, mem::size_of::<usize>() as u64)?;
+    let desired = if let Some(entry) = paged_entry {
+        // A Vec that doubles, including the previous buffer during growth.
+        // The stores and merge workspace have their own leases.
+        mul(counts.streams_with_runs as u64, mul(3, entry)?)?
+    } else {
+        // The runs, and their pairs in `avoid` which grows and is sorted.
+        let range = (mem::size_of::<SourceRun>() + 4 * mem::size_of::<(u64, u64)>()) as u64;
+        add(
+            tree::<usize, Vec<SourceRun>>(counts.streams_with_runs)?,
+            mul(counts.ranges as u64, range)?,
+        )?
+    };
     // A row of a coordinate map is a JSON object of a few fields: one node,
     // its keys, its slot, and its text while the map is written.
     let map_row = add(complete_node::<String, serde_json::Value>()?, 1024)?;
@@ -504,7 +490,7 @@ pub(super) fn placement_index_bytes(counts: &PlacementIndex) -> io::Result<u64> 
     // digits in the text.
     let unit = 3 * mem::size_of::<serde_json::Value>() as u64 + 8;
     add(
-        add(streams, mul(counts.ranges as u64, range)?)?,
+        add(slots, desired)?,
         add(
             add(
                 mul(counts.map_rows as u64, map_row)?,
@@ -542,31 +528,28 @@ pub(super) fn placement_plan_record_bytes(rows: usize) -> io::Result<u64> {
         65536,
     )
 }
-/// The coordinates kept from a placement: by slot while they are derived and
-/// by stream once they are kept, an entry in each map for a stream, its
-/// name, and a triple for every piece in a Vec that doubles. Never less
-/// than [`coordinate_map_bytes`] finds in what is kept.
+/// Only a stream with desired runs can keep a piece. `Coordinates` holds
+/// one compact index, a separate list of non-empty names and a flat list
+/// of pieces. Allow for growth, sorting the index, and the small initial
+/// allocations of all three vectors.
 pub(super) fn placement_coordinates_bytes(
     streams: usize,
     name_units: usize,
     pieces: usize,
 ) -> io::Result<u64> {
-    let piece = mem::size_of::<(u64, u64, u64)>() as u64;
-    // A Vec that holds anything holds four at least.
-    let stream = add(
-        add(
-            node::<usize, Vec<(u64, u64, u64)>>()?,
-            node::<StreamKey, Vec<(u64, u64, u64)>>()?,
-        )?,
-        4 * piece,
+    let entry = mem::size_of::<placeholders::CoordinateEntry>() as u64;
+    let entries = mul(streams as u64, 3 * entry)?;
+    let names = mul(
+        streams.min(name_units) as u64,
+        3 * mem::size_of::<Vec<u16>>() as u64,
     )?;
-    let piece = 3 * piece;
+    let pieces = mul(pieces as u64, 3 * mem::size_of::<(u64, u64, u64)>() as u64)?;
     add(
+        add(entries, names)?,
         add(
-            mul(streams as u64, stream)?,
-            mul(name_units as u64, 2 * mem::size_of::<u16>() as u64)?,
+            mul(name_units as u64, mem::size_of::<u16>() as u64)?,
+            add(pieces, 2 * 65536)?,
         )?,
-        add(mul(pieces as u64, piece)?, 2 * 65536)?,
     )
 }
 pub(super) fn value_bytes(value: &serde_json::Value) -> io::Result<u64> {
@@ -738,26 +721,29 @@ mod workspace_tests {
         // record: 4.5 GB were prepaid for the index, 8,192 bytes a row.
         let counts = PlacementIndex {
             streams: 500_003,
+            streams_with_runs: 50_000,
             ranges: 50_004,
             map_rows: 0,
             map_name_units: 0,
         };
-        let index = placement_index_bytes(&counts).unwrap();
-        assert!(index < 128 * MIB, "{index}");
-        // Never less than the structures: for a stream an entry of the map
-        // of runs (a slot number and a Vec) and its slot in the order of
-        // work, for a run the run and its pair.
+        let index = placement_index_bytes(&counts, None).unwrap();
+        assert!(index < 24 * MIB, "{index}");
+        // One slot per stream, a map entry per populated stream, and
+        // the run and its pair per range.
         assert!(
-            index > 500_003 * (8 + 24 + 8) + 50_004 * (32 + 16),
+            index > 500_003 * 8 + 50_000 * (8 + 24) + 50_004 * (32 + 16),
             "{index}"
         );
         // A row of a coordinate map is a JSON object, and a unit of a name
         // a JSON number.
-        let with_maps = placement_index_bytes(&PlacementIndex {
-            map_rows: 1000,
-            map_name_units: 8000,
-            ..counts
-        })
+        let with_maps = placement_index_bytes(
+            &PlacementIndex {
+                map_rows: 1000,
+                map_name_units: 8000,
+                ..counts
+            },
+            None,
+        )
         .unwrap();
         assert!(with_maps >= index + 1000 * (11 * 56 + 64) + 8000 * 64);
         // The sweeps: an extent of 32 bytes for a mapping and for a run, in
@@ -777,10 +763,11 @@ mod workspace_tests {
 
     #[test]
     fn what_a_placement_keeps_fits_what_was_reserved_for_it() {
-        // Streams of no piece, of one (a Vec then holds four), of several;
-        // some of them named.
-        let mut kept = BTreeMap::new();
-        for slot in 0..2000usize {
+        // Exercise the actual index and its sort, including names and
+        // streams that never acquire a retained coordinate.
+        let mut kept = placeholders::Coordinates::new();
+        let (mut pieces, mut units) = (0, 0);
+        for slot in (0..2000usize).rev() {
             let mut ranges = Vec::new();
             for piece in 0..(slot % 11) as u64 {
                 ranges.push((piece * 4096, (slot as u64) << 20, 4096));
@@ -790,18 +777,20 @@ mod workspace_tests {
             } else {
                 Vec::new()
             };
-            kept.insert(
-                StreamKey {
+            units += name_utf16.len();
+            pieces += ranges.len();
+            kept.push(
+                &StreamKey {
                     object_index: slot,
                     name_utf16,
                 },
-                ranges,
-            );
+                &ranges,
+            )
+            .unwrap();
         }
-        let pieces: usize = kept.values().map(Vec::len).sum();
-        let units: usize = kept.keys().map(|key| key.name_utf16.len()).sum();
-        let reserved = placement_coordinates_bytes(kept.len(), units, pieces).unwrap();
-        let held = coordinate_map_bytes(&kept).unwrap();
+        kept.finish().unwrap();
+        let reserved = placement_coordinates_bytes(2000, units, pieces).unwrap();
+        let held = kept.retained_bytes().unwrap();
         assert!(reserved >= held, "{reserved} < {held}");
         // And not many times it.
         assert!(reserved < 3 * held, "{reserved} against {held}");

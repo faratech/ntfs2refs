@@ -1111,6 +1111,66 @@ public static class N2RLabNamedStreams {
             before = Get-ScaleHostStorageSample $guestRoot $fixtureBacking.backing_files $fixtureBacking.volumes
         }
     }
+    $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
+    $captureBaseline = {
+        param($root, $unlock, $junctions, $listingState, $previous, $output)
+        $state = $null
+        $decide = [scriptblock]::Create($listingState)
+        $unlock = [scriptblock]::Create($unlock)
+        # Windows writes its own files into "System Volume Information" when a
+        # volume arrives: the search indexer's IndexerVolumeGuid and, on a
+        # volume with junctions, the mount manager's database. A volume in use
+        # has them already; one made a moment ago gets them when it next
+        # mounts, which would be after it was converted, and the directory's
+        # changed times would show as a difference. So the volume is mounted
+        # afresh first and again only while an expected file is missing.
+        # Two consecutive captures must agree on the Windows files before
+        # we report that the fixture has settled. A Windows
+        # without the search service (Windows Server, unless the feature was
+        # added) never writes the indexer's file, and is not waited for. What
+        # every Windows writes is the storage service's WPSettings.dat, a
+        # few seconds after the volume arrives: an attempt on Windows Server
+        # that did not wait for it had it written under a check.
+        $indexer = [bool](Get-Service -Name WSearch -ErrorAction SilentlyContinue | Where-Object { "$($_.StartType)" -ne 'Disabled' })
+        $required = @('WPSettings.dat')
+        if ($indexer) { $required += 'IndexerVolumeGuid' }
+        if ($junctions) { $required += 'MountPointManagerRemoteDatabase' }
+        $deadline = (Get-Date).AddSeconds(150); $captures = 0
+        $mountAfresh = { $number = (Get-Partition -DriveLetter V).DiskNumber; Set-Disk -Number $number -IsOffline $true; Set-Disk -Number $number -IsOffline $false }
+        & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
+        do {
+            Start-Sleep -Seconds 2
+            & $unlock
+            $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\$output" 2>&1
+            $code = $LASTEXITCODE
+            $captures++
+            if ($code -ne 0) { break }
+            $own = @(Select-String -LiteralPath "$root\$output" -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object { $_.Line })
+            $now = Get-Date
+            $state = & $decide $own $required $previous ($now -ge $deadline) ($now -ge $remount)
+            if ($state.action -eq 'finish') { break }
+            $previous = $state.current
+            if ($state.action -eq 'remount') {
+                & $mountAfresh
+                $remount = (Get-Date).AddSeconds(20)
+                $previous = $null
+            }
+            # A remount always has a new capture, even if it took us past
+            # the deadline. Never use the listing taken before a remount.
+        } while ($true)
+        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer
+            captures = $captures; missing = $state.missing; current = $state.current }
+    }
+    # A whole listing of a large fixture may take longer than the entire
+    # wait for Windows files. Initialize those on the small volume first.
+    # Only the full capture after adding all features is used for comparison.
+    $previousWindowsFiles = ''
+    if ($manyFiles -or 'bigfile' -in $wanted -or 'large-sparse' -in $wanted -or 'full' -in $wanted) {
+        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl'
+        if ($initial.exit -ne 0) { throw "listing the NTFS fixture before population failed (exit $($initial.exit)): $($initial.text)" }
+        if ($initial.settled) { $previousWindowsFiles = $initial.current }
+        $verdict.source.windows_files_initialized = $initial.settled
+    }
     # (lfs2 and ntfs30 are made on the disk just before the run, below.)
     $guestFeatures = @($wanted | Where-Object { $_ -notin $rawFeatures })
     if ($guestFeatures) {
@@ -1158,55 +1218,7 @@ public static class N2RLabNamedStreams {
     # again (the converter's freeze and return are such a remount, and so is
     # the one below); a volume in use is unlocked, so the lab unlocks it.
     $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
-    $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
-    $listed = Invoke-Command -Session $session -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState -ScriptBlock {
-        param($root, $unlock, $junctions, $listingState)
-        $decide = [scriptblock]::Create($listingState)
-        $unlock = [scriptblock]::Create($unlock)
-        # Windows writes its own files into "System Volume Information" when a
-        # volume arrives: the search indexer's IndexerVolumeGuid and, on a
-        # volume with junctions, the mount manager's database. A volume in use
-        # has them already; one made a moment ago gets them when it next
-        # mounts, which would be after it was converted, and the directory's
-        # changed times would show as a difference. So the volume is mounted
-        # afresh first and again only while an expected file is missing.
-        # Two consecutive captures must agree on the Windows files before
-        # we report that the fixture has settled. A Windows
-        # without the search service (Windows Server, unless the feature was
-        # added) never writes the indexer's file, and is not waited for. What
-        # every Windows writes is the storage service's WPSettings.dat, a
-        # few seconds after the volume arrives: an attempt on Windows Server
-        # that did not wait for it had it written under a check.
-        $indexer = [bool](Get-Service -Name WSearch -ErrorAction SilentlyContinue | Where-Object { "$($_.StartType)" -ne 'Disabled' })
-        $required = @('WPSettings.dat')
-        if ($indexer) { $required += 'IndexerVolumeGuid' }
-        if ($junctions) { $required += 'MountPointManagerRemoteDatabase' }
-        $deadline = (Get-Date).AddSeconds(150); $previous = $null; $captures = 0
-        $mountAfresh = { $number = (Get-Partition -DriveLetter V).DiskNumber; Set-Disk -Number $number -IsOffline $true; Set-Disk -Number $number -IsOffline $false }
-        & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
-        do {
-            Start-Sleep -Seconds 2
-            & $unlock
-            $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\manifest-before.jsonl" 2>&1
-            $code = $LASTEXITCODE
-            $captures++
-            if ($code -ne 0) { break }
-            $own = @(Select-String -LiteralPath "$root\manifest-before.jsonl" -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object { $_.Line })
-            $now = Get-Date
-            $state = & $decide $own $required $previous ($now -ge $deadline) ($now -ge $remount)
-            if ($state.action -eq 'finish') { break }
-            $previous = $state.current
-            if ($state.action -eq 'remount') {
-                & $mountAfresh
-                $remount = (Get-Date).AddSeconds(20)
-                $previous = $null
-            }
-            # A remount always has a new capture, even if it took us past
-            # the deadline. Never use the listing taken before a remount.
-        } while ($true)
-        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer
-            captures = $captures; missing = $state.missing }
-    }
+    $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl'
     if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
     Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
     $sourceListingSummary = $listed.text

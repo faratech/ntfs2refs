@@ -505,8 +505,11 @@ the independent source listing's observed object count, logical byte count,
 and unreadable object count. The listing also includes directories and volume
 metadata, so its object count can exceed the number of files requested.
 The source verdict records `baseline_captures`, `windows_files_missing` and
-`windows_files_settled`. A single large capture can take longer than the
-150-second wait. If all expected Windows files are present but there was
+`windows_files_settled`. For large file-count and payload tests the harness
+first gives Windows time to initialize its own files on the small fixture.
+The full listing after population is always the comparison baseline.
+A single large capture can take longer than the 150-second wait.
+If all expected Windows files are present but there was
 no second observation, stability remains unconfirmed. The harness only
 remounts for missing files and always takes a fresh capture after a remount.
 `bigfile` and `full` also record the independent listing counts and worker

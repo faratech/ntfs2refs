@@ -1682,73 +1682,74 @@ impl PrivatePlaceholder {
             // If FSCTL_MOVE_FILE was rejected because the destination clusters
             // became occupied since the phase bitmap snapshot, return
             // ResourceBusy so the planner re-snapshots and re-plans.
-            if let Err(mut err) = capture_destination_windows(Some(move_error)) {
-                if err.kind() == io::ErrorKind::ResourceBusy
-                    && let Some(drift) = err
-                        .get_mut()
-                        .and_then(|cause| cause.downcast_mut::<OccupiedDestination>())
-                {
-                    // The system moves a range cluster by cluster and may
-                    // refuse it part of the way, when a later cluster's
-                    // destination was taken: the clusters before it are then
-                    // where they were sent (lab nz83-zone-fill10: two
-                    // clusters asked for, "Access is denied", the first one
-                    // moved; its old position stayed on record and the final
-                    // comparison refused the run). What the file's mapping
-                    // has at the destination is recorded as moved; the rest
-                    // of the range is as it was.
-                    let capture = if let Some(resource) = &self.state.resource {
-                        resource.capture(&self.file)?
-                    } else {
-                        crate::stream_native::retrieval_capture(&self.file)?
-                    };
-                    let mapping = if self.state.resource.is_some() {
-                        PreparedMapping::from_runs(capture.runs)?
-                    } else {
-                        PreparedMapping::parse(&capture.canonical)?
-                    };
-                    let landed = mapping.landed(starting_vcn, destination_lcn, clusters)?;
-                    if landed != 0 {
-                        let partial = tracked_after(
-                            &self.state.placed,
-                            starting_vcn,
-                            starting_vcn + u64::from(landed),
-                            destination_lcn,
-                            reposition,
-                        )?;
-                        if partial.len() > max_placements {
+            if let Err(mut err) = capture_destination_windows(Some(move_error))
+                && err.kind() == io::ErrorKind::ResourceBusy
+                && let Some(drift) = err
+                    .get_mut()
+                    .and_then(|cause| cause.downcast_mut::<OccupiedDestination>())
+            {
+                // The system moves a range cluster by cluster and may
+                // refuse it part of the way, when a later cluster's
+                // destination was taken: the clusters before it are then
+                // where they were sent (lab nz83-zone-fill10: two
+                // clusters asked for, "Access is denied", the first one
+                // moved; its old position stayed on record and the final
+                // comparison refused the run). What the file's mapping
+                // has at the destination is recorded as moved; the rest
+                // of the range is as it was.
+                let capture = if let Some(resource) = &self.state.resource {
+                    resource.capture(&self.file)?
+                } else {
+                    crate::stream_native::retrieval_capture(&self.file)?
+                };
+                // The next move's proof uses the last complete capture,
+                // including one made after a partial move.
+                self.state.retrieval_extents = capture.runs.len();
+                let mapping = if self.state.resource.is_some() {
+                    PreparedMapping::from_runs(capture.runs)?
+                } else {
+                    PreparedMapping::parse(&capture.canonical)?
+                };
+                let landed = mapping.landed(starting_vcn, destination_lcn, clusters)?;
+                if landed != 0 {
+                    let partial = tracked_after(
+                        &self.state.placed,
+                        starting_vcn,
+                        starting_vcn + u64::from(landed),
+                        destination_lcn,
+                        reposition,
+                    )?;
+                    if partial.len() > max_placements {
+                        return Err(invalid(&format!(
+                            "private reposition split budget exceeded after a move refused part of the way: {} tracked entries > {}",
+                            partial.len(),
+                            max_placements
+                        )));
+                    }
+                    for &(v, l, n) in &partial {
+                        if !mapping.matches(v, l, n)? {
                             return Err(invalid(&format!(
-                                "private reposition split budget exceeded after a move refused part of the way: {} tracked entries > {}",
-                                partial.len(),
-                                max_placements
+                                "after a move of {} refused part of the way ({landed} of {clusters} clusters from VCN {starting_vcn} moved to LCN {destination_lcn}), {n} clusters from VCN {v} are not at LCN {l}: VCN {v} maps to {}",
+                                self.state.path,
+                                mapping.describe(v)
                             )));
                         }
-                        for &(v, l, n) in &partial {
-                            if !mapping.matches(v, l, n)? {
-                                return Err(invalid(&format!(
-                                    "after a move of {} refused part of the way ({landed} of {clusters} clusters from VCN {starting_vcn} moved to LCN {destination_lcn}), {n} clusters from VCN {v} are not at LCN {l}: VCN {v} maps to {}",
-                                    self.state.path,
-                                    mapping.describe(v)
-                                )));
-                            }
-                        }
-                        let memory = self
-                            .resource
-                            .as_ref()
-                            .map(|r| r.reserve_placed(partial.len(), partial.capacity()))
-                            .transpose()?;
-                        self.state.placed = partial;
-                        if let Some(resource) = self.state.resource.as_mut() {
-                            resource.replace_placed_lease(
-                                memory
-                                    .ok_or_else(|| invalid("actual tracked map memory absent"))?,
-                            );
-                        }
                     }
-                    drift.verified_clusters = landed;
-                    self.state.poisoned = false;
-                    return Err(err);
+                    let memory = self
+                        .resource
+                        .as_ref()
+                        .map(|r| r.reserve_placed(partial.len(), partial.capacity()))
+                        .transpose()?;
+                    self.state.placed = partial;
+                    if let Some(resource) = self.state.resource.as_mut() {
+                        resource.replace_placed_lease(
+                            memory.ok_or_else(|| invalid("actual tracked map memory absent"))?,
+                        );
+                    }
                 }
+                drift.verified_clusters = landed;
+                self.state.poisoned = false;
+                return Err(err);
             }
         }
         // After every move the file's whole mapping was read and recorded,

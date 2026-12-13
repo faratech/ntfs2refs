@@ -429,9 +429,8 @@ pub(super) fn evacuation_streamed(
     let rows = count(legacy)?
         .checked_add(count(metadata)?)
         .ok_or_else(|| invalid("evacuation map count overflow"))?;
-    // Both maps, as the listed plan charges them, and the source extents
-    // that may still meet the owned extent being read and the streams'
-    // pages, within a fixed allowance.
+    // Both maps, as the listed plan charges them, and the streams' pages
+    // and cursors. Only one source extent is kept across owners.
     let _maps = payer.reserve(
         (rows as u64)
             .checked_mul(64)

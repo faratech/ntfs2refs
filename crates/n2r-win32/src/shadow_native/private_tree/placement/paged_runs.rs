@@ -632,6 +632,9 @@ impl<'a> RangeSorter<'a> {
 /// it holds: what tells which of them a run took.
 pub(super) fn note_paged(structure: &'static str, ceiling: usize, count: u64) {
     note(structure, || {
+        if ceiling == 0 {
+            return format!("placement: {structure} kept in working storage ({count} of them)");
+        }
         format!("placement: {structure} kept in working storage beyond {ceiling} ({count} of them)")
     });
 }
@@ -671,6 +674,16 @@ pub(super) trait Record: Copy {
     fn decode(bytes: &[u8]) -> Self;
 }
 impl<'a, T: Record> Spilling<'a, T> {
+    /// No prepaid vector. Create the leased record store on the first
+    /// push and release its pages only after the final reader is done.
+    pub(super) fn streamed(
+        source: &'a dyn SpillSource,
+        payer: &'a dyn report_memory::ReportMemoryAccountant,
+        what: &'static str,
+    ) -> Self {
+        Self::new(0, Some(source), Some(payer), what)
+    }
+
     pub(super) fn new(
         ceiling: usize,
         source: Option<&'a dyn SpillSource>,
@@ -874,8 +887,39 @@ fn merge(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::paged_records::test_storage::Directory;
+    use super::super::super::paged_records::{STORE_BYTES, test_storage::Directory};
     use super::*;
+
+    #[test]
+    fn streamed_moves_hold_only_the_store_lease_from_the_first_move_to_the_last_read() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let directory = Directory::new("streamed-moves");
+        let storage = directory.source();
+        let payer = Counted::with_limit(STORE_BYTES);
+        let mut moves = Spilling::streamed(&*storage, &payer, "test moves");
+        assert_eq!(payer.held(), 0);
+        let movement = |i: u64| shadow_evacuation::Move {
+            file_index: i as u32,
+            logical_offset: 0,
+            source_offset: i * 4096,
+            destination_offset: (i + 5000) * 4096,
+            length: 4096,
+            starting_vcn: 0,
+            destination_lcn: i + 5000,
+            clusters: 1,
+        };
+        for i in 0..3001 {
+            moves.push(movement(i)).unwrap();
+            assert!(moves.stored());
+            assert!(moves.held.is_empty());
+        }
+        assert_eq!(payer.held(), STORE_BYTES);
+        for i in [0, 1023, 1024, 3000] {
+            assert_eq!(moves.get(i).unwrap(), movement(i as u64));
+        }
+        drop(moves);
+        assert_eq!(payer.held(), 0);
+    }
 
     struct Rng(u64);
     impl Rng {

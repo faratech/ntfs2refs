@@ -3733,10 +3733,16 @@ fn run_domain_inner(
                 Some(stream) => stream,
                 None => &owners_listed,
             };
-            let mut moves = paged_runs::Spilling::new(
-                limits.desired,
-                storage.as_deref(),
-                payer.as_deref(),
+            // The workspace of the streamed planner is returned as soon
+            // as it finishes. The moves outlive it, so use the store's
+            // separately leased pages from the first move.
+            let mut moves = paged_runs::Spilling::streamed(
+                storage
+                    .as_deref()
+                    .ok_or_else(|| invalid("streamed evacuation storage absent"))?,
+                payer
+                    .as_deref()
+                    .ok_or_else(|| invalid("streamed evacuation payer absent"))?,
                 "planned evacuation moves",
             );
             let mut required = 0usize;
@@ -3775,11 +3781,7 @@ fn run_domain_inner(
             counters.owned_intersecting_desired = plan.owned_meeting_source;
             if moves.stored() {
                 counters.paged_evacuation_moves = moves.len();
-                paged_runs::note_paged(
-                    "planned evacuation moves",
-                    limits.desired,
-                    moves.len() as u64,
-                );
+                paged_runs::note_paged("planned evacuation moves", 0, moves.len() as u64);
             }
             if required >= remaining {
                 return Err(refuse(

@@ -81,6 +81,20 @@ pub(super) fn budget(
     // that is known: no smaller than what the volume wants, whatever is
     // free. What is beyond the free memory comes from the page file.
     let ram = ram.max(n2r_win32::resource_native::memory_wanted());
+    let result = budget_layout(ram, scratch)?;
+    available.validate_budget(result)?;
+    // One stream's complete mapping may have as many extents as leave the
+    // largest reservation made for it (32 copies of its pages) within a
+    // sixty-fourth of the memory budget; never fewer than the fixed 65,536.
+    n2r_win32::stream_layout::raise_complete_extent_limit(
+        usize::try_from(ram / 65_536).unwrap_or(usize::MAX),
+    );
+    Ok(result)
+}
+
+/// Only the shape of an admission. The live availability check and changes
+/// to the process-wide limits belong to `budget`.
+pub(super) fn budget_layout(ram: u64, scratch: u64) -> Result<ResourceBudget> {
     let page = (ram / 512).clamp(256, n2r_win32::tree_resources::METADATA_PAGE_BYTES as u64) as u32;
     let result = ResourceBudget {
         schema_version: 1,
@@ -92,13 +106,6 @@ pub(super) fn budget(
         handle_slots: ram / 1024,
     };
     result.validate()?;
-    available.validate_budget(result)?;
-    // One stream's complete mapping may have as many extents as leave the
-    // largest reservation made for it (32 copies of its pages) within a
-    // sixty-fourth of the memory budget; never fewer than the fixed 65,536.
-    n2r_win32::stream_layout::raise_complete_extent_limit(
-        usize::try_from(ram / 65_536).unwrap_or(usize::MAX),
-    );
     Ok(result)
 }
 

@@ -464,9 +464,55 @@ fn read_in(
         "the check's working directory is not on the working volume"
     );
     let records = file_record_count(source)?;
-    match read(source, resources, available, directory, &arena, records) {
-        Ok(report) => Ok(Ok(report)),
-        Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => Err(error),
+    let reading = read(source, resources, available, directory, &arena, records);
+    // All inspection readers have gone. Release the arena before asking
+    // whether Windows can also fund the next phase. Charging both at once
+    // caused full re-reads of an idle two-million-file volume.
+    drop(arena);
+    finish_reading(reading, |(wanted, projection)| {
+        n2r_win32::resource_native::want_memory(wanted);
+        let admitted = super::resource::budget(available, resources.scratch_bytes, 0)
+            .with_context(|| {
+                format!(
+                    "checking the conversion budget after inspecting disk {} partition {} in {}",
+                    source.binding.disk_number,
+                    source.binding.identity.partition_number,
+                    directory.display()
+                )
+            })?;
+        ensure!(
+            admitted == projection,
+            "conversion budget changed after inspection"
+        );
+        Ok(())
+    })
+}
+
+type ProjectedBudget = (u64, ResourceBudget);
+
+fn finish_reading(
+    reading: Result<(Report, Option<ProjectedBudget>)>,
+    admit: impl FnOnce(ProjectedBudget) -> Result<()>,
+) -> Result<std::result::Result<Report, Failure>> {
+    match reading {
+        Ok((report, projection)) => {
+            if let Some(projection) = projection {
+                // A resource refusal is an error of the check itself. It
+                // cannot be confirmed by reading the source again.
+                admit(projection)?;
+            }
+            Ok(Ok(report))
+        }
+        Err(error)
+            if crate::artifact_arena::is_scratch_capacity_error(&error)
+                || error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+                }) =>
+        {
+            Err(error)
+        }
         Err(error) => Ok(Err(Failure {
             decided: error.chain().any(n2r_win32::refusal::is_refusal),
             text: format!("{error:#}"),
@@ -481,7 +527,7 @@ fn read(
     directory: &Path,
     arena: &ArtifactArena,
     records: u64,
-) -> Result<Report> {
+) -> Result<(Report, Option<ProjectedBudget>)> {
     let binding = source.binding.clone();
     let mut events = Vec::new();
     let mut report = Report::default();
@@ -742,21 +788,23 @@ fn read(
         .try_into()
         .ok()
         .context("the inspection's checksum is not 32 bytes")?;
-    // A run that fits itself to the machine is sized by this volume from
-    // here on: the conversion's admission uses the new budget. The
-    // existing observation was read under the original resource owner.
-    let conversion_resources = if n2r_win32::resource_native::memory_fits_the_machine() {
-        n2r_win32::resource_native::want_memory(crate::run_memory::ledger_needed(
-            raw.file_count(),
-            files,
-            directories,
-            streams,
-            runs,
-        ));
-        super::resource::budget(available, resources.scratch_bytes, 0)?
+    // Predict the conversion's counts with its own budget, leaving the
+    // inspection on its original ledger. A changing or incomplete reading
+    // must not raise the next reading's minimum memory requirement.
+    let projection = if n2r_win32::resource_native::memory_fits_the_machine() {
+        let wanted =
+            crate::run_memory::ledger_needed(raw.file_count(), files, directories, streams, runs);
+        Some((
+            wanted,
+            super::resource::budget_layout(
+                resources.ram_bytes.max(wanted),
+                resources.scratch_bytes,
+            )?,
+        ))
     } else {
-        resources
+        None
     };
+    let conversion_resources = projection.map_or(resources, |(_, budget)| budget);
     // As the run admits it (`PagedObservationRequest`): on what it holds.
     let admission = SourceResourceAdmission::new_held(
         sha,
@@ -1043,7 +1091,7 @@ fn read(
     report.estimate = Some(estimate);
     laps.end("the volume's conditions");
     report.laps = laps.done;
-    Ok(report)
+    Ok((report, projection))
 }
 
 fn mib(bytes: u64) -> String {
@@ -1238,6 +1286,35 @@ mod tests {
             volume_free_bytes: 20 << 30,
             room_needed_bytes: room_needed(64 << 30, 0),
         }
+    }
+
+    #[test]
+    fn memory_pressure_is_not_a_reason_to_repeat_a_source_reading() {
+        let wanted = 805 << 20;
+        let projected = super::super::resource::budget_layout(wanted, 100 << 30).unwrap();
+        let failed = finish_reading(
+            Ok((Report::default(), Some((wanted, projected)))),
+            |(minimum, plan)| {
+                assert_eq!(minimum, plan.ram_bytes);
+                anyhow::bail!("insufficient commit after releasing the inspection")
+            },
+        )
+        .unwrap_err();
+        assert!(failed.to_string().contains("insufficient commit"));
+        let exhausted = std::io::Error::new(std::io::ErrorKind::OutOfMemory, "inspection memory");
+        assert!(finish_reading(Err(exhausted.into()), |_| panic!()).is_err());
+        let transient = finish_reading(Err(anyhow::anyhow!("inconsistent source")), |_| panic!())
+            .unwrap()
+            .unwrap_err();
+        assert!(!transient.decided);
+        assert_eq!(transient.text, "inconsistent source");
+        // Explicit limits use the inspection's original, already validated
+        // budget. There is no projected increase to publish.
+        assert!(
+            finish_reading(Ok((Report::default(), None)), |_| panic!())
+                .unwrap()
+                .is_ok()
+        );
     }
 
     #[test]

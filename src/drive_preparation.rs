@@ -64,19 +64,11 @@ pub(super) fn run(
     let logged = observer.native_events("ntfs-prealignment-plan", &mut events);
     let plan = planned?;
     logged?;
-    // Reserve transient JSON/observer copies before reading the bounded row.
-    {
-        let _ram = arena.reserve_ram(
-            resources
-                .max_row_bytes
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(1024 * 1024))
-                .context("prealignment summary RAM overflow")?,
-        )?;
+    plan.with_summary(|summary| {
         observer.note(&serde_json::json!({"phase":"ntfs-prealignment-plan",
-            "plan":plan.summary()?, "source_admission":false,
-            "logical_payload_reads_may_have_occurred":true}))?;
-    }
+            "plan":summary, "source_admission":false,
+            "logical_payload_reads_may_have_occurred":true}))
+    })?;
     let free = n2r_win32::resource_native::observe_available_resources(&root)?;
     ensure!(
         free.scratch_available_bytes
@@ -112,13 +104,7 @@ pub(super) fn run(
     logged?;
     outcome.execution().revalidate()?;
     {
-        let _ram = arena.reserve_ram(
-            resources
-                .max_row_bytes
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(1024 * 1024))
-                .context("prealignment summary RAM overflow")?,
-        )?;
+        let _ram = arena.reserve_ram(outcome.execution().summary_workspace()?)?;
         observer.note(&serde_json::json!({"phase":"ntfs-prealignment-execution",
             "execution":outcome.execution().summary(), "source_admission":false}))?;
     }

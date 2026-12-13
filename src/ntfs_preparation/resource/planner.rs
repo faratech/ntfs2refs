@@ -749,8 +749,13 @@ impl PreparationPlan {
     pub(crate) fn metadata_sha256(&self) -> &str {
         &self.metadata_sha256
     }
-    pub(crate) fn summary(&self) -> Result<serde_json::Value> {
-        self.facts.get(0)
+    pub(crate) fn with_summary<T>(
+        &self,
+        read: impl FnOnce(serde_json::Value) -> Result<T>,
+    ) -> Result<T> {
+        let workspace = super::summary_workspace(self.facts.record_bytes(0)?)?;
+        let _ram = self.artifact_arena().reserve_ram(workspace)?;
+        read(self.facts.get(0)?)
     }
     pub(crate) fn move_hint(&self, ordinal: u64) -> Result<Move> {
         self.moves.get(ordinal)

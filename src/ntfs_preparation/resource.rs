@@ -17,6 +17,23 @@ use anyhow::{Result, ensure};
 use n2r_win32::{NativeEvent, general_layout::GeneralDiskBinding, tree_resources::ResourceBudget};
 use std::path::Path;
 
+// The summaries have a fixed number of counters and pins. Keep the
+// observer's framing allowance and fund the variable strings, decoded JSON
+// and transient copies by what is actually in this plan or receipt.
+fn summary_workspace(variable_bytes: u64) -> Result<u64> {
+    variable_bytes
+        .checked_mul(8)
+        .and_then(|bytes| bytes.checked_add(1 << 20))
+        .ok_or_else(|| anyhow::anyhow!("prealignment summary RAM overflow"))
+}
+
+#[test]
+fn summaries_fund_their_own_bytes_and_refuse_overflow() {
+    assert_eq!(summary_workspace(2048).unwrap(), (1 << 20) + 8 * 2048);
+    assert!(summary_workspace(u64::MAX / 8).is_err());
+    assert!(summary_workspace(u64::MAX).is_err());
+}
+
 fn create_child(arena: &ArtifactArena, path: &Path) -> Result<std::fs::File> {
     use anyhow::Context;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};

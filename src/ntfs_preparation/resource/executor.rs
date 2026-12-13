@@ -65,6 +65,19 @@ pub(crate) struct PreparationExecution {
     _control_memory: ArenaRamLease,
 }
 impl PreparationExecution {
+    pub(crate) fn summary_workspace(&self) -> Result<u64> {
+        let reason = self
+            .stop
+            .as_ref()
+            .map_or(0, |stop| stop.reason.len() as u64);
+        super::summary_workspace(
+            self.receipts
+                .summary_path_bytes()?
+                .checked_add(reason)
+                .context("NTFS execution summary size overflow")?,
+        )
+    }
+
     pub(crate) fn revalidate(&self) -> Result<()> {
         self.receipts.revalidate()?;
         self.seal.revalidate()
@@ -232,7 +245,7 @@ fn run(
     // Windows volume it ran for an hour (141,955 moves, 51.3 GB) under the
     // words of the step before it, "close inspection" (2026-12-08).
     n2r_win32::perf::step("NTFS: move files into place");
-    let planned_bytes = plan.summary()?["proposed_move_bytes"].as_u64();
+    let planned_bytes = plan.with_summary(|summary| Ok(summary["proposed_move_bytes"].as_u64()))?;
     println!(
         "Moving {} range(s) of files{} to where the new file system leaves them in place: what stays in place is not copied to the recovery storage.",
         plan.move_count(),

@@ -2304,6 +2304,41 @@ pub fn preflight_resource_input_domain(
     )
 }
 
+#[derive(Default)]
+struct PayloadSizes {
+    logical: u64,
+    storage: u64,
+}
+
+impl PayloadSizes {
+    fn include(
+        &mut self,
+        length: u64,
+        sparse: Option<&crate::sparse_layout::SparseLayout>,
+        resource: bool,
+        partition: u64,
+    ) -> io::Result<()> {
+        let bytes = streams::storage_bytes(length, sparse, resource)?;
+        let logical = self
+            .logical
+            .checked_add(length)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| invalid("private tree logical length overflow"))?;
+        let storage = self
+            .storage
+            .checked_add(bytes)
+            .ok_or_else(|| invalid("private tree allocation length overflow"))?;
+        if storage > partition {
+            return Err(invalid(&format!(
+                "private tree needs {storage} payload bytes on a {partition}-byte partition ({logical} logical bytes)"
+            )));
+        }
+        self.logical = logical;
+        self.storage = storage;
+        Ok(())
+    }
+}
+
 fn preflight_input_domain(
     input: &impl InputDomain,
     partition_bytes: u64,
@@ -2413,7 +2448,7 @@ fn preflight_input_domain(
     let mut names = BTreeSet::new();
     let mut directories = BTreeSet::new();
     let mut directory_count = 0usize;
-    let mut total = 0u64;
+    let mut sizes = PayloadSizes::default();
     for index in 0..input.len() {
         let owner = input.object(index)?;
         let item = owner.input();
@@ -2452,21 +2487,25 @@ fn preflight_input_domain(
         } else {
             descriptor(item.security)?;
         }
+        let mut account = |length, sparse, stream: &[u16]| {
+            sizes.include(length, sparse, resource_admission.is_some(), partition_bytes)
+                .map_err(|error| io::Error::new(error.kind(), format!(
+                    "shadow capacity preflight of object {index} at {resource_root}{}{}: {error}",
+                    item.components.join("\\"),
+                    if stream.is_empty() { String::new() } else { format!(":{}", String::from_utf16_lossy(stream)) }
+                )))
+        };
         if item.directory {
             if item.logical_length() != 0 {
                 return Err(invalid("directory has payload"));
             }
             directory_count += 1;
         } else {
-            total = total
-                .checked_add(item.logical_length())
-                .ok_or_else(|| invalid("private tree length overflow"))?;
+            account(item.logical_length(), item.sparse, &[])?;
         }
         // A directory's named streams are counted as a file's.
         for named in &item.named_streams {
-            total = total
-                .checked_add(named.expected_length)
-                .ok_or_else(|| invalid("private stream total overflow"))?;
+            account(named.expected_length, named.sparse, named.name_utf16)?;
         }
     }
     if let Some(admission) = admission {
@@ -2485,10 +2524,9 @@ fn preflight_input_domain(
         )?;
         admission.validate_constructor_metadata(&DomainMetadata(input))?;
     }
-    if total > partition_bytes
-        || (admission.is_none()
-            && resource_admission.is_none()
-            && (directory_count > 256 || input.len() - directory_count > 1024))
+    if admission.is_none()
+        && resource_admission.is_none()
+        && (directory_count > 256 || input.len() - directory_count > 1024)
     {
         return Err(invalid("private tree geometry or object budget exceeded"));
     }
@@ -2497,7 +2535,7 @@ fn preflight_input_domain(
         files: input.len() - directory_count,
         directories: directory_count,
         data_streams: stream_count,
-        logical_bytes: total,
+        logical_bytes: sizes.logical,
         preflight_index_bytes: preflight_plan.as_ref().map(|plan| plan.preflight_bytes),
         source_ranges: preflight_plan.as_ref().map(|plan| plan.source_ranges),
         system_payload: system_payloads::validate_input_domain(input, |_| false)?,
@@ -3290,6 +3328,108 @@ pub(super) fn private_descriptor() -> io::Result<Vec<u8>> {
         LocalFree(sd);
     }
     result
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::sparse_layout::{LogicalRange, SparseLayout};
+
+    #[test]
+    fn a_dense_file_and_a_sparse_one_can_have_more_logical_bytes_than_the_partition() {
+        let partition = 100 << 30;
+        let length = 60 << 30;
+        let mut layout = SparseLayout::from_allocated(
+            length,
+            length,
+            vec![
+                LogicalRange {
+                    offset: 0,
+                    length: 1 << 20,
+                },
+                LogicalRange {
+                    offset: length - (1 << 20),
+                    length: 1 << 20,
+                },
+            ],
+        )
+        .unwrap();
+        let mut sizes = PayloadSizes::default();
+        sizes.include(length, None, true, partition).unwrap();
+        assert!(sizes.include(length, None, true, partition).is_err());
+        assert!(
+            sizes
+                .include(length, Some(&layout), false, partition)
+                .is_err()
+        );
+        sizes
+            .include(length, Some(&layout), true, partition)
+            .unwrap();
+        assert_eq!(sizes.logical, 120 << 30);
+        assert_eq!(sizes.storage, length + (2 << 20));
+        assert!(sizes.include(40 << 30, None, true, partition).is_err());
+        layout.holes.clear();
+        assert!(
+            sizes
+                .include(length, Some(&layout), true, partition)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_sparse_named_stream_needs_valid_islands_and_a_representable_logical_total() {
+        let cluster = crate::target_cluster::bytes();
+        let length = 5 * cluster - 1;
+        let layout = SparseLayout::from_allocated(
+            length,
+            length,
+            vec![LogicalRange {
+                offset: 4 * cluster,
+                length: cluster,
+            }],
+        )
+        .unwrap();
+        let mut sizes = PayloadSizes::default();
+        sizes.include(length, Some(&layout), true, cluster).unwrap();
+        assert_eq!(sizes.storage, cluster);
+        assert!(sizes.include(1, None, true, cluster).is_err());
+        assert!(
+            sizes
+                .include(i64::MAX as u64, None, true, u64::MAX)
+                .is_err()
+        );
+        let digest = crate::content_digest::of(&vec![0; length as usize]);
+        let mut file = Input {
+            components: &["file".into()],
+            additional_names: &[],
+            directory: false,
+            times: [0; 4],
+            attributes: 32,
+            security: &[],
+            expected_api_security: None,
+            extended_attributes: None,
+            reparse: None,
+            case_sensitive: None,
+            payload: &[],
+            expected_length: Some(0),
+            expected_sha256: None,
+            source_offset: None,
+            source_runs: Vec::new(),
+            sparse: None,
+            named_streams: vec![super::super::NamedStreamInput {
+                name_utf16: &[65],
+                expected_length: length,
+                expected_sha256: Some(&digest),
+                source_offset: None,
+                source_runs: vec![],
+                sparse: Some(&layout),
+            }],
+        };
+        streams::validate_resource(std::slice::from_ref(&file), cluster, 2).unwrap();
+        assert!(streams::validate(std::slice::from_ref(&file), cluster).is_err());
+        file.named_streams[0].sparse = None;
+        assert!(streams::validate_resource(&[file], cluster, 2).is_err());
+    }
 }
 
 #[cfg(test)]

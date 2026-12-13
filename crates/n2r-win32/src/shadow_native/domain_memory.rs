@@ -7,6 +7,49 @@ use super::*;
 pub(super) struct InputPlan {
     pub source_ranges: usize,
     pub preflight_bytes: u64,
+    workspace_bytes: u64,
+    has_links: bool,
+}
+
+/// Keep the scalar ranges and the workspace for the current object paid
+/// throughout preflight. A walk with no additional links needs no name
+/// tree here. A constructor checks every canonical name as well.
+pub(super) struct Preflight<'a> {
+    _memory: Box<dyn report_memory::ReportMemoryLease>,
+    pub sorted: Option<spill_sort::SpillSort<'a>>,
+}
+
+impl InputPlan {
+    pub(super) fn reserve<'a>(
+        &self,
+        payer: &'a dyn report_memory::ReportMemoryAccountant,
+        constructor: bool,
+    ) -> io::Result<Preflight<'a>> {
+        let workspace = add(self.workspace_bytes, payer.lease_heap_bytes())?;
+        if !constructor && !self.has_links {
+            return Ok(Preflight {
+                _memory: payer.reserve(workspace)?,
+                sorted: None,
+            });
+        }
+        let full = add(self.preflight_bytes, payer.lease_heap_bytes())?;
+        match payer.reserve_if_room(full) {
+            Ok(lease) => Ok(Preflight {
+                _memory: lease,
+                sorted: None,
+            }),
+            Err(_) => match payer.spill_source() {
+                Some(source) => Ok(Preflight {
+                    _memory: payer.reserve(workspace)?,
+                    sorted: Some(spill_sort::SpillSort::new(payer, source)?),
+                }),
+                None => Ok(Preflight {
+                    _memory: payer.reserve(full)?,
+                    sorted: None,
+                }),
+            },
+        }
+    }
 }
 fn add(a: u64, b: u64) -> io::Result<u64> {
     a.checked_add(b)
@@ -64,20 +107,27 @@ fn path_heap(path: &[String]) -> io::Result<u64> {
 }
 pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
     let mut source_ranges = 0usize;
-    let mut preflight = add(4096, TREES_IN_FLIGHT)?;
+    let mut paths = 0;
+    let mut largest_key = 0;
+    let mut stream_names = 0;
+    let mut has_links = false;
     let folded_node = node(mem::size_of::<String>(), 0)?;
     for index in 0..input.len() {
         let owner = input.object(index)?;
         let item = owner.input();
+        has_links |= !item.additional_names.is_empty();
         source_ranges = source_ranges
             .checked_add(usize::from(item.source_offset.is_some()))
             .and_then(|n| n.checked_add(item.source_runs.len()))
             .ok_or_else(|| invalid("source range index count overflow"))?;
         for path in hard_links::paths(&item) {
-            // The path's key and its entry, twice: a directory's key is
-            // kept in the set of names and in the set of directories.
+            // Only directories also have an entry in the parent index.
             let folded = folded_key(joined(path))?;
-            preflight = add(preflight, mul(add(folded, folded_node)?, 2)?)?;
+            largest_key = largest_key.max(folded);
+            paths = add(
+                paths,
+                mul(add(folded, folded_node)?, 1 + u64::from(item.directory))?,
+            )?;
         }
         // Named-stream validation retains only this bounded object's names.
         let mut names = 0u64;
@@ -91,15 +141,22 @@ pub(super) fn input_plan(input: &impl InputDomain) -> io::Result<InputPlan> {
                 )?,
             )?;
         }
-        preflight = add(preflight, names)?;
+        stream_names = stream_names.max(names);
     }
     let scalar = mul(
         source_ranges as u64,
         (mem::size_of::<(u64, u64)>() as u64) * 2,
     )?;
+    // Includes the previous sorted key, the next key and its parent.
+    let workspace_bytes = add(
+        add(scalar, stream_names)?,
+        add(4096 + TREES_IN_FLIGHT, mul(largest_key, 3)?)?,
+    )?;
     Ok(InputPlan {
         source_ranges,
-        preflight_bytes: add(preflight, scalar)?,
+        preflight_bytes: add(workspace_bytes, paths)?,
+        workspace_bytes,
+        has_links,
     })
 }
 

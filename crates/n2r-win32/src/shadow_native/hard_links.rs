@@ -91,6 +91,18 @@ impl Names {
     }
 }
 
+/// The constructor and the initial walk already have a preflight lease.
+/// A later metadata pass can need an independent validation on a new
+/// observation, and then uses its own payer.
+pub(super) enum NamespaceCheck<'a> {
+    Prepaid,
+    Sorted {
+        sort: spill_sort::SpillSort<'a>,
+        parents_first: bool,
+    },
+    Accounted(&'a dyn report_memory::ReportMemoryAccountant),
+}
+
 /// [`validate_resource_domain`], made once for an input that is held.
 ///
 /// The validation decodes every object of the domain two or three times,
@@ -109,6 +121,7 @@ pub(super) fn validate_resource_domain_once(
     maximum_names: usize,
     root: &str,
     names: Names,
+    check: NamespaceCheck<'_>,
 ) -> io::Result<()> {
     let memo = input.input_digest_memo();
     let passed_for = memo_scope(&[
@@ -116,14 +129,146 @@ pub(super) fn validate_resource_domain_once(
         &(maximum_names as u64).to_le_bytes(),
         root.as_bytes(),
     ]);
-    if memo.and_then(|memo| memo.get_keyed(names.passed_key())) == Some(passed_for) {
+    // A previous hard-link pass does not prove the constructor's additional
+    // requirement that each canonical parent preceded its children.
+    if !matches!(
+        check,
+        NamespaceCheck::Sorted {
+            parents_first: true,
+            ..
+        }
+    ) && memo.and_then(|memo| memo.get_keyed(names.passed_key())) == Some(passed_for)
+    {
         return Ok(());
     }
-    validate_resource_domain(input, maximum_names, root, |part| names.valid(part))?;
+    let in_memory =
+        || validate_resource_domain(input, maximum_names, root, |part| names.valid(part));
+    match check {
+        NamespaceCheck::Prepaid => in_memory()?,
+        NamespaceCheck::Sorted {
+            sort,
+            parents_first,
+        } => {
+            validate_sorted(input, maximum_names, root, names, sort, parents_first)?;
+        }
+        NamespaceCheck::Accounted(payer) => {
+            if input.any(|item| !item.additional_names.is_empty())? {
+                let mut paid = domain_memory::input_plan(input)?.reserve(payer, false)?;
+                match paid.sorted.take() {
+                    Some(sort) => validate_sorted(input, maximum_names, root, names, sort, false)?,
+                    None => in_memory()?,
+                }
+            }
+        }
+    }
     if let Some(memo) = memo {
         memo.set_keyed(names.passed_key(), passed_for);
     }
     Ok(())
+}
+
+// Use the complete folded path, as in the in-memory sets. A length prefix
+// keeps a key and its tag distinct from a longer path beginning with it.
+// All definitions of a path sort before the references to that parent.
+const DEFINITION: u8 = 0;
+const PARENT: u8 = 1;
+
+fn path_key(path: &[String], tag: u8) -> Vec<u8> {
+    let folded = crate::shadow_names::conservative_path_key(path);
+    let mut key = Vec::with_capacity(folded.len() + 9);
+    key.extend_from_slice(&(folded.len() as u64).to_be_bytes());
+    key.extend_from_slice(folded.as_bytes());
+    key.push(tag);
+    key
+}
+
+#[derive(Default)]
+struct SortedNames {
+    last: Option<(Vec<u8>, usize, bool)>,
+}
+
+impl SortedNames {
+    fn check(&mut self, key: &[u8], payload: &[u8], root: &str) -> io::Result<()> {
+        let (tag, path) = key
+            .split_last()
+            .and_then(|(tag, key)| {
+                key.split_first_chunk::<8>()
+                    .map(|(len, text)| (tag, len, text))
+            })
+            .filter(|(_, len, text)| u64::from_be_bytes(**len) == text.len() as u64)
+            .map(|(tag, _, text)| (*tag, text))
+            .ok_or_else(|| invalid("malformed sorted constructor path"))?;
+        let (index, flag): (usize, bool) =
+            serde_json::from_slice(payload).map_err(io::Error::other)?;
+        let same = self
+            .last
+            .as_ref()
+            .filter(|(held, _, _)| held.as_slice() == path);
+        match tag {
+            DEFINITION => {
+                if let Some((_, other, _)) = same {
+                    return Err(invalid(&format!(
+                        "shadow preflight: objects {other} and {index} collide at {root}{}",
+                        String::from_utf8_lossy(path)
+                    )));
+                }
+                self.last = Some((path.to_vec(), index, flag));
+            }
+            PARENT => {
+                if !same
+                    .is_some_and(|(_, parent, directory)| *directory && (!flag || *parent < index))
+                {
+                    return Err(invalid(&format!(
+                        "shadow preflight: object {index} has a missing, non-directory or out-of-order parent {root}{}",
+                        String::from_utf8_lossy(path)
+                    )));
+                }
+            }
+            _ => return Err(invalid("malformed sorted constructor path role")),
+        }
+        Ok(())
+    }
+}
+
+/// A bounded alternative to holding every name and directory in two trees.
+/// Canonical paths must be parent-first when constructing. Additional names
+/// are created later and can use any directory in the complete input.
+fn validate_sorted(
+    input: &impl InputDomain,
+    maximum_names: usize,
+    root: &str,
+    names: Names,
+    mut sort: spill_sort::SpillSort<'_>,
+    parents_first: bool,
+) -> io::Result<()> {
+    let mut seen = 0usize;
+    let mut linked = false;
+    input.for_each(|index, item| {
+        count(item)?;
+        // The hard-link name budget applies to a domain with additional
+        // names, just as in validate_domain_inner. Canonical-only trees are
+        // already bounded by the admitted object count.
+        linked |= !item.additional_names.is_empty();
+        for (ordinal, path) in paths(item).enumerate() {
+            if (linked && seen >= maximum_names) || !resource_path_valid(root, path)
+                || path.iter().any(|part| !names.valid(part))
+                || (!item.additional_names.is_empty()
+                    && path.first().is_some_and(|part| part == "System Volume Information"))
+            {
+                return Err(invalid(&format!(
+                    "shadow preflight: invalid path or hard-link capacity for object {index} at {root}{}", path.join("\\")
+                )));
+            }
+            seen = seen.checked_add(1).ok_or_else(|| invalid("shadow name count overflow"))?;
+            sort.push(&path_key(path, DEFINITION), &(index, item.directory))?;
+            if let Some((_, parent)) = path.split_last() {
+                sort.push(&path_key(parent, PARENT), &(index, parents_first && ordinal == 0))?;
+            }
+        }
+        Ok(())
+    })?;
+    let mut state = SortedNames::default();
+    sort.visit(|key, value| state.check(key, value, root))
 }
 fn validate_domain_inner(
     input: &impl InputDomain,
@@ -178,6 +323,177 @@ fn validate_domain_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use crate::shadow_native::report_memory::{
+        ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource, test_payer::Counted,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct Source(PathBuf, Arc<AtomicUsize>);
+    struct Paid(Counted, Source);
+    struct WorkFile(PathBuf);
+    impl SpillFile for WorkFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn page_budget(&self) -> crate::metadata_pages::PageBudget {
+            crate::metadata_pages::PageBudget {
+                max_page_bytes: 65536,
+                max_records_per_page: 1024,
+                max_records: 1 << 20,
+                max_pages: 1 << 20,
+                max_file_bytes: 1 << 30,
+            }
+        }
+        fn extend(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn close(self: Box<Self>, digest: &str) -> io::Result<()> {
+            assert_eq!(digest.len(), 64);
+            Ok(())
+        }
+    }
+    impl SpillSource for Source {
+        fn create(&self) -> io::Result<Box<dyn SpillFile>> {
+            let id = self.1.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(WorkFile(self.0.join(format!("{id}.pages")))))
+        }
+    }
+    impl ReportMemoryAccountant for Paid {
+        fn reserve(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+            self.0.reserve(bytes)
+        }
+        fn reserve_if_room(&self, _: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+            Err(io::Error::other("exercise the working-storage path"))
+        }
+        fn spill_source(&self) -> Option<Box<dyn SpillSource>> {
+            Some(Box::new(self.1.clone()))
+        }
+        fn lease_heap_bytes(&self) -> u64 {
+            self.0.lease_heap_bytes()
+        }
+    }
+
+    fn item<'a>(path: &'a [String], directory: bool, links: &'a [Vec<String>]) -> Input<'a> {
+        Input {
+            components: path,
+            directory,
+            additional_names: links,
+            times: [0; 4],
+            attributes: if directory { 16 } else { 32 },
+            security: &[],
+            expected_api_security: None,
+            extended_attributes: None,
+            reparse: None,
+            case_sensitive: None,
+            payload: &[],
+            expected_length: None,
+            expected_sha256: None,
+            source_offset: None,
+            source_runs: Vec::new(),
+            named_streams: Vec::new(),
+            sparse: None,
+        }
+    }
+
+    fn check(input: &[Input<'_>], max: usize, payer: &Paid) -> io::Result<()> {
+        let domain = SliceInputs(input);
+        let mut paid = domain_memory::input_plan(&domain)?.reserve(payer, true)?;
+        validate_resource_domain_once(
+            &domain,
+            max,
+            "V:\\",
+            Names::Unicode,
+            NamespaceCheck::Sorted {
+                sort: paid.sorted.take().unwrap(),
+                parents_first: true,
+            },
+        )
+    }
+
+    #[test]
+    fn sorted_names_require_ordered_canonical_parents_but_allow_a_later_link_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Paid(
+            Counted::with_limit(32 << 20),
+            Source(dir.path().to_owned(), Arc::default()),
+        );
+        let parent = vec!["dir".to_owned()];
+        let file = vec!["file".to_owned()];
+        let sub = vec!["dir".to_owned(), "sub".to_owned()];
+        let alt = [sub.clone()];
+        let root = item(&[], true, &[]);
+        let directory = item(&parent, true, &[]);
+        let child = item(&sub, false, &[]);
+        let linked = item(&file, false, &alt);
+        let good = [root.clone(), linked, directory.clone()];
+        check(&good, 4, &payer).unwrap();
+        assert!(check(&good, 3, &payer).is_err());
+        assert!(check(&[root.clone(), child.clone(), directory.clone()], 3, &payer).is_err());
+        assert!(check(&[root.clone(), child.clone()], 2, &payer).is_err());
+        assert!(
+            check(
+                &[root.clone(), item(&parent, false, &[]), child.clone()],
+                3,
+                &payer
+            )
+            .is_err()
+        );
+        let duplicate = [vec!["DIR".into(), "SUB".into()]];
+        assert!(
+            check(
+                &[
+                    root.clone(),
+                    directory.clone(),
+                    child.clone(),
+                    item(&file, false, &duplicate)
+                ],
+                5,
+                &payer
+            )
+            .is_err()
+        );
+        assert!(check(&[root.clone(), item(&parent, true, &alt)], 3, &payer).is_err());
+        check(&[root, directory, child], 1, &payer).unwrap();
+        assert_eq!(payer.0.held(), 0);
+    }
+
+    #[test]
+    fn collisions_across_sorted_runs_are_not_lost_when_the_ledger_is_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Paid(
+            Counted::with_limit(32 << 20),
+            Source(dir.path().to_owned(), Arc::default()),
+        );
+        let paths: Vec<_> = (0..25_000)
+            .map(|n| vec![format!("long-{:0100}", n)])
+            .collect();
+        let mut entries = vec![item(&[], true, &[])];
+        entries.extend(paths.iter().map(|p| item(p, false, &[])));
+        check(&entries, 1, &payer).unwrap();
+        assert!(payer.1.1.load(Ordering::Relaxed) > 1);
+        entries.push(item(&paths[0], false, &[]));
+        assert!(
+            check(&entries, 1, &payer)
+                .unwrap_err()
+                .to_string()
+                .contains("collide")
+        );
+        let plan = domain_memory::input_plan(&SliceInputs(&entries)).unwrap();
+        // A later walk has no additional names and so needs no name index.
+        assert!(plan.reserve(&payer, false).unwrap().sorted.is_none());
+        assert_eq!(payer.0.held(), 0);
+        assert!(payer.0.peak() < 32 << 20);
+    }
 }
 
 pub(super) fn find<'a, 'b>(
@@ -425,8 +741,14 @@ fn create_owned_domain_inner(
     if !input.any(|i| !i.additional_names.is_empty())? {
         return Ok(MadeLinks::listed(Vec::new()));
     }
-    if let Some((maximum_names, root, _)) = resources {
-        validate_resource_domain_once(input, maximum_names, root, Names::Unicode)?;
+    if let Some((maximum_names, root, payer)) = resources {
+        validate_resource_domain_once(
+            input,
+            maximum_names,
+            root,
+            Names::Unicode,
+            NamespaceCheck::Accounted(payer),
+        )?;
     } else {
         validate_domain(
             input,

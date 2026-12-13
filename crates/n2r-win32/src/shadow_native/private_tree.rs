@@ -2345,19 +2345,35 @@ fn preflight_input_domain(
     let preflight_plan = memory
         .map(|_| super::domain_memory::input_plan(input))
         .transpose()?;
-    let preflight_ram = match (memory, &preflight_plan) {
-        (Some(memory), Some(plan)) => Some(memory.reserve(plan.preflight_bytes)?),
+    let mut preflight_ram = match (memory, &preflight_plan) {
+        (Some(memory), Some(plan)) => Some(plan.reserve(memory, true).map_err(|error| {
+            io::Error::new(error.kind(), format!(
+                "reserving the shadow constructor preflight of {resource_root} for {} objects: {error}", input.len()
+            ))
+        })?),
         _ => None,
     };
     if input.is_empty() || input.len() > maximum_objects {
         return Err(invalid("private tree root or object bound differs"));
     }
+    let mut sorted_paths = false;
     if let Some(admission) = resource_admission {
+        let check = match preflight_ram.as_mut().and_then(|paid| paid.sorted.take()) {
+            Some(sort) => {
+                sorted_paths = true;
+                super::hard_links::NamespaceCheck::Sorted {
+                    sort,
+                    parents_first: true,
+                }
+            }
+            None => super::hard_links::NamespaceCheck::Prepaid,
+        };
         super::hard_links::validate_resource_domain_once(
             input,
             admission.maximum_namespace_names()?,
             resource_root,
             super::hard_links::Names::Unicode,
+            check,
         )?;
     } else {
         super::hard_links::validate_domain(
@@ -2396,6 +2412,7 @@ fn preflight_input_domain(
     drop(root_owner);
     let mut names = BTreeSet::new();
     let mut directories = BTreeSet::new();
+    let mut directory_count = 0usize;
     let mut total = 0u64;
     for index in 0..input.len() {
         let owner = input.object(index)?;
@@ -2405,22 +2422,30 @@ fn preflight_input_domain(
                 "owning metadata input outside bounded source profile",
             ));
         }
-        let key = crate::shadow_names::conservative_path_key(item.components);
-        if resource_admission.map_or(item.components.len() > 16, |_| {
-            !super::hard_links::resource_path_valid(resource_root, item.components)
-        }) || item
-            .components
-            .iter()
-            .any(|s| !crate::shadow_names::valid_unicode_component(s))
-            || !names.insert(key.clone())
-            || (!item.components.is_empty()
-                && !directories.contains(&crate::shadow_names::conservative_path_key(
-                    &item.components[..item.components.len() - 1],
-                )))
-        {
-            return Err(invalid(
-                "private tree path collision, ordering or parent differs",
-            ));
+        // The external pass has already held every canonical path and its
+        // parent to these same conditions, including the input ordinal.
+        if !sorted_paths {
+            let key = crate::shadow_names::conservative_path_key(item.components);
+            if resource_admission.map_or(item.components.len() > 16, |_| {
+                !super::hard_links::resource_path_valid(resource_root, item.components)
+            }) || item
+                .components
+                .iter()
+                .any(|s| !crate::shadow_names::valid_unicode_component(s))
+                || !names.insert(key.clone())
+                || (!item.components.is_empty()
+                    && !directories.contains(&crate::shadow_names::conservative_path_key(
+                        &item.components[..item.components.len() - 1],
+                    )))
+            {
+                return Err(invalid(&format!(
+                    "shadow preflight: private tree path collision, ordering or parent differs for object {index} at {resource_root}{}",
+                    item.components.join("\\")
+                )));
+            }
+            if item.directory {
+                directories.insert(key);
+            }
         }
         if let Some(a) = resource_admission {
             descriptor_with_limit(item.security, a.budget.max_row_bytes)?;
@@ -2431,7 +2456,7 @@ fn preflight_input_domain(
             if item.logical_length() != 0 {
                 return Err(invalid("directory has payload"));
             }
-            directories.insert(key);
+            directory_count += 1;
         } else {
             total = total
                 .checked_add(item.logical_length())
@@ -2446,16 +2471,16 @@ fn preflight_input_domain(
     }
     if let Some(admission) = admission {
         admission.validate_new_tree(
-            input.len() - directories.len(),
-            directories.len(),
+            input.len() - directory_count,
+            directory_count,
             stream_count,
         )?;
         admission.validate_constructor_metadata(&DomainMetadata(input))?;
     }
     if let Some(admission) = resource_admission {
         admission.validate_new_tree(
-            (input.len() - directories.len()) as u64,
-            directories.len() as u64,
+            (input.len() - directory_count) as u64,
+            directory_count as u64,
             stream_count as u64,
         )?;
         admission.validate_constructor_metadata(&DomainMetadata(input))?;
@@ -2463,14 +2488,14 @@ fn preflight_input_domain(
     if total > partition_bytes
         || (admission.is_none()
             && resource_admission.is_none()
-            && (directories.len() > 256 || input.len() - directories.len() > 1024))
+            && (directory_count > 256 || input.len() - directory_count > 1024))
     {
         return Err(invalid("private tree geometry or object budget exceeded"));
     }
     let result = ConstructorInputPreflight {
         objects: input.len(),
-        files: input.len() - directories.len(),
-        directories: directories.len(),
+        files: input.len() - directory_count,
+        directories: directory_count,
         data_streams: stream_count,
         logical_bytes: total,
         preflight_index_bytes: preflight_plan.as_ref().map(|plan| plan.preflight_bytes),

@@ -6576,14 +6576,8 @@ fn run_role_content_domain_accounted(
     let preflight_plan = memory_accountant
         .map(|_| domain_memory::input_plan(input))
         .transpose()?;
-    let preflight_memory = match (memory_accountant, &preflight_plan) {
-        (Some(payer), Some(plan)) => Some(
-            payer.reserve(
-                plan.preflight_bytes
-                    .checked_add(payer.lease_heap_bytes())
-                    .ok_or_else(|| invalid("preflight adapter RAM overflow"))?,
-            )?,
-        ),
+    let mut preflight_memory = match (memory_accountant, &preflight_plan) {
+        (Some(payer), Some(plan)) => Some(plan.reserve(payer, false)?),
         _ => None,
     };
     let valid_component = |part: &str| {
@@ -6606,6 +6600,16 @@ fn run_role_content_domain_accounted(
             admission.maximum_namespace_names()?,
             &resource_root,
             names,
+            match preflight_memory
+                .as_mut()
+                .and_then(|paid| paid.sorted.take())
+            {
+                Some(sort) => hard_links::NamespaceCheck::Sorted {
+                    sort,
+                    parents_first: false,
+                },
+                None => hard_links::NamespaceCheck::Prepaid,
+            },
         )?;
     } else {
         hard_links::validate_domain(input, hard_links::MAX_NAMES, valid_component)?;

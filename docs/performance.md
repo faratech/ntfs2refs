@@ -497,6 +497,20 @@ movable part. A comparison over 100,000 extents and 4,096 hints made
 2,424,986 with clipped tails. The move sequences were identical in each
 comparison. These are lookup counts in a synthetic test.
 
+### Checking NTFS transaction records
+
+On a 2 GiB guest with 500,000 generated files and a 512 MiB converter
+limit, the object ID and transaction step took 84.8 seconds. Stack
+samples showed repeated reads and decoding of the raw inventory. That
+profile came from a run that stopped later in extent placement.
+
+For a modern NTFS volume, fast conversion now finds the transaction
+directories and logs while it checks the markers. A second pass checks
+both directories for children. It reads the six selected records
+again by ordinal. In the 500,511-row regression test this reduced row
+requests from 5,005,110 to 1,001,028 and produced the same transaction
+report. The counts measure inventory lookups, not physical disk reads.
+
 ## The cycle: checks and gates
 
 `lab\Invoke-Checks.ps1` is what a commit has to pass as source code, and

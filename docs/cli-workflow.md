@@ -1284,6 +1284,11 @@ plain").
     stream whose contents are not read is not asked for its identity and
     size again once it has been observed: the source is offline, read-only
     and held, and a handle names one object for as long as it is open.
+    On this frozen inventory, the transaction checks find the six default
+    transaction roles while checking markers. They look up each selected
+    record again and check both deferred directories for children in one
+    walk. Thorough verification and `--recheck-everything` search the
+    inventory separately for each role and directory.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

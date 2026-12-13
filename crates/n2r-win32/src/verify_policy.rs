@@ -130,6 +130,9 @@ static VERIFY_ONCE: AtomicBool = AtomicBool::new(false);
 /// - the Windows view of the source validated row by row when it is opened
 ///   and again when it is compared: it is validated once, on the
 ///   comparison's decode, with the same refusals;
+/// - searches of the same frozen raw inventory for each transaction role
+///   and each deferred directory's children: together during the marker
+///   walk and a second walk, with the selected roles checked again by row;
 /// - a stream proved by the identity of its extents walked for its paths
 ///   again by the selector and the admission policy after the stream
 ///   evidence step held it to them;

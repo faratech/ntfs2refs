@@ -709,6 +709,15 @@ that stops for memory all the same says which reservations were the largest,
 and every run prints how high its reservations went and, step by step, what
 held them (`memory-steps:`).
 
+When a required reservation fits the budget but Windows is short of
+commit, the converter first releases its caches and asks Windows to
+[return unused process heap pages](https://learn.microsoft.com/windows/win32/api/heapapi/nf-heapapi-heapsetinformation).
+It checks available commit again and can wait up to a minute for that
+reservation. A `memory-wait:` message identifies a longer wait. Closing
+other programs can help. This keeps the 512 MiB Windows commit margin
+and retries only the memory reservation. A request above the configured
+limit cannot qualify for this wait.
+
 `--memory-limit <MiB>` caps tracked memory reservations. Windows measures
 process memory separately. Both private bytes and working set can exceed
 the reservation ceiling. With a smaller budget the converter can evict more

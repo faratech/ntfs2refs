@@ -1,4 +1,4 @@
-//! Read-only hardware/scratch observations. These are sampled availability,
+//! Process memory and read-only hardware/scratch observations. These are sampled availability,
 //! not reservations, conversion authority or a promise that resources persist.
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -102,6 +102,42 @@ pub fn memory_snapshot() -> io::Result<(u64, u64, u64)> {
         memory.ullTotalPhys,
         memory.ullAvailPageFile,
     ))
+}
+
+/// Ask Windows to decommit unused pages of this process's default heap.
+/// Dropping cached Rust allocations need not immediately return their
+/// backing pages. Success gives no credit: always sample Windows again.
+pub fn release_unused_heap_pages() -> io::Result<()> {
+    use windows_sys::Win32::System::{
+        Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    // SAFETY: this is the calling process's existing heap. A null handle
+    // would select every heap, so reject it before making the request.
+    let heap = unsafe { GetProcessHeap() };
+    if heap.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let request = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: the current-version request and its exact size describe the
+    // operation. It does not release any live heap allocations.
+    if unsafe {
+        HeapSetInformation(
+            heap,
+            HeapOptimizeResources,
+            std::ptr::from_ref(&request).cast(),
+            std::mem::size_of_val(&request),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// What Windows can still commit to this process: free memory and free
@@ -302,6 +338,16 @@ impl AvailableResources {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn reclaiming_unused_process_heap_pages_preserves_live_data() {
+        let held = vec![0xabu8; 16384];
+        let mut unused = vec![vec![0xfeu8; 2048]; 128];
+        unused.clear();
+        release_unused_heap_pages().unwrap();
+        assert!(held.iter().all(|b| *b == 0xab));
+        assert!(memory_snapshot().is_ok());
+    }
 
     #[test]
     fn a_commit_refusal_says_who_holds_the_commit() {

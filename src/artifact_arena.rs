@@ -2078,8 +2078,22 @@ impl ArtifactArena {
             return self.reserve_ram_at(bytes, site, true);
         }
         if fit_machine || explicit_limit {
-            return self.retry_commit_pressure(bytes, site, explicit_limit, refused, || {
-                std::thread::sleep(std::time::Duration::from_millis(Self::SAMPLE_MS));
+            return self.retry_commit_pressure(bytes, site, explicit_limit, refused, |elapsed_ms| {
+                if elapsed_ms == 0 {
+                    // Eviction releases the objects. The Windows heap may
+                    // still have their pages committed to this process.
+                    if let Err(error) = n2r_win32::resource_native::release_unused_heap_pages() {
+                        eprintln!("memory-wait: could not return unused process heap pages to Windows: {error}");
+                    }
+                } else {
+                    if elapsed_ms == 1000 {
+                        eprintln!(
+                            "memory-wait: waiting up to {} seconds for Windows to have room for {bytes} bytes at {}:{}. Closing other programs can help.",
+                            Self::COMMIT_WAIT_MS / 1000, site.0.file(), site.0.line()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(Self::SAMPLE_MS));
+                }
                 self.0
                     .fitted_at_ms
                     .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2089,9 +2103,10 @@ impl ArtifactArena {
         Err(refused)
     }
     const SAMPLE_MS: u64 = 250;
+    const COMMIT_WAIT_MS: u64 = 60_000;
 
-    /// Windows can take a few seconds to return commit after the last
-    /// caches go. Only a required allocation already within budget may
+    /// Return unused heap pages first, then allow a bounded interval for
+    /// Windows to recover. Only a required allocation within budget may
     /// wait for that. No ledger lock is held across a sample and each
     /// attempt still needs the full reservation and Windows' margin.
     fn retry_commit_pressure(
@@ -2100,10 +2115,10 @@ impl ArtifactArena {
         site: RamSite,
         explicit_limit: bool,
         mut refused: anyhow::Error,
-        mut resample: impl FnMut(),
+        mut resample: impl FnMut(u64),
     ) -> Result<ArenaRamLease> {
         use std::sync::atomic::Ordering::Relaxed;
-        for _ in 0..(4000 / Self::SAMPLE_MS) {
+        for sample in 0..=Self::COMMIT_WAIT_MS / Self::SAMPLE_MS {
             let waiting_for_windows = self.0.state.lock().is_ok_and(|state| {
                 let budget = if explicit_limit {
                     self.0.capped_ram
@@ -2126,7 +2141,7 @@ impl ArtifactArena {
             if !waiting_for_windows {
                 break;
             }
-            resample();
+            resample(sample * Self::SAMPLE_MS);
             if explicit_limit {
                 self.grow_required_within_cap(bytes);
             }
@@ -5041,19 +5056,40 @@ mod cache_tests {
         let refused = arena.reserve_ram_at(request, site, true).err().unwrap();
         let mut samples = 0;
         let granted = arena
-            .retry_commit_pressure(request, site, true, refused, || {
+            .retry_commit_pressure(request, site, true, refused, |elapsed_ms| {
                 // A worker dropping a lease can take the lock while we wait.
                 assert!(arena.0.state.try_lock().is_ok());
+                assert_eq!(elapsed_ms, samples * ArtifactArena::SAMPLE_MS);
                 samples += 1;
-                if samples == 3 {
+                // The guest can be short of commit longer than four seconds.
+                if elapsed_ms == 6000 {
                     arena.0.commit_ceiling.store(LIMIT, Relaxed);
                 }
             })
             .unwrap();
-        assert_eq!(samples, 3);
+        assert_eq!(samples, 1 + 6000 / ArtifactArena::SAMPLE_MS);
         assert!(arena.reserve_ram_at(1, site, true).is_err());
         drop((granted, held));
         assert_eq!(arena.0.state.lock().unwrap().leased_ram_bytes, 0);
+    }
+
+    #[test]
+    fn heap_reclamation_alone_never_authorizes_a_reservation() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (_directory, arena) = ledger();
+        let site = RamSite::here();
+        let request = 1 << 20;
+        arena.0.commit_ceiling.store(request, Relaxed);
+        let refused = arena.reserve_ram_at(request, site, true).err().unwrap();
+        let lease = arena
+            .retry_commit_pressure(request, site, false, refused, |elapsed_ms| {
+                assert_eq!(elapsed_ms, 0, "a successful resample must not sleep");
+                assert!(arena.reserve_ram_at(request, site, true).is_err());
+                arena.0.commit_ceiling.store(LIMIT, Relaxed);
+            })
+            .unwrap();
+        assert_eq!(arena.0.state.lock().unwrap().leased_ram_bytes, request);
+        drop(lease);
     }
 
     #[test]
@@ -5067,15 +5103,20 @@ mod cache_tests {
         let mut samples = 0;
         assert!(
             arena
-                .retry_commit_pressure(request, site, false, refused, || samples += 1)
+                .retry_commit_pressure(request, site, false, refused, |_| samples += 1)
                 .is_err()
         );
-        assert_eq!(samples * ArtifactArena::SAMPLE_MS, 4000);
+        assert_eq!(
+            (samples - 1) * ArtifactArena::SAMPLE_MS,
+            ArtifactArena::COMMIT_WAIT_MS
+        );
         let no_wait = |bytes| {
             let refused = arena.reserve_ram_at(bytes, site, true).err().unwrap();
             assert!(
                 arena
-                    .retry_commit_pressure(bytes, site, true, refused, || panic!("unexpected wait"))
+                    .retry_commit_pressure(bytes, site, true, refused, |_| panic!(
+                        "unexpected wait"
+                    ))
                     .is_err()
             );
         };

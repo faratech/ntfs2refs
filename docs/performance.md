@@ -519,15 +519,22 @@ about 645 seconds in `PagedRawFiles::ordinal`. The FILE directory loaded
 These totals include repeated reads of the same pages.
 
 FILE number lookups now use the sorted store's sparse keys when available.
-After both indexes are evicted, the reader tries the last decoded chunk
+After both indexes are evicted, the reader tries its last two decoded chunks
 before searching the full directory. It accepts only a matching key with
 a checked record range. Entries split across chunks still go through the
 ordinary reader. This uses the reader's existing memory reservation.
 
+Opening a stream alternates between the user file and FILE 0, the MFT
+itself. A search from the middle for FILE 0 displaced the user's entry
+even with both chunks retained. The smallest possible key in a strictly
+ordered directory can occur only at the start. The reader now checks
+that entry directly.
+
 The regression test looks up 4,099 consecutive records with gaps between
-their keys, using 4 KiB pages and no optional caches. It counted 26,915
-chunk decodes starting every search at the root and 405 reusing the last
-chunk. This measures decoding work on that sequence of lookups.
+their keys, using 4 KiB pages and no optional caches. It counted 23,392
+chunk decodes starting every search at the root and 256 reusing the
+decoded chunks. Asking for each record, FILE 0, then that record again
+took 454 decodes. These counts measure the work on those lookup sequences.
 
 ## The cycle: checks and gates
 

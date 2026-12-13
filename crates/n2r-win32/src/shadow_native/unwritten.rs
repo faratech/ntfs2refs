@@ -904,11 +904,11 @@ impl PrivatePlaceholder {
     /// `volume` (a handle on the shadow volume), with the access and the
     /// sharing it was made with, and holds it to what `state` recorded: the
     /// same volume serial number and file ID, the same path under the
-    /// held shadow root, and the same length. The leases of its resource
-    /// placement are reserved again. `object` names the placeholder in an
+    /// held shadow root, and the same length. The window has already
+    /// reattached the state's leases. `object` names the placeholder in an
     /// error, with its path, the phase and the identities.
     pub(super) fn reopen_by_id(
-        mut state: PlaceholderState,
+        state: PlaceholderState,
         volume: &File,
         root: &crate::file_storage::HeldVolumeRoot,
         object: usize,
@@ -1077,9 +1077,6 @@ impl PrivatePlaceholder {
                 ),
                 io::ErrorKind::InvalidData,
             ));
-        }
-        if let Some(resource) = state.resource.as_mut() {
-            resource.attach(state.placed.len(), state.placed.capacity())?;
         }
         Ok(Self { file, state })
     }

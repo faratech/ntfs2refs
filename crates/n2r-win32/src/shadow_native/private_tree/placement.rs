@@ -2926,9 +2926,15 @@ pub(super) fn audit_recovered_maps(tree: &PrivateTree, bytes: u64, moves: usize)
     Ok(())
 }
 
-/// How many streams the final comparison of their mappings with their
-/// tracked pieces holds open and compares at a time.
-const FINAL_COMPARISON_ROUND: usize = 4096;
+/// Pin only the handles that can be queried together. Keeping sixteen
+/// batches open for one group of helpers prevented eviction under pressure.
+fn mapping_round(handle_slots: usize, parallel: bool) -> usize {
+    if parallel {
+        handle_slots.clamp(1, super::super::PARALLEL_BATCH)
+    } else {
+        1
+    }
+}
 
 /// The final comparisons of `files` that helper threads make, in the files'
 /// order ([`paid_at_once`]): each under the query workspace reserved for it
@@ -2987,9 +2993,6 @@ fn paid_at_once<T: Sync, U: Send>(
     results
 }
 
-/// How many files' first mapping queries [`TrackingQueries`] makes at a
-/// time: their runs wait here until the files are tracked.
-const TRACKING_ROUND: usize = 4096;
 /// The most helpers that make them, as the final comparison of the files'
 /// mappings has.
 const TRACKING_HELPERS: usize = 8;
@@ -3049,8 +3052,13 @@ impl<'p> TrackingQueries<'p> {
         self._lists = None;
         self.start = position;
         // No more than the placeholders' window may hold open at once.
-        let round = TRACKING_ROUND.min(tree.files.round_limit());
+        let round = mapping_round(tree.files.round_limit(), true);
         self.end = position.saturating_add(round).min(slots.len());
+        // Skip prefetch for this batch if it would pin needed handles.
+        // The ordinary loop still observes each stream, in order.
+        if !payer.has_memory_to_spare() {
+            return;
+        }
         let count = self.end - self.start;
         let wanted = std::thread::available_parallelism()
             .map_or(1, |cores| cores.get())
@@ -4774,7 +4782,7 @@ fn run_domain_inner(
     // held open together while its helpers compare them: never every
     // stream of the tree open at once.
     // No more than the placeholders' window may hold open at once.
-    let round_streams = FINAL_COMPARISON_ROUND.min(tree.files.round_limit());
+    let round_streams = tree.files.round_limit();
     // Where extents are placed once, helper threads make the comparisons
     // whose query workspaces were paid for here, as spare memory, a batch at
     // a time (`final_comparisons_paid`). A helper never makes a reservation
@@ -4789,17 +4797,26 @@ fn run_domain_inner(
     } else {
         None
     };
-    for round in indexes.chunks(round_streams) {
-        let files: Vec<(usize, super::placeholders::Held)> = round
-            .iter()
-            .map(|&index| tree.file_by_slot(index).map(|file| (index, file)))
-            .collect::<io::Result<_>>()?;
+    let mut remaining = indexes.as_slice();
+    let mut files = Vec::with_capacity(mapping_round(round_streams, helper_payer.is_some()));
+    while !remaining.is_empty() {
+        let parallel = helper_payer.is_some_and(|payer| payer.has_memory_to_spare());
+        let count = mapping_round(round_streams, parallel).min(remaining.len());
+        let (round, rest) = remaining.split_at(count);
+        remaining = rest;
+        for &index in round {
+            let file = tree.file_by_slot(index).map_err(|error| io::Error::new(
+                error.kind(),
+                format!("extent placement, opening stream slot {index} for final comparison: {error}"),
+            ))?;
+            files.push((index, file));
+        }
         let mut compared = match helper_payer.filter(|_| files.len() >= 32) {
             Some(payer) => final_comparisons_paid(payer, &files, super::super::PARALLEL_BATCH),
             None => Vec::new(),
         }
         .into_iter();
-        for (index, file) in files {
+        for (index, file) in files.drain(..) {
             // Errors are reported in slot order, the first one ending the run.
             let comparison = match compared.next().flatten() {
                 Some(made) => made,
@@ -4975,6 +4992,25 @@ mod tests {
         assert_eq!(recovered_retrieval_bytes(row, 1 << 40, 1 << 40), row);
         assert_eq!(recovered_retrieval_bytes(row, u64::MAX, u64::MAX), row);
         assert_eq!(recovered_retrieval_bytes(65536, 1 << 30, 1 << 30), 65536);
+    }
+
+    #[test]
+    fn mapping_rounds_follow_the_helpers_handle_window_and_pressure() {
+        let batch = crate::shadow_native::PARALLEL_BATCH;
+        assert_eq!(mapping_round(4096, true), batch);
+        assert_eq!(mapping_round(17, true), 17);
+        assert_eq!(mapping_round(0, true), 1);
+        assert_eq!(mapping_round(4096, false), 1);
+        let mut seen = Vec::new();
+        let slots = (0..(batch * 3 + 1)).rev().collect::<Vec<_>>();
+        let mut rest = slots.as_slice();
+        for parallel in [true, false, true, true] {
+            let n = mapping_round(4096, parallel).min(rest.len());
+            seen.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+        }
+        assert!(rest.is_empty());
+        assert_eq!(seen, slots);
     }
 
     #[test]

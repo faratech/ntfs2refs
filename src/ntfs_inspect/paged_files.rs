@@ -597,17 +597,7 @@ impl PagedRawFiles {
         Ok(())
     }
     pub(super) fn ordinal(&self, number: u64) -> Result<Option<u64>> {
-        let key = file_key(number);
-        let (mut low, mut high) = (0, self.files.len());
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match self.files.key(mid)?.cmp(&key) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Ok(Some(mid)),
-            }
-        }
-        Ok(None)
+        self.files.find_ordinal(file_key(number))
     }
     pub(super) fn record_wire_bytes(&self, number: u64) -> Result<Option<u64>> {
         self.ordinal(number)?

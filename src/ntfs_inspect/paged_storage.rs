@@ -1726,6 +1726,26 @@ impl PagedMetadataRange {
     pub(crate) fn is_held_in_memory(&self) -> bool {
         self.held().is_some()
     }
+    #[cfg(test)]
+    pub(super) fn chunk_decodes(&self) -> u64 {
+        self.decodes.get()
+    }
+    /// Try the most recently decoded chunk while its existing lease covers
+    /// it. No reads or reservations inside the visitor: it borrows the
+    /// decoded bytes, and a miss goes back to the ordinary checked reader.
+    pub(super) fn with_recent_chunk<T>(
+        &self,
+        visit: impl FnOnce(u64, &[u8]) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let chunks = self.decoded.borrow();
+        let Some((ordinal, bytes)) = &chunks.recent else {
+            return Ok(None);
+        };
+        let offset = ordinal
+            .checked_mul(u64::from(self.pin.chunk_bytes))
+            .context("recent metadata chunk offset overflow")?;
+        visit(offset, bytes)
+    }
     /// The store's bytes in memory, while they are held.
     fn held(&self) -> Option<n2r_win32::evict::Evictable<ResidentMetadataCache>> {
         self.resident

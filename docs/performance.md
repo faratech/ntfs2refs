@@ -511,6 +511,24 @@ again by ordinal. In the 500,511-row regression test this reduced row
 requests from 5,005,110 to 1,001,028 and produced the same transaction
 report. The counts measure inventory lookups, not physical disk reads.
 
+### Looking up a FILE number with little memory
+
+On the same size fixture, a completed run under a 512 MiB limit sampled
+about 645 seconds in `PagedRawFiles::ordinal`. The FILE directory loaded
+585.59 GB of pages during placement and 426.13 GB during layout capture.
+These totals include repeated reads of the same pages.
+
+FILE number lookups now use the sorted store's sparse keys when available.
+After both indexes are evicted, the reader tries the last decoded chunk
+before searching the full directory. It accepts only a matching key with
+a checked record range. Entries split across chunks still go through the
+ordinary reader. This uses the reader's existing memory reservation.
+
+The regression test looks up 4,099 consecutive records with gaps between
+their keys, using 4 KiB pages and no optional caches. It counted 26,915
+chunk decodes starting every search at the root and 405 reusing the last
+chunk. This measures decoding work on that sequence of lookups.
+
 ## The cycle: checks and gates
 
 `lab\Invoke-Checks.ps1` is what a commit has to pass as source code, and

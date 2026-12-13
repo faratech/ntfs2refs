@@ -3413,12 +3413,15 @@ fn run_domain_inner(
         let file = tree.file_by_slot_mut(*index)?;
         if limits.resource {
             let file_holes = if recovered.is_some() {
-                file.recovered_holes_resource()?
+                file.recovered_holes_resource()
             } else if let Some((runs, _lease)) = queried.take(position) {
-                file.track_current_prefix_resource_queried(runs)?
+                file.track_current_prefix_resource_queried(runs)
             } else {
-                file.track_current_prefix_resource()?
-            };
+                file.track_current_prefix_resource()
+            }.map_err(|error| io::Error::new(error.kind(), format!(
+                "extent placement, tracking zero-VDL mapping for stream slot {index}, {} ({} bytes): {error}",
+                file.path, file.logical_length()
+            )))?;
             counters.initial_tracked_extents = counters
                 .initial_tracked_extents
                 .checked_add(file.tracked_mappings().len())

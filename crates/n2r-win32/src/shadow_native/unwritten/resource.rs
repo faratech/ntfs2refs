@@ -36,7 +36,7 @@ fn retrieval_bytes_for(row: usize, file_bytes: u64) -> usize {
 /// Holes may outlive the placeholder and thus retain their own actual lease.
 pub(crate) struct ResourceTrackedHoles {
     holes: Vec<(u64, u32)>,
-    _lease: Lease,
+    _lease: Option<Lease>,
 }
 impl ResourceTrackedHoles {
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, (u64, u32)> {
@@ -150,19 +150,50 @@ impl ResourcePlacement {
         retrieval_bytes_for(self.retrieval_bytes, file_bytes)
     }
 
-    /// What [`Self::tracking_workspace`] reserves for a file of `file_bytes`:
-    /// for a caller that pays for a batch of files before helper threads
-    /// read their mappings, so that no helper makes a reservation itself.
-    pub(super) fn tracking_workspace_bytes(&self, file_bytes: u64) -> io::Result<u64> {
+    /// Tracked entries and deferred holes share the placement limit. Allow
+    /// both vectors' initial allocations, growth and the extra entry that
+    /// detects an exceeded limit. The retained vectors get separate leases.
+    fn tracking_result_bytes(&self, file_bytes: u64) -> io::Result<u64> {
         let clusters = usize::try_from(file_bytes / crate::target_cluster::bytes())
             .map_err(io::Error::other)?;
         let slots = self.max_tracked_slots.min(clusters);
-        (self.retrieval_bytes_for(file_bytes) as u64)
-            .checked_mul(8)
-            .and_then(|n| n.checked_add((slots as u64).checked_mul(256)?))
-            .and_then(|n| n.checked_add(4 * 1024 * 1024))
+        (slots as u64)
+            .checked_add(4)
+            .and_then(|n| n.checked_mul(256))
             .and_then(|n| n.checked_add(self.payer.lease_heap_bytes()))
             .ok_or_else(|| invalid("resource tracking RAM overflow"))
+    }
+
+    /// A complete query, including its assembly, page proofs and the
+    /// optional second assembly. The transient buffers for a native page
+    /// use the retrieval page capacity, which is independent of file size.
+    pub(super) fn tracking_workspace_bytes(&self, file_bytes: u64) -> io::Result<u64> {
+        let result = self.tracking_result_bytes(file_bytes)?;
+        (self.retrieval_bytes_for(file_bytes) as u64)
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(4 * retrieval_paging::PAGE_CAPACITY as u64))
+            .and_then(|n| n.checked_add(result))
+            .ok_or_else(|| invalid("resource mapping query RAM overflow"))
+    }
+
+    /// A sub-cluster prefix has no mapping or output vectors. If a helper
+    /// has already queried the stream, its runs stay leased by the caller
+    /// while this pass builds the tracked pieces and holes from them.
+    pub(super) fn initial_tracking_workspace(
+        &self,
+        file_bytes: u64,
+        queried: bool,
+    ) -> io::Result<Option<Lease>> {
+        if file_bytes < crate::target_cluster::bytes() {
+            return Ok(None);
+        }
+        if queried {
+            self.payer
+                .reserve(self.tracking_result_bytes(file_bytes)?)
+                .map(Some)
+        } else {
+            self.tracking_workspace(file_bytes).map(Some)
+        }
     }
 
     pub(super) fn tracking_workspace(&self, file_bytes: u64) -> io::Result<Lease> {
@@ -260,7 +291,9 @@ impl ResourcePlacement {
             .checked_mul(mem::size_of::<(u64, u32)>() as u64)
             .and_then(|n| n.checked_add(self.payer.lease_heap_bytes()))
             .ok_or_else(|| invalid("resource retained holes RAM overflow"))?;
-        let lease = self.payer.reserve(bytes)?;
+        let lease = (holes.capacity() != 0)
+            .then(|| self.payer.reserve(bytes))
+            .transpose()?;
         Ok(ResourceTrackedHoles {
             holes,
             _lease: lease,
@@ -271,6 +304,42 @@ impl ResourcePlacement {
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
+
+    #[test]
+    fn initial_tracking_pays_for_the_query_once_and_only_for_whole_clusters() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let cluster = crate::target_cluster::bytes();
+        let payer = Arc::new(Counted::with_limit(2 << 20));
+        let placement = ResourcePlacement::restore(1 << 20, 1, 16 << 20, payer.clone());
+        for bytes in [0, 1, cluster - 1] {
+            let _workspace = placement.initial_tracking_workspace(bytes, false).unwrap();
+            let _empty = placement.hold_holes(Vec::new()).unwrap();
+            assert_eq!(payer.held(), 0);
+        }
+        let bytes = 6 * cluster + 1;
+        let query = placement.initial_tracking_workspace(bytes, false).unwrap();
+        assert_eq!(
+            payer.held(),
+            placement.tracking_workspace_bytes(bytes).unwrap()
+        );
+        assert!(payer.held() >= 8 * placement.retrieval_bytes_for(bytes) as u64);
+        drop(query);
+        let result = placement.initial_tracking_workspace(bytes, true).unwrap();
+        let charged = payer.held();
+        assert!(charged >= 6 * 256 && charged < 4096);
+        let holes = placement.hold_holes(vec![(0, 1), (3, 2)]).unwrap();
+        assert!(payer.held() > charged);
+        drop(result);
+        assert!(payer.held() > 0);
+        drop(holes);
+        assert_eq!(payer.held(), 0);
+        assert!(
+            placement
+                .initial_tracking_workspace(1 << 30, false)
+                .is_err()
+        );
+        assert!(placement.initial_tracking_workspace(1 << 30, true).is_err());
+    }
 
     #[test]
     fn a_large_raw_mapping_fits_a_bounded_move_workspace() {

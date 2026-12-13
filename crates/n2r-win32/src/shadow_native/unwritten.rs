@@ -2090,7 +2090,7 @@ impl PrivatePlaceholder {
             .resource
             .as_ref()
             .ok_or_else(|| invalid("resource tracking state absent"))?
-            .tracking_workspace(self.state.bytes)?;
+            .initial_tracking_workspace(self.state.bytes, queried.is_some())?;
         let holes = self.track_current_prefix_inner(queried)?;
         match self
             .resource

@@ -193,6 +193,12 @@ struct Counters {
     evacuation_drift_replans: usize,
     deferred_drift_replans: usize,
     final_drift_replans: usize,
+    // A submitted move refused on a later cluster still consumes the
+    // submission and byte budgets. Never count it as a successful proof.
+    #[serde(skip_serializing_if = "zero_count")]
+    occupied_submissions: usize,
+    #[serde(skip_serializing_if = "zero_bytes")]
+    verified_prefix_bytes: u64,
     drift_replans_limit_per_phase: usize,
     // Kept at the progress/result top level, within the scalar-field reserve.
     #[serde(skip)]
@@ -201,6 +207,12 @@ struct Counters {
 
 fn zero_count(value: &usize) -> bool {
     *value == 0
+}
+
+impl Counters {
+    fn submissions(&self, verified: usize) -> usize {
+        verified.saturating_add(self.occupied_submissions)
+    }
 }
 /// Counts a verified move whose proof holds the mapping of its range only
 /// or defers retrieval verification to the end-of-placement complete check.
@@ -452,12 +464,37 @@ fn uncharge_move(tree: &mut PrivateTree, used: &mut u64, length: u64) {
     tree.placement_progress["pending"]["budget_charged"] = false.into();
 }
 
-/// The mover found a planned destination allocated in its own live capture
-/// of both views. That refusal precedes FSCTL_MOVE_FILE, poisoning and the
-/// submission count, so the step may be planned again from a fresh snapshot.
-/// Every other error, including any native one, stays fatal.
+/// A confirmed occupied destination, before a submission or after the
+/// mover has reconciled a refusal against the file's retrieval map.
 fn destination_drifted(error: &io::Error) -> bool {
     unwritten::OccupiedDestination::from_error(error).is_some()
+}
+
+fn account_drift(
+    tree: &mut PrivateTree,
+    counters: &mut Counters,
+    move_bytes: &mut u64,
+    error: &io::Error,
+    logical: u64,
+    destination: u64,
+    length: u64,
+) -> io::Result<u64> {
+    let drift = unwritten::OccupiedDestination::from_error(error)
+        .ok_or_else(|| invalid("missing placement refusal evidence"))?;
+    let prefix = drift.verified_bytes(logical, destination, length)?;
+    if drift.before_submission() {
+        uncharge_move(tree, move_bytes, length);
+    } else {
+        counters.occupied_submissions = counters
+            .occupied_submissions
+            .checked_add(1)
+            .ok_or_else(|| invalid("occupied submission count overflow"))?;
+        counters.verified_prefix_bytes = counters
+            .verified_prefix_bytes
+            .checked_add(prefix)
+            .ok_or_else(|| invalid("verified placement prefix overflow"))?;
+    }
+    Ok(prefix)
 }
 
 /// Bytes `value` adds to the saved document as one element of a top-level
@@ -1397,6 +1434,34 @@ struct Deferred {
     hole_end: u64,
 }
 
+impl Deferred {
+    /// A partially completed first placement is no longer a hole. Its
+    /// verified prefix stays in the file's tracked map through final checks.
+    fn suffix(self, prefix: u64) -> io::Result<Option<Self>> {
+        if !prefix.is_multiple_of(cluster())
+            || prefix > self.length
+            || self
+                .logical
+                .checked_add(self.length)
+                .is_none_or(|end| end > self.hole_end)
+        {
+            return Err(invalid("verified prefix outside the deferred hole"));
+        }
+        if prefix == self.length {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            logical: self.logical + prefix,
+            destination: self
+                .destination
+                .checked_add(prefix)
+                .ok_or_else(|| invalid("deferred destination overflow"))?,
+            length: self.length - prefix,
+            ..self
+        }))
+    }
+}
+
 /// The memory of an index of the placement, paid for as the index grows.
 ///
 /// The holes to allocate and the plan of deferred steps were each reserved
@@ -1432,6 +1497,29 @@ impl<'a> StepMemory<'a> {
             leases: Vec::new(),
         }
     }
+    /// One step per outstanding hole is a lower bound on the next plan.
+    /// Try that much as spare memory before reading the holes, stepping
+    /// down while the batch can be split. The ordinary admission still
+    /// covers a single fragmented hole that needs more steps.
+    fn fund_batch(&mut self, holes: usize, ceiling: usize) -> usize {
+        let mut steps = holes.min(ceiling);
+        if steps <= Self::FIRST {
+            return ceiling;
+        }
+        while steps > Self::FIRST {
+            if let Some(bytes) = (steps as u64)
+                .checked_mul(self.entry)
+                .and_then(|n| n.checked_add(65536))
+                && let Ok(lease) = self.payer.reserve_spare(bytes)
+            {
+                self.paid = steps;
+                self.leases.push(lease);
+                return steps;
+            }
+            steps /= 2;
+        }
+        Self::FIRST.min(ceiling)
+    }
     /// Pay for an index of `entries` before it holds that many; `limit` is
     /// the most it may hold.
     fn admit(&mut self, entries: usize, limit: usize) -> io::Result<()> {
@@ -1454,21 +1542,23 @@ impl<'a> StepMemory<'a> {
     }
 }
 
-/// Owned ranges or moves in one section of a streamed evacuation's plan
-/// record.
+/// Owned ranges or moves in one section of an evacuation record.
 const PLAN_RECORD_PART: usize = 1024;
 
 /// The moves an evacuation plan made: its own list, or a list kept in
 /// working storage beyond the ceiling.
 enum PlannedMoves<'a> {
     Listed(resource::Evacuation),
-    Stored(paged_runs::Spilling<'a, shadow_evacuation::Move>),
+    Stored(
+        paged_runs::Spilling<'a, shadow_evacuation::Move>,
+        resource::StreamedEvacuation,
+    ),
 }
 impl PlannedMoves<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Listed(plan) => plan.moves.len(),
-            Self::Stored(moves) => moves.len(),
+            Self::Stored(moves, _) => moves.len(),
         }
     }
     fn get(&self, at: usize) -> io::Result<shadow_evacuation::Move> {
@@ -1478,8 +1568,106 @@ impl PlannedMoves<'_> {
                 .get(at)
                 .copied()
                 .ok_or_else(|| invalid("evacuation move index beyond its plan")),
-            Self::Stored(moves) => moves.get(at),
+            Self::Stored(moves, _) => moves.get(at),
         }
+    }
+
+    /// Finish recording every owner and movement before the caller submits
+    /// any move. A typed plan may fit in memory even when the JSON encoding
+    /// of its entire list would exhaust the ledger.
+    fn record_parts(
+        &self,
+        owners: &dyn shadow_evacuation::SourceStream,
+        owned_count: usize,
+        payer: &dyn report_memory::ReportMemoryAccountant,
+        evidence: &mut Evidence<'_>,
+    ) -> Result<(), String> {
+        let (legacy, metadata, evacuated, in_place, scanned, blocked) = match self {
+            Self::Listed(plan) => (
+                &plan.legacy_bitmap_sha256,
+                &plan.metadata_bitmap_sha256,
+                plan.evacuated_bytes,
+                plan.already_in_place_bytes,
+                plan.scanned_clusters,
+                plan.remaining_blocked_bytes,
+            ),
+            Self::Stored(moves, summary) => {
+                let plan = summary.plan;
+                if plan.moves != moves.len() || plan.owned_extents != owned_count {
+                    return Err("streamed evacuation plan and retained counts differ".into());
+                }
+                (
+                    &summary.legacy_bitmap_sha256,
+                    &summary.metadata_bitmap_sha256,
+                    plan.evacuated_bytes,
+                    plan.already_in_place_bytes,
+                    0,
+                    plan.remaining_blocked_bytes,
+                )
+            }
+        };
+        let mut batch = owned_count.max(self.len()).clamp(1, PLAN_RECORD_PART);
+        let _work = loop {
+            let bytes =
+                memory::placement_plan_record_bytes(2 * batch).map_err(|e| e.to_string())?;
+            if batch == 1 {
+                break payer.reserve(bytes).map_err(|error| {
+                    format!(
+                        "recording evacuation of {owned_count} extents with {} moves: {error}",
+                        self.len()
+                    )
+                })?;
+            }
+            if let Ok(lease) = payer.reserve_if_room(bytes) {
+                break lease;
+            }
+            batch /= 2;
+        };
+        evidence.charge(&serde_json::json!({
+            "strategy":"selective-user-blockers",
+            "initial_owned_range_count":owned_count,
+            "initial_owned_ranges_in_parts":true,
+            "evacuation_plan":{
+                "legacy_bitmap_sha256":legacy, "metadata_bitmap_sha256":metadata,
+                "evacuated_bytes":evacuated, "already_in_place_bytes":in_place,
+                "scanned_clusters":scanned, "move_count":self.len(), "moves_in_parts":true,
+                "remaining_blocked_bytes":blocked
+            }
+        }))?;
+        let mut part = Vec::with_capacity(batch.min(owned_count));
+        let mut seen = 0;
+        for extent in owners.extents().map_err(|e| e.to_string())? {
+            if seen == owned_count {
+                return Err("evacuation evidence has extra owned ranges".into());
+            }
+            part.push(extent.map_err(|e| e.to_string())?);
+            seen += 1;
+            if part.len() == batch {
+                evidence.charge(&serde_json::json!({"initial_owned_ranges_part":part}))?;
+                part.clear();
+            }
+        }
+        if seen != owned_count {
+            return Err(format!(
+                "evacuation evidence contains {seen} of {owned_count} owned ranges"
+            ));
+        }
+        if !part.is_empty() {
+            evidence.charge(&serde_json::json!({"initial_owned_ranges_part":part}))?;
+        }
+        drop(part);
+        for first in (0..self.len()).step_by(batch) {
+            let count = (self.len() - first).min(batch);
+            let rows = match self {
+                Self::Listed(plan) => std::borrow::Cow::Borrowed(&plan.moves[first..first + count]),
+                Self::Stored(moves, _) => moves.read(first, count).map_err(|e| e.to_string())?,
+            };
+            if rows.len() != count {
+                return Err(format!("evacuation evidence short at move {first}"));
+            }
+            evidence.charge(&serde_json::json!({"evacuation_moves_part":&*rows}))?;
+        }
+        Ok(())
     }
 }
 
@@ -1495,7 +1683,7 @@ struct Wanted<'a> {
 }
 
 /// The unexecuted part of each hole in `steps`, in plan order.
-fn remaining_holes(steps: &[Deferred]) -> Vec<(usize, u64, u64)> {
+fn remaining_holes(steps: impl IntoIterator<Item = Deferred>) -> Vec<(usize, u64, u64)> {
     let mut holes: Vec<(usize, u64, u64)> = Vec::new();
     for step in steps {
         if holes
@@ -1763,9 +1951,8 @@ fn allocate_deferred(
     batch: Option<usize>,
 ) -> io::Result<()> {
     // Plan every deferred hole from one snapshot of both native views. If
-    // ReFS allocates a planned destination after it, the mover refuses that
-    // step before submission; the rest of the phase is then planned again
-    // from one fresh snapshot, a bounded number of times.
+    // ReFS takes a planned destination before or during a move, plan only
+    // the still-unmapped suffix from fresh views, a bounded number of times.
     let mut deferred_memory = if wanted.limits.resource {
         Some(StepMemory::new(
             wanted
@@ -1795,7 +1982,10 @@ fn allocate_deferred(
         Err(message) => return Err(refuse(tree, counters, message)),
     };
     counters.scratch_free_intervals = scratch.free.len();
-    let mut base_moves = evidence.len();
+    let batch = match (batch, deferred_memory.as_mut()) {
+        (Some(ceiling), Some(memory)) => Some(memory.fund_batch(holes.len(), ceiling)),
+        _ => batch,
+    };
     // Holes a plan cut short did not take, planned before the next of
     // `holes`, the first not yet taken.
     let mut carry: Vec<(usize, u64, u64)> = Vec::new();
@@ -1819,14 +2009,13 @@ fn allocate_deferred(
             if chunk.is_empty() {
                 break;
             }
-            base_moves = evidence.len();
             let (steps, planned) = match plan_holes(
                 wanted,
                 &mut scratch,
                 &legacy,
                 &metadata,
                 &chunk,
-                base_moves,
+                counters.submissions(evidence.len()),
                 counters,
                 deferred_memory.as_mut(),
                 batch,
@@ -1934,11 +2123,24 @@ fn allocate_deferred(
                 let proof = match outcome {
                     rounds::Outcome::Moved(proof) => proof,
                     rounds::Outcome::Drifted(error) => {
-                        uncharge_move(tree, move_bytes, step.length);
+                        let prefix = account_drift(
+                            tree,
+                            counters,
+                            move_bytes,
+                            &error,
+                            step.logical,
+                            step.destination,
+                            step.length,
+                        )?;
+                        if prefix > 0 {
+                            drifts_since_progress = 0;
+                        }
                         if drifted.is_none() {
                             drifted = Some((step.index, first + at, error));
                         }
-                        rest.push(*step);
+                        if let Some(suffix) = step.suffix(prefix)? {
+                            rest.push(suffix);
+                        }
                         continue;
                     }
                     rounds::Outcome::NotRun => {
@@ -2001,8 +2203,7 @@ fn allocate_deferred(
                 counters.deferred_drift_replans += 1;
                 drifts_since_progress += 1;
                 rest.extend_from_slice(&deferred[next_step..]);
-                let remaining = remaining_holes(&rest);
-                drop(rest);
+                let remaining = remaining_holes(rest);
                 // Refresh views first on a single drift; only pay for a full
                 // volume flush if consecutive drifts persist.
                 if drifts_since_progress > 1 {
@@ -2010,15 +2211,14 @@ fn allocate_deferred(
                 }
                 (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
-                // Every move made was recorded: the budget used is the
-                // evidence's count.
+                // Completed proofs and submitted refusals both use slots.
                 deferred = match replan_holes(
                     wanted,
                     &legacy,
                     &metadata,
                     &mut scratch,
                     &remaining,
-                    evidence.len(),
+                    counters.submissions(evidence.len()),
                     counters,
                     deferred_memory.as_mut(),
                     batch,
@@ -2028,7 +2228,6 @@ fn allocate_deferred(
                     Err(message) => return Err(refuse(tree, counters, message)),
                 };
                 next_step = 0;
-                base_moves = evidence.len();
                 continue;
             }
             if !rest.is_empty() {
@@ -2079,7 +2278,18 @@ fn allocate_deferred(
             counters.move_evidence_reservation_bytes.into();
         let proof = match attempt {
             Err(error) if destination_drifted(&error) => {
-                uncharge_move(tree, move_bytes, step.length);
+                let prefix = account_drift(
+                    tree,
+                    counters,
+                    move_bytes,
+                    &error,
+                    step.logical,
+                    step.destination,
+                    step.length,
+                )?;
+                if prefix > 0 {
+                    drifts_since_progress = 0;
+                }
                 note_drift("deferred", step.index, next_step, &error);
                 if drifts_since_progress == MAX_DRIFT_REPLANS {
                     return Err(refuse(
@@ -2095,7 +2305,11 @@ fn allocate_deferred(
                 }
                 counters.deferred_drift_replans += 1;
                 drifts_since_progress += 1;
-                let remaining = remaining_holes(&deferred[next_step..]);
+                let remaining = remaining_holes(
+                    step.suffix(prefix)?
+                        .into_iter()
+                        .chain(deferred[next_step + 1..].iter().copied()),
+                );
                 // ReFS frees and allocates its own metadata at checkpoints:
                 // refresh views first on a single drift, and flush on
                 // consecutive drifts so the next views see the volume as it is now.
@@ -2110,7 +2324,7 @@ fn allocate_deferred(
                     &metadata,
                     &mut scratch,
                     &remaining,
-                    base_moves + next_step,
+                    counters.submissions(evidence.len()),
                     counters,
                     deferred_memory.as_mut(),
                     batch,
@@ -2122,7 +2336,6 @@ fn allocate_deferred(
                 if wanted.limits.resource {
                     deferred = planned;
                     next_step = 0;
-                    base_moves = evidence.len();
                 } else {
                     deferred.truncate(next_step);
                     deferred.extend(planned);
@@ -2713,9 +2926,15 @@ pub(super) fn audit_recovered_maps(tree: &PrivateTree, bytes: u64, moves: usize)
     Ok(())
 }
 
-/// How many streams the final comparison of their mappings with their
-/// tracked pieces holds open and compares at a time.
-const FINAL_COMPARISON_ROUND: usize = 4096;
+/// Pin only the handles that can be queried together. Keeping sixteen
+/// batches open for one group of helpers prevented eviction under pressure.
+fn mapping_round(handle_slots: usize, parallel: bool) -> usize {
+    if parallel {
+        handle_slots.clamp(1, super::super::PARALLEL_BATCH)
+    } else {
+        1
+    }
+}
 
 /// The final comparisons of `files` that helper threads make, in the files'
 /// order ([`paid_at_once`]): each under the query workspace reserved for it
@@ -2774,9 +2993,6 @@ fn paid_at_once<T: Sync, U: Send>(
     results
 }
 
-/// How many files' first mapping queries [`TrackingQueries`] makes at a
-/// time: their runs wait here until the files are tracked.
-const TRACKING_ROUND: usize = 4096;
 /// The most helpers that make them, as the final comparison of the files'
 /// mappings has.
 const TRACKING_HELPERS: usize = 8;
@@ -2836,8 +3052,13 @@ impl<'p> TrackingQueries<'p> {
         self._lists = None;
         self.start = position;
         // No more than the placeholders' window may hold open at once.
-        let round = TRACKING_ROUND.min(tree.files.round_limit());
+        let round = mapping_round(tree.files.round_limit(), true);
         self.end = position.saturating_add(round).min(slots.len());
+        // Skip prefetch for this batch if it would pin needed handles.
+        // The ordinary loop still observes each stream, in order.
+        if !payer.has_memory_to_spare() {
+            return;
+        }
         let count = self.end - self.start;
         let wanted = std::thread::available_parallelism()
             .map_or(1, |cores| cores.get())
@@ -2948,6 +3169,33 @@ impl<'p> TrackingQueries<'p> {
     }
 }
 
+/// Pick the representation before building either index. A recovered
+/// placement still needs random access to each complete file's runs.
+fn fund_placement_index(
+    payer: &dyn report_memory::ReportMemoryAccountant,
+    counts: &memory::PlacementIndex,
+    ceiling: usize,
+    storage: bool,
+    fresh: bool,
+) -> io::Result<(Box<dyn report_memory::ReportMemoryLease>, bool)> {
+    let charge = |paged: bool| {
+        memory::placement_index_bytes(counts, paged.then_some(paged_runs::INDEX_BYTES_A_STREAM))
+    };
+    if !storage || counts.ranges <= ceiling {
+        let bytes = charge(false)?;
+        // Below the break-even point the stores and their build buffer
+        // would take more memory than the resident index.
+        let overhead = paged_runs::BUILD_BYTES + 2 * super::paged_records::STORE_BYTES;
+        if !storage || !fresh || bytes.saturating_sub(charge(true)?) <= overhead {
+            return Ok((payer.reserve(bytes)?, false));
+        }
+        if let Ok(lease) = payer.reserve_if_room(bytes) {
+            return Ok((lease, false));
+        }
+    }
+    Ok((payer.reserve(charge(true)?)?, true))
+}
+
 fn run_domain_inner(
     tree: &mut PrivateTree,
     input: &impl InputDomain,
@@ -3018,41 +3266,30 @@ fn run_domain_inner(
                 .checked_add(key.name_utf16.len())
                 .ok_or_else(|| invalid("resource stream name count overflow"))?;
         }
-        if ranges > limits.desired {
-            spill = storage.as_deref();
-        }
-        // Paged runs hold an index entry a stream with runs; their stores
-        // and their build are paid for by themselves (`paged_runs`).
-        let bytes = memory::placement_index_bytes(&memory::PlacementIndex {
+        let counts = memory::PlacementIndex {
             streams: tree.slot_count().max(tree.files.len()),
-            ranges: if spill.is_some() { 0 } else { ranges },
+            streams_with_runs,
+            ranges,
             map_rows,
             map_name_units: name_units,
-        })?
-        .checked_add(if spill.is_some() {
-            (streams_with_runs as u64) * paged_runs::INDEX_BYTES_A_STREAM
-        } else {
-            0
-        })
-        .ok_or_else(|| invalid("resource placement index RAM overflow"))?;
-        Some(
-            payer
-                .as_deref()
-                .ok_or_else(|| invalid("resource placement payer absent"))?
-                .reserve(bytes)?,
-        )
+        };
+        let (lease, paged) = fund_placement_index(
+            payer.as_deref().ok_or_else(|| invalid("resource placement payer absent"))?,
+            &counts, limits.desired, storage.is_some(), recovered.is_none(),
+        ).map_err(|error| io::Error::new(error.kind(), format!(
+            "extent placement index for {} stream slots, {streams_with_runs} with {ranges} source runs: {error}", counts.streams
+        )))?;
+        if paged {
+            spill = storage.as_deref();
+        }
+        Some(lease)
     } else {
         None
     };
     validate_stream_slots(tree, input)?;
     let partition = tree.pair.shadow.identity.partition_bytes;
     let mut counters = Counters {
-        files: tree
-            .files
-            .keys()
-            .map(|key| key.object_index)
-            .collect::<BTreeSet<_>>()
-            .len(),
+        files: tree.files.object_count(),
         named_streams: tree
             .files
             .keys()
@@ -3127,7 +3364,7 @@ fn run_domain_inner(
     if paged {
         // Said, since it is what a volume beyond memory takes.
         eprintln!(
-            "placement: more data runs than the {} held in memory; they are kept in working storage and read a page at a time",
+            "placement: keeping runs in working storage and reading a page at a time (memory ceiling {} runs, subject to available RAM)",
             limits.desired
         );
     }
@@ -3241,14 +3478,16 @@ fn run_domain_inner(
     }
     tree.placement_started = true;
     progress(tree, "track-zero-vdl", 0, &evidence, None, &counters);
-    let mut indexes: Vec<_> = tree.slot_keys().map(|(slot, _)| slot).collect();
+    let mut indexes = Vec::with_capacity(tree.slot_count());
+    indexes.extend(tree.slot_keys().map(|(slot, _)| slot));
     // Where file data may stay in the zone the new file system keeps for its
     // metadata (`zone_policy`), the files that lie lowest are placed first:
     // the new file system puts the metadata it allocates while files are
     // placed at the lowest free clusters, and a file whose place it took
     // first has to be parked instead (lab: 24 to 33 refused moves a run).
     if crate::zone_policy::data_in_zone() {
-        indexes.sort_by_key(|slot| (desired.lowest(*slot), *slot));
+        // Slot IDs are unique, so this total order needs no stable-sort buffer.
+        indexes.sort_unstable_by_key(|slot| (desired.lowest(*slot), *slot));
     }
     // Bind existing allocated ownership of every file before any native move.
     // Tracking only reads a placeholder's own live retrieval map, a move never
@@ -3282,12 +3521,15 @@ fn run_domain_inner(
         let file = tree.file_by_slot_mut(*index)?;
         if limits.resource {
             let file_holes = if recovered.is_some() {
-                file.recovered_holes_resource()?
+                file.recovered_holes_resource()
             } else if let Some((runs, _lease)) = queried.take(position) {
-                file.track_current_prefix_resource_queried(runs)?
+                file.track_current_prefix_resource_queried(runs)
             } else {
-                file.track_current_prefix_resource()?
-            };
+                file.track_current_prefix_resource()
+            }.map_err(|error| io::Error::new(error.kind(), format!(
+                "extent placement, tracking zero-VDL mapping for stream slot {index}, {} ({} bytes): {error}",
+                file.path, file.logical_length()
+            )))?;
             counters.initial_tracked_extents = counters
                 .initial_tracked_extents
                 .checked_add(file.tracked_mappings().len())
@@ -3374,7 +3616,15 @@ fn run_domain_inner(
         } else {
             0
         };
-        let owned_paged = tracked > limits.desired && storage.is_some();
+        // The in-memory planner needs both lists at once. When they exceed
+        // the shared allowance, stream the owners and use the existing
+        // checked source runs. Recovery still constructs unfinished pieces.
+        let owned_slots = if paged || recovered.is_some() {
+            limits.desired
+        } else {
+            limits.desired.saturating_sub(avoid.len())
+        };
+        let owned_paged = tracked > owned_slots && storage.is_some();
         let streamed = paged || owned_paged;
         let _owned_memory = if limits.resource {
             if !owned_paged && tracked > limits.tracked {
@@ -3407,39 +3657,41 @@ fn run_domain_inner(
             && crate::verify_policy::places_once()
             && recovered.is_none();
         let mut eligible = Vec::new();
+        // Both a closed placeholder's state and a reopened file must prove
+        // logical order before the streamed planner reads physical order.
+        let mut add_owner = |index: usize, state: &unwritten::PlaceholderState| -> io::Result<()> {
+            let mut logical_end = 0;
+            for &(v, l, n) in state.tracked_mappings() {
+                let extent = shadow_evacuation::Extent {
+                    file_index: u32::try_from(index)
+                        .map_err(|_| invalid("placement slot exceeds planner identity"))?,
+                    logical_offset: cluster_span(v, n)?.0,
+                    physical_offset: cluster_span(l, n)?.0,
+                    length: u64::from(n) * cluster(),
+                };
+                if streamed && extent.logical_offset < logical_end {
+                    return Err(invalid(&format!(
+                        "tracked placement logical order differs for stream slot {index}, {}",
+                        state.path
+                    )));
+                }
+                logical_end = extent.logical_offset + extent.length;
+                if let Some(sorter) = owned_sorter.as_mut() {
+                    sorter.push(paged_runs::AvoidEntry {
+                        physical: extent.physical_offset,
+                        length: extent.length,
+                        logical: extent.logical_offset,
+                        slot: index as u64,
+                    })?;
+                } else {
+                    owned.push(extent);
+                }
+            }
+            Ok(())
+        };
         for index in &indexes {
             if skip_reopen_for_evacuation {
-                tree.with_state_by_slot(*index, |state| {
-                    let mut logical_end = 0;
-                    for &(v, l, n) in state.tracked_mappings() {
-                        let extent = shadow_evacuation::Extent {
-                            file_index: u32::try_from(*index)
-                                .map_err(|_| invalid("placement slot exceeds planner identity"))?,
-                            logical_offset: cluster_span(v, n)?.0,
-                            physical_offset: cluster_span(l, n)?.0,
-                            length: u64::from(n) * cluster(),
-                        };
-                        match owned_sorter.as_mut() {
-                            Some(sorter) => {
-                                if extent.logical_offset < logical_end {
-                                    return Err(invalid(&format!(
-                                        "tracked placement logical order differs for stream slot {index}, {}",
-                                        state.path
-                                    )));
-                                }
-                                logical_end = extent.logical_offset + extent.length;
-                                sorter.push(paged_runs::AvoidEntry {
-                                    physical: extent.physical_offset,
-                                    length: extent.length,
-                                    logical: extent.logical_offset,
-                                    slot: *index as u64,
-                                })?;
-                            }
-                            None => owned.push(extent),
-                        }
-                    }
-                    Ok(())
-                })?;
+                tree.with_state_by_slot(*index, |state| add_owner(*index, state))?;
                 if paged {
                     continue;
                 }
@@ -3460,37 +3712,7 @@ fn run_domain_inner(
             {
                 file.check_placements()?;
             }
-            let mut logical_end = 0;
-            for &(v, l, n) in file.tracked_mappings() {
-                let extent = shadow_evacuation::Extent {
-                    file_index: u32::try_from(*index)
-                        .map_err(|_| invalid("placement slot exceeds planner identity"))?,
-                    logical_offset: cluster_span(v, n)?.0,
-                    physical_offset: cluster_span(l, n)?.0,
-                    length: u64::from(n) * cluster(),
-                };
-                match owned_sorter.as_mut() {
-                    Some(sorter) => {
-                        // The listed plan holds each file's mappings to
-                        // logical order and no overlap; the streamed one
-                        // takes them as checked here.
-                        if extent.logical_offset < logical_end {
-                            return Err(invalid(&format!(
-                                "tracked placement logical order differs for stream slot {index}, {}",
-                                file.path
-                            )));
-                        }
-                        logical_end = extent.logical_offset + extent.length;
-                        sorter.push(paged_runs::AvoidEntry {
-                            physical: extent.physical_offset,
-                            length: extent.length,
-                            logical: extent.logical_offset,
-                            slot: *index as u64,
-                        })?;
-                    }
-                    None => owned.push(extent),
-                }
-            }
+            add_owner(*index, &file)?;
             if paged {
                 continue;
             }
@@ -3529,7 +3751,7 @@ fn run_domain_inner(
             counters.paged_tracked_mappings = counters.tracked_extents;
             paged_runs::note_paged(
                 "tracked shadow mappings",
-                limits.desired,
+                owned_slots,
                 counters.tracked_extents as u64,
             );
         }
@@ -3572,13 +3794,16 @@ fn run_domain_inner(
             None,
             &counters,
         );
-        let Some(remaining) = max_moves.checked_sub(evidence.len()).filter(|v| *v > 0) else {
+        let Some(remaining) = max_moves
+            .checked_sub(counters.submissions(evidence.len()))
+            .filter(|v| *v > 0)
+        else {
             return Err(refuse(
                 tree,
                 &counters,
                 format!(
                     "no evacuation move budget: {} of {max_moves} submissions used",
-                    evidence.len()
+                    counters.submissions(evidence.len())
                 ),
             ));
         };
@@ -3596,10 +3821,16 @@ fn run_domain_inner(
                 Some(stream) => stream,
                 None => &owners_listed,
             };
-            let mut moves = paged_runs::Spilling::new(
-                limits.desired,
-                storage.as_deref(),
-                payer.as_deref(),
+            // The workspace of the streamed planner is returned as soon
+            // as it finishes. The moves outlive it, so use the store's
+            // separately leased pages from the first move.
+            let mut moves = paged_runs::Spilling::streamed(
+                storage
+                    .as_deref()
+                    .ok_or_else(|| invalid("streamed evacuation storage absent"))?,
+                payer
+                    .as_deref()
+                    .ok_or_else(|| invalid("streamed evacuation payer absent"))?,
                 "planned evacuation moves",
             );
             let mut required = 0usize;
@@ -3638,11 +3869,7 @@ fn run_domain_inner(
             counters.owned_intersecting_desired = plan.owned_meeting_source;
             if moves.stored() {
                 counters.paged_evacuation_moves = moves.len();
-                paged_runs::note_paged(
-                    "planned evacuation moves",
-                    limits.desired,
-                    moves.len() as u64,
-                );
+                paged_runs::note_paged("planned evacuation moves", 0, moves.len() as u64);
             }
             if required >= remaining {
                 return Err(refuse(
@@ -3653,54 +3880,7 @@ fn run_domain_inner(
                     ),
                 ));
             }
-            // The plan record, complete before any evacuation move, is
-            // written in sections: its summary, then the owned ranges and
-            // the moves a part at a time.
-            let _plan_json_memory = payer
-                .as_deref()
-                .ok_or_else(|| invalid("evacuation JSON payer absent"))?
-                .reserve(memory::placement_plan_record_bytes(2 * PLAN_RECORD_PART)?)?;
-            let header = serde_json::json!({"strategy":"selective-user-blockers",
-                "initial_owned_range_count":counters.tracked_extents,
-                "initial_owned_ranges_in_parts":true,
-                "evacuation_plan":{"legacy_bitmap_sha256":streamed_plan.legacy_bitmap_sha256,
-                    "metadata_bitmap_sha256":streamed_plan.metadata_bitmap_sha256,
-                    "evacuated_bytes":plan.evacuated_bytes,
-                    "already_in_place_bytes":plan.already_in_place_bytes,
-                    "scanned_clusters":0,"move_count":plan.moves,"moves_in_parts":true,
-                    "remaining_blocked_bytes":plan.remaining_blocked_bytes}});
-            let recorded = (|| -> Result<(), String> {
-                let mut charge = |section: serde_json::Value| -> Result<(), String> {
-                    let charged = evidence.charge(&section);
-                    counters.placement_artifact_bytes = evidence.saved_bytes;
-                    charged
-                };
-                charge(header)?;
-                let mut part = Vec::new();
-                for extent in owners.extents().map_err(|e| e.to_string())? {
-                    part.push(extent.map_err(|e| e.to_string())?);
-                    if part.len() == PLAN_RECORD_PART {
-                        charge(serde_json::json!({"initial_owned_ranges_part":part}))?;
-                        part.clear();
-                    }
-                }
-                if !part.is_empty() {
-                    charge(serde_json::json!({"initial_owned_ranges_part":part}))?;
-                }
-                let mut first = 0;
-                while first < moves.len() {
-                    let part = moves
-                        .read(first, PLAN_RECORD_PART)
-                        .map_err(|e| e.to_string())?;
-                    first += part.len();
-                    charge(serde_json::json!({"evacuation_moves_part":&*part}))?;
-                }
-                Ok(())
-            })();
-            if let Err(message) = recorded {
-                return Err(refuse(tree, &counters, message));
-            }
-            PlannedMoves::Stored(moves)
+            PlannedMoves::Stored(moves, streamed_plan)
         } else {
             let evacuation = resource::evacuation(
                 &legacy,
@@ -3741,37 +3921,60 @@ fn run_domain_inner(
                     ));
                 }
             }
-            // The plan record is complete before any evacuation move, so its saved
-            // size is charged before native IO in this phase.
-            let plan_json_memory = if limits.resource {
-                let rows = owned
-                    .len()
-                    .checked_add(evacuation.moves.len())
-                    .ok_or_else(|| invalid("evacuation JSON count overflow"))?;
-                Some(
-                    payer
-                        .as_deref()
-                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?
-                        .reserve(memory::placement_plan_record_bytes(rows)?)?,
-                )
-            } else {
-                None
-            };
-            let plan_record = serde_json::json!({"strategy":"selective-user-blockers","initial_owned_ranges":owned,
-            "evacuation_plan":&*evacuation});
-            let charged = evidence.charge(&plan_record);
-            counters.placement_artifact_bytes = evidence.saved_bytes;
-            if let Err(message) = charged {
-                return Err(refuse(tree, &counters, message));
-            }
-            if limits.resource {
-                drop(plan_record);
-            } else {
-                parked.push(plan_record);
-            }
-            drop(plan_json_memory);
             PlannedMoves::Listed(evacuation)
         };
+        let rows = counters
+            .tracked_extents
+            .checked_add(planned.len())
+            .ok_or_else(|| invalid("evacuation JSON count overflow"))?;
+        let recorded = match &planned {
+            PlannedMoves::Listed(plan) if !limits.resource || rows <= PLAN_RECORD_PART => {
+                let _work = if limits.resource {
+                    Some(payer.as_deref()
+                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?
+                        .reserve(memory::placement_plan_record_bytes(rows)?)
+                        .map_err(|error| io::Error::new(error.kind(), format!(
+                            "recording {rows} rows of the shadow evacuation plan: {error}")))?)
+                } else {
+                    None
+                };
+                let record = serde_json::json!({"strategy":"selective-user-blockers",
+                    "initial_owned_ranges":owned, "evacuation_plan":&**plan});
+                let result = evidence.charge(&record);
+                if !limits.resource && result.is_ok() {
+                    parked.push(record);
+                }
+                result
+            }
+            _ => {
+                let paged_owners = owned_ranges.as_ref().map(paged_runs::Eligible);
+                let listed = paged_runs::Listed(&owned);
+                let owners: &dyn shadow_evacuation::SourceStream = match &paged_owners {
+                    Some(stream) => stream,
+                    None => &listed,
+                };
+                planned.record_parts(
+                    owners,
+                    counters.tracked_extents,
+                    payer
+                        .as_deref()
+                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?,
+                    &mut evidence,
+                )
+            }
+        };
+        counters.placement_artifact_bytes = evidence.saved_bytes;
+        if let Err(message) = recorded {
+            return Err(refuse(
+                tree,
+                &counters,
+                format!("recording shadow evacuation before moves: {message}"),
+            ));
+        }
+        drop(owned_ranges);
+        drop(eligible);
+        drop(owned);
+        drop(_owned_memory);
         let move_count = planned.len();
         for moved in 0..move_count {
             let movement = planned.get(moved)?;
@@ -3819,9 +4022,17 @@ fn run_domain_inner(
                 let proof = match attempt {
                     // A destination found allocated before the move, or once the
                     // move failed (a run that verifies once reads it only then):
-                    // the mover left nothing moved and the file unpoisoned.
+                    // the mover has reconciled any prefix already moved.
                     Err(error) if destination_drifted(&error) => {
-                        uncharge_move(tree, &mut move_bytes, length);
+                        account_drift(
+                            tree,
+                            &mut counters,
+                            &mut move_bytes,
+                            &error,
+                            movement.logical_offset + offset,
+                            movement.destination_offset + offset,
+                            length,
+                        )?;
                         note_drift("evacuation", movement.file_index as usize, moved, &error);
                         if evacuation_stalls == MAX_DRIFT_REPLANS {
                             return Err(refuse(
@@ -4049,6 +4260,8 @@ fn run_domain_inner(
         (legacy, metadata) = views(tree, limits)?;
         counters.phase_bitmap_snapshots += 1;
     }
+    drop(holes);
+    drop(hole_memory);
     // Only actual post-flush/post-deferred views can make a destination eligible.
     let mut planner = resource::planner(&legacy, &metadata, partition, limits, payer.as_deref())?;
     // Pieces of unrelated files moved at once (`rounds`), where allowed:
@@ -4102,7 +4315,9 @@ fn run_domain_inner(
                     .as_ref()
                     .ok_or_else(|| invalid("desired runs at the placement cursor absent"))?
                     .1[cursor.1];
-                let used = evidence.len() + queue.len();
+                let used = counters
+                    .submissions(evidence.len())
+                    .saturating_add(queue.len());
                 let Some(remaining) = max_moves.checked_sub(used).filter(|v| *v > 0) else {
                     if queue.is_empty() {
                         return Err(refuse(
@@ -4110,7 +4325,7 @@ fn run_domain_inner(
                             &counters,
                             format!(
                                 "tree placement move budget exhausted: {} of {max_moves} submissions used",
-                                evidence.len()
+                                counters.submissions(evidence.len())
                             ),
                         ));
                     }
@@ -4230,7 +4445,15 @@ fn run_domain_inner(
                 let proof = match outcome {
                     rounds::Outcome::Moved(proof) => proof,
                     rounds::Outcome::Drifted(error) => {
-                        uncharge_move(tree, &mut move_bytes, piece.length);
+                        account_drift(
+                            tree,
+                            &mut counters,
+                            &mut move_bytes,
+                            &error,
+                            piece.logical,
+                            piece.physical,
+                            piece.length,
+                        )?;
                         if drifted.is_none() {
                             drifted = Some((piece.index, error));
                         }
@@ -4329,15 +4552,16 @@ fn run_domain_inner(
                 };
                 for run in runs {
                     loop {
-                        let Some(remaining) =
-                            max_moves.checked_sub(evidence.len()).filter(|v| *v > 0)
+                        let Some(remaining) = max_moves
+                            .checked_sub(counters.submissions(evidence.len()))
+                            .filter(|v| *v > 0)
                         else {
                             return Err(refuse(
                                 tree,
                                 &counters,
                                 format!(
                                     "tree placement move budget exhausted: {} of {max_moves} submissions used",
-                                    evidence.len()
+                                    counters.submissions(evidence.len())
                                 ),
                             ));
                         };
@@ -4407,7 +4631,15 @@ fn run_domain_inner(
                                     counters.move_evidence_reservation_bytes.into();
                                 let proof = match attempt {
                                     Err(error) if destination_drifted(&error) => {
-                                        uncharge_move(tree, &mut move_bytes, length);
+                                        account_drift(
+                                            tree,
+                                            &mut counters,
+                                            &mut move_bytes,
+                                            &error,
+                                            logical,
+                                            physical,
+                                            length,
+                                        )?;
                                         drifted = Some(error);
                                         break 'pieces;
                                     }
@@ -4481,6 +4713,9 @@ fn run_domain_inner(
             }
         }
     }
+    drop(planner);
+    drop(legacy);
+    drop(metadata);
     // Derive every final original-coordinate reference from live tracked
     // mappings, including data already correctly placed before this operation.
     // Planned destinations and bitmap bits alone never count as ownership.
@@ -4507,14 +4742,15 @@ fn run_domain_inner(
         // are gathered, and the store's pages.
         let bytes = if paged {
             memory::placement_coordinates_bytes(
-                indexes.len(),
+                desired.stream_count(),
                 name_units,
-                pieces.min(limits.desired),
+                // The first piece beyond the ceiling triggers the spill.
+                pieces.min(limits.desired.saturating_add(1)),
             )?
             .checked_add(super::paged_records::STORE_BYTES)
             .ok_or_else(|| invalid("coordinate RAM overflow"))?
         } else {
-            memory::placement_coordinates_bytes(indexes.len(), name_units, pieces)?
+            memory::placement_coordinates_bytes(desired.stream_count(), name_units, pieces)?
         };
         Some(
             payer
@@ -4546,7 +4782,7 @@ fn run_domain_inner(
     // held open together while its helpers compare them: never every
     // stream of the tree open at once.
     // No more than the placeholders' window may hold open at once.
-    let round_streams = FINAL_COMPARISON_ROUND.min(tree.files.round_limit());
+    let round_streams = tree.files.round_limit();
     // Where extents are placed once, helper threads make the comparisons
     // whose query workspaces were paid for here, as spare memory, a batch at
     // a time (`final_comparisons_paid`). A helper never makes a reservation
@@ -4561,17 +4797,26 @@ fn run_domain_inner(
     } else {
         None
     };
-    for round in indexes.chunks(round_streams) {
-        let files: Vec<(usize, super::placeholders::Held)> = round
-            .iter()
-            .map(|&index| tree.file_by_slot(index).map(|file| (index, file)))
-            .collect::<io::Result<_>>()?;
+    let mut remaining = indexes.as_slice();
+    let mut files = Vec::with_capacity(mapping_round(round_streams, helper_payer.is_some()));
+    while !remaining.is_empty() {
+        let parallel = helper_payer.is_some_and(|payer| payer.has_memory_to_spare());
+        let count = mapping_round(round_streams, parallel).min(remaining.len());
+        let (round, rest) = remaining.split_at(count);
+        remaining = rest;
+        for &index in round {
+            let file = tree.file_by_slot(index).map_err(|error| io::Error::new(
+                error.kind(),
+                format!("extent placement, opening stream slot {index} for final comparison: {error}"),
+            ))?;
+            files.push((index, file));
+        }
         let mut compared = match helper_payer.filter(|_| files.len() >= 32) {
             Some(payer) => final_comparisons_paid(payer, &files, super::super::PARALLEL_BATCH),
             None => Vec::new(),
         }
         .into_iter();
-        for (index, file) in files {
+        for (index, file) in files.drain(..) {
             // Errors are reported in slot order, the first one ending the run.
             let comparison = match compared.next().flatten() {
                 Some(made) => made,
@@ -4663,12 +4908,8 @@ fn run_domain_inner(
         let retained = retained_streams.retained_bytes()?;
         // All local planner indexes/JSON are gone before their guard is
         // narrowed to the state which remains inside the live PrivateTree.
-        drop(planner);
-        drop(legacy);
-        drop(metadata);
         drop(desired);
         drop(avoid);
-        drop(holes);
         drop(indexes);
         let receipt = evidence
             .sink
@@ -4751,6 +4992,78 @@ mod tests {
         assert_eq!(recovered_retrieval_bytes(row, 1 << 40, 1 << 40), row);
         assert_eq!(recovered_retrieval_bytes(row, u64::MAX, u64::MAX), row);
         assert_eq!(recovered_retrieval_bytes(65536, 1 << 30, 1 << 30), 65536);
+    }
+
+    #[test]
+    fn mapping_rounds_follow_the_helpers_handle_window_and_pressure() {
+        let batch = crate::shadow_native::PARALLEL_BATCH;
+        assert_eq!(mapping_round(4096, true), batch);
+        assert_eq!(mapping_round(17, true), 17);
+        assert_eq!(mapping_round(0, true), 1);
+        assert_eq!(mapping_round(4096, false), 1);
+        let mut seen = Vec::new();
+        let slots = (0..(batch * 3 + 1)).rev().collect::<Vec<_>>();
+        let mut rest = slots.as_slice();
+        for parallel in [true, false, true, true] {
+            let n = mapping_round(4096, parallel).min(rest.len());
+            seen.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+        }
+        assert!(rest.is_empty());
+        assert_eq!(seen, slots);
+    }
+
+    #[test]
+    fn two_million_stream_slots_pay_only_for_populated_runs_and_page_under_pressure() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let counts = memory::PlacementIndex {
+            streams: 2_000_003,
+            streams_with_runs: 200_000,
+            ranges: 200_014,
+            map_rows: 0,
+            map_name_units: 0,
+        };
+        let ceiling = 250_000;
+        let payer = Counted::with_limit(80 << 20);
+        let (lease, paged) = fund_placement_index(&payer, &counts, ceiling, true, true).unwrap();
+        assert!(!paged);
+        let in_memory = payer.held();
+        assert!(in_memory > 50 << 20 && in_memory < 80 << 20);
+        drop(lease);
+        assert_eq!(payer.held(), 0);
+        let low = Counted::with_limit(32 << 20);
+        let (lease, paged) = fund_placement_index(&low, &counts, ceiling, true, true).unwrap();
+        assert!(paged);
+        assert!(low.held() > 2_000_003 * 8 + 200_000 * paged_runs::INDEX_BYTES_A_STREAM);
+        drop(lease);
+        assert!(fund_placement_index(&low, &counts, ceiling, false, true).is_err());
+        assert!(fund_placement_index(&low, &counts, ceiling, true, false).is_err());
+        assert!(
+            fund_placement_index(&payer, &counts, 100, true, true)
+                .unwrap()
+                .1
+        );
+        assert!(memory::placement_coordinates_bytes(200_000, 0, 400_014).unwrap() < 40 << 20);
+    }
+
+    #[test]
+    fn a_deferred_batch_steps_down_and_still_funds_each_hole() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let room = 4096 * StepMemory::STEP + 65536;
+        let payer = Counted::with_limit(room);
+        let mut memory = StepMemory::new(&payer, StepMemory::STEP);
+        assert_eq!(memory.fund_batch(100_000, 32_768), 4096);
+        memory.admit(4096, 32_768).unwrap();
+        assert_eq!(payer.held(), room);
+        assert!(memory.admit(4097, 32_768).is_err());
+        drop(memory);
+        assert_eq!(payer.held(), 0);
+
+        let mut memory = StepMemory::new(&payer, StepMemory::STEP);
+        assert_eq!(memory.fund_batch(1, 32_768), 32_768);
+        assert_eq!(payer.held(), 0);
+        memory.admit(1, 32_768).unwrap();
+        assert!(payer.held() > 0);
     }
 
     #[test]
@@ -4857,7 +5170,7 @@ mod move_record_tests {
 
     /// What a sink is given: each record as the compact JSON it stores.
     #[derive(Default)]
-    struct Recorded(Vec<(&'static str, Vec<u8>)>);
+    struct Recorded(Vec<(&'static str, Vec<u8>)>, Option<usize>);
     impl PlacementEvidenceSink for Recorded {
         fn maximum_bytes(&self) -> u64 {
             u64::MAX
@@ -4866,6 +5179,9 @@ mod move_record_tests {
             Ok(())
         }
         fn push(&mut self, kind: &'static str, value: &serde_json::Value) -> io::Result<()> {
+            if self.1 == Some(self.0.len()) {
+                return Err(io::Error::other("injected placement section failure"));
+            }
             self.0.push((kind, serde_json::to_vec(value)?));
             Ok(())
         }
@@ -4876,6 +5192,163 @@ mod move_record_tests {
         fn finish(&mut self) -> io::Result<serde_json::Value> {
             Ok(serde_json::Value::Null)
         }
+    }
+
+    #[test]
+    fn resident_and_streamed_evacuation_records_agree_and_fit_a_small_lease() {
+        use super::super::paged_records::test_storage::Directory;
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let owners: Vec<_> = (0..2 * PLAN_RECORD_PART + 7)
+            .map(|i| shadow_evacuation::Extent {
+                file_index: i as u32,
+                logical_offset: 0,
+                physical_offset: i as u64 * cluster(),
+                length: cluster(),
+            })
+            .collect();
+        let movements: Vec<_> = owners
+            .iter()
+            .skip(5)
+            .map(|extent| shadow_evacuation::Move {
+                file_index: extent.file_index,
+                logical_offset: 0,
+                source_offset: extent.physical_offset,
+                destination_offset: extent.physical_offset + 8192 * cluster(),
+                length: cluster(),
+                starting_vcn: 0,
+                destination_lcn: extent.physical_offset / cluster() + 8192,
+                clusters: 1,
+            })
+            .collect();
+        let listed = PlannedMoves::Listed(resource::Evacuation::Legacy(shadow_evacuation::Plan {
+            legacy_bitmap_sha256: "a".repeat(64),
+            metadata_bitmap_sha256: "b".repeat(64),
+            evacuated_bytes: movements.len() as u64 * cluster(),
+            already_in_place_bytes: 5 * cluster(),
+            scanned_clusters: 0,
+            moves: movements.clone(),
+            remaining_blocked_bytes: 0,
+        }));
+        let directory = Directory::new("evacuation-plan");
+        let storage = directory.source();
+        let page_payer = Counted::with_limit(1 << 20);
+        let mut stored = paged_runs::Spilling::streamed(&*storage, &page_payer, "plan moves");
+        for movement in &movements {
+            stored.push(*movement).unwrap();
+        }
+        let streamed = PlannedMoves::Stored(
+            stored,
+            resource::StreamedEvacuation {
+                legacy_bitmap_sha256: "a".repeat(64),
+                metadata_bitmap_sha256: "b".repeat(64),
+                plan: shadow_evacuation::StreamedPlan {
+                    evacuated_bytes: movements.len() as u64 * cluster(),
+                    already_in_place_bytes: 5 * cluster(),
+                    remaining_blocked_bytes: 0,
+                    moves: movements.len(),
+                    owned_extents: owners.len(),
+                    owned_meeting_source: owners.len(),
+                },
+            },
+        );
+        // Force the part size down. This cannot even hold one default
+        // part, much less a JSON value for all the owned ranges and moves.
+        let payer = Counted::with_limit(1 << 20);
+        let mut outputs = Vec::new();
+        for plan in [&listed, &streamed] {
+            let mut sink = Recorded::default();
+            let mut evidence = Evidence::new(Some(&mut sink), usize::MAX);
+            plan.record_parts(
+                &paged_runs::Listed(&owners),
+                owners.len(),
+                &payer,
+                &mut evidence,
+            )
+            .unwrap();
+            let charged = evidence.saved_bytes;
+            drop(evidence);
+            assert_eq!(payer.held(), 0);
+            assert_eq!(
+                charged,
+                sink.0.iter().map(|(_, row)| row.len()).sum::<usize>()
+            );
+            outputs.push(sink.0);
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        let mut ranges = Vec::new();
+        let mut moves = Vec::new();
+        for (i, (kind, bytes)) in outputs[0].iter().enumerate() {
+            assert_eq!(*kind, "section");
+            let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if i == 0 {
+                assert_eq!(value["initial_owned_range_count"], owners.len());
+                assert_eq!(value["evacuation_plan"]["move_count"], movements.len());
+            } else if let Some(part) = value["initial_owned_ranges_part"].as_array() {
+                assert!(moves.is_empty() && part.len() < PLAN_RECORD_PART);
+                ranges.extend(part.iter().cloned());
+            } else {
+                let part = value["evacuation_moves_part"].as_array().unwrap();
+                assert!(part.len() < PLAN_RECORD_PART);
+                moves.extend(part.iter().cloned());
+            }
+        }
+        assert_eq!(
+            serde_json::Value::Array(ranges),
+            serde_json::to_value(&owners).unwrap()
+        );
+        assert_eq!(
+            serde_json::Value::Array(moves),
+            serde_json::to_value(&movements).unwrap()
+        );
+
+        for reported in [owners.len() - 1, owners.len() + 1] {
+            let mut sink = Recorded::default();
+            let mut evidence = Evidence::new(Some(&mut sink), usize::MAX);
+            assert!(
+                listed
+                    .record_parts(
+                        &paged_runs::Listed(&owners),
+                        reported,
+                        &payer,
+                        &mut evidence
+                    )
+                    .is_err()
+            );
+        }
+        let mut sink = Recorded::default();
+        let mut evidence = Evidence::new(Some(&mut sink), outputs[0][0].1.len());
+        let error = listed
+            .record_parts(
+                &paged_runs::Listed(&owners),
+                owners.len(),
+                &payer,
+                &mut evidence,
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("placement evidence budget exceeded"),
+            "{error}"
+        );
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(payer.held(), 0);
+
+        let last = outputs[0].len() - 1;
+        let mut sink = Recorded(Vec::new(), Some(last));
+        let mut evidence = Evidence::new(Some(&mut sink), usize::MAX);
+        let error = streamed
+            .record_parts(
+                &paged_runs::Listed(&owners),
+                owners.len(),
+                &payer,
+                &mut evidence,
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("injected placement section failure"),
+            "{error}"
+        );
+        assert_eq!(sink.0, outputs[0][..last]);
+        assert_eq!(payer.held(), 0);
     }
 
     fn resource(extents: usize, native_error: Option<i32>) -> resource::MoveProof {
@@ -5229,6 +5702,62 @@ mod move_record_tests {
 #[cfg(test)]
 mod deferred_batch_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_deferred_move_replans_only_its_verified_unmapped_suffix() {
+        let unit = cluster();
+        let step = Deferred {
+            index: 44,
+            logical: 7 * unit,
+            destination: 9836 * unit,
+            length: 1428 * unit,
+            phase: DEFERRED_ORIGINAL,
+            hole_end: 1500 * unit,
+        };
+        let next = Deferred {
+            logical: 1435 * unit,
+            length: 65 * unit,
+            destination: 13_000 * unit,
+            phase: DEFERRED_SCRATCH,
+            ..step
+        };
+        let other = Deferred { index: 45, ..next };
+        for landed in [0, 1, 23, 1427, 1428] {
+            let prefix = landed * unit;
+            let suffix = step.suffix(prefix).unwrap();
+            if let Some(part) = suffix {
+                assert_eq!(part.logical, step.logical + prefix);
+                assert_eq!(part.destination, step.destination + prefix);
+                assert_eq!(part.length, step.length - prefix);
+            } else {
+                assert_eq!(prefix, step.length);
+            }
+            let expected = vec![
+                (44, step.logical + prefix, step.hole_end),
+                (45, next.logical, next.hole_end),
+            ];
+            assert_eq!(
+                remaining_holes(suffix.into_iter().chain([next, other])),
+                expected
+            );
+        }
+        assert!(remaining_holes(next.suffix(next.length).unwrap()).is_empty());
+        assert!(step.suffix(1).is_err());
+        assert!(step.suffix(step.length + unit).is_err());
+        assert!(
+            Deferred {
+                hole_end: 10 * unit,
+                ..step
+            }
+            .suffix(0)
+            .is_err()
+        );
+        let counters = Counters {
+            occupied_submissions: 3,
+            ..Counters::default()
+        };
+        assert_eq!(counters.submissions(5), 8);
+    }
 
     struct Rng(u64);
     impl Rng {

@@ -98,6 +98,18 @@ A full run includes the original-disk-only boot and desktop observation:
 
 Supply `-Binary` and `-ManifestBinary` when verifying an already built package;
 otherwise the harness uses `target/release`. `-VmId` selects the second lab VM.
+`-NoInstallMedia` leaves the VM's DVD drive empty after restoring the
+checkpoint. Use it when the host cannot open the installer ISO. The image
+and the checkpoint stay intact. `-Acceptance` needs the media. If the
+booted guest times out before the desktop probe, the verdict records the
+last PowerShell Direct error and the stage reached.
+
+`-BootScreensOnly -BootTimeoutMinutes 3` is for a disk0 installation
+without a usable lab login. The control OS records the converted
+partition and the two boot files' hashes and signatures. The harness starts
+disk0 alone and saves the console each minute without signing in.
+`boot-unverified` never passes a boot gate.
+
 `-SampleStacks` requires the matching PDB beside the executable and writes
 `stacks.txt`: phase, step and stack per line, a hundred samples a second, helper
 and digest threads included. Use it to find where unnamed time goes before
@@ -492,6 +504,14 @@ For `manyfiles`, the verdict reports the requested fixture file count and
 the independent source listing's observed object count, logical byte count,
 and unreadable object count. The listing also includes directories and volume
 metadata, so its object count can exceed the number of files requested.
+The source verdict records `baseline_captures`, `windows_files_missing` and
+`windows_files_settled`. For large file-count and payload tests the harness
+first gives Windows time to initialize its own files on the small fixture.
+The full listing after population is always the comparison baseline.
+A single large capture can take longer than the 150-second wait.
+If all expected Windows files are present but there was
+no second observation, stability remains unconfirmed. The harness only
+remounts for missing files and always takes a fresh capture after a remount.
 `bigfile` and `full` also record the independent listing counts and worker
 measurements. Their verdicts retain host free space and backing-file allocation
 before and after adding the requested features.
@@ -875,6 +895,19 @@ the boot harness keeps too).
   (`-Checkpoint` names another), after putting back the differencing disks an
   earlier attempt detached, so that Hyper-V discards them with that attempt's
   state. Without it the attempt starts from whatever the VM is.
+- `-CredentialPath` selects the saved credential of a separate lab VM,
+  for example when testing a data partition on Server 2025. The reference
+  Windows VM uses its usual lab credential by default.
+- With `-DataPartitionGB` and `-Listing`, Windows starts once with the new
+  NTFS partition before the baseline capture so it can create its tracking
+  log. The harness verifies the volume identity and partition bounds, then
+  waits for two listings to agree on Windows' own files, including
+  `WPSettings.dat`. It reports a timeout after 150 seconds and keeps the
+  full comparison. A missing or different listing fails the data test, even
+  when all payload hashes agree. A return to NTFS uses `compare --exact`.
+  The live Windows installation's own
+  listing remains advisory because Windows writes to it across a boot.
+  A power-cut run must also return the working space to Windows.
 - Before the run, the folders earlier attempts left on the working volume
   are removed: `runs-*`, `ntfs2refs-preparation-cancel-*` and
   `ntfs2refs-recovery-*`, a virtual disk under one detached first. They are

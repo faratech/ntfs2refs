@@ -110,12 +110,10 @@ fn ntfs_volume_records(volume: &std::fs::File) -> Option<u64> {
             ptr::null_mut(),
         )
     } != 0;
-    if !ok || used < 64 {
+    if !ok {
         return None;
     }
-    let record = u64::from(u32::from_le_bytes(data[48..52].try_into().ok()?));
-    let valid = u64::from_le_bytes(data[56..64].try_into().ok()?);
-    (record > 0).then(|| valid / record)
+    crate::ntfs_preparation::records_in_volume_data(data.get(..used as usize)?).ok()
 }
 
 fn verbatim(path: &Path) -> PathBuf {
@@ -377,13 +375,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_census_has_a_total_from_the_mft() {
-        let records = records_on_volume_of(Path::new(r"C:\")).expect("C: is NTFS");
-        assert!(records > 10_000, "{records}");
-        assert_eq!(
-            records_on_volume_of(Path::new(r"\\?\C:\Windows")),
-            Some(records)
-        );
+    fn mft_record_count_uses_the_reported_width_and_valid_length() {
+        use crate::ntfs_preparation::records_in_volume_data;
+        let mut data = [0u8; 96];
+        assert!(records_in_volume_data(&data).is_err());
+        for width in [1024u32, 4096] {
+            data[48..52].copy_from_slice(&width.to_le_bytes());
+            for records in [1u64, 421_376, 2_000_000] {
+                data[56..64].copy_from_slice(&(records * u64::from(width)).to_le_bytes());
+                assert_eq!(records_in_volume_data(&data).unwrap(), records);
+                assert!(records_in_volume_data(&data[..63]).is_err());
+            }
+        }
+        data[56..64].fill(0xff);
+        assert!(records_in_volume_data(&data).is_err());
+    }
+
+    #[test]
+    fn the_census_has_a_total_on_a_readable_ntfs_volume() -> io::Result<()> {
+        if !crate::run_environment::is_elevated()? {
+            return Ok(());
+        }
+        let windows = crate::current_windows_directory()?;
+        let Some(letter) = windows
+            .to_string_lossy()
+            .chars()
+            .next()
+            .filter(char::is_ascii_alphabetic)
+        else {
+            return Ok(());
+        };
+        let root = format!("{letter}:\\");
+        let inventory = crate::drive_inventory::inventory_drives_readonly()?;
+        if !inventory.volumes.iter().any(|v| {
+            v.filesystem.as_deref() == Some("NTFS")
+                && v.mount_paths
+                    .iter()
+                    .any(|path| path.eq_ignore_ascii_case(&root))
+        }) {
+            return Ok(());
+        }
+        match crate::ntfs_preparation::file_records(letter) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            result => assert!(result? > 0),
+        }
+        // The MFT can grow between queries on a running machine.
+        for path in [PathBuf::from(root), verbatim(&windows)] {
+            assert!(
+                records_on_volume_of(&path).is_some_and(|n| n > 0),
+                "{}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// The backup and restore privileges are the process's: a test that

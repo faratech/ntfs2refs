@@ -38,8 +38,13 @@ impl SelectedCapacityPolicy {
     /// environment, where nothing else uses the volume), so that their old
     /// bytes need no journal and their data no copy.
     #[cfg(windows)]
-    pub(crate) fn uses_live_prealignment(&self, layout: GeneralDiskLayoutProfile) -> bool {
-        self.allows_source_free()
+    pub(crate) fn uses_live_prealignment(
+        &self,
+        layout: GeneralDiskLayoutProfile,
+        mode: crate::execution_mode::ExecutionMode,
+    ) -> bool {
+        mode == crate::execution_mode::ExecutionMode::Convert
+            && self.allows_source_free()
             && (layout != GeneralDiskLayoutProfile::OfflineWindows
                 || n2r_win32::same_disk::active().is_some())
     }
@@ -66,13 +71,23 @@ mod tests {
     #[test]
     fn offline_windows_uses_free_space_encoding_without_live_moves() {
         use super::GeneralDiskLayoutProfile::{DedicatedData, OfflineWindows, SharedData};
+        use crate::execution_mode::ExecutionMode::{Convert, Diagnose};
 
         assert!(SourceFreeActualBytesV1.allows_source_free());
-        assert!(!SourceFreeActualBytesV1.uses_live_prealignment(OfflineWindows));
-        assert!(SourceFreeActualBytesV1.uses_live_prealignment(DedicatedData));
-        assert!(SourceFreeActualBytesV1.uses_live_prealignment(SharedData));
-        assert!(!OldZeroActualBytesV1.uses_live_prealignment(DedicatedData));
-        assert!(!ConservativeV1.uses_live_prealignment(DedicatedData));
+        assert!(!SourceFreeActualBytesV1.uses_live_prealignment(OfflineWindows, Convert));
+        assert!(SourceFreeActualBytesV1.uses_live_prealignment(DedicatedData, Convert));
+        assert!(SourceFreeActualBytesV1.uses_live_prealignment(SharedData, Convert));
+        assert!(!OldZeroActualBytesV1.uses_live_prealignment(DedicatedData, Convert));
+        assert!(!ConservativeV1.uses_live_prealignment(DedicatedData, Convert));
+        for layout in [DedicatedData, SharedData, OfflineWindows] {
+            for policy in [
+                SourceFreeActualBytesV1,
+                OldZeroActualBytesV1,
+                ConservativeV1,
+            ] {
+                assert!(!policy.uses_live_prealignment(layout, Diagnose));
+            }
+        }
     }
 
     #[test]

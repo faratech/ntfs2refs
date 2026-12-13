@@ -1113,6 +1113,7 @@ struct Live {
     step: Option<&'static str>,
     ticker: bool,
     ended: bool,
+    parked: Option<&'static str>,
     status_file: Option<std::path::PathBuf>,
     printed_at: Option<Instant>,
     printed_key: String,
@@ -1133,6 +1134,7 @@ static LIVE: Mutex<Live> = Mutex::new(Live {
     step: None,
     ticker: false,
     ended: false,
+    parked: None,
     status_file: None,
     printed_at: None,
     printed_key: String::new(),
@@ -1172,6 +1174,18 @@ pub fn set_status_directory(directory: &std::path::Path) {
     ensure_ticker();
 }
 
+/// An armed laboratory hold has actually been reached. A moving clock or
+/// rate hides the stationary console from the external power-cut harness.
+/// Leave the console writer running to deliver the hold marker and let the
+/// live thread publish the final title and status in order with its last tick.
+pub(crate) fn park_at_hold(point: &'static str) {
+    if let Some(state) = shown().as_mut() {
+        state.ended = true;
+    }
+    emit(What::Clear, "");
+    live().parked = Some(point);
+}
+
 /// Starts the live readout's helper thread, once, if a mode has been set.
 pub fn ensure_ticker() {
     if MODE.load(Ordering::Relaxed) == UNSET {
@@ -1198,7 +1212,7 @@ pub fn ensure_ticker() {
     }
     {
         let mut state = live();
-        if state.ticker || state.ended {
+        if state.ticker || state.ended || state.parked.is_some() {
             return;
         }
         state.ticker = true;
@@ -1221,7 +1235,7 @@ fn live_tick() {
         // and the file are written after it is let go, so that a console
         // that does not take output (a selection held in it) never holds a
         // step of the run that marks itself here.
-        let (line, title, status, print) = {
+        let (parked, title, status, print) = {
             let mut live = self::live();
             if live.ended {
                 live.ticker = false;
@@ -1244,7 +1258,9 @@ fn live_tick() {
                 live.step,
                 activity.as_ref().map(|now| &now.label)
             );
-            let due = !HELD.load(Ordering::Relaxed)
+            let parked = live.parked.is_some();
+            let due = !parked
+                && !HELD.load(Ordering::Relaxed)
                 && (key != live.printed_key
                     || live.printed_at.is_none_or(|at| at.elapsed() >= PRINT_EVERY));
             let print = match mode() {
@@ -1264,9 +1280,11 @@ fn live_tick() {
                 live.printed_at = Some(Instant::now());
                 live.printed_key = key;
             }
-            (line, title, status, print)
+            if parked {
+                live.ticker = false;
+            }
+            (parked, title, status, print)
         };
-        let _ = line;
         // The file first: it is how a run that cannot be seen is watched,
         // and it depends on no window.
         if let Some((path, status)) = status {
@@ -1274,6 +1292,9 @@ fn live_tick() {
         }
         if let Some(title) = title {
             emit(What::Title, &title);
+        }
+        if parked {
+            return;
         }
         if let Some(print) = print {
             emit(
@@ -1289,6 +1310,9 @@ fn live_tick() {
 
 /// The live line, or `None` before the run has anything to show.
 fn status_line(live: &Live, activity: Option<&crate::progress::Snapshot>) -> Option<String> {
+    if let Some(point) = live.parked {
+        return Some(format!("ntfs2refs laboratory hold at {point}"));
+    }
     if live.phase.is_none() && activity.is_none() && live.step.is_none() {
         return None;
     }
@@ -1650,6 +1674,7 @@ mod tests {
             step: Some("scan MFT records"),
             ticker: false,
             ended: false,
+            parked: None,
             status_file: None,
             printed_at: None,
             printed_key: String::new(),
@@ -1667,6 +1692,16 @@ mod tests {
         );
         let bytes = snapshot(crate::progress::Unit::Bytes, 41_200_000_000, None);
         assert_eq!(describe(&bytes), "Scanning the MFT: 41.2 GB, 2.1 GB/s");
+        // Once parked, elapsed time and rates no longer change the display.
+        // The converter is still alive, waiting for the requested cut.
+        let parked = Live {
+            parked: Some("apply-mid-ranges"),
+            ..live
+        };
+        let line = status_line(&parked, Some(&now)).unwrap();
+        assert_eq!(line, "ntfs2refs laboratory hold at apply-mid-ranges");
+        assert_eq!(status_line(&parked, Some(&bytes)).as_ref(), Some(&line));
+        assert_eq!(status_value(&line, &parked, None)["ended"], false);
     }
 
     #[test]

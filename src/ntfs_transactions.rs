@@ -10,6 +10,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Serialize)]
 pub struct Scope {
     pub transactional_records: Vec<u64>,
@@ -28,7 +31,59 @@ pub fn inspect_scope(raw: &NtfsInspection) -> Result<Scope> {
         |file| Ok(ntfs_admission::internal_role(raw, file)),
         |_| Ok(false),
         crate::ntfs_version::legacy_layout_text(raw.volume_version.as_deref()),
+        false,
     )
+}
+
+const DEFERRED: [&str; 2] = ["$Extend\\$RmMetadata\\$Txf", "$Extend\\$Deleted"];
+const TOPS: &str = "$Extend\\$RmMetadata\\$TxfLog\\$Tops";
+const BLF: &str = "$Extend\\$RmMetadata\\$TxfLog\\$TxfLog.blf";
+
+/// Ordinals in the frozen raw inventory, never live handles or whole rows.
+/// The four fixed names and two numbered containers are the entire index.
+#[derive(Default)]
+struct ScopeRoles {
+    fixed: [Option<u64>; 4],
+    containers: Vec<(String, u64)>,
+}
+
+impl ScopeRoles {
+    fn fixed_index(name: &str) -> Option<usize> {
+        DEFERRED
+            .into_iter()
+            .chain([TOPS, BLF])
+            .position(|s| s == name)
+    }
+
+    fn observe(&mut self, ordinal: u64, name: String) -> Result<()> {
+        if let Some(index) = Self::fixed_index(&name) {
+            ensure!(
+                self.fixed[index].is_none(),
+                "missing/duplicate default transaction namespace {name}"
+            );
+            self.fixed[index] = Some(ordinal);
+        } else if ntfs_admission::is_txf_log_container(&name) {
+            ensure!(
+                self.containers.len() < 2,
+                "the default transaction log has at least 3 container(s), not 2: {name}"
+            );
+            ensure!(
+                !self.containers.iter().any(|(old, _)| *old == name),
+                "missing/duplicate default transaction namespace {name}"
+            );
+            self.containers.push((name, ordinal));
+        }
+        Ok(())
+    }
+
+    fn find(&self, name: &str) -> Option<u64> {
+        if let Some(index) = Self::fixed_index(name) {
+            return self.fixed[index];
+        }
+        self.containers
+            .iter()
+            .find_map(|(s, ordinal)| (s == name).then_some(*ordinal))
+    }
 }
 
 fn scope_role_file<F: std::ops::Deref<Target = ntfs::FileInventory>>(
@@ -36,7 +91,19 @@ fn scope_role_file<F: std::ops::Deref<Target = ntfs::FileInventory>>(
     get: &mut impl FnMut(u64) -> Result<F>,
     role: &mut impl FnMut(&ntfs::FileInventory) -> Result<Option<String>>,
     wanted: &str,
+    roles: Option<&ScopeRoles>,
 ) -> Result<F> {
+    if let Some(roles) = roles {
+        let ordinal = roles
+            .find(wanted)
+            .with_context(|| format!("missing/duplicate default transaction namespace {wanted}"))?;
+        let file = get(ordinal)?;
+        ensure!(
+            role(&file)?.as_deref() == Some(wanted),
+            "default transaction namespace changed at row {ordinal}: {wanted}"
+        );
+        return Ok(file);
+    }
     let mut found = None;
     for ordinal in 0..count {
         let file = get(ordinal)?;
@@ -62,6 +129,7 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
     // define. Where Windows has made them (as it does on mounting such a
     // volume), they are held to the same default-RM profile as on 3.x.
     legacy: bool,
+    combine_walks: bool,
 ) -> Result<Scope> {
     let mut untouched_legacy = legacy;
     if legacy {
@@ -88,8 +156,14 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
     }
     let mut transactional_records = Vec::new();
     let mut windows_user_marker_records = 0u64;
+    let mut roles = combine_walks.then(ScopeRoles::default);
     for ordinal in 0..count {
         let file = get(ordinal)?;
+        if let Some(index) = &mut roles
+            && let Some(name) = role(&file)?
+        {
+            index.observe(ordinal, name)?;
+        }
         // LOGGED_UTILITY_STREAM also carries nontransactional metadata such as
         // $DSC storage-class information. Its separate preservation policy must
         // not be confused with a user TxF transaction. Unknown utility streams
@@ -107,8 +181,7 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
         ensure!(
             attrs.next().is_none()
                 && ntfs_admission::recognized_root_txf(txf)
-                && (file.record_number == 5
-                    || role(&file)?.as_deref() == Some("$Extend\\$RmMetadata\\$Txf"))
+                && (file.record_number == 5 || role(&file)?.as_deref() == Some(DEFERRED[0]))
                 && file.is_directory
                 && file.base_file_reference == 0
                 && file.hard_link_count == 1
@@ -130,23 +203,40 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
         "initial default-RM metadata pair is incomplete"
     );
     let mut deferred_directories = Vec::new();
-    for wanted in ["$Extend\\$RmMetadata\\$Txf", "$Extend\\$Deleted"] {
-        let directory = scope_role_file(count, &mut get, &mut role, wanted)?;
+    for wanted in DEFERRED {
+        let directory = scope_role_file(count, &mut get, &mut role, wanted, roles.as_ref())?;
         ensure!(
             directory.is_directory,
             "missing default transaction namespace {wanted}"
         );
+        deferred_directories.push(directory.record_number);
+        drop(directory);
+        // In fast mode the two namespace checks share a walk once both
+        // parents are known. A child's ordinal may precede its parent.
+        if combine_walks && deferred_directories.len() != DEFERRED.len() {
+            continue;
+        }
+        let start = if combine_walks {
+            0
+        } else {
+            deferred_directories.len() - 1
+        };
+        let parents = &deferred_directories[start..];
         for ordinal in 0..count {
             let child = get(ordinal)?;
-            ensure!(
-                child
-                    .names
+            for name in &child.names {
+                if let Some(i) = parents
                     .iter()
-                    .all(|name| name.parent_record_number != directory.record_number),
-                "deferred transaction/deletion namespace is not empty: {wanted}"
-            );
+                    .position(|id| *id == name.parent_record_number)
+                {
+                    let parent = DEFERRED[start + i];
+                    anyhow::bail!(
+                        "deferred transaction/deletion namespace is not empty: {parent} (child FILE {})",
+                        child.record_number
+                    );
+                }
+            }
         }
-        deferred_directories.push(directory.record_number);
     }
     let mut default_log_records = Vec::new();
     let mut default_log_stream_sha256 = Vec::new();
@@ -154,12 +244,16 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
     // when Windows is installed; 4 and 9 on a Windows 11 volume in use for a
     // while, 2026-12-05). Exactly two, each held to the profile below.
     let mut containers = Vec::new();
-    for ordinal in 0..count {
-        let file = get(ordinal)?;
-        if let Some(found) = role(&file)?
-            && ntfs_admission::is_txf_log_container(&found)
-        {
-            containers.push(found);
+    if let Some(index) = &roles {
+        containers.extend(index.containers.iter().map(|(name, _)| name.clone()));
+    } else {
+        for ordinal in 0..count {
+            let file = get(ordinal)?;
+            if let Some(found) = role(&file)?
+                && ntfs_admission::is_txf_log_container(&found)
+            {
+                containers.push(found);
+            }
         }
     }
     containers.sort();
@@ -170,14 +264,8 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
         containers.join(", ")
     );
     let mut wanted_files = vec![
-        (
-            "$Extend\\$RmMetadata\\$TxfLog\\$Tops".to_owned(),
-            vec!["", "$T"],
-        ),
-        (
-            "$Extend\\$RmMetadata\\$TxfLog\\$TxfLog.blf".to_owned(),
-            vec![""],
-        ),
+        (TOPS.to_owned(), vec!["", "$T"]),
+        (BLF.to_owned(), vec![""]),
     ];
     wanted_files.extend(
         containers
@@ -186,7 +274,7 @@ fn inspect_scope_with<F: std::ops::Deref<Target = ntfs::FileInventory>>(
     );
     for (wanted, names) in wanted_files {
         let wanted = wanted.as_str();
-        let file = scope_role_file(count, &mut get, &mut role, wanted)?;
+        let file = scope_role_file(count, &mut get, &mut role, wanted, roles.as_ref())?;
         ensure!(
             !file.is_directory
                 && ntfs_admission::has_one_link(&file)
@@ -247,6 +335,7 @@ pub fn inspect_scope_domain(source: &ntfs::PagedInspection) -> Result<Scope> {
         |file| ntfs_admission::paged::internal_role(source, file),
         |_| Ok(false),
         crate::ntfs_version::legacy_layout_text(source.header().volume_version.as_deref()),
+        n2r_win32::verify_policy::verifies_once(),
     )?;
     source.revalidate()?;
     Ok(scope)
@@ -431,6 +520,7 @@ fn inspect_windows_scope_domain(
             }
         },
         crate::ntfs_version::legacy_layout_text(source.header().volume_version.as_deref()),
+        n2r_win32::verify_policy::verifies_once(),
     )?;
     ensure!(
         u64::try_from(proof.len())?

@@ -1144,6 +1144,9 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             admission.maximum_namespace_names()?,
             &resource_root,
             super::hard_links::Names::Unicode,
+            super::hard_links::NamespaceCheck::Accounted(
+                enumeration_payer.ok_or_else(|| invalid("missing resource namespace payer"))?,
+            ),
         )?;
     } else {
         super::hard_links::validate_domain(

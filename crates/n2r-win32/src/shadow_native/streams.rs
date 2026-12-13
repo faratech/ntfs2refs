@@ -56,6 +56,28 @@ pub(super) fn validate_resource(
 ) -> io::Result<()> {
     validate_with_limit(input, partition, streams, true)
 }
+/// Sparse streams keep their full logical length for verification. Only
+/// the ranges covered by their validated layout need room on the device.
+/// The older, non-resource profiles retain their original size bound.
+pub(super) fn storage_bytes(
+    length: u64,
+    sparse: Option<&crate::sparse_layout::SparseLayout>,
+    resource: bool,
+) -> io::Result<u64> {
+    if length > i64::MAX as u64 {
+        return Err(invalid(
+            "stream length exceeds the signed file offset range",
+        ));
+    }
+    if let Some(layout) = sparse {
+        layout.validate(length)?;
+        if resource {
+            return layout.allocated_bytes();
+        }
+    }
+    Ok(length)
+}
+
 fn validate_with_limit(
     input: &[Input<'_>],
     partition: u64,
@@ -102,16 +124,14 @@ fn validate_with_limit(
         }
         let mut names = BTreeSet::new();
         for stream in &object.named_streams {
-            if let Some(layout) = stream.sparse {
-                layout.validate(stream.expected_length)?;
-            }
+            let storage = storage_bytes(stream.expected_length, stream.sparse, resource)?;
             if !valid_name(stream.name_utf16)
                 || !names.insert(
                     String::from_utf16(stream.name_utf16)
                         .unwrap()
                         .to_uppercase(),
                 )
-                || stream.expected_length > partition
+                || storage > partition
                 || stream
                     .expected_sha256
                     .is_some_and(|digest| !crate::content_digest::is_hex(digest))

@@ -217,6 +217,16 @@ pub(super) struct ClosedReceipts {
     _memory: SourceRamLease,
 }
 impl ClosedReceipts {
+    pub(super) fn summary_path_bytes(&self) -> Result<u64> {
+        let pin = self.owner.pin();
+        [&pin.data, &pin.directory]
+            .iter()
+            .try_fold(0u64, |n, page| {
+                n.checked_add(page.path.as_os_str().as_encoded_bytes().len() as u64)
+                    .context("NTFS receipt summary path size overflow")
+            })
+    }
+
     pub(super) fn revalidate(&self) -> Result<()> {
         self.owner.revalidate()
     }

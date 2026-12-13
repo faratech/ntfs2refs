@@ -35,6 +35,7 @@ pub(crate) struct FilePreparationObserver {
     parent_public_resources: Option<resume_origin::ParentPublicResources>,
     durable_preparation_cancellation: bool,
     preparation_pin: Option<early_guard::GuardPin>,
+    winre: Option<(crate::running_windows::RecoveryDelivery, PathBuf)>,
 }
 struct CountHash {
     bytes: u64,
@@ -70,6 +71,13 @@ impl Write for WrittenHash<'_> {
     }
 }
 impl FilePreparationObserver {
+    pub(crate) fn attach_winre(
+        &mut self,
+        delivery: crate::running_windows::RecoveryDelivery,
+        output: PathBuf,
+    ) {
+        self.winre = Some((delivery, output));
+    }
     pub(crate) fn attach_parent_public_resources(
         &mut self,
         value: resume_origin::ParentPublicResources,
@@ -284,6 +292,7 @@ impl FilePreparationObserver {
             parent_public_resources: None,
             durable_preparation_cancellation: false,
             preparation_pin: None,
+            winre: None,
         })
     }
     pub(crate) fn allocation_bytes(&self) -> u64 {
@@ -503,6 +512,9 @@ impl PreparationObserver for FilePreparationObserver {
             self.preparation_pin.is_none(),
             "observer already owns a preparation route"
         );
+        if let Some((delivery, output)) = &self.winre {
+            delivery.save(output, &pin.sha256, true)?;
+        }
         self.preparation_pin = Some(pin.clone());
         Ok(())
     }
@@ -610,6 +622,9 @@ impl PreparationObserver for FilePreparationObserver {
         Ok(())
     }
     fn published(&mut self, path: &Path, sha: &str, locator_sha: [u8; 32]) -> Result<()> {
+        if let Some((delivery, output)) = &self.winre {
+            delivery.save(output, sha, false)?;
+        }
         self.append(&serde_json::json!({"kind":"published-recovery-route","path":path,"sha256":sha,"locator_sha256":hex::encode(locator_sha)}))?;
         let directory = path
             .parent()

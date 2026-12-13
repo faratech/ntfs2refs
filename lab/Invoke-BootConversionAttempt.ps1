@@ -44,6 +44,12 @@ param(
     [string]$ShapeSource,
     [switch]$Diagnose,
     [switch]$NoBoot,
+    # The checkpoint may name an installer ISO the VM cannot open. Only
+    # the optional servicing test needs it. The next restore puts it back.
+    [switch]$NoInstallMedia,
+    # For a guest whose disk0 login is unavailable. Record the control
+    # OS's observations and console images only. Never a qualified boot.
+    [switch]$BootScreensOnly,
     [switch]$NoConvert,
     # Leave the scratch disk (and the control OS, if still up) for inspection.
     [switch]$KeepScratch,
@@ -125,6 +131,10 @@ param(
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
+if ($NoInstallMedia -and $Acceptance) { throw '-Acceptance requires installation media' }
+if ($BootScreensOnly -and ($NoBoot -or $NoConvert -or $Diagnose -or $NoManifest -or $Acceptance -or $Recover -or $InterruptAt -or $BootTimeoutMinutes -lt 1)) {
+    throw '-BootScreensOnly requires a complete conversion, listing and at least one minute of observation'
+}
 if ($RecoveryMemoryLimitMiB -and -not ($InterruptAt -and $RecoverMode -ne 'none')) {
     throw '-RecoveryMemoryLimitMiB requires an interrupted conversion that runs recovery'
 }
@@ -475,15 +485,22 @@ function Get-GuestCredential {
 }
 function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
     $deadline = (Get-Date).AddMinutes($Minutes); $credential = Get-GuestCredential; $tick = 0
+    $script:lastGuestError = $null
     while ((Get-Date) -lt $deadline) {
+        $probe = $null
         try {
-            $session = New-PSSession -VMId $vmId -Credential $credential -ErrorAction Stop
-            $null = Invoke-Command -Session $session -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
-            return $session
-        } catch { Start-Sleep -Seconds 10 }
+            $probe = New-PSSession -VMId $vmId -Credential $credential -ErrorAction Stop
+            $null = Invoke-Command -Session $probe -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
+            return $probe
+        } catch {
+            $script:lastGuestError = $_.Exception.Message
+            if ($probe) { Remove-PSSession $probe -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 10
+        }
         $tick++
         if ($EachMinute -and $tick % 6 -eq 0) { & $EachMinute ([int]($tick / 6)) }
     }
+    Say "PowerShell Direct timed out after $Minutes minutes. Last guest connection error was $script:lastGuestError"
     return $null
 }
 # Shuts the control OS down, detaches every disk but disk0 and boots it alone,
@@ -491,6 +508,21 @@ function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
 # whether its desktop was reached; $null when no usable Windows came up (the
 # verdict's boot record then says how far it got).
 function Start-Disk0Alone {
+    if ($BootScreensOnly) {
+        $verdict.preboot = Invoke-Command -Session $script:session -ArgumentList $verdict.mounted.letter -ScriptBlock {
+            param($letter)
+            $ErrorActionPreference = 'Stop'
+            $partition = Get-Partition -DriveLetter $letter
+            $signatures = foreach ($relative in 'System32\winload.efi', 'System32\drivers\refs.sys') {
+                $path = "$($letter):\Windows\$relative"
+                $signature = Get-AuthenticodeSignature -LiteralPath $path
+                [pscustomobject]@{ file = $relative; status = [string]$signature.Status
+                    sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+            }
+            [pscustomobject]@{ disk = $partition.DiskNumber; partition = $partition.PartitionNumber
+                signatures = @($signatures) }
+        } | Select-Object disk, partition, signatures
+    }
     $controlBoot = Invoke-Command -Session $script:session -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') }
     Remove-PSSession $script:session
     try { Stop-VM -VM (Get-LabVm) -Force } catch { Stop-VM -VM (Get-LabVm) -TurnOff -Force }
@@ -516,6 +548,19 @@ function Start-Disk0Alone {
     Say 'booting the original disk0 alone, Secure Boot on'
     Start-VM -VM $vm
     $script:shots = 0
+    if ($BootScreensOnly) {
+        $verdict.boot = [ordered]@{ stopped_at = 'console-observation'; desktop_checked = $false
+            secure_boot = [string](Get-VMFirmware -VM $vm).SecureBoot
+            disk_count = @(Get-VMHardDiskDrive -VM $vm).Count; screenshots = 0 }
+        for ($minute = 1; $minute -le $BootTimeoutMinutes; $minute++) {
+            Start-Sleep -Seconds 60
+            $path = Join-Path $case ('boot-{0:D2}min.png' -f $minute)
+            if (Save-VmScreen $path) { $verdict.boot.screenshots++ }
+            $verdict.boot.heartbeat = [string](Get-LabVm).Heartbeat
+            Say "disk0 observation at minute $minute, heartbeat $($verdict.boot.heartbeat), no guest login"
+        }
+        return $null
+    }
     $booted = Wait-Guest $BootTimeoutMinutes {
         param($minute)
         if ($minute -le 5 -or $minute % 5 -eq 0) { $script:shots++; $null = Save-VmScreen (Join-Path $case ('boot-{0:D2}min.png' -f $minute)) }
@@ -525,6 +570,7 @@ function Start-Disk0Alone {
     $null = Save-VmScreen (Join-Path $case 'boot-final.png')
     if (-not $booted) {
         $verdict.boot = @{ reached_windows = $false; vm_state = (Get-LabVm).State.ToString()
+            stopped_at = 'guest-session'; guest_connection_error = $script:lastGuestError; desktop_checked = $false
             heartbeat = (Get-VMIntegrationService -VM (Get-LabVm) -Name 'Heartbeat').PrimaryStatusDescription }
         return $null
     }
@@ -739,6 +785,11 @@ try {
     # For some five seconds after a drive is emptied the Hyper-V cmdlets still
     # hold its old state and refuse the new image ("object was not found").
     foreach ($dvd in @(Get-VMDvdDrive -VM $vm | Where-Object Path)) {
+        if ($NoInstallMedia) {
+            Say 'leaving the virtual DVD empty for this attempt'
+            $dvd | Set-VMDvdDrive -Path $null
+            continue
+        }
         $image = $dvd.Path; $number = $dvd.ControllerNumber; $location = $dvd.ControllerLocation
         if ((& icacls $image 2>$null) -match [regex]::Escape($vmId)) { continue }
         Say "giving the VM back its access to $image"
@@ -1274,6 +1325,12 @@ try {
 
     # ---- boot disk0 alone ------------------------------------------------------
     $started = Start-Disk0Alone | Select-Object -Last 1
+    if ($BootScreensOnly) {
+        $verdict.outcome = if ($listing -eq 'identical') { 'boot-unverified' } else { "boot-unverified-listing-$listing" }
+        Say "No guest login attempted. Desktop and running volume verification remain outstanding."
+        Phase 'boot'
+        return
+    }
     if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'boot-failed'; Say "disk0 did not reach a usable Windows within $BootTimeoutMinutes minutes; see boot-*.png"; Phase 'boot'; return }
     $observed = $started.observed; $desktop = $started.desktop
     $ok = $observed.filesystem -eq 'ReFS' -and $observed.refs_version -eq '3.14' -and $observed.cluster_bytes -eq 4096 -and

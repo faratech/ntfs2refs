@@ -133,6 +133,7 @@ pub fn reached(point: &'static str) {
     if ARMED.get().copied() != Some(point) {
         return;
     }
+    crate::console::park_at_hold(point);
     {
         let mut out = crate::console::stdout();
         let _ = writeln!(

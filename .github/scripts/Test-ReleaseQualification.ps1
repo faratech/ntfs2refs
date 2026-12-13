@@ -6,6 +6,48 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/../../lab/ReleaseArchiveDocuments.ps1"
 
+$decideListing = [scriptblock]::Create((Get-Content -LiteralPath "$PSScriptRoot/../../lab/guest/Get-FixtureListingState.ps1" -Raw))
+$requiredFiles = @('WPSettings.dat', 'IndexerVolumeGuid')
+$fixtureRows = @('{"path":"\\System Volume Information\\WPSettings.dat"}', '{"path":"\\System Volume Information\\IndexerVolumeGuid"}')
+$longCapture = & $decideListing $fixtureRows $requiredFiles $null $true $true
+$firstCapture = & $decideListing $fixtureRows $requiredFiles $null $false $true
+$secondCapture = & $decideListing $fixtureRows $requiredFiles $firstCapture.current $false $true
+$changedRows = @($fixtureRows[0], '{"path":"\\System Volume Information\\IndexerVolumeGuid","changed":123}')
+$replaced = & $decideListing $changedRows $requiredFiles $firstCapture.current $false $true
+$incomplete = & $decideListing @($fixtureRows[0]) $requiredFiles $null $false $true
+$expired = & $decideListing @() $requiredFiles $null $true $true
+if ($longCapture.action -ne 'finish' -or $longCapture.settled -or $longCapture.missing.Count -or
+    $firstCapture.action -ne 'repeat' -or $secondCapture.action -ne 'finish' -or !$secondCapture.settled -or
+    $replaced.action -ne 'repeat' -or $replaced.settled -or
+    $incomplete.action -ne 'remount' -or $incomplete.missing[0] -ne 'IndexerVolumeGuid' -or
+    $expired.action -ne 'finish' -or $expired.settled -or $expired.missing.Count -ne 2) {
+    throw 'Data listing readiness lost the last capture or remounted without a missing file and time to check it'
+}
+
+$fixtureCount = Get-RunningDataListingCount 0 '{"objects":12}' 10
+$dataListing = @{ capture_exit = 0; after = '{"objects":13}'; exit = 0
+    summary = '{"before_objects":12,"after_objects":13,"identical":true,"differences":0}' }
+if ($fixtureCount -ne 12 -or !(Test-RunningDataListing $fixtureCount $dataListing 10)) {
+    throw 'An identical WinRE data listing may include short-name links on ReFS'
+}
+if ((Get-RunningDataListingCount 1 '{"objects":12}' 10) -or
+    (Get-RunningDataListingCount 0 '{"objects":9}' 10) -or
+    (Test-RunningDataListing 11 $dataListing 10)) {
+    throw 'WinRE accepted a failed, short or mismatched baseline listing'
+}
+foreach ($change in @(
+    @{ capture_exit = 1 }, @{ exit = 2 }, @{ exit = $null }, @{ summary = '{' },
+    @{ after = '{"objects":12}' },
+    @{ summary = '{"before_objects":12,"after_objects":13,"identical":false,"differences":2}' },
+    @{ summary = '{"before_objects":12,"after_objects":13,"identical":true,"differences":1}' }
+)) {
+    $badListing = $dataListing.Clone()
+    foreach ($key in $change.Keys) { $badListing[$key] = $change[$key] }
+    if (Test-RunningDataListing $fixtureCount $badListing 10) {
+        throw "WinRE accepted incomplete or differing data evidence for $($change.Keys)"
+    }
+}
+
 $cut = @{ hold_at = 'apply-mid-ranges'; hold_reported = $true; recovered_after_it = $true
     recovery_mode = Get-RunningRecoveryMode 'The recovery finished: the volume is converted.' }
 $observed = Get-QualificationInterruption 'running' 'c-cut-apply-mid' @{ cut = $cut }

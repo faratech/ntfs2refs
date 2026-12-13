@@ -1,9 +1,9 @@
 //! A sampling profiler for the converter's worker thread, for laboratory runs.
 //!
 //! Off unless [`start`] is called. A helper thread then stops the thread that
-//! last announced a phase or step a hundred times a second, records its call
-//! stack and lets it continue. [`finish`] resolves the addresses to names and
-//! writes one line per distinct stack:
+//! last announced a phase or step a hundred times a second, copies its
+//! active stack and lets it continue before unwinding. [`finish`] resolves
+//! the addresses to names and writes one line per distinct stack:
 //!
 //! ```text
 //! L <label id> <phase>;<step>
@@ -81,28 +81,27 @@ mod imp {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "stack_sampler/capture.rs"]
+mod capture;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod imp {
+    use super::capture::{Sampler, Target};
     use std::collections::HashMap;
-    use std::ffi::c_void;
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, IMAGEHLP_LINEW64, ReadProcessMemory,
-        RtlLookupFunctionEntry, RtlVirtualUnwind, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
-        SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_IGNORE_CVREC, SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS,
-        SYMOPT_UNDNAME, SymCleanup, SymFromAddrW, SymGetLineFromAddrW64, SymInitializeW,
-        SymSetOptions, UNW_FLAG_NHANDLER,
+        IMAGEHLP_LINEW64, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_FAIL_CRITICAL_ERRORS,
+        SYMOPT_IGNORE_CVREC, SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME, SymCleanup,
+        SymFromAddrW, SymGetLineFromAddrW64, SymInitializeW, SymSetOptions,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
-        THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
-    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     const MAX_FRAMES: usize = 96;
     const MAX_NAME: usize = 512;
@@ -116,50 +115,37 @@ mod imp {
         output: PathBuf,
         labels: Vec<String>,
         phase: String,
+        current: Option<(usize, Arc<Target>)>,
         sampler: Option<JoinHandle<Samples>>,
     }
     static STATE: Mutex<Option<State>> = Mutex::new(None);
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static STOP: AtomicBool = AtomicBool::new(false);
-    static TARGET_THREAD: AtomicU32 = AtomicU32::new(0);
-    static LABEL: AtomicUsize = AtomicUsize::new(0);
-    /// Helper threads being sampled: thread identifier and an open handle
-    /// (kept as an integer so the list can be shared between threads).
-    static HELPERS: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+    static HELPERS: Mutex<Vec<Arc<Target>>> = Mutex::new(Vec::new());
     /// Set in the label of a sample taken from a helper thread.
     const HELPER_SAMPLE: usize = 1 << (usize::BITS - 1);
-    const SAMPLING_ACCESS: u32 =
-        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
-
-    pub struct Helper(u32);
+    pub struct Helper(Arc<Target>);
     pub fn helper() -> Option<Helper> {
         if !ENABLED.load(Relaxed) {
             return None;
         }
-        // SAFETY: no preconditions; returns the calling thread's identifier.
-        let thread = unsafe { GetCurrentThreadId() };
-        // SAFETY: plain call; a null result is handled below.
-        let handle = unsafe { OpenThread(SAMPLING_ACCESS, 0, thread) };
-        if handle.is_null() {
-            return None;
-        }
+        let target = Arc::new(Target::current()?);
         HELPERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((thread, handle as usize));
-        Some(Helper(thread))
+            .push(target.clone());
+        Some(Helper(target))
     }
     impl Drop for Helper {
         fn drop(&mut self) {
-            // The sampler holds this lock while it uses the handles, so a
-            // handle is never closed under it.
             let mut helpers = HELPERS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(position) = helpers.iter().position(|(thread, _)| *thread == self.0) {
-                let (_, handle) = helpers.swap_remove(position);
-                // SAFETY: a thread handle `helper` opened, removed from the list.
-                unsafe { CloseHandle(handle as HANDLE) };
+            if let Some(position) = helpers
+                .iter()
+                .position(|target| Arc::ptr_eq(target, &self.0))
+            {
+                helpers.swap_remove(position);
             }
         }
     }
@@ -172,8 +158,6 @@ mod imp {
             return;
         }
         STOP.store(false, Relaxed);
-        TARGET_THREAD.store(0, Relaxed);
-        LABEL.store(0, Relaxed);
         let sampler = std::thread::Builder::new()
             .name("ntfs2refs-stack-sampler".to_owned())
             .spawn(sample_until_stopped)
@@ -182,6 +166,7 @@ mod imp {
             output,
             labels: vec!["(before the first phase);".to_owned()],
             phase: String::new(),
+            current: None,
             sampler,
         });
         ENABLED.store(true, Relaxed);
@@ -206,9 +191,10 @@ mod imp {
                 state.labels.len() - 1
             }
         };
-        LABEL.store(index, Relaxed);
-        // SAFETY: no preconditions; returns the calling thread's identifier.
-        TARGET_THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
+        match &mut state.current {
+            Some((label, target)) if target.is_current() => *label = index,
+            slot => *slot = Target::current().map(|target| (index, Arc::new(target))),
+        }
     }
 
     pub fn finish() {
@@ -249,14 +235,9 @@ mod imp {
         }
     }
 
-    // GetThreadContext requires a 16-byte aligned CONTEXT.
-    #[repr(C, align(16))]
-    struct AlignedContext(CONTEXT);
-
     fn sample_until_stopped() -> Samples {
         let mut samples = Samples::new();
-        let mut handle: HANDLE = std::ptr::null_mut();
-        let mut handle_thread = 0u32;
+        let mut sampler = Sampler::default();
         let mut written = std::time::Instant::now();
         while !STOP.load(Relaxed) {
             std::thread::sleep(INTERVAL);
@@ -268,44 +249,32 @@ mod imp {
                 crate::perf::interim_memory();
                 written = std::time::Instant::now();
             }
-            let thread = TARGET_THREAD.load(Relaxed);
-            if thread == 0 {
+            let current = STATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .and_then(|state| state.current.clone());
+            let Some((label, target)) = current else {
                 continue;
-            }
-            if thread != handle_thread {
-                if !handle.is_null() {
-                    // SAFETY: `handle` is a thread handle this function opened.
-                    unsafe { CloseHandle(handle) };
-                }
-                // SAFETY: plain call; a null result is handled below.
-                handle = unsafe { OpenThread(SAMPLING_ACCESS, 0, thread) };
-                handle_thread = thread;
-            }
-            if handle.is_null() {
-                continue;
-            }
-            let label = LABEL.load(Relaxed);
+            };
             let mut frames = [0u64; MAX_FRAMES];
-            // SAFETY: `handle` is an open handle to another thread of this
-            // process with suspend and get-context access.
-            let count = unsafe { capture(handle, &mut frames) };
+            let count = sampler.capture(&target, &mut frames);
             if count > 0 {
                 *samples.entry((label, frames[..count].into())).or_default() += 1;
                 #[cfg(test)]
                 tests::OBSERVED_THREADS.fetch_or(1, Relaxed);
             }
-            // A helper is never stopped while it holds this lock, because the
-            // lock is held here; nothing is allocated while one is stopped.
+            // Keep handles alive without holding the registration lock while
+            // calling the Windows unwinder. A helper can finish at any time.
             let helpers = HELPERS
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (_, helper) in helpers.iter() {
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for helper in helpers {
                 #[cfg(test)]
                 let busy_helper_entered =
                     tests::BUSY_HELPER_ENTERED.load(std::sync::atomic::Ordering::Acquire);
-                // SAFETY: an open handle to another thread of this process
-                // with the same access, kept open by the lock held here.
-                let count = unsafe { capture(*helper as HANDLE, &mut frames) };
+                let count = sampler.capture(&helper, &mut frames);
                 if count > 0 {
                     *samples
                         .entry((label | HELPER_SAMPLE, frames[..count].into()))
@@ -317,86 +286,7 @@ mod imp {
                 }
             }
         }
-        if !handle.is_null() {
-            // SAFETY: `handle` is a thread handle this function opened.
-            unsafe { CloseHandle(handle) };
-        }
         samples
-    }
-
-    /// Records the return addresses of `thread`, innermost first.
-    ///
-    /// Between suspend and resume this must not allocate, print or take any
-    /// lock the suspended thread could hold.
-    ///
-    /// # Safety
-    /// `thread` must be an open handle to a different thread of this process
-    /// with `THREAD_SUSPEND_RESUME` and `THREAD_GET_CONTEXT` access.
-    unsafe fn capture(thread: HANDLE, frames: &mut [u64; MAX_FRAMES]) -> usize {
-        // SAFETY: per this function's contract.
-        if unsafe { SuspendThread(thread) } == u32::MAX {
-            return 0;
-        }
-        // SAFETY: CONTEXT is plain data for which all-zero is a valid value.
-        let mut context = AlignedContext(unsafe { std::mem::zeroed() });
-        context.0.ContextFlags = CONTEXT_FULL_AMD64;
-        let mut count = 0;
-        // SAFETY: the thread is suspended and `context` is aligned and writable.
-        if unsafe { GetThreadContext(thread, &mut context.0) } != 0 {
-            while count < MAX_FRAMES {
-                let rip = context.0.Rip;
-                if rip == 0 {
-                    break;
-                }
-                frames[count] = rip;
-                count += 1;
-                let mut image_base = 0u64;
-                // SAFETY: looks up static unwind data for an address; null is handled.
-                let entry =
-                    unsafe { RtlLookupFunctionEntry(rip, &mut image_base, std::ptr::null_mut()) };
-                if entry.is_null() {
-                    // A leaf function: the return address is at the stack pointer.
-                    let mut value = 0u64;
-                    let mut read = 0usize;
-                    // SAFETY: copies eight bytes of this process's memory and
-                    // fails cleanly if the address is not readable.
-                    let ok = unsafe {
-                        ReadProcessMemory(
-                            GetCurrentProcess(),
-                            context.0.Rsp as *const c_void,
-                            (&mut value as *mut u64).cast(),
-                            8,
-                            &mut read,
-                        )
-                    };
-                    if ok == 0 || read != 8 {
-                        break;
-                    }
-                    context.0.Rip = value;
-                    context.0.Rsp = context.0.Rsp.wrapping_add(8);
-                } else {
-                    let mut handler_data: *mut c_void = std::ptr::null_mut();
-                    let mut establisher_frame = 0u64;
-                    // SAFETY: `entry` and `image_base` describe `rip`, and the
-                    // context is the suspended thread's own register state.
-                    unsafe {
-                        RtlVirtualUnwind(
-                            UNW_FLAG_NHANDLER,
-                            image_base,
-                            rip,
-                            entry,
-                            &mut context.0,
-                            &mut handler_data,
-                            &mut establisher_frame,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                }
-            }
-        }
-        // SAFETY: resumes the thread suspended above.
-        unsafe { ResumeThread(thread) };
-        count
     }
 
     struct Symbols {
@@ -601,7 +491,11 @@ mod imp {
                 BUSY_HELPER_ENTERED.store(true, Release);
                 let mut value = 3u64;
                 while !stop.load(Relaxed) {
-                    value = std::hint::black_box(value.wrapping_mul(33).wrapping_add(5));
+                    // Cross the Windows module and heap APIs during sampling.
+                    std::hint::black_box(std::env::current_exe().unwrap());
+                    for _ in 0..1024 {
+                        value = std::hint::black_box(value.wrapping_mul(33).wrapping_add(5));
+                    }
                 }
                 value
             }
@@ -623,7 +517,12 @@ mod imp {
             super::finish();
             let text = std::fs::read_to_string(&output).unwrap();
             assert_eq!(OBSERVED_THREADS.load(Relaxed), 3, "{text}");
-            assert!(text.lines().any(|line| line.starts_with("K ")), "{text}");
+            // A PC alone would name busy_helper but lose the caller tree.
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with("K ") && line.split_whitespace().count() >= 7),
+                "{text}"
+            );
             assert!(text.contains("sampler-test;"), "{text}");
             assert!(text.contains("a_busy_thread_is_sampled"), "{text}");
             assert!(

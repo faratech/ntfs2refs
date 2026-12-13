@@ -369,7 +369,7 @@ impl SortedRecordStore {
                 && pin.records.checked_mul(DIRECTORY_BYTES) == Some(pin.directory.logical_bytes),
             "invalid record store root/counts"
         );
-        let (data, directory) = match held {
+        let (data, mut directory) = match held {
             Some([data, directory]) => (
                 PagedMetadataRange::open_recovery_held(&pin.data, scratch, data)?,
                 PagedMetadataRange::open_recovery_held(&pin.directory, scratch, directory)?,
@@ -379,6 +379,7 @@ impl SortedRecordStore {
                 PagedMetadataRange::open(&pin.directory, scratch)?,
             ),
         };
+        directory.retain_directory_pair();
         // The sparse keys first: a tiny cache, whose reservation should not
         // be what gives up the directory's.
         let mut sparse = SparseKeys::try_reserve(pin.records, scratch);
@@ -542,14 +543,38 @@ impl SortedRecordStore {
         })
     }
     pub fn find_ordinal(&self, key: [u8; 16]) -> Result<Option<u64>> {
+        // The directory was checked for strict key order when opened.
+        // The smallest possible key (FILE 0 for the MFT) can only be the
+        // first entry. Check that entry directly: a binary search for it
+        // would displace the current user's chunk from both reader slots.
+        if key == [0; 16] {
+            return Ok((!self.is_empty() && self.key(0)? == key).then_some(0));
+        }
         if !self
             .directory_cache
             .as_ref()
             .is_some_and(n2r_win32::evict::Evictable::is_held)
-            && let Some(found) = self.find_ordinal_sparse(key)?
         {
-            return Ok(found);
+            if let Some(found) = self.find_ordinal_sparse(key)? {
+                return Ok(found);
+            }
+            // With both indexes evicted, a search from the middle of the
+            // directory displaces the page that the caller will usually
+            // ask for again (sizing a FILE row, then reading it and its
+            // neighbours). Only an exact, checked hit can end this search.
+            if let Some(found) = self.directory.with_recent_chunks(|offset, bytes| {
+                // A chunk can start or end part way through an entry.
+                // A split entry must go through the ordinary reader.
+                let first = offset.div_ceil(DIRECTORY_BYTES);
+                let skip = (DIRECTORY_BYTES - offset % DIRECTORY_BYTES) % DIRECTORY_BYTES;
+                self.find_in_block(key, first, bytes.get(skip as usize..).unwrap_or_default())
+            })? {
+                return Ok(Some(found));
+            }
         }
+        self.search_directory(key)
+    }
+    fn search_directory(&self, key: [u8; 16]) -> Result<Option<u64>> {
         let mut low = 0;
         let mut high = self.len();
         while low < high {
@@ -587,6 +612,11 @@ impl SortedRecordStore {
         let bytes = &mut bytes[..(count * DIRECTORY_BYTES) as usize];
         self.directory
             .read_exact_at(first * DIRECTORY_BYTES, bytes)?;
+        self.find_in_block(key, first, bytes).map(Some)
+    }
+    /// Search whole, aligned directory entries, validating their ranges
+    /// exactly as an ordinal lookup does. Ignore a partial trailing entry.
+    fn find_in_block(&self, key: [u8; 16], first: u64, bytes: &[u8]) -> Result<Option<u64>> {
         let (entries, _) = bytes.as_chunks::<{ DIRECTORY_BYTES as usize }>();
         let (mut low, mut high) = (0, entries.len());
         while low < high {
@@ -594,10 +624,10 @@ impl SortedRecordStore {
             match self.decode_entry(&entries[middle])?.0.cmp(&key) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => return Ok(Some(Some(first + middle as u64))),
+                std::cmp::Ordering::Equal => return Ok(Some(first + middle as u64)),
             }
         }
-        Ok(Some(None))
+        Ok(None)
     }
     pub fn find<T: DeserializeOwned>(&self, key: [u8; 16]) -> Result<Option<T>> {
         self.find_ordinal(key)?
@@ -628,6 +658,94 @@ mod tests {
     use crate::ntfs_inspect::SourceMetadataBudget;
 
     #[test]
+    fn nearby_file_searches_reuse_the_last_checked_chunk_when_both_indexes_are_evicted() {
+        use crate::ntfs_inspect::paged_files::file_key;
+
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&directory.path().join("files"), *b"N2RFILE1", &scratch)
+                .unwrap();
+        let count = 4099;
+        // Keys have gaps, and the last sparse block is short.
+        let key = |ordinal: u64| file_key(3 * ordinal);
+        for i in 0..count {
+            writer.push(key(i), &i).unwrap();
+        }
+        let pin = writer.finish().unwrap();
+        assert_ne!(u64::from(pin.directory.chunk_bytes) % DIRECTORY_BYTES, 0);
+        let mut store = SortedRecordStore::open(&pin, &scratch).unwrap();
+        assert_eq!(store.find_ordinal(key(count - 1)).unwrap(), Some(count - 1));
+        store.directory_cache = None;
+        assert!(store.sparse_keys.as_ref().unwrap().is_held());
+        for i in [0, 1, SPARSE_STRIDE - 1, SPARSE_STRIDE, count - 1] {
+            assert_eq!(store.find_ordinal(key(i)).unwrap(), Some(i));
+            assert_eq!(store.find_ordinal(file_key(3 * i + 1)).unwrap(), None);
+        }
+
+        // Leave the mandatory reader and its decoded chunk, with no room
+        // for optional pages, sparse keys, or a resident store.
+        let _pressure = scratch.lease_ram(56 << 20).unwrap();
+        while n2r_win32::evict::evict_oldest() {}
+        assert!(!store.directory.is_held_in_memory());
+        assert!(!store.sparse_keys.as_ref().unwrap().is_held());
+        let measure = |indexed| {
+            let start = store.directory.chunk_decodes();
+            for i in 0..count {
+                let found = if indexed {
+                    store.find_ordinal(key(i))
+                } else {
+                    store.search_directory(key(i))
+                };
+                assert_eq!(found.unwrap(), Some(i));
+            }
+            store.directory.chunk_decodes() - start
+        };
+        let full = measure(false);
+        let local = measure(true);
+        eprintln!(
+            "{count} FILE lookups without caches: {full} chunk decodes from the root, {local} using the reader slots"
+        );
+        assert!(local > 0 && local * 8 < full, "{local} against {full}");
+        // The stream adapter sizes the current record, opens the MFT via
+        // its first row, and then sizes the current record again.
+        let start = store.directory.chunk_decodes();
+        for i in 0..count {
+            for ordinal in [i, 0, i] {
+                let found = store.find_ordinal(key(ordinal)).unwrap().unwrap();
+                assert_eq!(found, ordinal);
+                assert!(store.record_bytes(found).unwrap() > 0);
+            }
+        }
+        let alternating = store.directory.chunk_decodes() - start;
+        eprintln!("{count} interleaved FILE lookups without caches: {alternating} chunk decodes");
+        assert!(alternating < count, "{alternating} alternating decodes");
+        // Misses between and after the rows and jumps that cross
+        // chunks still have the full search as their authority.
+        for i in (0..count).rev().step_by(137) {
+            assert_eq!(store.find_ordinal(key(i)).unwrap(), Some(i));
+            assert_eq!(store.find_ordinal(file_key(3 * i + 1)).unwrap(), None);
+        }
+        assert_eq!(store.find_ordinal(file_key(0)).unwrap(), Some(0));
+        assert_eq!(store.find_ordinal(key(count)).unwrap(), None);
+        let mut invalid = [0u8; DIRECTORY_BYTES as usize];
+        invalid[..16].copy_from_slice(&key(0));
+        assert!(store.find_in_block(key(0), 0, &invalid).is_err());
+        assert_eq!(
+            store.find_in_block(key(0), 0, &invalid[..31]).unwrap(),
+            None
+        );
+        store.revalidate().unwrap();
+    }
+
+    #[test]
     fn held_row_bound_is_the_largest_validated_encoding() {
         let directory = tempfile::tempdir().unwrap();
         let scratch = SourceScratch::new(SourceMetadataBudget {
@@ -642,8 +760,8 @@ mod tests {
             SortedRecordWriter::new(&directory.path().join("rows"), *b"ROWLIMIT", &scratch)
                 .unwrap();
         let larger = "α\"\\".repeat(200);
-        writer.push([0; 16], &larger).unwrap();
-        writer.push([1; 16], &"end").unwrap();
+        writer.push([1; 16], &larger).unwrap();
+        writer.push([2; 16], &"end").unwrap();
         let pin = writer.finish().unwrap();
         let store = SortedRecordStore::open(&pin, &scratch).unwrap();
         assert_eq!(
@@ -652,6 +770,7 @@ mod tests {
         );
         assert_eq!(store.get::<String>(0).unwrap(), larger);
         assert_eq!(store.get::<String>(1).unwrap(), "end");
+        assert_eq!(store.find_ordinal([0; 16]).unwrap(), None);
     }
 
     #[test]

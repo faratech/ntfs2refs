@@ -175,15 +175,15 @@ A lab volume that had been in use (the conversion that followed took 2 min
 
 ```text
 Nothing was found that a conversion refuses.
-The reading took 11.0 s (shadow copies 0.0 s, file records 9.8 s, NTFS's own indexes 0.6 s, counting, and asking each directory 0.2 s, each file and directory 0.5 s, the volume's conditions 0.0 s).
-Note: 3 file(s) and directories have an object ID (Windows gives one to the target of a shortcut). ReFS has no object IDs: a conversion keeps them in its records and does not carry them over.
+The reading took 7.7 s (shadow copies 0.1 s, Windows writing out its cache 0.2 s, file records 5.6 s, NTFS's own indexes 0.6 s, counting, and asking each directory 0.4 s, each file and directory 0.8 s, the volume's conditions 0.0 s).
+Note: 4 file(s) and directories have an object ID (Windows gives one to the target of a shortcut). ReFS has no object IDs: a conversion keeps them in its records and does not carry them over.
 Decided only when the volume is frozen for a conversion: that the NTFS log closes cleanly, ...
 What a conversion would take:
   20732 file(s), 2403 directories, 20735 data stream(s); 432 MiB of data.
   To 4 KiB ReFS clusters: 366 MiB stay where they are, 3 MiB are copied, 63 MiB are holes of sparse files and stay holes.
-  Room on the volume for the new file system: planning estimate 4.5 GiB; 112.4 GiB are free on it.
-  Working storage: planning estimate 11.0 GiB (for 23552 file records, plus copied data twice); 117.1 GiB are free there.
-  Memory: planning estimate 719 MiB free; 15.3 GiB are free now.
+  Room on the volume for the new file system: planning estimate 4534 MiB; 49.5 GiB are free on it.
+  Working storage: planning estimate 15.0 GiB (for 23296 file records, plus copied data twice); 118.8 GiB are free there.
+  Memory: planning estimate 394 MiB free; 686 MiB counted for this run.
   Time: planning estimate 2 min to 4 min for virtual disks. Verification mode, memory pressure and storage throughput can change the duration.
 ```
 
@@ -205,6 +205,18 @@ conversion would find it too.
 
 When the artifact arena exhausts a scratch reservation, the check reports
 that allocation and exits 1 after cleaning up its temporary files.
+
+Space planning counts all record slots in the valid part of the NTFS master
+file table, including unused slots. This count can exceed the number of
+files in the listing. The check, automatic choice of working volume and
+conversion use the selected volume's GUID, so a folder mount or a numeric
+partition selection gives the same count. A failed query stops planning.
+
+The time range uses the number of files and directories, logical bytes,
+and the cluster counts on the NTFS source and the proposed ReFS volume.
+Even a mostly empty multi-terabyte volume has large allocation maps to read.
+The [virtual-disk measurements](performance.md#checking-the-displayed-planning-range)
+explain the estimate. It does not decide whether a conversion can proceed.
 
 The working-storage figure helps plan capacity. The converter checks
 the actual space needed by the shadow, its working files, and the recovery
@@ -697,6 +709,15 @@ that stops for memory all the same says which reservations were the largest,
 and every run prints how high its reservations went and, step by step, what
 held them (`memory-steps:`).
 
+When a required reservation fits the budget but Windows is short of
+commit, the converter first releases its caches and asks Windows to
+[return unused process heap pages](https://learn.microsoft.com/windows/win32/api/heapapi/nf-heapapi-heapsetinformation).
+It checks available commit again and can wait up to a minute for that
+reservation. A `memory-wait:` message identifies a longer wait. Closing
+other programs can help. This keeps the 512 MiB Windows commit margin
+and retries only the memory reservation. A request above the configured
+limit cannot qualify for this wait.
+
 `--memory-limit <MiB>` caps tracked memory reservations. Windows measures
 process memory separately. Both private bytes and working set can exceed
 the reservation ceiling. With a smaller budget the converter can evict more
@@ -833,10 +854,17 @@ then restarts. In the environment the converter runs as it does for an
 installed Windows that is not running (below). When it ends, the firmware entry
 leaves the boot order and the machine starts the converted Windows.
 
-- **Report:** `E:\runs\n2r-running\session-result.txt`, opened at the first
-  logon afterwards.
-- **If the conversion fails:** the run recovers at once from its own records,
-  forward or back to NTFS.
+- **The conversion report** opens at the first logon afterwards. Its path
+  in this example is `E:\runs\n2r-running\session-result.txt`.
+- **Recovery records** stay on the working volume. The converter saves
+  `recover-command.json` before taking the source offline and replaces it
+  before applying the journal. Both writes are flushed and checked. Recovery
+  works even if the console cannot display the command.
+- **If the conversion fails**, the session runs the saved recovery command.
+  An interrupted preparation is cancelled. Once the journal is published
+  the session tries forward recovery. If that fails, or the saved command
+  cannot be read, keep the working storage and follow the instructions in
+  the recovery environment.
 - **If the converted volume does not pass its verification** (with `--verify
   fast`, the default): nothing is committed. The recovery forward verifies
   once more; if that does not pass either, the environment stops at its
@@ -853,10 +881,16 @@ leaves the boot order and the machine starts the converted Windows.
   by a click off for its length, and nothing it prints is written by the
   thread that prints it: a window that takes no output (a selection begun
   from its menu, Pause) holds no step of the run. When the window takes
-  output again it says for how long it was held, and how many progress lines
-  it did not show; the run's files have every line, and `status.json` there
-  carries `output_held_seconds` meanwhile.
-- **`--diagnose`:** works the same way and leaves the volume NTFS.
+  output again it says how long it was held and how many lines it missed.
+  `status.json` carries `output_held_seconds` meanwhile.
+- **`--diagnose`** leaves the volume NTFS. Supply existing working storage
+  with `--scratch-directory` and an eligible FAT32 boot partition. Before
+  restart the command reports any required shrink, hibernation change or
+  expansion of WOF files and stops with exit code 3 if preparation is
+  needed. Even with `--yes` it never performs those changes, creates a
+  working partition or relocates source files. On a ready volume, WinRE
+  honors `--diagnose-limit`, restores NTFS access and keeps the report on
+  the working volume. Open the report there after Windows returns.
 - **Files WOF keeps compressed** (CompactOS, `compact /exe`, and some of
   servicing's logs): ReFS has no WOF. Before it changes anything the run asks
   WOF about every file of the volume (WOF hides its reparse point from
@@ -901,16 +935,16 @@ leaves the boot order and the machine starts the converted Windows.
 .\ntfs2refs.exe --drive C
 ```
 
-Without `--scratch-directory` the run works on the Windows disk itself. Before
-anything changes it says how much it needs and asks:
+Without `--scratch-directory` a conversion can use space on the Windows
+disk. It checks and displays the full aligned shrink before asking for
+confirmation. A diagnosis requires existing working storage.
 
-- It shrinks `C:` and makes one working partition (`N2R_WORK`) in the space,
-  shrinking by up to 63 MiB more so that `C:` is left a whole number of
-  64 MiB units long (ReFS covers whole units; the recovery environment then
-  has no geometry shrink to make, and `--diagnose` can run).
-  Its size follows the number of file records of `C:` (44 KiB each and
-  10 GiB; about 17 GiB for a volume of 150,000 files with `--verify fast`), not
-  the bytes in use. That holds a volume whose files lie close together. The
+- It shrinks `C:` and creates one NTFS working partition (`N2R_WORK`)
+  in the space freed. Alignment can add up to 63 MiB to a shrink in whole
+  MiB so that `C:` has a length divisible by 64 MiB. With the default fast
+  settings, the base estimate is 14 GiB plus 44 KiB per MFT record,
+  about 20.3 GiB for 150,000 records. Copies of WOF files need additional
+  space. That estimate assumes the files lie close together. The
   run also reads `C:`'s file layout: every write into the new file system's
   image takes the 1 MiB block around it, so where files are spread out (their
   partial last clusters in many blocks) it may need more, and it takes up to
@@ -921,10 +955,14 @@ anything changes it says how much it needs and asks:
   partition, and a loader for it as the boot manager's default, with no
   wait). Windows' boot files are not touched. When the run ends, and if the
   converter fails, the store is put back; the report names the commands.
-- When Windows is back, a task it scheduled removes the working partition and
-  grows `C:` over the space again; its records are kept in
-  `C:\ProgramData\ntfs2refs\runs`. A run that ends before its restart gives
-  the partition back at once.
+- When Windows returns, a startup task checks the disk and partition
+  identities, verifies `session-completed.json` against the staged session
+  and checks for pending recovery. It keeps the reports under
+  `C:\ProgramData\ntfs2refs\runs`, removes the working partition and
+  grows `C:` to its original size. A report alone cannot authorize removal.
+  If a session still needs attention or an older record lacks the required
+  identity evidence, the task preserves the working partition. A run
+  cancelled before staging can give the space back immediately.
 
 A power cut while it prepares, or while it writes `C:`, is recovered by the
 run itself at the next start, back to NTFS or on to ReFS.
@@ -1255,6 +1293,11 @@ plain").
     stream whose contents are not read is not asked for its identity and
     size again once it has been observed: the source is offline, read-only
     and held, and a handle names one object for as long as it is open.
+    On this frozen inventory, the transaction checks find the six default
+    transaction roles while checking markers. They look up each selected
+    record again and check both deferred directories for children in one
+    walk. Thorough verification and `--recheck-everything` search the
+    inventory separately for each role and directory.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

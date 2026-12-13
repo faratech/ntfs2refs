@@ -79,6 +79,7 @@ pub(super) struct Estimate {
     /// where file data may stay in the zone; a tenth of it and more without).
     pub records: u64,
     pub volume_bytes: u64,
+    pub source_clusters: u64,
     pub volume_free_bytes: u64,
     pub room_needed_bytes: u64,
 }
@@ -87,15 +88,25 @@ impl Estimate {
     pub(super) fn projected_handles(&self) -> std::io::Result<u64> {
         SourceResourceAdmission::handles_for(self.files, self.directories, self.streams)
     }
-    /// Planning range in seconds from the original virtual-disk measurements.
-    /// The model uses object counts and logical bytes. Verification mode,
-    /// memory pressure and storage throughput can shift the observed duration.
-    pub fn seconds(&self) -> (u64, u64) {
-        let objects = self.files.saturating_add(self.directories);
-        let model = 25_000u64
-            .saturating_add(objects.saturating_mul(5))
-            .saturating_add(self.logical_bytes / (1 << 20) * 45_000 / 1024);
-        (model * 6 / 10 / 1000, model * 12 / 10 / 1000)
+    /// The source bitmap scales with NTFS clusters. Placement, metadata
+    /// reads and verification scale mainly with ReFS clusters. The 1 and
+    /// 5 TiB cross-checks in docs/performance.md separate those costs even
+    /// on nearly empty volumes. Neither term affects admission.
+    fn seconds(&self, target_cluster_bytes: u64) -> (u64, u64) {
+        const CLUSTERS_PER_TIB_AT_4K: u128 = 1 << 28;
+        let target_clusters = self.volume_bytes.div_ceil(target_cluster_bytes);
+        let geometry_ms = (u128::from(self.source_clusters) * 2_000
+            + u128::from(target_clusters) * 9_000)
+            / CLUSTERS_PER_TIB_AT_4K;
+        // Use wide intermediates even when the independent counts and
+        // logical lengths are all at their maximum. Seconds fit in u64.
+        let objects = u128::from(self.files) + u128::from(self.directories);
+        let work_ms =
+            objects * 5 + u128::from(self.logical_bytes) * 45_000 / (1 << 30) + geometry_ms;
+        (
+            ((20_000 + work_ms) * 6 / 10_000) as u64,
+            ((25_000 + work_ms) * 12).div_ceil(10_000) as u64,
+        )
     }
 }
 
@@ -173,6 +184,27 @@ fn room_needed(volume: u64, records: u64) -> u64 {
         // Everything in the zone it keeps for its metadata moves out.
         (volume / 100 * 11).saturating_add(6 << 30)
     }
+}
+
+pub(super) fn file_record_count(source: &VolumeDiscovery) -> Result<u64> {
+    n2r_win32::ntfs_preparation::file_records_of(source).with_context(|| {
+        format!(
+            "counting MFT records on {} (disk {} partition {}) for space planning",
+            source.volume_guid_path,
+            source.binding.disk_number,
+            source.binding.identity.partition_number
+        )
+    })
+}
+
+/// The same minimum is enforced again just before conversion. The clear
+/// zone policy only has a planning estimate, so it has no refusal here.
+pub(super) fn room_refusal(root: &str, volume: u64, records: u64, free: u64) -> Option<String> {
+    let need = room_needed(volume, records);
+    (n2r_win32::zone_policy::data_in_zone() && free < need).then(|| format!(
+        "{root} has {} free. The new file system needs about {} on a volume of this size with {records} file records. Free space on it.",
+        mib(free), mib(need)
+    ))
 }
 
 fn push_unique(list: &mut Vec<String>, text: &str) {
@@ -431,9 +463,56 @@ fn read_in(
             .eq_ignore_ascii_case(&journal.disk.volume_path()?),
         "the check's working directory is not on the working volume"
     );
-    match read(source, resources, available, directory, &arena) {
-        Ok(report) => Ok(Ok(report)),
-        Err(error) if crate::artifact_arena::is_scratch_capacity_error(&error) => Err(error),
+    let records = file_record_count(source)?;
+    let reading = read(source, resources, available, directory, &arena, records);
+    // All inspection readers have gone. Release the arena before asking
+    // whether Windows can also fund the next phase. Charging both at once
+    // caused full re-reads of an idle two-million-file volume.
+    drop(arena);
+    finish_reading(reading, |(wanted, projection)| {
+        n2r_win32::resource_native::want_memory(wanted);
+        let admitted = super::resource::budget(available, resources.scratch_bytes, 0)
+            .with_context(|| {
+                format!(
+                    "checking the conversion budget after inspecting disk {} partition {} in {}",
+                    source.binding.disk_number,
+                    source.binding.identity.partition_number,
+                    directory.display()
+                )
+            })?;
+        ensure!(
+            admitted == projection,
+            "conversion budget changed after inspection"
+        );
+        Ok(())
+    })
+}
+
+type ProjectedBudget = (u64, ResourceBudget);
+
+fn finish_reading(
+    reading: Result<(Report, Option<ProjectedBudget>)>,
+    admit: impl FnOnce(ProjectedBudget) -> Result<()>,
+) -> Result<std::result::Result<Report, Failure>> {
+    match reading {
+        Ok((report, projection)) => {
+            if let Some(projection) = projection {
+                // A resource refusal is an error of the check itself. It
+                // cannot be confirmed by reading the source again.
+                admit(projection)?;
+            }
+            Ok(Ok(report))
+        }
+        Err(error)
+            if crate::artifact_arena::is_scratch_capacity_error(&error)
+                || error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+                }) =>
+        {
+            Err(error)
+        }
         Err(error) => Ok(Err(Failure {
             decided: error.chain().any(n2r_win32::refusal::is_refusal),
             text: format!("{error:#}"),
@@ -447,7 +526,8 @@ fn read(
     available: AvailableResources,
     directory: &Path,
     arena: &ArtifactArena,
-) -> Result<Report> {
+    records: u64,
+) -> Result<(Report, Option<ProjectedBudget>)> {
     let binding = source.binding.clone();
     let mut events = Vec::new();
     let mut report = Report::default();
@@ -676,15 +756,24 @@ fn read(
             .ok()
             .map(|(free, _)| free),
         commit_available_bytes: n2r_win32::resource_native::committable_bytes().ok(),
-        working_needed_bytes: working_needed(raw.file_count(), logical_bytes),
+        working_needed_bytes: working_needed(records, logical_bytes),
         working_free_bytes: available.scratch_available_bytes,
-        records: raw.file_count(),
+        records,
         volume_bytes: binding.identity.partition_bytes,
+        source_clusters: header.geometry.total_clusters,
         volume_free_bytes: n2r_win32::discovery::observe_volume_space(&root)
-            .map(|space| space.total_free_bytes)
-            .unwrap_or(0),
-        room_needed_bytes: room_needed(binding.identity.partition_bytes, raw.file_count()),
+            .with_context(|| format!("checking available space on {root}"))?
+            .total_free_bytes,
+        room_needed_bytes: room_needed(binding.identity.partition_bytes, records),
     };
+    if let Some(reason) = room_refusal(
+        &root,
+        estimate.volume_bytes,
+        records,
+        estimate.volume_free_bytes,
+    ) {
+        report.refusals.push(reason);
+    }
     if files == 0 {
         report.refusals.push(
             "the volume holds no file at all (an empty volume is formatted, not converted)"
@@ -699,21 +788,23 @@ fn read(
         .try_into()
         .ok()
         .context("the inspection's checksum is not 32 bytes")?;
-    // A run that fits itself to the machine is sized by this volume from
-    // here on: the conversion's admission uses the new budget. The
-    // existing observation was read under the original resource owner.
-    let conversion_resources = if n2r_win32::resource_native::memory_fits_the_machine() {
-        n2r_win32::resource_native::want_memory(crate::run_memory::ledger_needed(
-            raw.file_count(),
-            files,
-            directories,
-            streams,
-            runs,
-        ));
-        super::resource::budget(available, resources.scratch_bytes, 0)?
+    // Predict the conversion's counts with its own budget, leaving the
+    // inspection on its original ledger. A changing or incomplete reading
+    // must not raise the next reading's minimum memory requirement.
+    let projection = if n2r_win32::resource_native::memory_fits_the_machine() {
+        let wanted =
+            crate::run_memory::ledger_needed(raw.file_count(), files, directories, streams, runs);
+        Some((
+            wanted,
+            super::resource::budget_layout(
+                resources.ram_bytes.max(wanted),
+                resources.scratch_bytes,
+            )?,
+        ))
     } else {
-        resources
+        None
     };
+    let conversion_resources = projection.map_or(resources, |(_, budget)| budget);
     // As the run admits it (`PagedObservationRequest`): on what it holds.
     let admission = SourceResourceAdmission::new_held(
         sha,
@@ -1000,7 +1091,7 @@ fn read(
     report.estimate = Some(estimate);
     laps.end("the volume's conditions");
     report.laps = laps.done;
-    Ok(report)
+    Ok((report, projection))
 }
 
 fn mib(bytes: u64) -> String {
@@ -1021,7 +1112,7 @@ fn minutes(seconds: u64) -> String {
 
 /// The estimate as the lines a check prints.
 pub(super) fn describe(estimate: &Estimate, target_cluster_bytes: u64) -> Vec<String> {
-    let (low, high) = estimate.seconds();
+    let (low, high) = estimate.seconds(target_cluster_bytes);
     let mut text = vec![
         format!(
             "{} file(s), {} directories, {} data stream(s); {} of data.",
@@ -1148,6 +1239,26 @@ pub(super) fn lines(outcome: &Outcome, target_cluster_bytes: u64) -> Vec<String>
 mod tests {
     use super::*;
 
+    #[test]
+    fn space_planning_charges_all_mft_slots_on_the_same_basis() {
+        n2r_win32::zone_policy::rule_for_this_thread(Some(true));
+        let volume = 10_000_000_000_000;
+        for records in [421_376, 2_000_000] {
+            let need = room_needed(volume, records);
+            assert_eq!(need - room_needed(volume, 0), records * (8 << 10));
+            assert_eq!(
+                working_needed(records, 0),
+                (14 << 30) + records * (44 << 10)
+            );
+            assert!(room_refusal("source", volume, records, need).is_none());
+            let why = room_refusal("source", volume, records, need - 1).unwrap();
+            assert!(why.contains(&format!("{records} file records")), "{why}");
+        }
+        n2r_win32::zone_policy::rule_for_this_thread(Some(false));
+        assert!(room_refusal("source", volume, 421_376, 0).is_none());
+        n2r_win32::zone_policy::rule_for_this_thread(None);
+    }
+
     fn estimate(files: u64, directories: u64, logical_bytes: u64) -> Estimate {
         Estimate {
             files,
@@ -1171,9 +1282,39 @@ mod tests {
             working_free_bytes: 100 << 30,
             records: 0,
             volume_bytes: 64 << 30,
+            source_clusters: (64 << 30) / 4096,
             volume_free_bytes: 20 << 30,
             room_needed_bytes: room_needed(64 << 30, 0),
         }
+    }
+
+    #[test]
+    fn memory_pressure_is_not_a_reason_to_repeat_a_source_reading() {
+        let wanted = 805 << 20;
+        let projected = super::super::resource::budget_layout(wanted, 100 << 30).unwrap();
+        let failed = finish_reading(
+            Ok((Report::default(), Some((wanted, projected)))),
+            |(minimum, plan)| {
+                assert_eq!(minimum, plan.ram_bytes);
+                anyhow::bail!("insufficient commit after releasing the inspection")
+            },
+        )
+        .unwrap_err();
+        assert!(failed.to_string().contains("insufficient commit"));
+        let exhausted = std::io::Error::new(std::io::ErrorKind::OutOfMemory, "inspection memory");
+        assert!(finish_reading(Err(exhausted.into()), |_| panic!()).is_err());
+        let transient = finish_reading(Err(anyhow::anyhow!("inconsistent source")), |_| panic!())
+            .unwrap()
+            .unwrap_err();
+        assert!(!transient.decided);
+        assert_eq!(transient.text, "inconsistent source");
+        // Explicit limits use the inspection's original, already validated
+        // budget. There is no projected increase to publish.
+        assert!(
+            finish_reading(Ok((Report::default(), None)), |_| panic!())
+                .unwrap()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1187,12 +1328,44 @@ mod tests {
             (21_050, 331_114_474, 128),       // lived-in on Windows Server
             (191_101, 28_514_609_218, 1_650), // the lab's Windows volume
         ] {
-            let (low, high) = estimate(objects, 0, bytes).seconds();
+            let (low, high) = estimate(objects, 0, bytes).seconds(4096);
             assert!(
                 low <= measured && measured <= high,
                 "{objects} objects, {bytes} bytes: {measured} s is outside {low}..{high}"
             );
         }
+    }
+
+    #[test]
+    fn the_time_range_includes_work_on_large_nearly_empty_disks() {
+        // Capacity in GiB, NTFS and ReFS units, logical MiB and elapsed
+        // seconds in the 2 GiB guest. Each listing had 70 to 77 user objects.
+        for (gib, source, target, mib, measured) in [
+            (50, 4096, 4096, 76, 15),
+            (1024, 4096, 4096, 76, 26),
+            (1024, 512, 4096, 77, 39),
+            (5120, 4096, 4096, 76, 69),
+            (5120, 65536, 4096, 97, 59),
+            (5120, 4096, 65536, 76, 24),
+            (5120, 65536, 65536, 97, 18),
+            (10240, 4096, 4096, 76, 160),
+        ] {
+            let mut sample = estimate(56, 18, mib << 20);
+            sample.volume_bytes = gib << 30;
+            sample.source_clusters = sample.volume_bytes / source;
+            let (low, high) = sample.seconds(target);
+            assert!(
+                (low..=high).contains(&measured),
+                "{gib} GiB, {source} to {target}: {low}..{high}"
+            );
+        }
+        let mut huge = estimate(0, 0, u64::MAX);
+        huge.files = u64::MAX;
+        huge.directories = u64::MAX;
+        huge.source_clusters = u64::MAX;
+        huge.volume_bytes = u64::MAX;
+        let (low, high) = huge.seconds(4096);
+        assert!(low > 0 && high > low);
     }
 
     #[test]

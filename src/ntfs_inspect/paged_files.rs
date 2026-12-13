@@ -597,17 +597,7 @@ impl PagedRawFiles {
         Ok(())
     }
     pub(super) fn ordinal(&self, number: u64) -> Result<Option<u64>> {
-        let key = file_key(number);
-        let (mut low, mut high) = (0, self.files.len());
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match self.files.key(mid)?.cmp(&key) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Ok(Some(mid)),
-            }
-        }
-        Ok(None)
+        self.files.find_ordinal(file_key(number))
     }
     pub(super) fn record_wire_bytes(&self, number: u64) -> Result<Option<u64>> {
         self.ordinal(number)?
@@ -616,6 +606,31 @@ impl PagedRawFiles {
     }
     pub(super) fn ordinal_wire_bytes(&self, ordinal: u64) -> Result<u64> {
         self.files.record_bytes(ordinal)
+    }
+    pub(super) fn largest_wire_bytes(&self) -> u64 {
+        self.files.largest_record_bytes()
+    }
+
+    /// A single pass over FILE rows can borrow a cached row or decode it
+    /// under the same bound as canonical validation. The lease outlives the
+    /// callback even if a store access evicts the row from the cache.
+    pub(super) fn with_leased_row<T>(
+        &self,
+        ordinal: u64,
+        read: impl FnOnce(&FileInventory) -> Result<T>,
+    ) -> Result<T> {
+        let bytes = validation_row_workspace(
+            self.ordinal_wire_bytes(ordinal)?,
+            self.budget().record_bytes,
+        )?;
+        let _lease = self
+            .scratch
+            .lease_ram(bytes)
+            .with_context(|| format!("FILE ordinal {ordinal} needs {bytes} bytes to decode"))?;
+        self.with_file(ordinal, |file| {
+            validation_row_heap(file, bytes)?;
+            read(file)
+        })
     }
     /// Whether decoded rows are kept and served again: under the check-once
     /// policy, outside its gate.
@@ -1229,6 +1244,17 @@ mod tests {
             validation_row_workspace(u64::MAX, maximum).unwrap(),
             maximum * 8
         );
+        // A planner reading this small row under memory pressure must not
+        // need eight times the admission ceiling to exist as free memory.
+        let scratch = scratch();
+        let spare = scratch.budget().ram_bytes - workspace;
+        let held = scratch.lease_ram(spare).unwrap();
+        assert!(scratch.lease_ram(maximum * 8).is_err());
+        let lease = scratch.lease_ram(workspace).unwrap();
+        assert_eq!(scratch.working_ram_bytes(), scratch.budget().ram_bytes);
+        drop(lease);
+        drop(held);
+        assert_eq!(scratch.working_ram_bytes(), 0);
     }
 
     /// What the blocks have paid out: every row held, and the slots of

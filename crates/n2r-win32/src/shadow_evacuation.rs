@@ -512,8 +512,8 @@ pub(crate) struct StreamedPlan {
 /// blocked piece is given its destination as it is found (the destinations
 /// are chosen in the order the list's plan chooses them, so the moves are
 /// that plan's), and each move is handed to `emit` rather than kept. No
-/// list of either, of the blocked pieces or of the moves is held: only the
-/// source extents that may still meet the owned extent being read.
+/// list of either, of the blocked pieces or of the moves is held. Only one
+/// source extent can cross the end of a shadow extent.
 ///
 /// Every check of the listed plan is made, but the logical one of each
 /// list: a source stream is each stream's runs, one disjoint logical prefix
@@ -571,8 +571,7 @@ pub(crate) fn plan_streamed(
     let mut plan = StreamedPlan::default();
     let mut blocked_bytes = 0u64;
     let mut source = sources()?;
-    let mut pending: std::collections::VecDeque<Extent> = std::collections::VecDeque::new();
-    let mut ahead: Option<Extent> = None;
+    let mut ahead = source.next().transpose()?;
     let owned = Checked {
         inner: owned.extents()?,
         partition,
@@ -598,29 +597,22 @@ pub(crate) fn plan_streamed(
             }
         }
         let extent_end = extent.physical_offset + extent.length;
-        while pending.front().is_some_and(|candidate| {
-            candidate.physical_offset + candidate.length <= extent.physical_offset
-        }) {
-            pending.pop_front();
-        }
-        loop {
-            if ahead.is_none() {
+        let mut meets = false;
+        // Both streams are ordered and disjoint. Finish every intersection
+        // immediately, keeping the current source for the next owner only
+        // if it extends past this one. A large owner can meet millions of
+        // little files without buffering their extents.
+        while let Some(candidate) = ahead {
+            if candidate.physical_offset >= extent_end {
+                break;
+            }
+            let candidate_end = candidate.physical_offset + candidate.length;
+            let crosses_end = candidate_end > extent_end;
+            if !crosses_end {
                 ahead = source.next().transpose()?;
             }
-            match ahead {
-                Some(candidate) if candidate.physical_offset < extent_end => {
-                    if candidate.physical_offset + candidate.length > extent.physical_offset {
-                        pending.push_back(candidate);
-                    }
-                    ahead = None;
-                }
-                _ => break,
-            }
-        }
-        let mut meets = false;
-        for candidate in &pending {
             let start = extent.physical_offset.max(candidate.physical_offset);
-            let end = extent_end.min(candidate.physical_offset + candidate.length);
+            let end = extent_end.min(candidate_end);
             if start >= end {
                 continue;
             }
@@ -629,52 +621,60 @@ pub(crate) fn plan_streamed(
             let desired = candidate.logical_offset + start - candidate.physical_offset;
             if extent.file_index == candidate.file_index && logical == desired {
                 plan.already_in_place_bytes += end - start;
-                continue;
+            } else {
+                let length = end - start;
+                blocked_bytes = blocked_bytes
+                    .checked_add(length)
+                    .ok_or_else(|| invalid("evacuation byte count overflow"))?;
+                let mut done = 0;
+                while placing && done < length {
+                    while let Some((start, end)) = next_occupied
+                        && start <= cursor
+                    {
+                        cursor = cursor.max(end);
+                        next_occupied = occupied.next_merged()?;
+                    }
+                    let free_end = next_occupied.map_or(partition, |r| r.0);
+                    if cursor >= partition {
+                        placing = false;
+                        break;
+                    }
+                    let piece = (free_end - cursor)
+                        .min(length - done)
+                        .min(u32::MAX as u64 * cluster_bytes());
+                    if piece == 0 {
+                        return Err(invalid("empty evacuation free interval"));
+                    }
+                    if plan.moves == move_budget {
+                        placing = false;
+                        break;
+                    }
+                    emit(Move {
+                        file_index: extent.file_index,
+                        logical_offset: logical + done,
+                        source_offset: start + done,
+                        destination_offset: cursor,
+                        length: piece,
+                        starting_vcn: (logical + done) / cluster_bytes(),
+                        destination_lcn: cursor / cluster_bytes(),
+                        clusters: (piece / cluster_bytes()) as u32,
+                    })?;
+                    plan.moves += 1;
+                    cursor += piece;
+                    done += piece;
+                    plan.evacuated_bytes += piece;
+                }
             }
-            let length = end - start;
-            blocked_bytes = blocked_bytes
-                .checked_add(length)
-                .ok_or_else(|| invalid("evacuation byte count overflow"))?;
-            let mut done = 0;
-            while placing && done < length {
-                while let Some((start, end)) = next_occupied
-                    && start <= cursor
-                {
-                    cursor = cursor.max(end);
-                    next_occupied = occupied.next_merged()?;
-                }
-                let free_end = next_occupied.map_or(partition, |r| r.0);
-                if cursor >= partition {
-                    placing = false;
-                    break;
-                }
-                let piece = (free_end - cursor)
-                    .min(length - done)
-                    .min(u32::MAX as u64 * cluster_bytes());
-                if piece == 0 {
-                    return Err(invalid("empty evacuation free interval"));
-                }
-                if plan.moves == move_budget {
-                    placing = false;
-                    break;
-                }
-                emit(Move {
-                    file_index: extent.file_index,
-                    logical_offset: logical + done,
-                    source_offset: start + done,
-                    destination_offset: cursor,
-                    length: piece,
-                    starting_vcn: (logical + done) / cluster_bytes(),
-                    destination_lcn: cursor / cluster_bytes(),
-                    clusters: (piece / cluster_bytes()) as u32,
-                })?;
-                plan.moves += 1;
-                cursor += piece;
-                done += piece;
-                plan.evacuated_bytes += piece;
+            if crosses_end {
+                break;
             }
         }
         plan.owned_meeting_source += usize::from(meets);
+    }
+    // Check the entire source even if the final owner and destination
+    // searches ended early. The lookahead itself has already been checked.
+    for extent in source {
+        extent?;
     }
     plan.remaining_blocked_bytes = blocked_bytes - plan.evacuated_bytes;
     Ok(plan)
@@ -1270,6 +1270,78 @@ mod streamed_source_tests {
     }
 
     #[test]
+    fn one_cursor_covers_many_sources_per_owner_and_a_source_spanning_owners() {
+        let c = cluster_bytes();
+        let count = 4096;
+        let cluster_count = 3 * count;
+        let mut bits = vec![false; cluster_count];
+        bits[..count + 6].fill(true);
+        let bitmap = map(&bits);
+        let extent = |file_index, start: usize, length: usize| Extent {
+            file_index,
+            logical_offset: 0,
+            physical_offset: start as u64 * c,
+            length: length as u64 * c,
+        };
+        let mut input: Vec<_> = (0..count).map(|i| extent(i as u32, i, 1)).collect();
+        input.push(extent(8000, count, 6));
+        let source = Windowed {
+            extents: input,
+            window: 1,
+        };
+        let owners = Windowed {
+            extents: vec![
+                extent(7000, 0, count),
+                extent(8000, count, 2),
+                extent(8001, count + 2, 2),
+                extent(8002, count + 4, 2),
+            ],
+            window: 2,
+        };
+        let limits = RangeLimits {
+            max_source_extents: count + 1,
+            max_shadow_extents: 4,
+            max_blocked: count + 4,
+            max_moves: MAX_MOVES,
+            margin: 0,
+        };
+        let bytes = cluster_count as u64 * c;
+        let full = plan_ranges_bounded(
+            &bitmap,
+            &bitmap,
+            &source.extents,
+            &owners.extents,
+            bytes,
+            count + 4,
+            limits,
+            1 << 20,
+        )
+        .unwrap();
+        let mut emitted = Vec::new();
+        let streamed = plan_streamed(
+            &bitmap,
+            &bitmap,
+            &source,
+            &owners,
+            bytes,
+            count + 4,
+            limits,
+            1 << 20,
+            &mut |m| {
+                emitted.push(m);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted, full.moves);
+        assert_eq!(streamed.moves, count + 2);
+        assert_eq!(streamed.already_in_place_bytes, 2 * c);
+        assert_eq!(streamed.evacuated_bytes, full.evacuated_bytes);
+        assert_eq!(streamed.owned_meeting_source, 4);
+        assert_eq!(streamed.remaining_blocked_bytes, 0);
+    }
+
+    #[test]
     fn a_stream_out_of_physical_order_is_refused() {
         let c = cluster_bytes();
         let clusters = 64;
@@ -1315,6 +1387,36 @@ mod streamed_source_tests {
             &map(&allocated),
             &stream,
             &owners,
+            clusters as u64 * c,
+            8,
+            limits,
+            1 << 20,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("overlaps"), "{error}");
+        // Even the portion that cannot meet a shadow owner is checked.
+        let mut tail = stream.extents;
+        tail.insert(
+            0,
+            Extent {
+                file_index: 2,
+                logical_offset: 0,
+                physical_offset: 2 * c,
+                length: c,
+            },
+        );
+        let error = plan_streamed(
+            &free,
+            &free,
+            &Windowed {
+                extents: tail,
+                window: 1,
+            },
+            &Windowed {
+                extents: vec![],
+                window: 1,
+            },
             clusters as u64 * c,
             8,
             limits,

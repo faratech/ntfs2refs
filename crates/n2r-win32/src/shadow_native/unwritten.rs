@@ -33,6 +33,9 @@ pub(super) struct OccupiedDestination {
     legacy_allocated: u64,
     metadata_allocated: u64,
     move_error: Option<String>,
+    // Only set after the complete post-failure retrieval map proved this
+    // contiguous prefix and every tracked placement was checked against it.
+    verified_clusters: u32,
 }
 
 impl std::fmt::Display for OccupiedDestination {
@@ -49,6 +52,11 @@ impl std::fmt::Display for OccupiedDestination {
         )?;
         if let Some(error) = &self.move_error {
             write!(f, ", FSCTL_MOVE_FILE failed: {error}")?;
+            write!(
+                f,
+                ", {} clusters verified at the destination",
+                self.verified_clusters
+            )?;
         }
         Ok(())
     }
@@ -66,6 +74,26 @@ impl OccupiedDestination {
 
     pub(super) fn before_submission(&self) -> bool {
         self.move_error.is_none()
+    }
+
+    pub(super) fn verified_bytes(
+        &self,
+        logical: u64,
+        destination: u64,
+        length: u64,
+    ) -> io::Result<u64> {
+        let unit = crate::target_cluster::bytes();
+        if self.vcn.checked_mul(unit) != Some(logical)
+            || self.request.starting_lcn.checked_mul(unit) != Some(destination)
+            || self.request.clusters.checked_mul(unit) != Some(length)
+            || u64::from(self.verified_clusters) > self.request.clusters
+            || (self.before_submission() && self.verified_clusters != 0)
+        {
+            return Err(invalid(&format!(
+                "placement refusal differs from the pending range: {self}"
+            )));
+        }
+        Ok(u64::from(self.verified_clusters) * unit)
     }
 }
 
@@ -876,11 +904,11 @@ impl PrivatePlaceholder {
     /// `volume` (a handle on the shadow volume), with the access and the
     /// sharing it was made with, and holds it to what `state` recorded: the
     /// same volume serial number and file ID, the same path under the
-    /// held shadow root, and the same length. The leases of its resource
-    /// placement are reserved again. `object` names the placeholder in an
+    /// held shadow root, and the same length. The window has already
+    /// reattached the state's leases. `object` names the placeholder in an
     /// error, with its path, the phase and the identities.
     pub(super) fn reopen_by_id(
-        mut state: PlaceholderState,
+        state: PlaceholderState,
         volume: &File,
         root: &crate::file_storage::HeldVolumeRoot,
         object: usize,
@@ -1049,9 +1077,6 @@ impl PrivatePlaceholder {
                 ),
                 io::ErrorKind::InvalidData,
             ));
-        }
-        if let Some(resource) = state.resource.as_mut() {
-            resource.attach(state.placed.len(), state.placed.capacity())?;
         }
         Ok(Self { file, state })
     }
@@ -1623,6 +1648,7 @@ impl PrivatePlaceholder {
                             legacy_allocated: legacy.allocated_clusters(),
                             metadata_allocated: metadata.allocated_clusters(),
                             move_error: move_error.map(ToString::to_string),
+                            verified_clusters: 0,
                         },
                     ));
                 }
@@ -1653,68 +1679,74 @@ impl PrivatePlaceholder {
             // If FSCTL_MOVE_FILE was rejected because the destination clusters
             // became occupied since the phase bitmap snapshot, return
             // ResourceBusy so the planner re-snapshots and re-plans.
-            if let Err(err) = capture_destination_windows(Some(move_error)) {
-                if OccupiedDestination::from_error(&err).is_some() {
-                    // The system moves a range cluster by cluster and may
-                    // refuse it part of the way, when a later cluster's
-                    // destination was taken: the clusters before it are then
-                    // where they were sent (lab nz83-zone-fill10: two
-                    // clusters asked for, "Access is denied", the first one
-                    // moved; its old position stayed on record and the final
-                    // comparison refused the run). What the file's mapping
-                    // has at the destination is recorded as moved; the rest
-                    // of the range is as it was.
-                    let capture = if let Some(resource) = &self.state.resource {
-                        resource.capture(&self.file)?
-                    } else {
-                        crate::stream_native::retrieval_capture(&self.file)?
-                    };
-                    let mapping = if self.state.resource.is_some() {
-                        PreparedMapping::from_runs(capture.runs)?
-                    } else {
-                        PreparedMapping::parse(&capture.canonical)?
-                    };
-                    let landed = mapping.landed(starting_vcn, destination_lcn, clusters)?;
-                    if landed != 0 {
-                        let partial = tracked_after(
-                            &self.state.placed,
-                            starting_vcn,
-                            starting_vcn + u64::from(landed),
-                            destination_lcn,
-                            reposition,
-                        )?;
-                        if partial.len() > max_placements {
+            if let Err(mut err) = capture_destination_windows(Some(move_error))
+                && err.kind() == io::ErrorKind::ResourceBusy
+                && let Some(drift) = err
+                    .get_mut()
+                    .and_then(|cause| cause.downcast_mut::<OccupiedDestination>())
+            {
+                // The system moves a range cluster by cluster and may
+                // refuse it part of the way, when a later cluster's
+                // destination was taken: the clusters before it are then
+                // where they were sent (lab nz83-zone-fill10: two
+                // clusters asked for, "Access is denied", the first one
+                // moved; its old position stayed on record and the final
+                // comparison refused the run). What the file's mapping
+                // has at the destination is recorded as moved; the rest
+                // of the range is as it was.
+                let capture = if let Some(resource) = &self.state.resource {
+                    resource.capture(&self.file)?
+                } else {
+                    crate::stream_native::retrieval_capture(&self.file)?
+                };
+                // The next move's proof uses the last complete capture,
+                // including one made after a partial move.
+                self.state.retrieval_extents = capture.runs.len();
+                let mapping = if self.state.resource.is_some() {
+                    PreparedMapping::from_runs(capture.runs)?
+                } else {
+                    PreparedMapping::parse(&capture.canonical)?
+                };
+                let landed = mapping.landed(starting_vcn, destination_lcn, clusters)?;
+                if landed != 0 {
+                    let partial = tracked_after(
+                        &self.state.placed,
+                        starting_vcn,
+                        starting_vcn + u64::from(landed),
+                        destination_lcn,
+                        reposition,
+                    )?;
+                    if partial.len() > max_placements {
+                        return Err(invalid(&format!(
+                            "private reposition split budget exceeded after a move refused part of the way: {} tracked entries > {}",
+                            partial.len(),
+                            max_placements
+                        )));
+                    }
+                    for &(v, l, n) in &partial {
+                        if !mapping.matches(v, l, n)? {
                             return Err(invalid(&format!(
-                                "private reposition split budget exceeded after a move refused part of the way: {} tracked entries > {}",
-                                partial.len(),
-                                max_placements
+                                "after a move of {} refused part of the way ({landed} of {clusters} clusters from VCN {starting_vcn} moved to LCN {destination_lcn}), {n} clusters from VCN {v} are not at LCN {l}: VCN {v} maps to {}",
+                                self.state.path,
+                                mapping.describe(v)
                             )));
                         }
-                        for &(v, l, n) in &partial {
-                            if !mapping.matches(v, l, n)? {
-                                return Err(invalid(&format!(
-                                    "after a move of {} refused part of the way ({landed} of {clusters} clusters from VCN {starting_vcn} moved to LCN {destination_lcn}), {n} clusters from VCN {v} are not at LCN {l}: VCN {v} maps to {}",
-                                    self.state.path,
-                                    mapping.describe(v)
-                                )));
-                            }
-                        }
-                        let memory = self
-                            .resource
-                            .as_ref()
-                            .map(|r| r.reserve_placed(partial.len(), partial.capacity()))
-                            .transpose()?;
-                        self.state.placed = partial;
-                        if let Some(resource) = self.state.resource.as_mut() {
-                            resource.replace_placed_lease(
-                                memory
-                                    .ok_or_else(|| invalid("actual tracked map memory absent"))?,
-                            );
-                        }
                     }
-                    self.state.poisoned = false;
-                    return Err(err);
+                    let memory = self
+                        .resource
+                        .as_ref()
+                        .map(|r| r.reserve_placed(partial.len(), partial.capacity()))
+                        .transpose()?;
+                    self.state.placed = partial;
+                    if let Some(resource) = self.state.resource.as_mut() {
+                        resource.replace_placed_lease(
+                            memory.ok_or_else(|| invalid("actual tracked map memory absent"))?,
+                        );
+                    }
                 }
+                drift.verified_clusters = landed;
+                self.state.poisoned = false;
+                return Err(err);
             }
         }
         // After every move the file's whole mapping was read and recorded,
@@ -2056,7 +2088,7 @@ impl PrivatePlaceholder {
             .resource
             .as_ref()
             .ok_or_else(|| invalid("resource tracking state absent"))?
-            .tracking_workspace(self.state.bytes)?;
+            .initial_tracking_workspace(self.state.bytes, queried.is_some())?;
         let holes = self.track_current_prefix_inner(queried)?;
         match self
             .resource
@@ -2303,9 +2335,21 @@ mod occupied_destination_tests {
             legacy_allocated: 1,
             metadata_allocated: 2,
             move_error: None,
+            verified_clusters: 0,
         };
         assert!(occupied.before_submission());
+        let c = crate::target_cluster::bytes();
+        assert_eq!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).unwrap(), 0);
+        occupied.verified_clusters = 1;
+        assert!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).is_err());
         occupied.move_error = Some(io::Error::from_raw_os_error(112).to_string());
+        assert_eq!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).unwrap(), c);
+        assert!(occupied.verified_bytes(4 * c, 70 * c, 3 * c).is_err());
+        assert!(occupied.verified_bytes(5 * c, 71 * c, 3 * c).is_err());
+        assert!(occupied.verified_bytes(5 * c, 70 * c, 4 * c).is_err());
+        occupied.verified_clusters = 4;
+        assert!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).is_err());
+        occupied.verified_clusters = 1;
         let refusal = io::Error::new(io::ErrorKind::ResourceBusy, occupied);
         let message = refusal.to_string();
         for expected in [

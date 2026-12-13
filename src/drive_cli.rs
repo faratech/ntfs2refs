@@ -141,6 +141,10 @@ pub struct DriveArgs {
     /// where the console is behind a pipe and a restart may come between).
     #[arg(long, hide = true)]
     pub status_directory: Option<PathBuf>,
+    /// A WinRE session's child saves the two recovery pins synchronously
+    /// beside its session file, independently of any progress output.
+    #[arg(long, hide = true, requires_all = ["drive", "volume_serial", "yes", "scratch_directory", "status_directory"], conflicts_with = "recover")]
+    pub winre_converter: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
     /// partitions and grows the Windows volume back over them.
@@ -941,6 +945,44 @@ mod windows {
         print!("> ");
         Ok(crate::confirmation::answer()?)
     }
+    /// Prerequisites that a diagnosis cannot perform. Report all of them
+    /// while Windows is still running, before asking about a restart.
+    pub(super) fn winre_diagnosis_requirements(
+        scratch_supplied: bool,
+        partition_bytes: u64,
+        hibernating: bool,
+        wof: &n2r_win32::wof_files::WofCensus,
+    ) -> Result<Vec<String>> {
+        let mut required = Vec::new();
+        if !scratch_supplied {
+            required.push("Give --scratch-directory on an existing working volume and a FAT32 boot partition. Diagnosis never carves working space.".to_owned());
+        }
+        if let super::boot::GeometryDecision::Shrink { shrink_bytes, .. } =
+            super::boot::geometry_decision(partition_bytes)?
+        {
+            required.push(format!(
+                "The partition needs a {shrink_bytes}-byte shrink to a multiple of 64 MiB."
+            ));
+        }
+        if hibernating {
+            required.push(
+                "Hibernation is enabled. The conversion would need it turned off first.".to_owned(),
+            );
+        }
+        if !wof.files.is_empty() {
+            required.push(format!("Windows Overlay Filter (WOF) keeps {} file(s) compressed ({} bytes expanded). Conversion would require expansion or approved plain copies.", wof.files.len(), wof.plain_bytes()));
+        }
+        Ok(required)
+    }
+
+    fn run_source_preparation(
+        _authority: &crate::execution_mode::SourceChangeAuthority,
+        program: &str,
+        arguments: &[&str],
+    ) -> Result<String> {
+        crate::running_windows::tool(program, arguments)
+    }
+
     /// The Windows this machine runs: prepared here, converted in its own
     /// recovery environment after a restart.
     fn running_windows_route(
@@ -957,7 +999,7 @@ mod windows {
             return result;
         }
         println!("The run ends before its restart, so the partitions it made are given back.");
-        let given_back = match crate::same_disk_carve::give_back() {
+        let given_back = match crate::same_disk_carve::give_back_unstarted() {
             Ok(_) if !crate::same_disk_carve::is_carved() => {
                 return match result {
                     Ok(code) => {
@@ -1045,16 +1087,37 @@ mod windows {
         } else {
             crate::same_disk_carve::Working::ImageReleased
         };
-        let letter = selected
-            .partition
-            .mount_paths
-            .iter()
-            .find_map(|path| path.chars().next().filter(|c| c.is_ascii_alphabetic()))
-            .context("the running Windows volume has no drive letter")?;
-        ensure!(
-            selected.partition.bitlocker != Some(true),
-            "this Windows is on a BitLocker volume, which the recovery environment cannot read without its key: it is not converted. Nothing was changed."
-        );
+        let letter = crate::running_windows::source_letter(
+            &selected.requested_drive,
+            &selected.partition.mount_paths,
+        )
+        .with_context(|| {
+            format!(
+                "selecting disk {} partition {} for WinRE",
+                selected.disk_number, selected.partition_number
+            )
+        })?;
+        crate::running_windows::check_source_route(selected, letter)?;
+        if data_volume {
+            // This is also the donor when no separate working disk was
+            // supplied. It has to start again after staging.
+            let mut os = inventory
+                .disks
+                .iter()
+                .flat_map(|disk| &disk.partitions)
+                .filter(|part| part.contains_running_windows == Some(true));
+            let windows = os.next().context(
+                "cannot identify the running Windows partition before WinRE preparation",
+            )?;
+            ensure!(
+                os.next().is_none() && windows.disk_number == selected.disk_number,
+                "the running Windows partition is ambiguous before WinRE preparation"
+            );
+            crate::running_windows::require_unencrypted(
+                windows,
+                drive_inventory::probe_partition_bitlocker,
+            )?;
+        }
         let serial = selected
             .partition
             .volume_serial
@@ -1099,6 +1162,46 @@ mod windows {
                 crate::cloud_roots::refusal(letter, &found)
             );
         }
+        let diagnose = mode == crate::execution_mode::ExecutionMode::Diagnose;
+        let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
+        let diagnostic_temporary = if diagnose {
+            let hibernating = !data_volume
+                && hibernation.try_exists().with_context(|| {
+                    format!("checking {} before diagnosis", hibernation.display())
+                })?;
+            let found = if data_volume {
+                n2r_win32::wof_files::WofCensus::default()
+            } else {
+                n2r_win32::wof_files::census(std::path::Path::new(&format!("{letter}:\\")))
+            };
+            let required = winre_diagnosis_requirements(
+                args.scratch_directory.is_some(),
+                selected
+                    .partition
+                    .size_bytes
+                    .context("WinRE source partition length unavailable")?,
+                hibernating,
+                &found,
+            )?;
+            if !required.is_empty() {
+                println!(
+                    "Diagnosis stopped before restarting. No source preparation ran on {letter}:."
+                );
+                for reason in required {
+                    println!("  {reason}");
+                }
+                return Ok(EXIT_DIAGNOSE_FAILURES);
+            }
+            if !found.temporary.is_empty() {
+                println!(
+                    "{}",
+                    crate::wof_preparation::temporary_question(letter, &found.temporary)
+                );
+            }
+            !found.temporary.is_empty()
+        } else {
+            false
+        };
         // Files WOF keeps compressed (CompactOS, and some of servicing's
         // logs) are refused in the recovery environment: ReFS has no WOF.
         // Found and, if the user agrees, expanded here, before the restart
@@ -1107,25 +1210,35 @@ mod windows {
         // the user agrees: the recovery environment is told so.
         // The plain copies of those are kept in the working storage, which
         // is given as much more (`wof_copy_bytes`).
-        let (plain_wof_files, wof_copy_bytes) = if data_volume {
-            (false, 0)
+        let (plain_wof_files, wof_copy_bytes) = if data_volume || diagnose {
+            (diagnostic_temporary, 0)
         } else {
-            crate::wof_preparation::offer(letter, &mut |prompt| confirm(prompt))?
+            let authority = mode.source_change_authority("expanding WOF files")?;
+            crate::wof_preparation::offer(letter, &authority, &mut |prompt| confirm(prompt))?
         };
         // App Control's origin claims, which only the kernel writes: said,
         // with a warning where something enforces them, and asked.
         let drop_origin_claims = if data_volume {
             false
         } else {
-            crate::app_control::offer(letter, &mut |prompt| confirm(prompt))?
+            crate::app_control::offer(letter, &mut |prompt| {
+                if diagnose {
+                    println!("Only the diagnostic shadow will omit these claims.");
+                    Ok(true)
+                } else {
+                    confirm(prompt)
+                }
+            })?
         };
         // A hibernation file (Windows keeps one for Fast Startup) is a state
         // the conversion cannot prove closed, and it refuses the volume in
         // the recovery environment, after the restart. Here, before anything
         // is changed, the run offers to turn hibernation off, which deletes
         // the file; `powercfg /hibernate on` turns it on again afterwards.
-        let hibernation = std::path::PathBuf::from(format!(r"{letter}:\hiberfil.sys"));
-        if let (false, Ok(file)) = (data_volume, std::fs::metadata(&hibernation)) {
+        if !diagnose
+            && !data_volume
+            && let Ok(file) = std::fs::metadata(&hibernation)
+        {
             println!(
                 "Hibernation is on: {} holds {:.1} GiB, and the conversion cannot take a volume with a hibernation file. The run can turn hibernation (and Fast Startup with it) off with `powercfg /hibernate off`, which deletes the file; `powercfg /hibernate on` turns it on again after the conversion.",
                 hibernation.display(),
@@ -1135,7 +1248,8 @@ mod windows {
                 confirm("Turn hibernation off? [y/N]")?,
                 "hibernation stays on, and a volume with a hibernation file is not converted. Nothing was changed."
             );
-            crate::running_windows::tool("powercfg.exe", &["/hibernate", "off"])
+            let authority = mode.source_change_authority("turning off hibernation")?;
+            run_source_preparation(&authority, "powercfg.exe", &["/hibernate", "off"])
                 .context("turning hibernation off")?;
             ensure!(
                 !hibernation.exists(),
@@ -1164,7 +1278,10 @@ mod windows {
                 println!("Nothing was changed.");
                 return Ok(0);
             }
-            crate::running_windows::tool(
+            let authority = mode.source_change_authority("aligning the WinRE source")?;
+            crate::running_windows::check_source_route(selected, letter)?;
+            run_source_preparation(
+                &authority,
                 "powershell.exe",
                 &[
                     "-NoProfile",
@@ -1281,7 +1398,9 @@ mod windows {
                     donor_free,
                     donor_source,
                 );
-                let carve = crate::same_disk_carve::chosen_carve(working, bound, spare);
+                let requested = crate::same_disk_carve::chosen_carve(working, bound, spare);
+                let planned = crate::same_disk_carve::Layout::plan(donor, requested)?;
+                let carve = planned.bytes;
                 crate::same_disk_carve::require_room(donor, carve, donor_free, donor_source)?;
                 let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                 if let (Ok(layout), true) = (&layout, bound > working) {
@@ -1303,9 +1422,10 @@ mod windows {
                     );
                 }
                 println!(
-                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
+                    "There is no --scratch-directory, so the run works on this disk ({} file records): it shrinks {donor}: by {:.1} GiB ({} MiB including alignment) and makes a working partition ({}) in that space. The recovery environment starts from this machine's own EFI partition. When Windows is back the partition is removed and {donor}: grows over the space again.",
                     carve_source.records,
                     gib(carve),
+                    carve >> 20,
                     crate::same_disk_carve::WORKING_LABEL,
                 );
                 if !confirm(&format!("Shrink {donor}: for the run? [y/N]"))? {
@@ -1313,7 +1433,10 @@ mod windows {
                     return Ok(0);
                 }
                 let os_root = format!("{donor}:\\");
-                let directory = crate::same_disk_carve::carve(donor, carve, &os_root)?;
+                let authority =
+                    mode.source_change_authority("carving same-disk working storage")?;
+                let directory =
+                    crate::same_disk_carve::carve(&authority, donor, planned, &os_root)?;
                 *carved = true;
                 carved_scratch = directory;
                 fresh_inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
@@ -1411,20 +1534,28 @@ mod windows {
                 .and_then(crate::running_windows::disk_identity)
         };
         let scratch_letter_root = scratch_root.to_ascii_uppercase();
-        let scratch_disk = inventory
+        let scratch_partition = inventory
             .disks
             .iter()
-            .find(|disk| {
-                disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&scratch_letter_root))
-                })
+            .flat_map(|disk| &disk.partitions)
+            .find(|part| {
+                part.mount_paths
+                    .iter()
+                    .any(|path| path.eq_ignore_ascii_case(&scratch_letter_root))
             })
-            .map(|disk| disk.disk_number)
             .with_context(|| {
                 format!("the disk of {scratch_root} could not be found. Nothing was changed.")
             })?;
+        let scratch_disk = scratch_partition.disk_number;
+        let scratch_partition_offset = scratch_partition
+            .offset_bytes
+            .with_context(|| format!("the partition offset of {scratch_root} is unavailable"))?;
+        ensure!(
+            scratch_disk != selected.disk_number
+                || Some(scratch_partition_offset) != selected.partition.offset_bytes,
+            "the working directory {} is on the selected partition",
+            scratch.display()
+        );
         let scratch_disk_id = identity_of(scratch_disk)
             .with_context(|| format!("disk {scratch_disk} has neither a GPT GUID nor an MBR signature. Nothing was changed."))?;
         let windows_disk_id = identity_of(selected.disk_number).context(
@@ -1457,18 +1588,22 @@ mod windows {
                 .collect();
             crate::running_windows::SameDisk { boot_partitions }
         });
-        let diagnose = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose);
-        if data_volume {
+        if diagnose {
             println!(
-                "{letter}: is a data partition of the disk this Windows runs from. It is converted in Windows' own recovery environment, where nothing else uses that disk."
+                "Windows will restart into its recovery environment to build a diagnostic shadow of {letter}: on the working volume. The source will stay NTFS. Keep {} connected through the restart.",
+                scratch.display()
             );
-        }
-        println!(
+        } else {
+            if data_volume {
+                println!(
+                    "{letter}: is a data partition of the disk this Windows runs from. It is converted in Windows' own recovery environment, where nothing else uses that disk."
+                );
+            }
+            println!(
             "{letter}: is converted in the Windows Recovery Environment of the Windows this machine runs: this run stages that environment, restarts the machine into it, converts the volume there and starts Windows again from it.
 The machine restarts, possibly more than once. Do not switch it off while the conversion runs; keep {} connected.",
             scratch.display()
         );
-        if !diagnose {
             println!("{}", describe_verification(policy));
         }
         let prompt = if diagnose {
@@ -1482,18 +1617,21 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             }
             return Ok(0);
         }
+        crate::running_windows::check_source_route(selected, letter)?;
         crate::running_windows::stage_and_restart(&crate::running_windows::Request {
             windows_drive: letter,
             os_windows_directory: &windows,
             volume_serial: serial,
             scratch_directory: scratch,
             diagnose,
+            diagnose_limit: args.diagnose_limit,
             target_format: args.target_format.as_deref(),
             thorough,
             recheck_everything: args.recheck_everything,
             memory_limit: args.memory_limit,
             boot_volume: boot,
             scratch_disk_id,
+            scratch_partition_offset,
             windows_disk_id,
             same_disk,
             data_volume,
@@ -2123,12 +2261,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
             );
         }
-        if args.minimize_scratch {
+        if verification_policy.is_fast() && mode == crate::execution_mode::ExecutionMode::Convert {
             println!(
                 "Reduced scratch: rollback restores allocated NTFS data and metadata; unused-space contents may change. Volumes with VSS snapshots or hosted diff areas are refused."
             );
             if crate::selected_capacity::SelectedCapacityPolicy::SourceFreeActualBytesV1
-                .uses_live_prealignment(before.binding.layout_profile)
+                .uses_live_prealignment(before.binding.layout_profile, mode)
             {
                 println!(
                     "NTFS may move files before the source is frozen. Those moves survive cancellation and rollback."
@@ -2279,6 +2417,18 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // way the run returns; a process that is ended leaves it to
         // --recover, by the record in that folder.
         let mut exclusion = None;
+        let winre = if args.winre_converter {
+            Some(crate::running_windows::RecoveryDelivery::open(
+                args.status_directory
+                    .as_deref()
+                    .context("WinRE staging directory missing")?,
+                args.scratch_directory
+                    .as_deref()
+                    .context("WinRE working directory missing")?,
+            )?)
+        } else {
+            None
+        };
         let result = convert_selected(
             args.scratch_directory,
             before,
@@ -2293,6 +2443,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             defender,
             &mut exclusion,
             args.running_windows_build.as_ref(),
+            winre,
         );
         if let Some(exclusion) = exclusion {
             exclusion.finish();
@@ -2388,7 +2539,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 root.to_ascii_uppercase()
             }
-            None => choose_work_root(&os_root, source),
+            None => choose_work_root(
+                &os_root,
+                source,
+                super::precheck::file_record_count(source)?,
+            ),
         };
         let journal = discovery::discover(
             &work_root,
@@ -2414,14 +2569,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     /// that does. What it will need follows the source's file records
     /// (`same_disk_carve::working_bytes`); where no volume holds it, the
     /// Windows volume, and the run's own checks say what is short.
-    fn choose_work_root(os_root: &str, source: &discovery::VolumeDiscovery) -> String {
-        let records = source
-            .resolved_root
-            .chars()
-            .next()
-            .filter(|c| c.is_ascii_alphabetic())
-            .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
-            .unwrap_or(0);
+    fn choose_work_root(
+        os_root: &str,
+        source: &discovery::VolumeDiscovery,
+        records: u64,
+    ) -> String {
         let need = crate::same_disk_carve::working_bytes(
             crate::same_disk_carve::Source {
                 in_use: 0,
@@ -2432,7 +2584,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
         let free = |root: &str| {
             n2r_win32::discovery::observe_volume_space(root)
-                .map(|space| space.total_free_bytes)
+                .map(|space| space.available_bytes_to_caller)
                 .unwrap_or(0)
         };
         let Ok(inventory) = n2r_win32::drive_inventory::inventory_drives_readonly() else {
@@ -2902,6 +3054,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // The running Windows' record of its build, where this is that
         // Windows converted in its recovery environment.
         running_windows_build: Option<&crate::boot_profile::RunningWindowsBuild>,
+        winre: Option<crate::running_windows::RecoveryDelivery>,
     ) -> Result<u8> {
         // Room on the volume for the new file system itself, before anything
         // is made: a volume short of it was found out only while the new
@@ -2909,26 +3062,16 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // "There is not enough space on the disk"). The measured rule holds
         // where file data may stay in the zone (`zone_policy`).
         if n2r_win32::zone_policy::data_in_zone() {
-            let records = before
-                .resolved_root
-                .chars()
-                .next()
-                .filter(|c| c.is_ascii_alphabetic())
-                .and_then(|letter| n2r_win32::ntfs_preparation::file_records(letter).ok())
-                .unwrap_or(0);
+            let records = super::precheck::file_record_count(&before)?;
             let free = discovery::observe_volume_space(&before.volume_guid_path)?.total_free_bytes;
-            let need = crate::same_disk_carve::room_for_refs(
+            if let Some(reason) = super::precheck::room_refusal(
+                &before.resolved_root,
                 before.binding.identity.partition_bytes,
                 records,
-            );
-            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-            ensure!(
-                free >= need,
-                "{} has {:.1} GiB free, and the new file system needs about {:.1} GiB of it for itself on a volume of this size with {records} file records. Free space on it. Nothing was changed.",
-                before.resolved_root,
-                gib(free),
-                gib(need)
-            );
+                free,
+            ) {
+                anyhow::bail!("{reason}");
+            }
         }
         let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
         let space = discovery::observe_volume_space(&journal.volume_guid_path)?;
@@ -3146,6 +3289,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             mode,
             observed_handles,
             release_shadow,
+            winre,
         );
         // `None`: the image was given up when the capture ended.
         let staged = staged.borrow_mut().take();
@@ -3705,6 +3849,49 @@ mod tests {
     /// environment, live progress included: a conversion, and a recovery
     /// (backward too), which must start for the volume to come back.
     #[test]
+    #[cfg(windows)]
+    fn winre_diagnosis_collects_preparation_requirements_even_unattended() {
+        use n2r_win32::wof_files::{WofCensus, WofFile};
+        let mut files = WofCensus::default();
+        let aligned = 64u64 << 30;
+        assert!(
+            windows::winre_diagnosis_requirements(true, aligned, false, &files)
+                .unwrap()
+                .is_empty()
+        );
+        files.files.push(WofFile {
+            path: "C:\\file".into(),
+            plain_bytes: 1000,
+        });
+        for extra in [
+            vec!["--diagnose"],
+            vec!["--diagnose", "--yes", "--volume-serial", "1234-ABCD"],
+        ] {
+            let args = parse(&extra).unwrap();
+            let mode = args.execution_mode().unwrap();
+            assert!(mode.source_change_authority("WinRE preparation").is_err());
+            let requirements = windows::winre_diagnosis_requirements(
+                args.scratch_directory.is_some(),
+                aligned + 4096,
+                true,
+                &files,
+            )
+            .unwrap();
+            for text in [
+                "--scratch-directory",
+                "4096-byte shrink",
+                "Hibernation",
+                "WOF",
+            ] {
+                assert!(
+                    requirements.iter().any(|line| line.contains(text)),
+                    "{requirements:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_recovery_environment_command_lines_parse_with_live_progress() {
         let live: Vec<String> =
             crate::running_windows::live_progress_args(std::path::Path::new("D:/n2r-running"))
@@ -3713,6 +3900,7 @@ mod tests {
                 .collect();
         let mut conversion: Vec<String> = [
             "ntfs2refs",
+            "--winre-converter",
             "--drive",
             "C",
             "--windows-boot-volume",
@@ -3720,12 +3908,13 @@ mod tests {
             "--volume-serial",
             "1234-ABCD",
             "--scratch-directory",
-            "D:/n2r-running/conversion",
+            "D:/conversion",
         ]
         .map(String::from)
         .to_vec();
         conversion.extend(live.iter().cloned());
         let parsed = Cli::try_parse_from(&conversion).unwrap().drive;
+        assert!(parsed.winre_converter);
         assert_eq!(parsed.progress, Some(ProgressMode::Text));
         assert!(parsed.status_directory.is_some());
         for rollback in [false, true] {

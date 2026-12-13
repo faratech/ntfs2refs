@@ -43,6 +43,41 @@ const RECORD_KIND: &str = "same-disk-source-exclusion-v1";
 const PARTITION_INFO: u32 = 0x0007_0048;
 /// GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY.
 const GPT_READ_ONLY: u64 = 0x1000_0000_0000_0000;
+
+/// Commit an already flushed replacement in the same directory. WinRE
+/// cannot flush a directory handle directly.
+pub fn replace_record(next: &std::path::Path, record: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    if next.parent() != record.parent() || next == record {
+        return Err(invalid(
+            "record replacement requires distinct sibling paths",
+        ));
+    }
+    let wide = |path: &std::path::Path| -> io::Result<Vec<u16>> {
+        let mut text: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if text.contains(&0) {
+            return Err(invalid("NUL in record path"));
+        }
+        text.push(0);
+        Ok(text)
+    };
+    let (from, to) = (wide(next)?, wide(record)?);
+    // SAFETY: both strings are NUL-terminated and live through the call.
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 /// Where a GPT partition's attributes are in PARTITION_INFORMATION_EX (and
 /// in each entry of DRIVE_LAYOUT_INFORMATION_EX).
 const GPT_ATTRIBUTES: usize = 64;
@@ -230,27 +265,7 @@ impl SameDiskExclusion {
             std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&record)?)?;
             file.sync_all()?;
         }
-        // MoveFileEx with write-through returns once the rename is on disk
-        // (a directory's own flush needs write access Windows does not give
-        // a directory handle: "Access is denied" in the environment).
-        use std::os::windows::ffi::OsStrExt;
-        let wide = |path: &std::path::Path| -> Vec<u16> {
-            path.as_os_str().encode_wide().chain(Some(0)).collect()
-        };
-        let (from, to) = (wide(&next), wide(&self.record));
-        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH.
-        // SAFETY: two terminated paths that outlive the call.
-        let moved = unsafe {
-            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                0x1 | 0x8,
-            )
-        };
-        if moved == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        replace_record(&next, &self.record)
     }
 
     /// Locks and dismounts the source's volume and keeps the lock. Answers

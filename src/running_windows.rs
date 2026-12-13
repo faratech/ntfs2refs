@@ -20,6 +20,7 @@ use std::{
 pub const STAGING_DIRECTORY: &str = "n2r-running";
 const SESSION_FILE: &str = "session.json";
 const RESULT_FILE: &str = "session-result.txt";
+const COMPLETION_FILE: &str = "session-completed.json";
 /// The record of the source's exclusion where the working directory is on
 /// the Windows disk itself (`n2r_win32::same_disk`), beside the session.
 const SAME_DISK_RECORD: &str = "same-disk-exclusion.json";
@@ -53,6 +54,10 @@ pub struct Session {
     /// directory on its volume without the drive. The environment starts
     /// with every disk offline and brings these online itself.
     pub scratch_disk_id: String,
+    /// Recorded in new sessions so another partition with the same relative
+    /// directory cannot stand in for the working volume after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_partition_offset: Option<u64>,
     pub windows_disk_id: String,
     pub scratch_relative: String,
     /// Where the Windows partition starts on its disk, in bytes. A recovery
@@ -163,6 +168,7 @@ pub struct Request<'a> {
     /// stays online).
     pub boot_volume: Option<char>,
     pub scratch_disk_id: String,
+    pub scratch_partition_offset: u64,
     pub windows_disk_id: String,
     /// Where the Windows partition starts on its disk, in bytes.
     pub windows_partition_offset: Option<u64>,
@@ -171,6 +177,7 @@ pub struct Request<'a> {
     /// A data partition of the Windows disk, not the Windows volume.
     pub data_volume: bool,
     pub diagnose: bool,
+    pub diagnose_limit: Option<usize>,
     pub target_format: Option<&'a str>,
     /// `--verify thorough` in either spelling: the converter in the
     /// environment makes every check a thorough run makes.
@@ -573,7 +580,12 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         Err(_) => (winre_image()?, "1".to_owned()),
     };
     let directory = absolute.join(STAGING_DIRECTORY);
-    if directory.exists() {
+    if directory.try_exists()? {
+        ensure!(
+            fs::read_dir(&directory)?.next().is_none() || session_completed(&directory)?,
+            "preserving {} because the previous session has no confirmed completion. Check its recovery records or choose a different working directory",
+            directory.display()
+        );
         let mount_dir = directory.join("mount");
         let unmount_args = dism_discard_unmount_args(&mount_dir);
         let _ = Command::new("dism.exe").args(&unmount_args).output();
@@ -699,6 +711,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             converter_args: converter_args(request),
             preserve_recovery_memory_limit: true,
             scratch_disk_id: request.scratch_disk_id.clone(),
+            scratch_partition_offset: Some(request.scratch_partition_offset),
             windows_disk_id: request.windows_disk_id.clone(),
             scratch_relative: prefix(&relative),
             windows_partition_offset: request.windows_partition_offset,
@@ -831,7 +844,9 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     })();
     if let Err(error) = armed {
         if let Some(own) = &own_boot {
-            let _ = own.restore();
+            if let Err(restore) = own.restore() {
+                return Err(error.context(format!("WinRE staging failed and the boot store could not be restored: {restore:#}. Keep {}", directory.display())));
+            }
         } else {
             remove_firmware_entry(&firmware_entry);
         }
@@ -841,25 +856,45 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     // Staged here, in Windows, before anything is converted: the report opens
     // at the first logon afterwards, from the working disk.
     let report = directory.join(RESULT_FILE);
-    if let Err(error) = open_report_at_logon(&report, false) {
+    if request.diagnose {
+        println!("The diagnosis report will be kept in {}.", report.display());
+    } else if let Err(error) = open_report_at_logon(&report, false) {
         println!("Note: the report will not open by itself at the next logon ({error:#}).");
     }
-    match boot {
-        Some(boot) => println!(
-            "The next start is the recovery environment, from {boot}: (firmware entry {firmware_entry}); the conversion runs there and Windows starts again. Keep {boot}: and the working directory connected. Staging: {}. The report opens at the next logon: {}",
-            directory.display(),
-            report.display()
-        ),
-        None => println!(
-            "The next start is the recovery environment, from this machine's own EFI partition (Windows' boot manager starts it by default until the run ends); the conversion runs there and Windows starts again. Staging: {}. The report opens at the next logon: {}",
-            directory.display(),
-            report.display()
-        ),
+    if request.diagnose {
+        println!(
+            "The next start runs diagnosis in the Windows recovery environment. Keep the working and boot volumes connected."
+        );
+    } else {
+        match boot {
+            Some(boot) => println!(
+                "The next start is the recovery environment, from {boot}: (firmware entry {firmware_entry}); the conversion runs there and Windows starts again. Keep {boot}: and the working directory connected. Staging: {}. The report opens at the next logon: {}",
+                directory.display(),
+                report.display()
+            ),
+            None => println!(
+                "The next start is the recovery environment, from this machine's own EFI partition (Windows' boot manager starts it by default until the run ends); the conversion runs there and Windows starts again. Staging: {}. The report opens at the next logon: {}",
+                directory.display(),
+                report.display()
+            ),
+        }
     }
-    tool(
-        "shutdown.exe",
-        &["/r", "/t", "10", "/c", "ntfs2refs: converting this Windows"],
-    )?;
+    let reason = if request.diagnose {
+        "ntfs2refs diagnosis"
+    } else {
+        "ntfs2refs: converting this Windows"
+    };
+    if let Err(error) = tool("shutdown.exe", &["/r", "/t", "10", "/c", reason]) {
+        if let Some(own) = &own_boot {
+            if let Err(restore) = own.restore() {
+                return Err(error.context(format!("requesting restart failed and the boot store could not be restored: {restore:#}. Keep {}", directory.display())));
+            }
+        } else {
+            remove_firmware_entry(&firmware_entry);
+        }
+        discard_staging(&directory);
+        return Err(error.context("requesting the WinRE restart"));
+    }
     println!("Restarting in 10 seconds. `shutdown /a` stops it.");
     Ok(())
 }
@@ -902,10 +937,7 @@ fn discard_staging(directory: &Path) {
 }
 
 fn converter_args(request: &Request<'_>) -> Vec<String> {
-    let mut args = Vec::new();
-    if request.diagnose {
-        args.push("--diagnose".to_owned());
-    }
+    let mut args = diagnostic_args(request.diagnose, request.diagnose_limit);
     if let Some(format) = request.target_format {
         args.push("--target-format".to_owned());
         args.push(format.to_owned());
@@ -938,22 +970,136 @@ fn converter_args(request: &Request<'_>) -> Vec<String> {
     args
 }
 
-fn volume_serial_of(letter: char) -> Option<String> {
-    let output = Command::new("cmd.exe")
-        .args(["/c", &format!("vol {letter}:")])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.lines()
-        .find(|line| line.contains("Serial Number"))
-        .and_then(|line| line.split_whitespace().last().map(str::to_owned))
+fn diagnostic_args(diagnose: bool, limit: Option<usize>) -> Vec<String> {
+    let mut args = Vec::new();
+    if diagnose {
+        args.push("--diagnose".to_owned());
+        if let Some(limit) = limit {
+            args.extend(["--diagnose-limit".to_owned(), limit.to_string()]);
+        }
+    }
+    args
+}
+
+/// A directory mount names the host of the mount point, not this volume.
+pub(crate) fn source_letter(requested: &str, mounts: &[String]) -> Result<char> {
+    let requested = n2r_win32::drive_inventory::parse_drive_letter(requested).ok();
+    let mut roots = mounts
+        .iter()
+        .filter_map(|path| drive_letter_of(path))
+        .filter(|letter| requested.is_none_or(|wanted| wanted == *letter));
+    let letter = roots
+        .next()
+        .context("the selected volume needs an exact drive-letter root for WinRE")?;
+    ensure!(
+        roots.all(|other| other == letter),
+        "the selected volume has multiple drive letters; select one explicitly"
+    );
+    Ok(letter)
+}
+
+pub(crate) fn require_unencrypted(
+    partition: &n2r_win32::drive_inventory::PartitionInventory,
+    probe: impl FnOnce(&n2r_win32::drive_inventory::PartitionInventory) -> std::io::Result<bool>,
+) -> Result<()> {
+    let identity = format!(
+        r"\\.\PhysicalDrive{} partition {}",
+        partition.disk_number, partition.partition_number
+    );
+    let encrypted = probe(partition)
+        .with_context(|| format!("checking BitLocker on {identity} before WinRE preparation"))?;
+    ensure!(
+        !encrypted,
+        "{identity} is encrypted with BitLocker. Decrypt it fully before WinRE preparation."
+    );
+    Ok(())
+}
+
+/// Sizing or shrinking can change the length. These identities must stay
+/// the same from selection through the final confirmation.
+pub(crate) fn check_source_route(
+    selected: &n2r_win32::drive_inventory::PartitionSelection,
+    letter: char,
+) -> Result<()> {
+    use n2r_win32::drive_inventory::*;
+    let inventory = inventory_drives_readonly()?;
+    let current = resolve_selection(
+        &inventory,
+        &letter.to_string(),
+        Some(selected.partition_number),
+    )
+    .with_context(|| format!("checking the WinRE source under {letter}:"))?;
+    ensure!(
+        current.disk_number == selected.disk_number
+            && current.disk_guid == selected.disk_guid
+            && current.partition_guid == selected.partition_guid
+            && current.partition.offset_bytes == selected.partition.offset_bytes
+            && current.partition.volume_serial == selected.partition.volume_serial
+            && current
+                .volume_guid_path
+                .eq_ignore_ascii_case(&selected.volume_guid_path),
+        "the WinRE source under {letter}: changed since selection of disk {} partition {}",
+        selected.disk_number,
+        selected.partition_number
+    );
+    require_unencrypted(&current.partition, probe_partition_bitlocker)
 }
 
 const RECOVER_FILE: &str = "recover-command.json";
+const RECOVERED_FILE: &str = "recover-command.done.json";
 
-/// The recovery command the converter printed last: the directory and the
-/// checksum its `--recover` line names, and whether that line undoes the
-/// conversion (a preparation can only be rolled back).
+/// The human-readable report is also written when intervention is needed.
+/// Only this separate receipt, bound to the exact staged session, permits
+/// the next Windows start to give back a working partition.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    session_sha256: String,
+    exit: u8,
+}
+
+fn session_digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn record_completion(directory: &Path, session: &[u8], code: u8, report: &str) -> Result<()> {
+    use std::io::Write;
+    ensure!(matches!(code, 0 | 1), "unconfirmed WinRE result {code}");
+    let path = directory.join(RESULT_FILE);
+    let mut file = fs::File::create(&path)
+        .with_context(|| format!("creating the WinRE report {}", path.display()))?;
+    file.write_all(report.as_bytes())
+        .and_then(|_| file.sync_all())
+        .with_context(|| format!("saving the WinRE report {}", path.display()))?;
+    write_record(
+        &directory.join(COMPLETION_FILE),
+        &Completion {
+            session_sha256: session_digest(session),
+            exit: code,
+        },
+    )
+}
+
+pub(crate) fn session_completed(directory: &Path) -> Result<bool> {
+    if pending_command(directory)?.is_some() {
+        return Ok(false);
+    }
+    let receipt = directory.join(COMPLETION_FILE);
+    let bytes = match fs::read(&receipt) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", receipt.display())),
+    };
+    let completion: Completion = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decoding {}", receipt.display()))?;
+    let path = directory.join(SESSION_FILE);
+    let session = fs::read(&path).with_context(|| format!("checking {}", path.display()))?;
+    Ok(matches!(completion.exit, 0 | 1) && completion.session_sha256 == session_digest(&session))
+}
+
+/// The command a session uses after an interruption. Keep the same format
+/// as earlier sessions, which took their commands from printed lines.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoverCommand {
     pub directory: String,
@@ -961,22 +1107,182 @@ pub struct RecoverCommand {
     pub rollback_only: bool,
 }
 
-/// The `--recover "<dir>" --recovery-sha256 <hex> [--rollback]` of a line
-/// the converter printed.
-fn recover_command_in(line: &str) -> Option<RecoverCommand> {
-    let after = line.split_once("--recover \"")?.1;
-    let (directory, rest) = after.split_once('"')?;
-    let sha256 = rest
-        .split_once("--recovery-sha256 ")?
-        .1
-        .split_whitespace()
-        .next()?
-        .to_owned();
-    (!directory.is_empty() && sha256.len() == 64).then(|| RecoverCommand {
-        directory: directory.to_owned(),
-        sha256,
-        rollback_only: rest.contains("--rollback"),
+/// Absence is the only indication that there is no pending command. A
+/// failed read or an incomplete replacement must never start a new run.
+fn pending_command(directory: &Path) -> Result<Option<RecoverCommand>> {
+    let path = directory.join(RECOVER_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                fs::metadata(directory)
+                    .with_context(|| format!(
+                        "opening the WinRE session directory {}",
+                        directory.display()
+                    ))?
+                    .is_dir(),
+                "WinRE session directory {} is unavailable",
+                directory.display()
+            );
+            let partial = path.with_extension("json.next");
+            ensure!(
+                !partial
+                    .try_exists()
+                    .with_context(|| format!("checking {}", partial.display()))?,
+                "incomplete recovery command {} has no previous record",
+                partial.display()
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let command: RecoverCommand = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decoding pending recovery command {}", path.display()))?;
+    ensure!(
+        Path::new(&command.directory).is_absolute()
+            && command.sha256.len() == 64
+            && command.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid recovery directory or checksum in {}",
+        path.display()
+    );
+    Ok(Some(command))
+}
+
+/// A cut while replacing the cancellation pin leaves both a valid command
+/// and a partial file. After successful recovery, retain that partial as
+/// evidence before retiring the valid command. Otherwise the next boot
+/// would mistake it for an interrupted first delivery.
+fn retire_command(directory: &Path) -> Result<()> {
+    if pending_command(directory)?.is_none() {
+        return Ok(());
+    }
+    let saved = directory.join(RECOVER_FILE);
+    let partial = saved.with_extension("json.next");
+    if partial
+        .try_exists()
+        .with_context(|| format!("checking {}", partial.display()))?
+    {
+        n2r_win32::same_disk::replace_record(
+            &partial,
+            &directory.join("recover-command.incomplete.json"),
+        )
+        .with_context(|| {
+            format!(
+                "retaining the interrupted command replacement {}",
+                partial.display()
+            )
+        })?;
+    }
+    n2r_win32::same_disk::replace_record(&saved, &directory.join(RECOVERED_FILE))
+        .with_context(|| format!("retiring the finished recovery command {}", saved.display()))
+}
+
+/// Windows reports exceptions and some terminated processes as negative
+/// signed exit codes. Only success is zero. A diagnostic can also finish
+/// normally with findings, after it has restored NTFS access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConverterExit {
+    Success,
+    DiagnosticFindings,
+    Failed,
+}
+
+fn converter_exit(status: std::process::ExitStatus, diagnose: bool) -> ConverterExit {
+    if status.success() {
+        ConverterExit::Success
+    } else if diagnose && status.code() == Some(i32::from(crate::drive_cli::EXIT_DIAGNOSE_FAILURES))
+    {
+        ConverterExit::DiagnosticFindings
+    } else {
+        ConverterExit::Failed
+    }
+}
+
+/// Commit a complete file before the caller can advance a disk transition.
+/// A failed replacement leaves the previous command intact. An incomplete
+/// first write stays visible to the session's reader.
+pub(crate) fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec_pretty(record)?;
+    let next = path.with_extension("json.next");
+    let persist = || -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&next)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        n2r_win32::same_disk::replace_record(&next, path)?;
+        ensure!(fs::read(path)? == bytes, "the record read back differs");
+        Ok(())
+    };
+    persist().with_context(|| {
+        format!(
+            "saving and checking {} through {}",
+            path.display(),
+            next.display()
+        )
     })
+}
+
+/// Only the converter launched from the session's own staging directory
+/// publishes these records. A progress directory alone does not opt in.
+pub(crate) struct RecoveryDelivery(PathBuf);
+
+impl RecoveryDelivery {
+    pub(crate) fn open(directory: &Path, scratch: &Path) -> Result<Self> {
+        let parent = directory.parent().context("WinRE session has no parent")?;
+        ensure!(
+            directory == parent.join(STAGING_DIRECTORY)
+                && scratch == parent.join("conversion")
+                && directory.is_absolute()
+                && fs::canonicalize(directory.join("ntfs2refs.exe"))?
+                    == fs::canonicalize(std::env::current_exe()?)?,
+            "WinRE staging directory {} differs from the running converter or its working directory",
+            directory.display()
+        );
+        let path = directory.join(SESSION_FILE);
+        let _: Session = serde_json::from_slice(
+            &fs::read(&path)
+                .with_context(|| format!("reading WinRE session {}", path.display()))?,
+        )?;
+        ensure!(
+            pending_command(directory)?.is_none()
+                && !directory.join(RECOVERED_FILE).try_exists()?,
+            "WinRE session {} already has a recovery record",
+            directory.display()
+        );
+        Ok(Self(directory.to_owned()))
+    }
+
+    pub(crate) fn save(&self, output: &Path, sha: &str, rollback_only: bool) -> Result<()> {
+        let directory = output
+            .to_str()
+            .context("Unicode WinRE recovery directory required")?;
+        ensure!(
+            output.is_absolute() && sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid recovery pin for {}",
+            output.display()
+        );
+        let previous = pending_command(&self.0)?;
+        ensure!(
+            match previous {
+                None => rollback_only,
+                Some(old) => !rollback_only && old.rollback_only && old.directory == directory,
+            },
+            "unexpected WinRE recovery command transition for {}",
+            output.display()
+        );
+        write_record(
+            &self.0.join(RECOVER_FILE),
+            &RecoverCommand {
+                directory: directory.to_owned(),
+                sha256: sha.to_owned(),
+                rollback_only,
+            },
+        )
+    }
 }
 
 fn run_converter(
@@ -985,9 +1291,10 @@ fn run_converter(
     letter: char,
     session: &Session,
     note: &mut dyn FnMut(String),
-) -> u8 {
+) -> ConverterExit {
     use std::process::Stdio;
     let child = Command::new(directory.join("ntfs2refs.exe"))
+        .arg("--winre-converter")
         .args(["--drive", &letter.to_string()])
         .args((!session.data_volume).then_some("--windows-boot-volume"))
         .args([
@@ -1008,20 +1315,14 @@ fn run_converter(
         Ok(child) => child,
         Err(error) => {
             note(format!("The converter did not start: {error}"));
-            return 1;
+            return ConverterExit::Failed;
         }
     };
-    // What it prints is shown as it comes; the line that says how to recover
-    // is kept on the working disk, for a run cut off before it ends.
+    // Output is for the person and the transcript. The child itself saves
+    // both commands through its preparation observer.
     let transcript = fs::File::create(directory.join("converter-output.txt")).ok();
     let errors = fs::File::create(directory.join("converter-errors.txt")).ok();
-    forward(&mut child, transcript, errors, |line| {
-        if let Some(command) = recover_command_in(line) {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&command) {
-                let _ = fs::write(directory.join(RECOVER_FILE), bytes);
-            }
-        }
-    });
+    forward(&mut child, transcript, errors, |_| {});
     match child.wait() {
         Ok(status) => {
             note(format!("The converter ended with {status}."));
@@ -1032,11 +1333,14 @@ fn run_converter(
                     }
                 }
             }
-            status.code().unwrap_or(1).clamp(0, 255) as u8
+            converter_exit(
+                status,
+                session.converter_args.iter().any(|arg| arg == "--diagnose"),
+            )
         }
         Err(error) => {
             note(format!("The converter could not be waited for: {error}"));
-            1
+            ConverterExit::Failed
         }
     }
 }
@@ -1108,15 +1412,49 @@ fn new_sessions_keep_the_limit_across_recovery_failures() {
     }
 }
 
-/// Runs the recovery command the converter printed: forward where the command
-/// allows it, and back to NTFS where that fails.
+/// The guard can already have delegated when a cut leaves the earlier
+/// command on disk. In that interval the converter has not entered apply.
+/// Only a delegation authenticated by the original preparation pin can
+/// supply the publication checksum. Keep the requested direction (cancel).
+fn cancellation_pin(directory: &Path, command: &mut RecoverCommand) -> Result<()> {
+    if !command.rollback_only {
+        return Ok(());
+    }
+    let output = PathBuf::from(rebased(&command.directory, directory));
+    if !output.join("recovery-envelope.json").try_exists()? {
+        return Ok(());
+    }
+    let pin = hex::decode(&command.sha256)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid preparation checksum"))?;
+    let intent = output.join("preparation-intent.json");
+    let routes =
+        crate::resource_preparation::early_guard::inspect_routes(&intent, pin, 1024 * 1024)
+            .with_context(|| {
+                format!(
+                    "checking the preparation delegation in {}",
+                    intent.display()
+                )
+            })?;
+    let publication = routes.delegated.with_context(|| {
+        format!(
+            "the publication in {} has no authenticated preparation delegation",
+            output.display()
+        )
+    })?;
+    // Recovery independently opens the envelope in this very directory
+    // and holds it to this checksum and the actual journal.
+    command.sha256 = publication.sha256;
+    Ok(())
+}
+
+/// Recover in the saved direction. Never switch direction on failure.
 fn recover_from(
     directory: &Path,
     command: &RecoverCommand,
     session: &Session,
     note: &mut dyn FnMut(String),
 ) -> Recovered {
-    let saved = directory.join(RECOVER_FILE);
     // The working volume may have another letter on this start than on the
     // one that printed the command: the directory is taken on this start's.
     let recovery_directory = rebased(&command.directory, directory);
@@ -1197,7 +1535,6 @@ fn recover_from(
         Recovered::Failed
     };
     if outcome != Recovered::Failed {
-        let _ = fs::rename(&saved, directory.join("recover-command.done.json"));
         // The recovery detaches the run's working volume itself; where that
         // did not succeed (#182) it is tried again here, its process gone
         // and every handle it held closed, before Windows starts and the run
@@ -1413,113 +1750,117 @@ fn file_system_of(letter: char) -> Option<String> {
     })
 }
 
-/// A first start runs the conversion. A start where an earlier one printed a
-/// recovery command and did not end (the power went, the machine was reset)
-/// recovers instead. A conversion that fails is recovered at once, from the
-/// command it printed last. 0: converted; 1: it did not convert and the
-/// volume is NTFS as it was; `NEEDS_ATTENTION`: a person has to look.
+/// A restart with a saved command recovers the earlier run. A child that
+/// fails after publishing a command is recovered immediately.
 fn run_or_recover(
     directory: &Path,
     scratch: &Path,
-    letter: char,
+    letter: Option<char>,
+    pending: Option<RecoverCommand>,
     session: &Session,
     note: &mut dyn FnMut(String),
-) -> u8 {
-    let saved = directory.join(RECOVER_FILE);
-    let pending = || {
-        fs::read(&saved)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<RecoverCommand>(&bytes).ok())
-    };
-    let mut code = 0;
-    if let Some(command) = pending() {
+) -> Result<u8> {
+    let mut command = if let Some(command) = pending {
         note(format!(
             "An earlier start of this run was cut off. Recovering from {}",
             command.directory
         ));
+        command
     } else {
+        let letter = letter.context("cannot start the converter without the source drive")?;
         note(format!(
-            "Converting the Windows on {letter}: (serial {}), working in {}",
+            "Examining {letter}: (serial {}), working in {}",
             session.volume_serial,
             scratch.display()
         ));
-        code = run_converter(directory, scratch, letter, session, note);
-        if code == 0 {
-            // It ended on its own: nothing is left to recover from a cut.
-            let _ = fs::rename(&saved, directory.join("recover-command.done.json"));
-            return 0;
-        }
-    }
-    match pending() {
-        Some(command) => {
-            if code != 0 {
-                note(format!("Recovering from {}", command.directory));
+        let exit = run_converter(directory, scratch, letter, session, note);
+        let saved = pending_command(directory)?;
+        let diagnose = session.converter_args.iter().any(|arg| arg == "--diagnose");
+        if exit != ConverterExit::Failed {
+            if diagnose {
+                ensure!(
+                    file_system_of(letter).as_deref() == Some("NTFS"),
+                    "after diagnosis {letter}: could not be confirmed as NTFS"
+                );
+                if exit == ConverterExit::DiagnosticFindings {
+                    note(
+                        "Diagnosis finished with findings. The source is back as NTFS.".to_owned(),
+                    );
+                    return Ok(1);
+                }
+            } else {
+                ensure!(
+                    saved.as_ref().is_some_and(|command| !command.rollback_only),
+                    "the converter exited successfully without a published recovery command in {}. Keep the working storage",
+                    directory.display()
+                );
             }
-            match recover_from(directory, &command, session, note) {
-                // A recovery without --rollback finishes a run that had
-                // started writing, and cancels one cut off before that
-                // (runc-cut-apply-11: cut before apply, back to NTFS). What
-                // the volume is now says which.
-                Recovered::Forward => match find_windows_after_recovery(session)
-                    .and_then(file_system_of)
-                    .as_deref()
-                {
-                    Some("ReFS") => {
-                        note("The recovery finished: the volume is converted.".to_owned());
-                        0
-                    }
-                    Some("NTFS") => {
-                        note(
+            return Ok(0);
+        }
+        let Some(command) = saved else {
+            // A failure before source exclusion can return to Windows only
+            // when the original volume is still available as NTFS.
+            ensure!(
+                file_system_of(letter).as_deref() == Some("NTFS"),
+                "the converter failed before a recovery command was available and {letter}: could not be confirmed as NTFS"
+            );
+            return Ok(1);
+        };
+        note(format!("Recovering from {}", command.directory));
+        command
+    };
+    cancellation_pin(directory, &mut command)?;
+    Ok(match recover_from(directory, &command, session, note) {
+        // A recovery without --rollback finishes a run that had
+        // started writing, and cancels one cut off before that
+        // (runc-cut-apply-11: cut before apply, back to NTFS). What
+        // the volume is now says which.
+        Recovered::Forward => match find_windows_after_recovery(session)
+            .and_then(file_system_of)
+            .as_deref()
+        {
+            Some("ReFS") => {
+                note("The recovery finished: the volume is converted.".to_owned());
+                0
+            }
+            Some("NTFS") => {
+                note(
                             "The recovery finished: the run had not started writing, and the volume is NTFS as it was."
                                 .to_owned(),
                         );
-                        1
-                    }
-                    other => {
-                        note(format!(
-                            "The recovery finished, but the Windows volume is {}: it needs a person.",
-                            other.unwrap_or("not found")
-                        ));
-                        NEEDS_ATTENTION
-                    }
-                },
-                Recovered::BackToNtfs => {
-                    note("The recovery put the NTFS volume back.".to_owned());
-                    code.max(1)
-                }
-                Recovered::Failed => {
-                    // On this start's drive letter, as the recovery itself
-                    // was run: the printed one may name another.
-                    // On one disk the recovery takes up the Windows volume's
-                    // exclusion from its record (read-only until it holds
-                    // the lock), so the command names it.
-                    let same_disk = same_disk_args(directory, session)
-                        .iter()
-                        .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
-                        .collect::<String>()
-                        .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
-                    note(format!(
-                        "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
-                        rebased(&command.directory, directory),
-                        command.sha256
-                    ));
-                    NEEDS_ATTENTION
-                }
+                1
             }
-        }
-        // Nothing was printed to recover from: the converter stopped before
-        // it touched the volume, or it is not what the volume is now.
-        None => match file_system_of(letter).as_deref() {
-            Some("NTFS") => code.max(1),
             other => {
                 note(format!(
-                    "The converter failed and the volume is {}: it needs a person.",
-                    other.unwrap_or("unreadable")
+                    "The recovery finished, but the Windows volume is {}: it needs a person.",
+                    other.unwrap_or("not found")
                 ));
                 NEEDS_ATTENTION
             }
         },
-    }
+        Recovered::BackToNtfs => {
+            note("The recovery put the NTFS volume back.".to_owned());
+            1
+        }
+        Recovered::Failed => {
+            // On this start's drive letter, as the recovery itself
+            // was run: the printed one may name another.
+            // On one disk the recovery takes up the Windows volume's
+            // exclusion from its record (read-only until it holds
+            // the lock), so the command names it.
+            let same_disk = same_disk_args(directory, session)
+                .iter()
+                .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
+                .collect::<String>()
+                .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
+            note(format!(
+                "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
+                rebased(&command.directory, directory),
+                command.sha256
+            ));
+            NEEDS_ATTENTION
+        }
+    })
 }
 
 /// A disk's identity as `diskpart` prints it: its GPT GUID without braces,
@@ -1540,12 +1881,25 @@ pub fn disk_identity(disk: &n2r_win32::drive_inventory::DiskInventory) -> Option
 /// The number of the attached disk with this identity.
 fn disk_number(identity: &str) -> Result<u32> {
     let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
-    let disk = inventory
+    Ok(unique_disk(&inventory, identity)?.disk_number)
+}
+
+fn unique_disk<'a>(
+    inventory: &'a n2r_win32::drive_inventory::DriveInventory,
+    identity: &str,
+) -> Result<&'a n2r_win32::drive_inventory::DiskInventory> {
+    let mut disks = inventory
         .disks
         .iter()
-        .find(|disk| disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(identity)))
+        .filter(|disk| disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(identity)));
+    let disk = disks
+        .next()
         .with_context(|| format!("no disk with identity {identity} is attached"))?;
-    Ok(disk.disk_number)
+    ensure!(
+        disks.next().is_none(),
+        "more than one disk has identity {identity}"
+    );
+    Ok(disk)
 }
 
 /// The first step of the recovery environment, before `wpeinit`: on one
@@ -1708,17 +2062,53 @@ fn activate_same_disk(
 }
 
 /// The staging directory on the working volume, once its letter is there.
-fn find_staging(relative: &str) -> Result<PathBuf> {
+fn find_staging(session: &Session, session_bytes: &[u8]) -> Result<PathBuf> {
+    let relative = &session.scratch_relative;
     for _ in 0..30 {
-        if let Some(found) = ('C'..='Z')
-            .map(|letter| PathBuf::from(format!("{letter}:\\{relative}{STAGING_DIRECTORY}")))
-            .find(|dir| dir.join(SESSION_FILE).exists())
-        {
+        let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+        let disk = unique_disk(&inventory, &session.scratch_disk_id)?;
+        let mut matched = None;
+        for part in &disk.partitions {
+            if session
+                .scratch_partition_offset
+                .is_some_and(|offset| part.offset_bytes != Some(offset))
+            {
+                continue;
+            }
+            let mut roots = part
+                .mount_paths
+                .iter()
+                .filter_map(|path| drive_letter_of(path));
+            let Some(letter) = roots.next() else { continue };
+            let directory = PathBuf::from(format!("{letter}:\\{relative}{STAGING_DIRECTORY}"));
+            let path = directory.join(SESSION_FILE);
+            match fs::read(&path) {
+                Ok(bytes) if bytes == session_bytes => {
+                    ensure!(
+                        matched.is_none(),
+                        "multiple copies of the WinRE session on disk {}",
+                        disk.disk_number
+                    );
+                    matched = Some(directory);
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("reading staged WinRE session {}", path.display())
+                    });
+                }
+            }
+        }
+        if let Some(found) = matched {
             return Ok(found);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    bail!("the working directory \\{relative}{STAGING_DIRECTORY} was not found on any volume")
+    bail!(
+        "the matching session in \\{relative}{STAGING_DIRECTORY} was not found on working disk {}",
+        session.scratch_disk_id
+    )
 }
 
 /// The Windows volume by its serial number, once its letter is there.
@@ -1731,17 +2121,7 @@ fn holds_target(letter: char, session: &Session) -> bool {
 }
 
 fn find_windows(session: &Session) -> Option<char> {
-    let serial = &session.volume_serial;
-    for _ in 0..30 {
-        if let Some(letter) = ('C'..='Z').find(|letter| {
-            volume_serial_of(*letter).is_some_and(|found| found.eq_ignore_ascii_case(serial))
-                && holds_target(*letter, session)
-        }) {
-            return Some(letter);
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-    None
+    find_by_place(session, true)
 }
 
 /// The Windows volume after a recovery, once its letter is there. A recovery
@@ -1753,8 +2133,14 @@ fn find_windows(session: &Session) -> Option<char> {
 /// the one partition of the disk with a Windows on it. None when that is not
 /// exactly one volume.
 fn find_windows_after_recovery(session: &Session) -> Option<char> {
+    find_by_place(session, false)
+}
+
+fn find_by_place(session: &Session, require_serial: bool) -> Option<char> {
     for _ in 0..30 {
-        if let Some(letter) = windows_by_place(session) {
+        if let Ok(inventory) = n2r_win32::drive_inventory::inventory_drives_readonly()
+            && let Some(letter) = windows_by_place(session, &inventory, require_serial)
+        {
             return Some(letter);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1762,14 +2148,22 @@ fn find_windows_after_recovery(session: &Session) -> Option<char> {
     None
 }
 
-fn windows_by_place(session: &Session) -> Option<char> {
-    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
-    let disk = inventory.disks.iter().find(|disk| {
-        disk_identity(disk).is_some_and(|id| id.eq_ignore_ascii_case(&session.windows_disk_id))
-    })?;
+fn windows_by_place(
+    session: &Session,
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    require_serial: bool,
+) -> Option<char> {
+    let disk = unique_disk(inventory, &session.windows_disk_id).ok()?;
     let mut letters: Vec<char> = disk
         .partitions
         .iter()
+        .filter(|partition| {
+            !require_serial
+                || partition.volume_serial.is_some_and(|serial| {
+                    crate::confirmation::format_volume_serial(serial)
+                        .eq_ignore_ascii_case(&session.volume_serial)
+                })
+        })
         .filter(|partition| {
             session
                 .windows_partition_offset
@@ -1789,10 +2183,12 @@ fn windows_by_place(session: &Session) -> Option<char> {
 
 /// The letter of a mount path that is a drive's root (`E:\`).
 fn drive_letter_of(path: &str) -> Option<char> {
-    let mut chars = path.chars();
-    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
-    (chars.next() == Some(':') && matches!(chars.as_str(), "" | "\\"))
-        .then(|| letter.to_ascii_uppercase())
+    match path.as_bytes() {
+        [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => {
+            Some(char::from(letter.to_ascii_uppercase()))
+        }
+        _ => None,
+    }
 }
 
 /// In the recovery environment: runs the conversion of the Windows volume
@@ -1821,7 +2217,9 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
 }
 
 fn run_session_inner(session_path: &Path) -> Result<u8> {
-    let session: Session = serde_json::from_slice(&fs::read(session_path)?)
+    let session_bytes =
+        fs::read(session_path).with_context(|| format!("reading {}", session_path.display()))?;
+    let session: Session = serde_json::from_slice(&session_bytes)
         .with_context(|| format!("reading {}", session_path.display()))?;
     // On one disk the Windows volume arrives with the working partition, and
     // may be half written by a run that was cut off: it arrives read-only, so
@@ -1872,7 +2270,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     fs::write(&policy, "san policy=OnlineAll\r\n")?;
     tool("diskpart.exe", &["/s", &policy.to_string_lossy()])
         .context("letting the run's own virtual disk come online")?;
-    let directory = find_staging(&session.scratch_relative)?;
+    let directory = find_staging(&session, &session_bytes)?;
     lab_note(same_disk_source, "session-staging-found");
     if lab_trace {
         // Added to, not replaced: each start of the run (the first, and the
@@ -1890,7 +2288,6 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         report.push_str(&line);
         report.push('\n');
     };
-    let windows: Option<char> = None;
     let scratch = directory
         .parent()
         .context("the staging directory has no parent")?;
@@ -1899,9 +2296,15 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // Its recovery command is what it is recovered from, never the letter
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
-    let pending = directory.join(RECOVER_FILE).exists();
+    let pending = pending_command(&directory)?;
+    ensure!(
+        !directory.join(RECOVERED_FILE).try_exists()?
+            && !directory.join(COMPLETION_FILE).try_exists()?,
+        "the session at {} already finished or retired its recovery command. It cannot start a second conversion",
+        directory.display()
+    );
     let record = directory.join(SAME_DISK_RECORD);
-    if session.same_disk.is_some() && pending {
+    if session.same_disk.is_some() && pending.is_some() {
         // The Windows disk is the working disk, online already: its volume,
         // half converted or not, is dismounted again before anything else.
         n2r_win32::same_disk::resume(&record)
@@ -1912,9 +2315,9 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         // its own process and sets the attribute through it.
         n2r_win32::same_disk::release_lock();
     }
-    let windows = if pending {
+    let windows = if pending.is_some() {
         // A recovery takes the Windows disk as it found it: offline.
-        windows
+        None
     } else {
         if session.same_disk.is_none() {
             online_disk(&session.windows_disk_id)
@@ -1930,7 +2333,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         }
         found
     };
-    if let (Some(same_disk), Some(letter), false) = (&session.same_disk, windows, pending) {
+    if let (Some(same_disk), Some(letter), None) = (&session.same_disk, windows, &pending) {
         // A conversion starts again from the volume as it is: an earlier
         // start's record goes, as a disk the environment brings online
         // starts again at 0.
@@ -1938,18 +2341,14 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         activate_same_disk(same_disk, letter, scratch, &record)
             .context("excluding the Windows volume on its own disk")?;
     }
-    let code = match (windows, pending) {
-        (Some(letter), _) => run_or_recover(&directory, scratch, letter, &session, &mut note),
-        // The letter is used only to convert, which a pending recovery
-        // never does.
-        (None, true) => run_or_recover(&directory, scratch, '?', &session, &mut note),
-        (None, false) => {
-            note(format!(
-                "No volume with serial {} and a Windows on it was found here; nothing was converted.",
-                session.volume_serial
-            ));
-            2
-        }
+    let code = if windows.is_none() && pending.is_none() {
+        note(format!(
+            "No matching volume with serial {} was found here. Nothing was converted.",
+            session.volume_serial
+        ));
+        2
+    } else {
+        run_or_recover(&directory, scratch, windows, pending, &session, &mut note)?
     };
     if code == NEEDS_ATTENTION {
         note(match &session.own_boot {
@@ -1963,6 +2362,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         let _ = fs::write(directory.join(RESULT_FILE), &report);
         return Ok(code);
     }
+    retire_command(&directory)?;
     // Windows' boot store as it was, where the run's entries are in it.
     if let Some(own) = &session.own_boot {
         let restored = own.restore();
@@ -1974,7 +2374,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
                 own.put_back_lines().join("; ")
             )),
         }
-        let _ = fs::write(directory.join(RESULT_FILE), &report);
+        if restored_ok && matches!(code, 0 | 1) {
+            record_completion(&directory, &session_bytes, code, &report)?;
+        } else {
+            let _ = fs::write(directory.join(RESULT_FILE), &report);
+        }
         return Ok(if !restored_ok && code == 0 { 1 } else { code });
     }
     // The firmware's boot order as it was: Windows' own entry first again.
@@ -1998,7 +2402,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             "The firmware's boot order could not be put back ({error:#}). Choose Windows in the firmware's boot menu, or disconnect the boot partition."
         )),
     }
-    let _ = fs::write(directory.join(RESULT_FILE), &report);
+    if restored_ok && matches!(code, 0 | 1) {
+        record_completion(&directory, &session_bytes, code, &report)?;
+    } else {
+        let _ = fs::write(directory.join(RESULT_FILE), &report);
+    }
     Ok(if !restored_ok && code == 0 { 1 } else { code })
 }
 
@@ -2075,7 +2483,7 @@ mod forward_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The run of 2026-12-08: text selected in the recovery environment's
@@ -2332,18 +2740,226 @@ mod tests {
     }
 
     #[test]
-    fn the_recovery_command_is_found_in_what_the_converter_prints() {
-        let sha = "8df4f61a6b299dd8113dbdaa88827f27a05bd516f61725ba19effe65815a5180";
-        let line = format!(
-            "If this run is cut off while it prepares: ntfs2refs --recover \"E:\\runs\\conversion\" --recovery-sha256 {sha} --rollback"
+    fn winre_letters_exclude_directory_mounts_and_preserve_the_selection() {
+        let mut mounts = vec![r"C:\Mount\Data\".to_owned(), r"D:\".to_owned()];
+        assert_eq!(source_letter("d:", &mounts).unwrap(), 'D');
+        assert_eq!(source_letter("0", &mounts).unwrap(), 'D');
+        assert!(source_letter("C", &mounts).is_err());
+        assert!(source_letter("0", &mounts[..1]).is_err());
+        mounts.push(r"G:\".to_owned());
+        assert_eq!(source_letter("G", &mounts).unwrap(), 'G');
+        assert!(source_letter("0", &mounts).is_err());
+    }
+
+    pub(crate) fn data_inventory() -> n2r_win32::drive_inventory::DriveInventory {
+        use n2r_win32::drive_inventory::*;
+        let part = |number: u32, path: &str| PartitionInventory {
+            disk_number: 2,
+            partition_number: number,
+            partition_style: "GPT".into(),
+            offset_bytes: Some(u64::from(number) << 30),
+            size_bytes: Some(1 << 30),
+            partition_guid: Some(format!("partition-{number}")),
+            partition_type_guid: None,
+            gpt_name: None,
+            mbr_type: None,
+            mbr_active: None,
+            service_partition: None,
+            volume_guid_paths: vec![],
+            mount_paths: vec![path.into()],
+            filesystem: Some("NTFS".into()),
+            label: None,
+            volume_serial: Some(0x12345678),
+            bitlocker: None,
+            read_only: None,
+            offline: None,
+            contains_running_windows: Some(false),
+            is_system: None,
+            unsupported_reason: None,
+        };
+        DriveInventory {
+            schema_version: 1,
+            disks: vec![DiskInventory {
+                disk_number: 2,
+                device_path: "disk2".into(),
+                size_bytes: Some(8 << 30),
+                partition_style: Some("GPT".into()),
+                disk_guid: Some("disk-b".into()),
+                mbr_signature: None,
+                read_only: None,
+                offline: None,
+                contains_running_windows: Some(false),
+                is_system: None,
+                partitions: vec![part(1, r"C:\"), part(2, r"D:\")],
+                errors: vec![],
+            }],
+            volumes: vec![],
+            logical_drive_roots: vec![],
+            errors: vec![],
+            enumeration_complete: true,
+            source_authorized: false,
+            mutation_authorized: false,
+        }
+    }
+
+    #[test]
+    fn the_selected_partition_must_have_a_successful_encryption_probe() {
+        let inventory = data_inventory();
+        let part = &inventory.disks[0].partitions[1];
+        assert!(require_unencrypted(part, |_| Ok(false)).is_ok());
+        assert!(require_unencrypted(part, |_| Ok(true)).is_err());
+        let err =
+            require_unencrypted(part, |_| Err(std::io::Error::from_raw_os_error(5))).unwrap_err();
+        assert!(format!("{err:#}").contains("partition 2"));
+        assert!(format!("{err:#}").contains("os error 5"));
+    }
+
+    #[test]
+    fn a_serial_alone_cannot_redirect_a_session_to_a_different_partition() {
+        let mut inventory = data_inventory();
+        let mut session: Session = serde_json::from_str(
+            r#"{
+            "volume_serial":"1234-5678","firmware_entry":"","data_volume":true,
+            "converter_args":[],"scratch_disk_id":"disk-a","windows_disk_id":"disk-b",
+            "scratch_relative":"","windows_partition_offset":2147483648
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(windows_by_place(&session, &inventory, true), Some('D'));
+        inventory.disks[0].partitions[1].mount_paths = vec![r"E:\".to_owned()];
+        assert_eq!(windows_by_place(&session, &inventory, true), Some('E'));
+        session.windows_partition_offset = None;
+        assert_eq!(windows_by_place(&session, &inventory, true), None);
+        session.windows_partition_offset = Some(2 << 30);
+        inventory.disks[0].partitions[1].volume_serial = Some(123);
+        assert_eq!(windows_by_place(&session, &inventory, true), None);
+        assert_eq!(windows_by_place(&session, &inventory, false), Some('E'));
+        inventory.disks.push(inventory.disks[0].clone());
+        assert_eq!(windows_by_place(&session, &inventory, false), None);
+    }
+
+    #[test]
+    fn only_a_successful_windows_exit_finishes_a_conversion() {
+        use ConverterExit::*;
+        use std::os::windows::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw;
+        for diagnose in [false, true] {
+            assert_eq!(converter_exit(status(0), diagnose), Success);
+            for code in [1, 2, 101, 256, u32::MAX, 0xc0000005] {
+                assert_eq!(converter_exit(status(code), diagnose), Failed, "{code:#x}");
+            }
+        }
+        assert_eq!(converter_exit(status(3), false), Failed);
+        assert_eq!(converter_exit(status(3), true), DiagnosticFindings);
+    }
+
+    #[test]
+    fn an_explicit_diagnostic_limit_survives_the_restart() {
+        assert_eq!(diagnostic_args(true, None), ["--diagnose"]);
+        assert!(diagnostic_args(false, None).is_empty());
+        for limit in [0, 1, 729] {
+            assert_eq!(
+                diagnostic_args(true, Some(limit)),
+                ["--diagnose", "--diagnose-limit", &limit.to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_absent_pending_record_permits_a_new_start() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(pending_command(&dir.path().join("missing-staging")).is_err());
+        let path = dir.path().join(RECOVER_FILE);
+        assert!(pending_command(dir.path()).unwrap().is_none());
+        for bad in [
+            "",
+            "{",
+            r#"{"directory":"S:\\run","sha256":"wrong","rollback_only":false}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            let error = pending_command(dir.path()).unwrap_err();
+            assert!(error.to_string().contains(RECOVER_FILE));
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(pending_command(dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_converter_publishes_both_commands_without_printing() {
+        let dir = tempfile::tempdir().unwrap();
+        let delivery = RecoveryDelivery(dir.path().into());
+        let output = dir.path().join("conversion");
+        let early = "a".repeat(64);
+        let published = "b".repeat(64);
+        assert!(delivery.save(&output, &published, false).is_err());
+        delivery.save(&output, &early, true).unwrap();
+        let first = pending_command(dir.path()).unwrap().unwrap();
+        assert!(first.rollback_only);
+        assert_eq!(first.sha256, early);
+        assert!(delivery.save(dir.path(), &published, false).is_err());
+        let partial = dir.path().join(RECOVER_FILE).with_extension("json.next");
+        fs::write(&partial, b"{").unwrap();
+        assert!(delivery.save(&output, &published, false).is_err());
+        assert_eq!(pending_command(dir.path()).unwrap().unwrap(), first);
+        fs::remove_file(&partial).unwrap();
+        delivery.save(&output, &published, false).unwrap();
+        let last = pending_command(dir.path()).unwrap().unwrap();
+        assert_eq!(last.sha256, published);
+        assert!(!last.rollback_only);
+        assert!(delivery.save(&output, &early, true).is_err());
+    }
+
+    #[test]
+    fn a_completion_receipt_is_bound_to_the_session_and_has_no_pending_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path();
+        let session = b"session A";
+        fs::write(directory.join(SESSION_FILE), session).unwrap();
+        assert!(record_completion(directory, session, NEEDS_ATTENTION, "stop").is_err());
+        assert!(!session_completed(directory).unwrap());
+        record_completion(directory, session, 0, "converted").unwrap();
+        assert!(session_completed(directory).unwrap());
+        fs::write(directory.join(SESSION_FILE), b"session B").unwrap();
+        assert!(!session_completed(directory).unwrap());
+        record_completion(directory, b"session B", 1, "NTFS restored").unwrap();
+        assert!(session_completed(directory).unwrap());
+        let delivery = RecoveryDelivery(directory.to_path_buf());
+        delivery
+            .save(&directory.join("output"), &"a".repeat(64), true)
+            .unwrap();
+        assert!(!session_completed(directory).unwrap());
+    }
+
+    #[test]
+    fn an_interrupted_replacement_is_retained_when_its_previous_command_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let delivery = RecoveryDelivery(dir.path().to_owned());
+        delivery
+            .save(&dir.path().join("conversion"), &"5".repeat(64), true)
+            .unwrap();
+        let saved = dir.path().join(RECOVER_FILE);
+        let old = fs::read(&saved).unwrap();
+        fs::write(saved.with_extension("json.next"), b"{").unwrap();
+        assert!(pending_command(dir.path()).unwrap().unwrap().rollback_only);
+        retire_command(dir.path()).unwrap();
+        assert!(pending_command(dir.path()).unwrap().is_none());
+        assert_eq!(fs::read(dir.path().join(RECOVERED_FILE)).unwrap(), old);
+        assert_eq!(
+            fs::read(dir.path().join("recover-command.incomplete.json")).unwrap(),
+            b"{"
         );
-        let found = recover_command_in(&line).unwrap();
-        assert_eq!(found.directory, "E:\\runs\\conversion");
-        assert_eq!(found.sha256, sha);
-        assert!(found.rollback_only);
-        let forward = format!("To recover: ntfs2refs --recover \"E:\\x\" --recovery-sha256 {sha}");
-        assert!(!recover_command_in(&forward).unwrap().rollback_only);
-        assert_eq!(recover_command_in("Verifying ReFS metadata"), None);
+    }
+
+    #[test]
+    fn a_cut_during_initial_delivery_is_not_a_fresh_start() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(RECOVER_FILE).with_extension("json.next"),
+            b"{",
+        )
+        .unwrap();
+        assert!(pending_command(dir.path()).is_err());
     }
 
     #[test]

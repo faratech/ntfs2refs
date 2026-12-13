@@ -45,6 +45,45 @@ impl NativeObservationBudget {
     fn chunk_bytes(self) -> usize {
         ((self.pages.max_page_bytes - 91) / 2) as usize
     }
+
+    // The header retains the first GET_VOLUME_BITMAP reply from *each*
+    // streamed walk. Each is two i64s plus at most one data page. Even
+    // before the rest of the report, hex encoding two full replies needs
+    // more than 4 MiB. These bytes already have a separate header workspace
+    // (Memory::new and reserve_extra_header), independent of the FILE rows.
+    //
+    // Before decoding, bound the terminal chunks by the collector's maximum.
+    // Once the header is known allow only the actual two hex payloads in
+    // addition to the normal row. Never enlarge the total evidence budget.
+    fn header_limit(self, header: Option<&Report>) -> u64 {
+        const FIRST: usize = 16 + crate::bitmap_streaming::PAGE_DATA_BYTES;
+        let prefix_bytes = match header {
+            None => 2 * FIRST,
+            Some(header) => match &header.allocation {
+                Some(a) if a.streamed_before.is_some() && a.streamed_after.is_some() => {
+                    a.bitmap_before.bytes.len().min(FIRST) + a.bitmap_after.bytes.len().min(FIRST)
+                }
+                _ => 0,
+            },
+        };
+        self.max_row_bytes
+            .saturating_add(2 * prefix_bytes as u64)
+            .min(self.max_total_row_bytes)
+    }
+
+    fn check_header(self, header: &Report, bytes: u64) -> io::Result<()> {
+        let limit = self.header_limit(Some(header));
+        if bytes > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "native observation header of {} on disk {} is {bytes} bytes, exceeding its {limit}-byte budget",
+                    header.request.volume, header.request.disk_number
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 /// The most a directory's row (phase 1) may take as JSON.
 ///
@@ -616,7 +655,17 @@ impl NativePageWriter {
                     .is_some_and(|d| d.files.is_empty()),
             "native observation incomplete closure",
         )?;
-        self.row(2, 0, header)?;
+        let start = self.total;
+        self.row(2, 0, header).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "writing the native observation header of {} on disk {}: {error}",
+                    header.request.volume, header.request.disk_number
+                ),
+            )
+        })?;
+        self.budget.check_header(header, self.total - start)?;
         self.writer.finish()
     }
 }
@@ -650,15 +699,13 @@ impl Write for ChunkSink<'_> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let length = bytes.len();
         self.bytes = add(self.bytes, length as u64)?;
-        // A directory's row is its listing; every other row is held to the
-        // row limit and paid for at the factor of rows of small values.
-        let (limit, factor) = if self.phase == 1 {
-            (
+        let (limit, factor) = match self.phase {
+            1 => (
                 directory_row_limit(self.budget),
                 DIRECTORY_ROW_FACTOR * (1 + u64::from(self.repeated)),
-            )
-        } else {
-            (self.budget.max_row_bytes, 32)
+            ),
+            2 => (self.budget.header_limit(None), 32),
+            _ => (self.budget.max_row_bytes, 32),
         };
         if self.bytes > limit {
             return Err(io::Error::other(format!(
@@ -904,11 +951,12 @@ impl PagedNativeObservation {
             )?;
             terminal.bytes = add(terminal.bytes, bytes.len() as u64)?;
             require(
-                terminal.bytes <= budget.max_row_bytes,
-                "native header row budget exceeded",
+                terminal.bytes <= budget.header_limit(None),
+                "native observation header exceeds the bounded bitmap and row workspace",
             )?;
         }
         let header: Report = decode_row(&mut reader, terminal, budget)?;
+        budget.check_header(&header, terminal.bytes)?;
         header.request.validate()?;
         if let Some(admission) = header
             .request
@@ -1059,10 +1107,10 @@ impl PagedNativeObservation {
                 at = add(at, 1)?;
                 require(
                     index.bytes
-                        <= if phase == 1 {
-                            directory_row_limit(budget)
-                        } else {
-                            budget.max_row_bytes
+                        <= match phase {
+                            1 => directory_row_limit(budget),
+                            2 => terminal.bytes,
+                            _ => budget.max_row_bytes,
                         },
                     "native observation row budget exceeded",
                 )?;
@@ -1348,12 +1396,12 @@ impl PagedNativeObservation {
                 Ok(())
             }
         }
+        let refreshed = self.refreshed_header.as_ref().unwrap();
         let mut count = Count {
             bytes: 0,
-            maximum: self.budget.max_row_bytes,
+            maximum: self.budget.header_limit(Some(refreshed)),
         };
-        serde_json::to_writer(&mut count, self.refreshed_header.as_ref().unwrap())
-            .map_err(io::Error::other)?;
+        serde_json::to_writer(&mut count, refreshed).map_err(io::Error::other)?;
         self.total_bytes = self
             .total_bytes
             .checked_sub(self.header_wire_bytes)
@@ -1844,25 +1892,8 @@ mod directory_tests {
     }
     use crate::namespace_layout::{CONTINUE, END, RESTART};
 
-    #[test]
-    fn writing_a_prepaid_header_does_not_reserve_an_object_row_again() -> io::Result<()> {
-        use crate::shadow_native::report_memory::test_payer::Counted;
-        use std::sync::Arc;
-
-        let temporary = tempfile::tempdir()?;
-        let budget = NativeObservationBudget {
-            pages: PageBudget {
-                max_page_bytes: 4096,
-                max_records_per_page: 8,
-                max_records: 4096,
-                max_pages: 4096,
-                max_file_bytes: 16 << 20,
-            },
-            max_row_bytes: 4 << 20,
-            max_total_row_bytes: 16 << 20,
-            max_index_bytes: INDEX_BYTES,
-        };
-        let header = Report {
+    fn empty_header() -> Report {
+        Report {
             schema_version: 15,
             resources: None,
             request: Request {
@@ -1877,7 +1908,7 @@ mod directory_tests {
                 files: Vec::new(),
                 extent_identity_streams: Vec::new(),
             },
-            volume_extents_before: vec![0; 600 * 1024],
+            volume_extents_before: Vec::new(),
             volume_extents_after: Vec::new(),
             ntfs_data_before: Vec::new(),
             ntfs_data_after: Vec::new(),
@@ -1903,6 +1934,123 @@ mod directory_tests {
             namespace: Some(NamespaceData { files: Vec::new() }),
             content_passes: 1,
             content_reads_skipped: None,
+        }
+    }
+
+    fn header_budget() -> NativeObservationBudget {
+        NativeObservationBudget {
+            pages: PageBudget {
+                max_page_bytes: 4096,
+                max_records_per_page: 8,
+                max_records: 4096,
+                max_pages: 4096,
+                max_file_bytes: 16 << 20,
+            },
+            max_row_bytes: 4 << 20,
+            max_total_row_bytes: 16 << 20,
+            max_index_bytes: INDEX_BYTES,
+        }
+    }
+
+    #[test]
+    fn the_two_streamed_bitmap_pages_fit_beside_the_header_on_a_small_machine() -> io::Result<()> {
+        use crate::bitmap_streaming::{Collector, PAGE_DATA_BYTES, source_limits};
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        use std::sync::Arc;
+
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("bitmap.pages");
+        let mut budget = header_budget();
+        budget.pages.max_page_bytes = 64 << 10;
+        let mut header = empty_header();
+        let clusters = PAGE_DATA_BYTES as u64 * 8;
+        let mut bytes = vec![0; PAGE_DATA_BYTES + 16];
+        bytes[8..16].copy_from_slice(&clusters.to_le_bytes());
+        bytes[16] = 0x03;
+        let query = IoctlQuery {
+            code: crate::stream_layout::GET_BITMAP,
+            input: vec![0; 8],
+            bytes,
+            native_error: None,
+        };
+        let mut collector = Collector::new(clusters, source_limits(clusters)?)?;
+        assert!(collector.push_first_owned(query, &[0; 8])?);
+        let (first, summary) = collector.finish_collected()?.into_legacy_parts();
+        let base = IoctlQuery {
+            bytes: Vec::new(),
+            ..first.clone()
+        };
+        header.allocation = Some(VolumeAllocation {
+            base_before: base.clone(),
+            base_after: base,
+            bitmap_before: first.clone(),
+            bitmap_after: first.clone(),
+            bitmap_before_continuation: Vec::new(),
+            bitmap_after_continuation: Vec::new(),
+            streamed_before: Some(summary.clone()),
+            streamed_after: Some(summary),
+        });
+
+        let payer = Arc::new(Counted::with_limit(128 << 20));
+        let memory = memory::Memory::new(payer.clone(), budget, 0, &path)?;
+        let prepaid = payer.held();
+        let profile = ResourceProfile::ExperimentalStreamingTreeV2;
+        let mut writer = NativePageWriter::new(&path, budget, profile)?;
+        writer.pay_beyond_window(payer.clone(), memory.window_row());
+        let receipt = writer.finish_accounted(&header, &memory)?;
+        assert_eq!(payer.held(), prepaid);
+        let mut reader = Reader::open(&path, &receipt.sha256, PURPOSE, budget.pages)?;
+        let mut row = RowIndex {
+            first: 0,
+            records: reader.len(),
+            bytes: 0,
+        };
+        for index in 0..row.records {
+            let record = reader.get(index)?;
+            assert_eq!(decode_key(&record.key)?, (2, 0, index));
+            row.bytes += decode_chunk(&record.payload, budget.chunk_bytes())?.len() as u64;
+        }
+        assert!(row.bytes > budget.max_row_bytes);
+        assert!(row.bytes <= budget.header_limit(None));
+        let decoded: Report = decode_row(&mut reader, row, budget)?;
+        budget.check_header(&decoded, row.bytes)?;
+        let allocation = decoded.allocation.unwrap();
+        assert_eq!(allocation.bitmap_before, first);
+        assert_eq!(allocation.bitmap_after, first);
+        allocation
+            .streamed_before
+            .unwrap()
+            .validate_source_first(&first)?;
+        allocation
+            .streamed_after
+            .unwrap()
+            .validate_source_first(&first)?;
+
+        // An unrelated field cannot spend the bitmap allowance. File rows,
+        // the total evidence limit and a missing pass still fail closed.
+        let mut limited = budget;
+        limited.max_total_row_bytes = row.bytes - 1;
+        assert!(limited.check_header(&header, row.bytes).is_err());
+        let limit = budget.header_limit(Some(&header));
+        assert!(budget.check_header(&header, limit + 1).is_err());
+        header.allocation.as_mut().unwrap().streamed_after = None;
+        assert!(budget.check_header(&header, row.bytes).is_err());
+        let object = temporary.path().join("object.pages");
+        let mut writer = NativePageWriter::new(&object, budget, profile)?;
+        assert!(writer.row(0, 0, &header).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writing_a_prepaid_header_does_not_reserve_an_object_row_again() -> io::Result<()> {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        use std::sync::Arc;
+
+        let temporary = tempfile::tempdir()?;
+        let budget = header_budget();
+        let header = Report {
+            volume_extents_before: vec![0; 600 * 1024],
+            ..empty_header()
         };
         let path = temporary.path().join("native.pages");
         let payer = Arc::new(Counted::with_limit(114 << 20));

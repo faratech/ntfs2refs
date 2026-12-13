@@ -14,6 +14,15 @@ use std::{io, path::Path, sync::Arc};
 
 const PURPOSE: [u8; 8] = *b"WINALIS1";
 
+/// Two UTF-8 component arrays, their UTF-16 names, reparse bytes, decoding
+/// and validation. Even a one-character component occupies several wire
+/// bytes. Allow for Vec growth and the two small object-index lookups.
+fn alias_workspace(wire: u64) -> Result<u64> {
+    wire.checked_mul(64)
+        .and_then(|bytes| bytes.checked_add(64 * 1024))
+        .context("Windows alias workspace overflow")
+}
+
 #[path = "boot_alias_recovery.rs"]
 pub(crate) mod recovery;
 
@@ -356,10 +365,11 @@ impl WindowsAliasDomain {
     pub fn derive(source: &PagedInspection, base: &Path, scratch: &SourceScratch) -> Result<Self> {
         source.revalidate()?;
         let source_inspection_sha256 = source.canonical_sha256()?;
+        // Resolving the parents of a name can also open a different FILE
+        // row. Bound the pass by the largest actual row in this store.
         let _row_ram = scratch.lease_ram(
             source
-                .budget()
-                .record_bytes
+                .largest_file_wire_bytes()
                 .checked_mul(8)
                 .and_then(|bytes| bytes.checked_add(4 << 20))
                 .context("Windows alias row RAM overflow")?,
@@ -739,13 +749,9 @@ impl<'a> WindowsAliasNativeDomain<'a> {
             u64::try_from(ordinal)? < self.aliases.len(),
             "Windows alias ordinal is outside the complete plan"
         );
-        let ram = self.scratch.lease_ram(
-            self.admission
-                .budget
-                .max_row_bytes
-                .checked_mul(4)
-                .context("Windows alias native row memory overflow")?,
-        )?;
+        let ram = self.scratch.lease_ram(alias_workspace(
+            self.aliases.entries.record_bytes(u64::try_from(ordinal)?)?,
+        )?)?;
         let alias = self.aliases.alias(u64::try_from(ordinal)?)?;
         let link = || format!("the short-name link \\{}", alias.path.join("\\"));
         let (canonical_object_index, directory) = self
@@ -828,6 +834,14 @@ impl n2r_win32::shadow_native::windows_aliases::WindowsAliasInputDomain
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_workspace_follows_the_wire_rows_instead_of_the_machine() {
+        let small = alias_workspace(1200).unwrap();
+        assert!(small < 256 * 1024);
+        assert!(small < alias_workspace(8192).unwrap());
+        assert!(alias_workspace(u64::MAX).is_err());
+    }
 
     fn file(record: u64, names: &[(&str, u8)]) -> FileInventory {
         FileInventory {

@@ -81,6 +81,20 @@ pub(super) fn budget(
     // that is known: no smaller than what the volume wants, whatever is
     // free. What is beyond the free memory comes from the page file.
     let ram = ram.max(n2r_win32::resource_native::memory_wanted());
+    let result = budget_layout(ram, scratch)?;
+    available.validate_budget(result)?;
+    // One stream's complete mapping may have as many extents as leave the
+    // largest reservation made for it (32 copies of its pages) within a
+    // sixty-fourth of the memory budget; never fewer than the fixed 65,536.
+    n2r_win32::stream_layout::raise_complete_extent_limit(
+        usize::try_from(ram / 65_536).unwrap_or(usize::MAX),
+    );
+    Ok(result)
+}
+
+/// Only the shape of an admission. The live availability check and changes
+/// to the process-wide limits belong to `budget`.
+pub(super) fn budget_layout(ram: u64, scratch: u64) -> Result<ResourceBudget> {
     let page = (ram / 512).clamp(256, n2r_win32::tree_resources::METADATA_PAGE_BYTES as u64) as u32;
     let result = ResourceBudget {
         schema_version: 1,
@@ -92,13 +106,6 @@ pub(super) fn budget(
         handle_slots: ram / 1024,
     };
     result.validate()?;
-    available.validate_budget(result)?;
-    // One stream's complete mapping may have as many extents as leave the
-    // largest reservation made for it (32 copies of its pages) within a
-    // sixty-fourth of the memory budget; never fewer than the fixed 65,536.
-    n2r_win32::stream_layout::raise_complete_extent_limit(
-        usize::try_from(ram / 65_536).unwrap_or(usize::MAX),
-    );
     Ok(result)
 }
 
@@ -158,6 +165,7 @@ pub(crate) fn convert_owned(
         crate::execution_mode::ExecutionMode::Convert,
         None,
         None,
+        None,
     )
     .map(|_| ())
 }
@@ -176,6 +184,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     mode: crate::execution_mode::ExecutionMode,
     observed_handles: Option<u64>,
     release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
+    winre: Option<crate::running_windows::RecoveryDelivery>,
 ) -> Result<ConversionOutcome> {
     // The run's rule for file data in the new file system's zone, beside its
     // records: a recovery of this run follows it, whatever it is told.
@@ -314,6 +323,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
         keep,
     )?;
     observer.attach_staging_meter(Ok(staging_meter));
+    if let Some(delivery) = winre {
+        observer.attach_winre(delivery, run.join("conversion"));
+    }
     if let Some(guard) = backing_guard {
         observer.note(
             &serde_json::json!({"kind":"native-shadow-backing-admission-v1",
@@ -326,13 +338,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // Reduced-scratch capture still requires a fresh frozen allocation and
     // VSS proof. A data disk can also avoid some collisions by moving files
     // through live NTFS before that certificate exists.
-    // A diagnose run changes nothing on the source: a same-disk run, which
-    // prealigns without being asked, diagnoses the volume as it lies.
-    let diagnose_same_disk = matches!(mode, crate::execution_mode::ExecutionMode::Diagnose)
-        && n2r_win32::same_disk::active().is_some();
-    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile)
-        && !diagnose_same_disk
-    {
+    // Free-space accounting is the fast default, even in a diagnosis.
+    // Only a conversion may plan live moves.
+    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile, mode) {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");
@@ -460,8 +468,6 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // continue to recover using their recorded apply-time handoff lifecycle.
     if mode == crate::execution_mode::ExecutionMode::Convert {
         crate::verify_first::choose();
-        // No recovery command on this line: the recovery environment of
-        // the running-Windows route takes one from any line that has it.
         if crate::explain::on() {
             println!(
                 "The conversion is committed only after the converted volume has passed its \

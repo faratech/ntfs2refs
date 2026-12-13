@@ -41,6 +41,9 @@ param(
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][string]$VmId,
     [Parameter(Mandatory)][string]$Binary,
+    # A separate lab VM (for example Server 2025, for a data partition)
+    # uses its own saved credential, as in Invoke-DataVolumeAttempt.ps1.
+    [string]$CredentialPath,
     [int]$MemoryGB = 8,
     # How long Windows has to come back with the run's report: from the
     # restart, or from the power cut of -HoldAt.
@@ -93,11 +96,11 @@ param(
     # this many GB (the boot partition's 1 GB included); no working or boot
     # disk is attached.
     [int]$SameDiskGB,
-    # List C: (every object, with its content's digest) in the running
+    # List the target (every object, with its content's digest) in the running
     # Windows before the run and after it, with lab-volume-manifest.exe from
     # the converter's folder, and keep the comparison (listing-report.json).
-    # Windows itself changes files between the two listings, so the outcome
-    # does not depend on it: the report is read by whoever asked.
+    # The live Windows installation changes between listings. Its comparison
+    # is advisory. A data partition must pass the comparison.
     [switch]$Listing,
     # No second disk and nothing prepared: the converter is given neither a
     # working directory nor a boot partition, so it shrinks C: and makes its
@@ -160,18 +163,31 @@ $records = Join-Path $workspace ".lab\hyperv\attempts\$Name"
 if (Test-Path -LiteralPath $records) { throw "attempt $Name already has records; use a new name" }
 $null = New-Item -ItemType Directory -Path $records
 function Say([string]$Text) { $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $Text; Add-Content -LiteralPath (Join-Path $records 'progress.log') -Value $line -Encoding utf8; Write-Host $line }
-$saved = Import-Clixml -LiteralPath (Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml')
-$credential = [pscredential]::new('LabAdmin', $saved.Password)
+$credential = if ($CredentialPath) {
+    Import-Clixml -LiteralPath $CredentialPath
+} else {
+    $saved = Import-Clixml -LiteralPath (Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml')
+    [pscredential]::new('LabAdmin', $saved.Password)
+}
 function Get-LabVm { Get-VM -Id $VmId }
 function Wait-Guest([int]$Minutes) {
     $deadline = (Get-Date).AddMinutes($Minutes)
+    $lastGuestError = $null
     while ((Get-Date) -lt $deadline) {
+        $probe = $null
         try {
-            $session = New-PSSession -VMId $VmId -Credential $credential -ErrorAction Stop
-            $null = Invoke-Command -Session $session -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
-            return $session
-        } catch { Start-Sleep -Seconds 15 }
+            $probe = New-PSSession -VMId $VmId -Credential $credential -ErrorAction Stop
+            $null = Invoke-Command -Session $probe -ScriptBlock { $env:COMPUTERNAME } -ErrorAction Stop
+            return $probe
+        } catch {
+            $lastGuestError = $_.Exception.Message
+            if ($probe) { Remove-PSSession $probe -ErrorAction SilentlyContinue }
+            if ($lastGuestError -match 'credential is invalid|logon failure|username or password is incorrect') { break }
+            Start-Sleep -Seconds 15
+        }
     }
+    $script:verdict.guest_connection_error = $lastGuestError
+    Say "PowerShell Direct did not connect to the guest. Last error was $lastGuestError"
     return $null
 }
 $verdict = [ordered]@{ name = $Name; vm_id = $VmId; started = (Get-Date).ToString('o'); outcome = 'harness-error' }
@@ -506,12 +522,36 @@ try {
             [IO.File]::WriteAllLines('C:\n2r\data-hashes-before.txt', $lines)
             $volume = Get-Volume -DriveLetter $letter
             [pscustomobject]@{ letter = $letter; files = $lines.Count; fill_bytes = $fillBytes
+                volume_id = [string]$volume.UniqueId; offset = $part.Offset; size = $part.Size
                 summary = '{0}: {1:N1} GB, {2:N1} GB free; C: {3:N1} GB' -f $letter, ($volume.Size / 1GB), ($volume.SizeRemaining / 1GB), ((Get-Partition -DriveLetter C).Size / 1GB) }
         }
         $target = "$($made.letter)"
         $verdict.data_partition = [ordered]@{ letter = $target; gb = $DataPartitionGB; fill = $DataFill; files_hashed = $made.files; fill_bytes = $made.fill_bytes; summary = $made.summary }
         try { Copy-Item -FromSession $session -LiteralPath 'C:\n2r\data-hashes-before.txt' -Destination $records -ErrorAction Stop } catch { Say "could not keep data-hashes-before.txt: $($_.Exception.Message)" }
         Say "data partition made: $($made.summary); $($made.files) files hashed"
+        if ($Listing -and !$GuestScript) {
+            # A new NTFS volume can receive tracking.log at its first
+            # Windows boot. Let that happen before recording the baseline.
+            # Do not change any file or timestamp to make the listing agree.
+            Say "starting Windows once with the new NTFS data partition before listing ${target}:"
+            Remove-PSSession $session
+            Stop-VM -VM (Get-LabVm) -Confirm:$false
+            Start-VM -VM (Get-LabVm)
+            $session = Wait-Guest 15
+            if (!$session) { throw 'Windows did not answer after initializing the data fixture' }
+            Invoke-Command -Session $session -ArgumentList $target, $made.volume_id, $made.offset, $made.size -ScriptBlock {
+                param($letter, $id, $offset, $size)
+                $ErrorActionPreference = 'Stop'
+                $v = Get-Volume -DriveLetter $letter
+                $p = Get-Partition -DriveLetter $letter
+                if (!$id -or $v.UniqueId -ne $id -or $v.FileSystemLabel -ne 'N2R_DATA' -or
+                    $v.FileSystem -ne 'NTFS' -or $p.DiskNumber -ne (Get-Partition -DriveLetter C).DiskNumber -or
+                    $p.Offset -ne $offset -or $p.Size -ne $size) {
+                    throw "The NTFS fixture at ${letter}: changed across its first boot"
+                }
+            }
+            $verdict.fixture_initialized = $true
+        }
     }
     $restartedAt = $null
     try {
@@ -570,7 +610,7 @@ try {
         Say "running Windows: ${target}: is $($before.filesystem), serial $($before.serial), build $($before.build); working disk $($before.scratch); RAM free $($before.free_gb) GB"
         if ($before.working_disk.first_seen) { Say "the working volume was not under a letter when Windows came up ($($before.working_disk.first_seen)); after $($before.working_disk.seconds) s: $(if (@($before.working_disk.changed).Count) { @($before.working_disk.changed) -join '; ' } else { 'nothing changed by the harness' })" }
         if ($before.filesystem -ne 'NTFS') { throw "${target}: is $($before.filesystem), not NTFS" }
-        $cBefore = Invoke-Command -Session $session -ScriptBlock { (Get-Partition -DriveLetter C).Size }
+        $cBefore = [long](Invoke-Command -Session $session -ScriptBlock { (Get-Partition -DriveLetter C).Size })
         if ($carve) { $before.scratch = 'C:\n2r'; $null = Invoke-Command -Session $session -ScriptBlock { New-Item -ItemType Directory -Force -Path 'C:\n2r' } }
         elseif ($before.scratch -notmatch '^[A-Z]:$') { throw "the running Windows has no volume labelled N2R_SCRATCH under a letter after $($before.working_disk.seconds) s: $($before.working_disk.last_seen)" }
         if ($GuestScript) {
@@ -650,11 +690,52 @@ try {
         if ($Listing) {
             $manifestBinary = Join-Path (Split-Path -Parent $Binary) 'lab-volume-manifest.exe'
             if (-not (Test-Path -LiteralPath $manifestBinary)) { throw "Listing tool not found beside the converter: $manifestBinary" }
+            $verdict.listing_tool_sha256 = (Get-FileHash -LiteralPath $manifestBinary).Hash.ToLowerInvariant()
             Copy-Item -ToSession $session -LiteralPath $manifestBinary -Destination "$($before.scratch)\lab-volume-manifest.exe"
-            $listed = Invoke-Command -Session $session -ArgumentList "$($before.scratch)\lab-volume-manifest.exe", "$($before.scratch)\listing-before-$Name.jsonl", "${target}:\" -ScriptBlock {
-                param($exe, $output, $listRoot) $text = & $exe capture --root $listRoot --output $output 2>&1; "exit ${LASTEXITCODE}: $($text -join ' ')" }
-            $verdict.listing_before = $listed
-            Say "${target}: listed before the run: $listed"
+            $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
+            $listed = Invoke-Command -Session $session -ArgumentList "$($before.scratch)\lab-volume-manifest.exe", "$($before.scratch)\listing-before-$Name.jsonl", "${target}:\", ($DataPartitionGB -gt 0), $listingState -ScriptBlock {
+                param($exe, $output, $listRoot, $dataFixture, $listingState)
+                $decide = [scriptblock]::Create($listingState)
+                # As on the separate-disk data harness, Windows can write
+                # WPSettings.dat well after the volume first mounts. The
+                # disk here also holds Windows and cannot be taken offline.
+                $deadline = (Get-Date).AddSeconds(150)
+                $previous = $null
+                $settled = !$dataFixture
+                $missing = @()
+                $captures = 0
+                do {
+                    $text = & $exe capture --root $listRoot --output $output 2>&1
+                    $code = $LASTEXITCODE
+                    $captures++
+                    if ($code -ne 0 -or !$dataFixture) { break }
+                    $own = @(Select-String -LiteralPath $output -SimpleMatch 'System Volume Information' |
+                        ForEach-Object { $_.Line })
+                    $required = @('WPSettings.dat')
+                    if ((Get-Service TrkWks -ErrorAction SilentlyContinue).Status -eq 'Running') { $required += 'tracking.log' }
+                    if ((Get-Service WSearch -ErrorAction SilentlyContinue).Status -eq 'Running') { $required += 'IndexerVolumeGuid' }
+                    $state = & $decide $own $required $previous ((Get-Date) -ge $deadline)
+                    $missing = $state.missing
+                    $settled = $state.settled
+                    if ($state.action -eq 'finish') { break }
+                    $previous = $state.current
+                    Start-Sleep -Seconds 5
+                } while ($true)
+                [pscustomobject]@{ exit = $code; text = ($text -join ' '); captures = $captures
+                    settled = $settled; missing = $missing }
+            }
+            $verdict.listing_before = "exit $($listed.exit): $($listed.text)"
+            Say "${target}: listed before the run: $($verdict.listing_before)"
+            if ($DataPartitionGB -gt 0) {
+                $beforeCount = Get-RunningDataListingCount $listed.exit $listed.text $made.files
+                if (!$beforeCount) { throw "Incomplete data listing before converting ${target}: $($verdict.listing_before)" }
+                Copy-Item -FromSession $session -LiteralPath "$($before.scratch)\listing-before-$Name.jsonl" -Destination $records -ErrorAction Stop
+                $verdict.fixture_captures = $listed.captures
+                $verdict.fixture_settled = $listed.settled
+                if (!$listed.settled) {
+                    Say "Windows files on ${target}: did not settle in $($listed.captures) listings (missing: $($listed.missing -join ', ')). The full comparison still applies."
+                }
+            }
         }
         $arguments = @('--drive', $target, '--scratch-directory', $runs, '--boot-partition', $bootLetter, '--yes', '--volume-serial', $before.serial) + $ConverterArgs
         if ($carve) { $arguments = @('--drive', $target, '--yes', '--volume-serial', $before.serial) + $ConverterArgs }
@@ -768,7 +849,14 @@ try {
                 if (Test-Path -LiteralPath $p) { [pscustomobject]@{ staging = $staging; report = [string](Get-Content -LiteralPath $p -Raw) } }
             }
             if (-not $found -or -not $found.report) { Remove-PSSession $back; $back = $null }
-        } catch { $back = $null }
+        } catch {
+            if ($back) { Remove-PSSession $back -ErrorAction SilentlyContinue }
+            $back = $null
+            $verdict.last_return_error = $_.Exception.Message
+            if ($verdict.last_return_error -match 'credential is invalid|logon failure|username or password is incorrect') {
+                throw "PowerShell Direct could not log on after restart. $($verdict.last_return_error)"
+            }
+        }
         if ($back) { break }
     } while ((Get-Date) -lt $deadline)
     if (-not $back) {
@@ -779,7 +867,7 @@ try {
         try {
             [IO.File]::WriteAllText((Join-Path $records 'session-result.txt'), $report, [Text.UTF8Encoding]::new($false))
             # What the converter and its recovery said in the environment, kept on the working disk.
-            foreach ($leaf in 'converter-output.txt', 'converter-errors.txt', 'recover-forward-output.txt', 'recover-rollback-output.txt', 'recover-command.json', 'recover-command.done.json') {
+            foreach ($leaf in 'converter-output.txt', 'converter-errors.txt', 'recover-forward-output.txt', 'recover-rollback-output.txt', 'recover-command.json', 'recover-command.done.json', 'session.json', 'session-completed.json') {
                 try { Copy-Item -FromSession $back -LiteralPath "$($found.staging)\$leaf" -Destination $records -ErrorAction Stop } catch { }
             }
             $after = Invoke-Command -Session $back -ArgumentList (Split-Path -Parent $found.staging), $target -ScriptBlock {
@@ -908,8 +996,12 @@ try {
                         log = if (Test-Path -LiteralPath $log) { [string](Get-Content -LiteralPath $log -Raw) } else { '' } }
                 }
                 $verdict.give_back = $gave
-                $verdict.gave_back = (-not @($gave.partitions_left).Count) -and $gave.c_bytes -ge $gave.c_bytes_before
-                if ($verdict.outcome -eq 'PASSED' -and -not $verdict.gave_back) { $verdict.outcome = 'CONVERTED-BUT-NOT-GIVEN-BACK' }
+                $verdict.gave_back = (-not @($gave.partitions_left).Count) -and
+                    $(if ($DataPartitionGB -gt 0) { $gave.c_bytes -eq $cBefore } else { $gave.c_bytes -ge $cBefore })
+                if (!$verdict.gave_back -and $verdict.outcome -in 'PASSED','CUT-RECOVERED-TO-REFS','CUT-BACK-TO-NTFS') {
+                    $verdict.result = $verdict.outcome
+                    $verdict.outcome = if ($verdict.result -eq 'PASSED') { 'CONVERTED-BUT-NOT-GIVEN-BACK' } else { 'RECOVERED-BUT-NOT-GIVEN-BACK' }
+                }
                 Say ("give-back: {0}; C: {1:N2} GB (before the run {2:N2} GB); its log: {3}" -f $(if (@($gave.partitions_left).Count) { "STILL THERE: $(@($gave.partitions_left) -join ', ')" } else { 'the run''s partitions are gone' }),
                     ($gave.c_bytes / 1GB), ($gave.c_bytes_before / 1GB), (("$($gave.log)" -replace '\s+', ' ').Trim()))
             }
@@ -921,22 +1013,43 @@ try {
                 } catch { Say "after-script failed: $($_.Exception.Message)" }
             }
             if ($Listing) {
+                $listingComplete = $false
                 try {
                     $root = if ($carve) { 'C:\n2r' } else { $found.staging.Substring(0, 2) }
-                    $compared = Invoke-Command -Session $back -ArgumentList $root, $Name, $target -ScriptBlock {
-                        param($root, $name, $target)
+                    $exact = $DataPartitionGB -gt 0 -and $after.filesystem -eq 'NTFS'
+                    $compared = Invoke-Command -Session $back -ArgumentList $root, $Name, $target, $exact -ScriptBlock {
+                        param($root, $name, $target, $exact)
                         $exe = "$root\lab-volume-manifest.exe"
                         $listed = & $exe capture --root "${target}:\" --output "$root\listing-after-$name.jsonl" 2>&1
-                        $summary = & $exe compare --before "$root\listing-before-$name.jsonl" --after "$root\listing-after-$name.jsonl" --report "$root\listing-report-$name.json" 2>&1
-                        [pscustomobject]@{ listed = ($listed -join ' '); exit = $LASTEXITCODE; summary = ($summary -join ' ') }
+                        $captureExit = $LASTEXITCODE
+                        $options = @()
+                        if ($exact) { $options += '--exact' }
+                        $summary = & $exe compare @options --before "$root\listing-before-$name.jsonl" --after "$root\listing-after-$name.jsonl" --report "$root\listing-report-$name.json" 2>&1
+                        [pscustomobject]@{ listed = ($listed -join ' '); capture_exit = $captureExit; exit = $LASTEXITCODE; summary = ($summary -join ' ') }
                     }
-                    $verdict.listing = [ordered]@{ after = $compared.listed; exit = $compared.exit; summary = $compared.summary }
+                    $verdict.listing = [ordered]@{ after = $compared.listed; capture_exit = $compared.capture_exit; exit = $compared.exit; exact = $exact; summary = $compared.summary }
                     Say "${target}: listed after the run: $($compared.listed)"
                     Say "before/after comparison (exit $($compared.exit)): $($compared.summary)"
                     foreach ($leaf in "listing-report-$Name.json", "listing-before-$Name.jsonl", "listing-after-$Name.jsonl") {
-                        try { Copy-Item -FromSession $back -LiteralPath "$root\$leaf" -Destination $records -ErrorAction Stop } catch { Say "could not keep ${leaf}: $($_.Exception.Message)" }
+                        if ($DataPartitionGB -gt 0 -and $leaf -eq "listing-before-$Name.jsonl") { continue }
+                        try { Copy-Item -FromSession $back -LiteralPath "$root\$leaf" -Destination $records -ErrorAction Stop }
+                        catch {
+                            if ($DataPartitionGB -gt 0) { throw }
+                            Say "could not keep ${leaf}: $($_.Exception.Message)"
+                        }
                     }
-                } catch { Say "the listing comparison failed: $($_.Exception.Message)" }
+                    $listingComplete = $true
+                } catch {
+                    $verdict.listing_error = $_.Exception.Message
+                    Say "the listing comparison failed: $($verdict.listing_error)"
+                }
+                if ($DataPartitionGB -gt 0) {
+                    $verdict.listing_matches = $listingComplete -and (Test-RunningDataListing $beforeCount $verdict.listing $made.files)
+                    if (!$verdict.listing_matches -and $verdict.outcome -in 'PASSED','CUT-RECOVERED-TO-REFS','CUT-BACK-TO-NTFS') {
+                        $verdict.result = $verdict.outcome
+                        $verdict.outcome = if ($listingComplete -and $verdict.listing.exit -eq 2) { 'DATA-LISTING-DIFFERS' } else { 'DATA-LISTING-INCOMPLETE' }
+                    }
+                }
             }
         } finally { Remove-PSSession $back -ErrorAction SilentlyContinue }
         if ($Acceptance -and $DataPartitionGB -gt 0) { Say 'no use test: the use test is of a converted Windows, and C: was not converted' }

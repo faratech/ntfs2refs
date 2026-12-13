@@ -279,13 +279,16 @@ fn complete_domain_inner(
     // above, as before; now beside one another (`close_at_once`), and before
     // the volume handle and the privileges the tree also holds, which no
     // close needs.
-    crate::perf::step("metadata: close the objects' handles");
+    crate::perf::step("metadata: close directory and anchor handles");
     let payer = tree.memory.as_ref().map(|memory| memory.payer());
     super::super::close_at_once(
         payer.as_deref(),
         std::mem::take(&mut tree.metadata_targets).into_values(),
     );
-    drop(tree.metadata_files.take());
+    if let Some(mut files) = tree.metadata_files.take() {
+        crate::perf::step("metadata: close file handles");
+        super::super::close_at_once(payer.as_deref(), files.take_open());
+    }
     match (result, closing, finish) {
         (Ok(value), Ok(()), Ok(())) => Ok(value),
         (Err(error), closing, finish) => {
@@ -388,6 +391,7 @@ fn complete_domain_body(
         1
     };
     let stream_total = tree.files.len();
+    let mut pins = super::object_handles::Pins::default();
     let mut ordinal = 0usize;
     while ordinal < stream_total {
         let end = (ordinal + check_batch).min(stream_total);
@@ -447,6 +451,12 @@ fn complete_domain_body(
             let placements = compared.next();
             let owner = input.object(key.object_index)?;
             let object = owner.input();
+            if key.name_utf16.is_empty()
+                && object.reparse.is_some()
+                && let Some(payer) = check_payer.as_deref()
+            {
+                pins.include(key.object_index, payer)?;
+            }
             let item = streams::view_object(&object, &key.name_utf16)?;
             let expected = tree
                 .sparse_targets
@@ -470,6 +480,13 @@ fn complete_domain_body(
     }
     stream_progress(0, stream_total as u64, stream_total as u64);
     let (sparse_files, sparse_tails) = tree.finish_sparse_streams()?;
+    if let Some(payer) = check_payer.as_deref() {
+        for key in sparse_files.keys().filter(|key| key.name_utf16.is_empty()) {
+            if input.object(key.object_index)?.input().reparse.is_some() {
+                pins.include(key.object_index, payer)?;
+            }
+        }
+    }
     for proof in &extent_only_tails {
         let key = StreamKey::named(proof.object_index, &proof.stream_name_utf16);
         if let Some(file) = sparse_files.get(&key) {
@@ -549,7 +566,15 @@ fn complete_domain_body(
     } else {
         crate::shadow_native::METADATA_WRITE_ACCESS
     };
-    let handle_limit = tree.placeholder_handle_limit();
+    let mut handle_limit = tree.placeholder_handle_limit();
+    let alias_window = if let (Some(limit), Some(aliases)) = (handle_limit, aliases) {
+        let (files, window) =
+            super::super::windows_aliases::alias_handle_window(limit, file_objects, aliases.len())?;
+        handle_limit = Some(files);
+        window
+    } else {
+        None
+    };
     // A narrow window opens a file again with its data-write rights where a
     // pass asks for them (`held_writable`), by its file ID, whether or not
     // it ever closes one.
@@ -559,13 +584,25 @@ fn complete_domain_body(
         None
     };
     let handle_payer = tree.memory.as_ref().map(|memory| memory.payer());
-    tree.metadata_files = Some(super::object_handles::WindowedHandles::new(
+    let mut metadata_files = super::object_handles::WindowedHandles::new(
         file_objects,
         reopen_volume,
         handle_limit.unwrap_or(usize::MAX),
         handle_payer.as_deref(),
         narrow,
-    )?);
+    )?;
+    let _extra_handles = match (tree.metadata_resource_admission, check_payer.as_deref()) {
+        (Some(admission), Some(payer)) => {
+            let projected = if admission.schema_version == 3 {
+                usize::try_from(admission.data_stream_handle_window()).unwrap_or(usize::MAX)
+            } else {
+                file_objects
+            };
+            metadata_files.fund_constructor(file_objects, projected, pins, payer)?
+        }
+        _ => None,
+    };
+    tree.metadata_files = Some(metadata_files);
     let most_streams = tree.files.round_limit().max(1);
     let mut placeholder = 0usize;
     let mut sparse = sparse_files.into_iter().peekable();
@@ -815,6 +852,7 @@ fn complete_domain_body(
             &handles,
             admission,
             &memory.payer(),
+            alias_window.map(|window| (&tree.volume, window)),
         )?)
     } else {
         None
@@ -902,11 +940,12 @@ fn complete_domain_body(
         report["derived_windows_aliases"] = stage.summary();
     }
     // Taking the links' ledger closes the handle held on each link.
-    crate::perf::step("metadata: close the objects' handles");
-    Ok((
-        report,
-        alias_stage
-            .map(super::super::windows_aliases::StagedWindowsAliases::finish)
-            .transpose()?,
-    ))
+    let aliases = if let Some(stage) = alias_stage {
+        crate::perf::step("metadata: close short-name link handles");
+        Some(stage.finish()?)
+    } else {
+        None
+    };
+    crate::perf::step("metadata: check closing storage boundaries");
+    Ok((report, aliases))
 }

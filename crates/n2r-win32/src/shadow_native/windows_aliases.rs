@@ -1142,10 +1142,73 @@ fn at_alias(pass: &str, components: &[String], error: io::Error) -> io::Error {
 }
 struct StagedAlias {
     entry: VerifiedAlias,
-    file: File,
+    file: Option<File>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AliasHandleWindow {
+    retained: usize,
+    batch: usize,
+}
+
+/// The canonical files and the new aliases share the admission's open
+/// handle allowance. Keep all the handles when they fit. Otherwise leave
+/// one volume handle and a batch of links beside the canonical file window.
+pub(super) fn alias_handle_window(
+    limit: usize,
+    files: usize,
+    aliases: usize,
+) -> io::Result<(usize, Option<AliasHandleWindow>)> {
+    if aliases == 0 || files.checked_add(aliases).is_some_and(|n| n <= limit) {
+        return Ok((limit, None));
+    }
+    let batch = aliases
+        .min(super::PARALLEL_BATCH)
+        .min(limit.saturating_sub(2));
+    if batch == 0 {
+        return Err(invalid(
+            "no handle slots for the shadow volume, a file and its alias",
+        ));
+    }
+    let room = limit - batch - 1;
+    Ok((
+        room,
+        Some(AliasHandleWindow {
+            retained: room.saturating_sub(files),
+            batch,
+        }),
+    ))
+}
+
+#[test]
+fn alias_handles_share_the_file_window_even_when_a_batch_must_shrink() {
+    assert_eq!(alias_handle_window(100, 90, 10).unwrap(), (100, None));
+    assert_eq!(alias_handle_window(100, 1_000, 0).unwrap(), (100, None));
+    for (limit, files, aliases) in [
+        (100, 90, 80),
+        (10, 10, 1),
+        (10_000, 9_000, 5_000),
+        (3, 10, 20),
+    ] {
+        let (file_limit, window) = alias_handle_window(limit, files, aliases).unwrap();
+        let window = window.unwrap();
+        assert!(file_limit > 0 && window.batch > 0);
+        assert!(window.batch <= super::PARALLEL_BATCH);
+        assert!(window.retained < aliases);
+        assert!(files.min(file_limit) + window.retained + window.batch < limit);
+    }
+}
+
+/// Only newly constructed links can use the file-ID window. A recovery
+/// must retain the handles issued by the native namespace audit.
+enum AliasHandles<'a> {
+    Fresh(Option<(&'a File, AliasHandleWindow)>),
+    Recovered(BTreeMap<Vec<String>, File>),
+}
+
 pub(super) struct StagedWindowsAliases {
     rows: BTreeMap<Vec<String>, StagedAlias>,
+    window: Option<(File, AliasHandleWindow)>,
     pair: GeneralSourceShadowBinding,
     source_pin: [u8; 32],
     input_digest: [u8; 32],
@@ -1224,8 +1287,17 @@ impl StagedWindowsAliases {
         handles: &dyn super::private_tree::object_handles::HandleSource,
         admission: SourceResourceAdmission,
         payer: &Arc<dyn report_memory::ReportMemoryAccountant>,
+        window: Option<(&File, AliasHandleWindow)>,
     ) -> io::Result<Self> {
-        Self::create_inner(input, aliases, pair, handles, admission, payer, None)
+        Self::create_inner(
+            input,
+            aliases,
+            pair,
+            handles,
+            admission,
+            payer,
+            AliasHandles::Fresh(window),
+        )
     }
     /// Existing aliases are actual held no-follow files from the complete
     /// native recovery namespace audit, never deserialized identities.
@@ -1245,7 +1317,7 @@ impl StagedWindowsAliases {
             handles,
             admission,
             payer,
-            Some(existing),
+            AliasHandles::Recovered(existing),
         )
     }
     fn create_inner(
@@ -1255,8 +1327,12 @@ impl StagedWindowsAliases {
         handles: &dyn super::private_tree::object_handles::HandleSource,
         admission: SourceResourceAdmission,
         payer: &Arc<dyn report_memory::ReportMemoryAccountant>,
-        mut existing: Option<BTreeMap<Vec<String>, File>>,
+        source: AliasHandles<'_>,
     ) -> io::Result<Self> {
+        let (mut existing, window) = match source {
+            AliasHandles::Fresh(window) => (None, window),
+            AliasHandles::Recovered(held) => (Some(held), None),
+        };
         let recovering = existing.is_some();
         if pair.source.layout_profile
             != crate::general_layout::GeneralDiskLayoutProfile::OfflineWindows
@@ -1381,7 +1457,15 @@ impl StagedWindowsAliases {
             Ok((created, id, canonical))
         };
         let mut parent_id_cache: BTreeMap<usize, [u8; 24]> = BTreeMap::new();
-        let batch_rows = if recovering { 1 } else { super::PARALLEL_BATCH };
+        let batch_rows = if recovering {
+            1
+        } else {
+            window.map_or(super::PARALLEL_BATCH, |(_, w)| w.batch)
+        };
+        let retained = window.map_or(usize::MAX, |(_, w)| w.retained);
+        let window = window
+            .map(|(volume, w)| volume.try_clone().map(|file| (file, w)))
+            .transpose()?;
         let helper_payer = (!recovering).then_some(&**payer);
         let mut index = 0usize;
         while index < aliases.len() {
@@ -1520,6 +1604,7 @@ impl StagedWindowsAliases {
                         invalid("duplicate derived alias path"),
                     ));
                 }
+                let file = (rows.len() < retained).then_some(file);
                 rows.insert(entry.components.clone(), StagedAlias { entry, file });
             }
             if let Some(error) = stopped {
@@ -1546,6 +1631,7 @@ impl StagedWindowsAliases {
         }
         Ok(Self {
             rows,
+            window,
             pair: pair.clone(),
             source_pin: admission.source_inspection_sha256,
             input_digest,
@@ -1628,6 +1714,7 @@ impl StagedWindowsAliases {
         for (ordinal, staged) in self.rows.values_mut().enumerate() {
             (|| -> io::Result<()> {
             let entry = &mut staged.entry;
+            let file = staged.file.as_ref().ok_or_else(|| invalid("recovery alias lost its held handle"))?;
             let owner = input.object(entry.canonical_object_index)?;
             let canonical = owner.input();
             let target = File::options()
@@ -1643,15 +1730,15 @@ impl StagedWindowsAliases {
                 return Err(invalid("derived alias canonical link identity changed"));
             }
             let relative:Vec<u16>=entry.canonical_components.last().unwrap().encode_utf16().collect();
-            if recovering&&crate::reparse_native::capture(&staged.file)?.is_some(){
+            if recovering&&crate::reparse_native::capture(file)?.is_some(){
                 crate::windows_alias_native::verify_owned(&*held(handles, entry.parent_object_index, "parent directory")?,&target,
-                    &staged.file,entry.directory,&relative)?;
+                    file,entry.directory,&relative)?;
             }else{
                 input.before_mutation(0)?;
                 crate::windows_alias_native::install_fresh_owned(
                 &*held(handles, entry.parent_object_index, "parent directory")?,
                 &target,
-                &staged.file,
+                file,
                 entry.directory,
                 &entry
                     .canonical_components
@@ -1690,30 +1777,30 @@ impl StagedWindowsAliases {
                 named_streams: Vec::new(),
                 sparse: None,
             };
-            let before=recovering.then(||super::metadata_snapshot_with_limit(&staged.file,&expected,Some(maximum_row_bytes)));
+            let before=recovering.then(||super::metadata_snapshot_with_limit(file,&expected,Some(maximum_row_bytes)));
             if !recovering||!super::security_matches(&expected,before.as_ref().expect("recovery snapshot"),same)? {
                 input.before_mutation(expected.security.len() as u64)?;
                 super::cache_refresh::restore_acl_protection_with_limit(
-                &staged.file,
+                file,
                 &expected,
                 Some(maximum_row_bytes),
                 )?;
                 input.before_mutation(expected.security.len() as u64)?;
                 super::backup_security_with_limit(
-                &staged.file,
+                file,
                 expected.security,
                 Some(maximum_row_bytes),
                 )?;
             }
-            if !recovering||!super::basic_matches(&expected,&super::info(&staged.file,0,40)?) {
+            if !recovering||!super::basic_matches(&expected,&super::info(file,0,40)?) {
                 input.before_mutation(0)?;
-                super::basic(&staged.file, &expected)?;
+                super::basic(file, &expected)?;
             }
             if !entry.directory {
-                crate::verify_policy::flush_working_file(&staged.file)?;
+                crate::verify_policy::flush_working_file(file)?;
             }
             let actual = super::metadata_snapshot_with_limit(
-                &staged.file,
+                file,
                 &expected,
                 Some(maximum_row_bytes),
             );
@@ -1777,7 +1864,11 @@ impl StagedWindowsAliases {
             temporary: Option<&'a ConstructorSecurityViews>,
             parent: Option<&'a ParentOnce>,
         }
-        const RESTORE_BATCH: usize = super::PARALLEL_BATCH;
+        let restore_batch = self
+            .window
+            .as_ref()
+            .map_or(super::PARALLEL_BATCH, |(_, w)| w.batch);
+        let reopen = self.window.as_ref().map(|(file, _)| file);
         let maximum_row_bytes = self.maximum_row_bytes;
         let total = self.rows.len() as u64;
         let read_back = self.reads_back_restored_metadata();
@@ -1793,7 +1884,19 @@ impl StagedWindowsAliases {
             crate::verify_policy::checks_once() && crate::verify_policy::verifies_once();
         let restore_one = |link: &Link<'_>| -> io::Result<Option<Snapshot>> {
             let entry = &link.staged.entry;
-            let file = &link.staged.file;
+            let reopened;
+            let file = match &link.staged.file {
+                Some(file) => file,
+                None => {
+                    reopened = super::private_tree::object_handles::WindowedHandles::reopen_alias(
+                        reopen.ok_or_else(|| invalid("alias reopen volume absent"))?,
+                        entry.canonical_object_index,
+                        &entry.file_id_info,
+                        entry.directory,
+                    )?;
+                    &reopened
+                }
+            };
             let relative: Vec<u16> = entry
                 .canonical_components
                 .last()
@@ -1895,7 +1998,7 @@ impl StagedWindowsAliases {
         let mut done = 0u64;
         let mut rows = self.rows.values_mut();
         loop {
-            let mut batch: Vec<&mut StagedAlias> = rows.by_ref().take(RESTORE_BATCH).collect();
+            let mut batch: Vec<&mut StagedAlias> = rows.by_ref().take(restore_batch).collect();
             if batch.is_empty() {
                 break;
             }
@@ -2023,14 +2126,13 @@ impl StagedWindowsAliases {
         Ok(provisional_aliases)
     }
     pub(super) fn finish(mut self) -> io::Result<VerifiedWindowsAliases> {
-        // Each link's entry is kept, in the links' order, and the handle held
-        // on it is closed: on helper threads (`close_at_once`), which take
-        // the rows in order under a lock, so the entries are in the order
-        // they were in.
+        // Consume every entry, including ones whose handle was reopened
+        // only for the restoration pass. The iterator advances in order
+        // under a lock even when the remaining handles close in parallel.
         let mut entries = Vec::with_capacity(self.rows.len());
         super::close_at_once(
             Some(&*self.payer),
-            self.rows.into_values().map(|row| {
+            self.rows.into_values().filter_map(|row| {
                 entries.push(row.entry);
                 row.file
             }),

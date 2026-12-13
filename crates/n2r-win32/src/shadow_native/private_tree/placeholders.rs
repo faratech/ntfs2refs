@@ -57,7 +57,7 @@ const HANDED_TO_METADATA: u64 = u64::MAX - 1;
 /// What an open handle on the shadow takes beside the placeholder in this
 /// process's memory: the kernel's file object and context blocks and the
 /// handle table's entry. Charged with every open placeholder.
-const HANDLE_BYTES: u64 = 4096;
+pub(super) const HANDLE_BYTES: u64 = 4096;
 /// The least a record store in memory grows by at a time.
 const MEMORY_LOG_STEP: u64 = 1024 * 1024;
 /// The most streams a pass holds open at once where nothing else bounds
@@ -494,6 +494,31 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// An allocation made under the window lock cannot call back into this
+/// window's last-resort eviction. Give up idle handles here if the normal
+/// reservation already failed. Only the reservation is retried, never
+/// opening a file, reading a record, or checking an identity.
+fn reserve_in_window<T>(
+    mut reserve: impl FnMut() -> io::Result<T>,
+    mut close_idle: impl FnMut() -> io::Result<bool>,
+) -> io::Result<T> {
+    match reserve() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Other | io::ErrorKind::OutOfMemory
+            ) =>
+        {
+            if !close_idle()? {
+                return Err(error);
+            }
+            while close_idle()? {}
+            reserve()
+        }
+        result => result,
+    }
+}
+
 impl<'a> Parts<'a> {
     fn key_of(&self, key: Key) -> StreamKey {
         StreamKey {
@@ -587,7 +612,7 @@ impl<'a> Parts<'a> {
         if self.close_one(window)? && !spare {
             self.close_one(window)?;
         }
-        payer.reserve(bytes).map(Some)
+        reserve_in_window(|| payer.reserve(bytes), || self.close_one(window)).map(Some)
     }
 
     /// Closes the placeholder used longest ago that nothing holds, and
@@ -647,7 +672,7 @@ impl<'a> Parts<'a> {
                 key.object_index
             )));
         }
-        let state = read_record(&window.log, self.payer, offset).map_err(|error| {
+        let mut state = read_record(&window.log, self.payer, offset).map_err(|error| {
             let message = format!(
                 "private placeholder of object {}: reading its state from working storage \
                  failed: {error}",
@@ -657,7 +682,19 @@ impl<'a> Parts<'a> {
             io::Error::new(error.kind(), message)
         })?;
         let bytes = self.open_bytes(&state, key)?;
-        let lease = self.lease(window, bytes, true)?;
+        // Pay the state and its retained mappings before asking Windows
+        // for the handle. A failed native reopen still poisons the state.
+        let lease = self.lease(window, bytes, true).and_then(|lease| {
+            reserve_in_window(|| state.attach_resource(), || self.close_one(window))?;
+            Ok(lease)
+        }).map_err(|error| {
+            let message = format!(
+                "private placeholder of object {}, path {:?}: reserving the window and mapping before reopening by file ID failed: {error}",
+                key.object_index, state.path
+            );
+            window.failed.get_or_insert_with(|| message.clone());
+            io::Error::new(error.kind(), message)
+        })?;
         let file = match PrivatePlaceholder::reopen_by_id(
             state,
             &reopen.volume,
@@ -820,6 +857,11 @@ impl Placeholders {
 
     pub(super) fn len(&self) -> usize {
         self.keys.len()
+    }
+    /// The keys are sorted by object first, including objects whose only
+    /// placeholders are for named streams.
+    pub(super) fn object_count(&self) -> usize {
+        self.keys.chunk_by(|a, b| a.object == b.object).count()
     }
     pub(super) fn contains_key(&self, key: &StreamKey) -> bool {
         self.view().position(key).is_ok()
@@ -1405,7 +1447,7 @@ pub(super) struct Coordinates {
     stored: Option<super::paged_records::RecordFile>,
 }
 #[derive(Clone, Copy)]
-struct CoordinateEntry {
+pub(super) struct CoordinateEntry {
     object: u32,
     name: u32,
     start: u32,
@@ -1767,6 +1809,45 @@ impl Tails {
             self.entries[at].present = false;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn locked_window_reclaims_only_idle_handles_before_retrying_memory() {
+    let mut calls = 0;
+    let mut idle = 3;
+    let result = reserve_in_window(
+        || {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::other("short"))
+            } else {
+                Ok(42)
+            }
+        },
+        || {
+            if idle == 0 {
+                return Ok(false);
+            }
+            idle -= 1;
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!((result, calls, idle), (42, 2, 0));
+    let exhausted = reserve_in_window::<()>(|| Err(io::Error::other("still short")), || Ok(false));
+    assert_eq!(exhausted.unwrap_err().to_string(), "still short");
+    let close = reserve_in_window::<()>(
+        || Err(io::Error::other("short")),
+        || Err(io::Error::other("log failed")),
+    );
+    assert_eq!(close.unwrap_err().to_string(), "log failed");
+    let invalid = reserve_in_window::<()>(
+        || Err(invalid("damaged record")),
+        || panic!("invalid data is not memory pressure"),
+    );
+    assert_eq!(invalid.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    reserve_in_window(|| Ok(()), || panic!("no need to close")).unwrap();
 }
 
 #[cfg(test)]

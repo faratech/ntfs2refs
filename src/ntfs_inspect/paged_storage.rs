@@ -1686,8 +1686,7 @@ impl PagedMetadataRange {
             || pin.purpose == *b"N2RSCEN1"
             || pin.purpose == *b"N2RSLEG1"
             || pin.purpose == *b"N2RSBND1")
-            && footer.logical_bytes > u64::from(declared_chunk)
-            && u64::from(declared_chunk) <= scratch.budget().ram_bytes / 64;
+            && Self::use_both_slots(pin, scratch);
         // Both decoded slots were prepaid above, including the old/new overlap
         // on a miss. Namespace binary searches and cross-directory hard links
         // also alternate metadata chunks; retain their already-paid second
@@ -1722,9 +1721,41 @@ impl PagedMetadataRange {
         // Not to be held again by itself: the caller is done with it.
         self.held_again_after.set(u64::MAX);
     }
+    fn use_both_slots(pin: &SourcePagePin, scratch: &SourceScratch) -> bool {
+        pin.logical_bytes > u64::from(pin.chunk_bytes)
+            && u64::from(pin.chunk_bytes) <= scratch.budget().ram_bytes / 64
+    }
+    /// A fixed-width directory often alternates between its first page
+    /// (the MFT itself) and the current file. Its purpose differs from
+    /// the data's. Use the same two prepaid slots for those lookups.
+    pub(super) fn retain_directory_pair(&mut self) {
+        self.second_chunk_cache = Self::use_both_slots(&self.pin, &self._ram.scratch);
+    }
     #[cfg(test)]
     pub(crate) fn is_held_in_memory(&self) -> bool {
         self.held().is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn chunk_decodes(&self) -> u64 {
+        self.decodes.get()
+    }
+    /// Try the most recently decoded chunks under their existing lease.
+    /// No reads or reservations inside the visitor: it borrows the
+    /// decoded bytes, and a miss goes back to the ordinary checked reader.
+    pub(super) fn with_recent_chunks<T>(
+        &self,
+        mut visit: impl FnMut(u64, &[u8]) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let chunks = self.decoded.borrow();
+        for (ordinal, bytes) in chunks.recent.iter().chain(&chunks.previous) {
+            let offset = ordinal
+                .checked_mul(u64::from(self.pin.chunk_bytes))
+                .context("recent metadata chunk offset overflow")?;
+            if let Some(found) = visit(offset, bytes)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
     /// The store's bytes in memory, while they are held.
     fn held(&self) -> Option<n2r_win32::evict::Evictable<ResidentMetadataCache>> {

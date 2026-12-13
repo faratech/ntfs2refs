@@ -548,6 +548,16 @@ impl PagedInspection {
     pub(crate) fn metadata_scratch(&self) -> SourceScratch {
         self.scratch.clone()
     }
+    pub(crate) fn largest_file_wire_bytes(&self) -> u64 {
+        self.files.largest_wire_bytes()
+    }
+    pub(crate) fn with_leased_file<T>(
+        &self,
+        ordinal: u64,
+        read: impl FnOnce(&FileInventory) -> Result<T>,
+    ) -> Result<T> {
+        self.files.with_leased_row(ordinal, read)
+    }
     pub(crate) fn native_directory_sort(
         &self,
         directory: &super::SourceDirectoryHeader,

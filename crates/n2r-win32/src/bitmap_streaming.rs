@@ -4,7 +4,7 @@
 use crate::{
     attestation::IoctlQuery,
     bitmap_paging::{MORE_DATA, PageProof, page_input},
-    sha256_native::{Sha256, digest as sha256_digest},
+    sha256_native::BitmapHashes,
     stream_layout::GET_BITMAP,
 };
 use serde::{Deserialize, Serialize};
@@ -261,9 +261,7 @@ pub struct Collector {
     limits: Limits,
     previous_start: u64,
     previous: Vec<u8>,
-    data_hash: Option<Sha256>,
-    canonical_hash: Option<Sha256>,
-    transcript: Option<Sha256>,
+    hashes: Option<BitmapHashes>,
     finalized: Option<([u8; 32], [u8; 32], [u8; 32])>,
     pages: u64,
     returned: u64,
@@ -294,9 +292,7 @@ impl Collector {
             limits,
             previous_start: 0,
             previous: Vec::new(),
-            data_hash: Some(Sha256::new()?),
-            canonical_hash: Some(Sha256::new()?),
-            transcript: Some(Sha256::new()?),
+            hashes: Some(BitmapHashes::new(expected_clusters.div_ceil(8))?),
             finalized: None,
             pages: 0,
             returned: 0,
@@ -634,38 +630,32 @@ impl Collector {
             .bytes
             .get(16 + overlap..16 + count)
             .ok_or_else(|| bad("truncated bitmap coverage"))?;
-        let data_hash = self
-            .data_hash
-            .as_mut()
-            .ok_or_else(|| bad("streaming bitmap already finalized"))?;
-        let canonical_hash = self
-            .canonical_hash
-            .as_mut()
-            .ok_or_else(|| bad("streaming bitmap already finalized"))?;
-        let transcript = self
-            .transcript
-            .as_mut()
-            .ok_or_else(|| bad("streaming bitmap already finalized"))?;
-        if self.declared.is_none() {
-            canonical_hash.update(&[0; 8])?;
-            canonical_hash.update(&end.to_le_bytes())?;
+        let mut header = [0; 16];
+        let canonical_header: &[u8] = if self.declared.is_none() {
+            header[8..].copy_from_slice(&end.to_le_bytes());
             self.declared = Some(end);
-        }
-        data_hash.update(new_bytes)?;
-        canonical_hash.update(new_bytes)?;
+            &header
+        } else {
+            &[]
+        };
+        let page_sha256 = self
+            .hashes
+            .as_mut()
+            .ok_or_else(|| bad("streaming bitmap already finalized"))?
+            .push(
+                canonical_header,
+                new_bytes,
+                &query.input,
+                query.native_error,
+                &query.bytes,
+            )?;
         let proof = PageProof {
             input: query.input.clone(),
             response_header: query.bytes[..16].try_into().unwrap(),
             response_bytes: query.bytes.len(),
             native_error: query.native_error,
-            response_sha256: hex::encode(sha256_digest(&query.bytes)?),
+            response_sha256: hex::encode(page_sha256),
         };
-        // Fixed binary framing of actual request/response observations.
-        transcript.update(&(query.input.len() as u64).to_le_bytes())?;
-        transcript.update(&query.input)?;
-        transcript.update(&(query.bytes.len() as u64).to_le_bytes())?;
-        transcript.update(&query.native_error.unwrap_or(0).to_le_bytes())?;
-        transcript.update(&query.bytes)?;
         self.consume_bits(new_bytes, self.covered)?;
         on_page(&proof)?;
         self.previous.clear();
@@ -677,22 +667,12 @@ impl Collector {
         self.pages += 1;
         self.complete = covered_end == end;
         if self.complete {
-            let data_sha = self
-                .data_hash
-                .take()
-                .ok_or_else(|| bad("streaming bitmap data hash absent"))?
-                .finish()?;
-            let canonical_sha = self
-                .canonical_hash
-                .take()
-                .ok_or_else(|| bad("streaming bitmap canonical hash absent"))?
-                .finish()?;
-            let transcript_sha = self
-                .transcript
-                .take()
-                .ok_or_else(|| bad("streaming bitmap transcript hash absent"))?
-                .finish()?;
-            self.finalized = Some((data_sha, canonical_sha, transcript_sha));
+            self.finalized = Some(
+                self.hashes
+                    .take()
+                    .ok_or_else(|| bad("streaming bitmap hash state absent"))?
+                    .finish()?,
+            );
         }
         Ok(self.complete)
     }
@@ -745,6 +725,88 @@ pub fn capture(
         }
     }
     collector.finish()
+}
+
+#[test]
+fn overlap_is_in_the_transcript_and_each_page_but_counted_only_once_in_the_bitmap() -> io::Result<()>
+{
+    use sha2::{Digest, Sha256};
+
+    let mut template = [0; 16];
+    template[8] = 1;
+    let boundary = PAGE_DATA_BYTES as u64 * 8;
+    let end = boundary + 19;
+    let mut data = vec![0; PAGE_DATA_BYTES + 3];
+    data[PAGE_DATA_BYTES - 1..].copy_from_slice(&[0xf0, 0xff, 0xff, 0x07]);
+    let reply = |requested, actual: u64, content: &[u8], native_error| -> io::Result<IoctlQuery> {
+        let mut bytes = actual.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(end - actual).to_le_bytes());
+        bytes.extend_from_slice(content);
+        Ok(IoctlQuery {
+            code: GET_BITMAP,
+            input: page_input(&template, requested)?,
+            bytes,
+            native_error,
+        })
+    };
+    let first = reply(0, 0, &data[..PAGE_DATA_BYTES], Some(MORE_DATA))?;
+    let last = reply(boundary, boundary - 8, &data[PAGE_DATA_BYTES - 1..], None)?;
+    let limits = source_limits(end)?;
+    let mut collector = Collector::new(end, limits)?;
+    let mut transcript = Sha256::new();
+    let mut proofs = Vec::new();
+    for query in [&first, &last] {
+        collector.push(query, &template, &mut |proof| {
+            proofs.push(proof.response_sha256.clone());
+            Ok(())
+        })?;
+        transcript.update((query.input.len() as u64).to_le_bytes());
+        transcript.update(&query.input);
+        transcript.update((query.bytes.len() as u64).to_le_bytes());
+        transcript.update(query.native_error.unwrap_or(0).to_le_bytes());
+        transcript.update(&query.bytes);
+    }
+    let result = collector.finish()?;
+    let mut canonical = Sha256::new();
+    canonical.update([0; 8]);
+    canonical.update(end.to_le_bytes());
+    canonical.update(&data);
+    assert_eq!(result.allocated_clusters, 23);
+    assert_eq!(
+        result.allocated_ranges,
+        [ClusterRange {
+            starting_lcn: boundary - 4,
+            clusters: 23
+        }]
+    );
+    assert_eq!(
+        result.bitmap_data_sha256,
+        hex::encode(Sha256::digest(&data))
+    );
+    assert_eq!(
+        result.canonical_bitmap_sha256,
+        hex::encode(canonical.finalize())
+    );
+    assert_eq!(
+        result.page_transcript_sha256,
+        hex::encode(transcript.finalize())
+    );
+    assert_eq!(
+        proofs,
+        [&first, &last].map(|q| hex::encode(Sha256::digest(&q.bytes)))
+    );
+
+    let mut changed = last;
+    changed.bytes[16] ^= 1;
+    let mut collector = Collector::new(end, limits)?;
+    assert!(!collector.push(&first, &template, &mut |_| Ok(()))?);
+    assert!(
+        collector
+            .push(&changed, &template, &mut |_| Ok(()))
+            .is_err()
+    );
+    assert!(collector.finish().is_err());
+    Ok(())
 }
 
 /// Read-only observation of an actually routed dedicated data volume. Route

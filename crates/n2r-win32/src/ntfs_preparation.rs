@@ -251,15 +251,54 @@ fn filesystem_is_writable_ntfs(volume: &File) -> io::Result<()> {
 /// not: what its valid length holds. A query of the mounted volume; nothing
 /// is locked or changed.
 pub fn file_records(letter: char) -> io::Result<u64> {
+    require(letter.is_ascii_alphabetic(), "invalid NTFS drive letter")?;
     let volume = OpenOptions::new()
         .read(true)
         .share_mode(7)
         .open(format!("\\\\.\\{letter}:"))?;
-    let bytes = control(&volume, GET_NTFS_VOLUME_DATA, &[], 128)?;
+    records_in_volume_data(&control(&volume, GET_NTFS_VOLUME_DATA, &[], 512)?)
+}
+
+/// Use the same volume that discovery bound, including a numeric selection
+/// or a folder-mounted partition that does not have a drive letter.
+pub fn file_records_of(source: &crate::discovery::VolumeDiscovery) -> io::Result<u64> {
+    let device = ntfs_device(&source.volume_guid_path)?;
+    let volume = OpenOptions::new().read(true).share_mode(7).open(device)?;
+    let reply = control(&volume, GET_NTFS_VOLUME_DATA, &[], 512)?;
+    require(
+        u64_at(&reply, 0)? as u32 == source.volume_serial_low32,
+        "NTFS volume serial changed while counting MFT records",
+    )?;
+    records_in_volume_data(&reply)
+}
+
+fn ntfs_device(root: &str) -> io::Result<&str> {
+    crate::discovery::volume_guid(root)?;
+    root.strip_suffix('\\')
+        .ok_or_else(|| invalid("volume GUID root must end in a backslash"))
+}
+
+#[test]
+fn a_guid_root_opens_as_a_volume_without_a_drive_letter() {
+    let guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}";
+    assert_eq!(ntfs_device(&format!("{guid}\\")).unwrap(), guid);
+    for bad in [r"C:\Mount\", r"C:\", "", guid] {
+        assert!(ntfs_device(bad).is_err());
+    }
+}
+
+/// Count FILE slots from the NTFS volume reply. The WOF census and the
+/// working-space calculation must agree for both record widths.
+pub(crate) fn records_in_volume_data(bytes: &[u8]) -> io::Result<u64> {
     require(bytes.len() >= 64, "short NTFS volume data")?;
-    let record = u64::from(u32_at(&bytes, 48)?);
+    let record = u64::from(u32_at(bytes, 48)?);
     require(record != 0, "NTFS volume data has no file record size")?;
-    Ok(u64_at(&bytes, 56)? / record)
+    let valid = u64_at(bytes, 56)?;
+    require(
+        valid >= record && valid <= i64::MAX as u64,
+        "invalid NTFS MFT valid length",
+    )?;
+    Ok(valid / record)
 }
 
 fn geometry(volume: &File, binding: &GeneralDiskBinding) -> io::Result<VolumeGeometry> {

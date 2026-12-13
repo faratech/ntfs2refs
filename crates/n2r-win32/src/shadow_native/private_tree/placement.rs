@@ -193,6 +193,12 @@ struct Counters {
     evacuation_drift_replans: usize,
     deferred_drift_replans: usize,
     final_drift_replans: usize,
+    // A submitted move refused on a later cluster still consumes the
+    // submission and byte budgets. Never count it as a successful proof.
+    #[serde(skip_serializing_if = "zero_count")]
+    occupied_submissions: usize,
+    #[serde(skip_serializing_if = "zero_bytes")]
+    verified_prefix_bytes: u64,
     drift_replans_limit_per_phase: usize,
     // Kept at the progress/result top level, within the scalar-field reserve.
     #[serde(skip)]
@@ -201,6 +207,12 @@ struct Counters {
 
 fn zero_count(value: &usize) -> bool {
     *value == 0
+}
+
+impl Counters {
+    fn submissions(&self, verified: usize) -> usize {
+        verified.saturating_add(self.occupied_submissions)
+    }
 }
 /// Counts a verified move whose proof holds the mapping of its range only
 /// or defers retrieval verification to the end-of-placement complete check.
@@ -452,12 +464,37 @@ fn uncharge_move(tree: &mut PrivateTree, used: &mut u64, length: u64) {
     tree.placement_progress["pending"]["budget_charged"] = false.into();
 }
 
-/// The mover found a planned destination allocated in its own live capture
-/// of both views. That refusal precedes FSCTL_MOVE_FILE, poisoning and the
-/// submission count, so the step may be planned again from a fresh snapshot.
-/// Every other error, including any native one, stays fatal.
+/// A confirmed occupied destination, before a submission or after the
+/// mover has reconciled a refusal against the file's retrieval map.
 fn destination_drifted(error: &io::Error) -> bool {
     unwritten::OccupiedDestination::from_error(error).is_some()
+}
+
+fn account_drift(
+    tree: &mut PrivateTree,
+    counters: &mut Counters,
+    move_bytes: &mut u64,
+    error: &io::Error,
+    logical: u64,
+    destination: u64,
+    length: u64,
+) -> io::Result<u64> {
+    let drift = unwritten::OccupiedDestination::from_error(error)
+        .ok_or_else(|| invalid("missing placement refusal evidence"))?;
+    let prefix = drift.verified_bytes(logical, destination, length)?;
+    if drift.before_submission() {
+        uncharge_move(tree, move_bytes, length);
+    } else {
+        counters.occupied_submissions = counters
+            .occupied_submissions
+            .checked_add(1)
+            .ok_or_else(|| invalid("occupied submission count overflow"))?;
+        counters.verified_prefix_bytes = counters
+            .verified_prefix_bytes
+            .checked_add(prefix)
+            .ok_or_else(|| invalid("verified placement prefix overflow"))?;
+    }
+    Ok(prefix)
 }
 
 /// Bytes `value` adds to the saved document as one element of a top-level
@@ -1397,6 +1434,34 @@ struct Deferred {
     hole_end: u64,
 }
 
+impl Deferred {
+    /// A partially completed first placement is no longer a hole. Its
+    /// verified prefix stays in the file's tracked map through final checks.
+    fn suffix(self, prefix: u64) -> io::Result<Option<Self>> {
+        if !prefix.is_multiple_of(cluster())
+            || prefix > self.length
+            || self
+                .logical
+                .checked_add(self.length)
+                .is_none_or(|end| end > self.hole_end)
+        {
+            return Err(invalid("verified prefix outside the deferred hole"));
+        }
+        if prefix == self.length {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            logical: self.logical + prefix,
+            destination: self
+                .destination
+                .checked_add(prefix)
+                .ok_or_else(|| invalid("deferred destination overflow"))?,
+            length: self.length - prefix,
+            ..self
+        }))
+    }
+}
+
 /// The memory of an index of the placement, paid for as the index grows.
 ///
 /// The holes to allocate and the plan of deferred steps were each reserved
@@ -1495,7 +1560,7 @@ struct Wanted<'a> {
 }
 
 /// The unexecuted part of each hole in `steps`, in plan order.
-fn remaining_holes(steps: &[Deferred]) -> Vec<(usize, u64, u64)> {
+fn remaining_holes(steps: impl IntoIterator<Item = Deferred>) -> Vec<(usize, u64, u64)> {
     let mut holes: Vec<(usize, u64, u64)> = Vec::new();
     for step in steps {
         if holes
@@ -1763,9 +1828,8 @@ fn allocate_deferred(
     batch: Option<usize>,
 ) -> io::Result<()> {
     // Plan every deferred hole from one snapshot of both native views. If
-    // ReFS allocates a planned destination after it, the mover refuses that
-    // step before submission; the rest of the phase is then planned again
-    // from one fresh snapshot, a bounded number of times.
+    // ReFS takes a planned destination before or during a move, plan only
+    // the still-unmapped suffix from fresh views, a bounded number of times.
     let mut deferred_memory = if wanted.limits.resource {
         Some(StepMemory::new(
             wanted
@@ -1795,7 +1859,6 @@ fn allocate_deferred(
         Err(message) => return Err(refuse(tree, counters, message)),
     };
     counters.scratch_free_intervals = scratch.free.len();
-    let mut base_moves = evidence.len();
     // Holes a plan cut short did not take, planned before the next of
     // `holes`, the first not yet taken.
     let mut carry: Vec<(usize, u64, u64)> = Vec::new();
@@ -1819,14 +1882,13 @@ fn allocate_deferred(
             if chunk.is_empty() {
                 break;
             }
-            base_moves = evidence.len();
             let (steps, planned) = match plan_holes(
                 wanted,
                 &mut scratch,
                 &legacy,
                 &metadata,
                 &chunk,
-                base_moves,
+                counters.submissions(evidence.len()),
                 counters,
                 deferred_memory.as_mut(),
                 batch,
@@ -1934,11 +1996,24 @@ fn allocate_deferred(
                 let proof = match outcome {
                     rounds::Outcome::Moved(proof) => proof,
                     rounds::Outcome::Drifted(error) => {
-                        uncharge_move(tree, move_bytes, step.length);
+                        let prefix = account_drift(
+                            tree,
+                            counters,
+                            move_bytes,
+                            &error,
+                            step.logical,
+                            step.destination,
+                            step.length,
+                        )?;
+                        if prefix > 0 {
+                            drifts_since_progress = 0;
+                        }
                         if drifted.is_none() {
                             drifted = Some((step.index, first + at, error));
                         }
-                        rest.push(*step);
+                        if let Some(suffix) = step.suffix(prefix)? {
+                            rest.push(suffix);
+                        }
                         continue;
                     }
                     rounds::Outcome::NotRun => {
@@ -2001,8 +2076,7 @@ fn allocate_deferred(
                 counters.deferred_drift_replans += 1;
                 drifts_since_progress += 1;
                 rest.extend_from_slice(&deferred[next_step..]);
-                let remaining = remaining_holes(&rest);
-                drop(rest);
+                let remaining = remaining_holes(rest);
                 // Refresh views first on a single drift; only pay for a full
                 // volume flush if consecutive drifts persist.
                 if drifts_since_progress > 1 {
@@ -2010,15 +2084,14 @@ fn allocate_deferred(
                 }
                 (legacy, metadata) = views(tree, wanted.limits)?;
                 counters.phase_bitmap_snapshots += 1;
-                // Every move made was recorded: the budget used is the
-                // evidence's count.
+                // Completed proofs and submitted refusals both use slots.
                 deferred = match replan_holes(
                     wanted,
                     &legacy,
                     &metadata,
                     &mut scratch,
                     &remaining,
-                    evidence.len(),
+                    counters.submissions(evidence.len()),
                     counters,
                     deferred_memory.as_mut(),
                     batch,
@@ -2028,7 +2101,6 @@ fn allocate_deferred(
                     Err(message) => return Err(refuse(tree, counters, message)),
                 };
                 next_step = 0;
-                base_moves = evidence.len();
                 continue;
             }
             if !rest.is_empty() {
@@ -2079,7 +2151,18 @@ fn allocate_deferred(
             counters.move_evidence_reservation_bytes.into();
         let proof = match attempt {
             Err(error) if destination_drifted(&error) => {
-                uncharge_move(tree, move_bytes, step.length);
+                let prefix = account_drift(
+                    tree,
+                    counters,
+                    move_bytes,
+                    &error,
+                    step.logical,
+                    step.destination,
+                    step.length,
+                )?;
+                if prefix > 0 {
+                    drifts_since_progress = 0;
+                }
                 note_drift("deferred", step.index, next_step, &error);
                 if drifts_since_progress == MAX_DRIFT_REPLANS {
                     return Err(refuse(
@@ -2095,7 +2178,11 @@ fn allocate_deferred(
                 }
                 counters.deferred_drift_replans += 1;
                 drifts_since_progress += 1;
-                let remaining = remaining_holes(&deferred[next_step..]);
+                let remaining = remaining_holes(
+                    step.suffix(prefix)?
+                        .into_iter()
+                        .chain(deferred[next_step + 1..].iter().copied()),
+                );
                 // ReFS frees and allocates its own metadata at checkpoints:
                 // refresh views first on a single drift, and flush on
                 // consecutive drifts so the next views see the volume as it is now.
@@ -2110,7 +2197,7 @@ fn allocate_deferred(
                     &metadata,
                     &mut scratch,
                     &remaining,
-                    base_moves + next_step,
+                    counters.submissions(evidence.len()),
                     counters,
                     deferred_memory.as_mut(),
                     batch,
@@ -2122,7 +2209,6 @@ fn allocate_deferred(
                 if wanted.limits.resource {
                     deferred = planned;
                     next_step = 0;
-                    base_moves = evidence.len();
                 } else {
                     deferred.truncate(next_step);
                     deferred.extend(planned);
@@ -3572,13 +3658,16 @@ fn run_domain_inner(
             None,
             &counters,
         );
-        let Some(remaining) = max_moves.checked_sub(evidence.len()).filter(|v| *v > 0) else {
+        let Some(remaining) = max_moves
+            .checked_sub(counters.submissions(evidence.len()))
+            .filter(|v| *v > 0)
+        else {
             return Err(refuse(
                 tree,
                 &counters,
                 format!(
                     "no evacuation move budget: {} of {max_moves} submissions used",
-                    evidence.len()
+                    counters.submissions(evidence.len())
                 ),
             ));
         };
@@ -3819,9 +3908,17 @@ fn run_domain_inner(
                 let proof = match attempt {
                     // A destination found allocated before the move, or once the
                     // move failed (a run that verifies once reads it only then):
-                    // the mover left nothing moved and the file unpoisoned.
+                    // the mover has reconciled any prefix already moved.
                     Err(error) if destination_drifted(&error) => {
-                        uncharge_move(tree, &mut move_bytes, length);
+                        account_drift(
+                            tree,
+                            &mut counters,
+                            &mut move_bytes,
+                            &error,
+                            movement.logical_offset + offset,
+                            movement.destination_offset + offset,
+                            length,
+                        )?;
                         note_drift("evacuation", movement.file_index as usize, moved, &error);
                         if evacuation_stalls == MAX_DRIFT_REPLANS {
                             return Err(refuse(
@@ -4102,7 +4199,9 @@ fn run_domain_inner(
                     .as_ref()
                     .ok_or_else(|| invalid("desired runs at the placement cursor absent"))?
                     .1[cursor.1];
-                let used = evidence.len() + queue.len();
+                let used = counters
+                    .submissions(evidence.len())
+                    .saturating_add(queue.len());
                 let Some(remaining) = max_moves.checked_sub(used).filter(|v| *v > 0) else {
                     if queue.is_empty() {
                         return Err(refuse(
@@ -4110,7 +4209,7 @@ fn run_domain_inner(
                             &counters,
                             format!(
                                 "tree placement move budget exhausted: {} of {max_moves} submissions used",
-                                evidence.len()
+                                counters.submissions(evidence.len())
                             ),
                         ));
                     }
@@ -4230,7 +4329,15 @@ fn run_domain_inner(
                 let proof = match outcome {
                     rounds::Outcome::Moved(proof) => proof,
                     rounds::Outcome::Drifted(error) => {
-                        uncharge_move(tree, &mut move_bytes, piece.length);
+                        account_drift(
+                            tree,
+                            &mut counters,
+                            &mut move_bytes,
+                            &error,
+                            piece.logical,
+                            piece.physical,
+                            piece.length,
+                        )?;
                         if drifted.is_none() {
                             drifted = Some((piece.index, error));
                         }
@@ -4329,15 +4436,16 @@ fn run_domain_inner(
                 };
                 for run in runs {
                     loop {
-                        let Some(remaining) =
-                            max_moves.checked_sub(evidence.len()).filter(|v| *v > 0)
+                        let Some(remaining) = max_moves
+                            .checked_sub(counters.submissions(evidence.len()))
+                            .filter(|v| *v > 0)
                         else {
                             return Err(refuse(
                                 tree,
                                 &counters,
                                 format!(
                                     "tree placement move budget exhausted: {} of {max_moves} submissions used",
-                                    evidence.len()
+                                    counters.submissions(evidence.len())
                                 ),
                             ));
                         };
@@ -4407,7 +4515,15 @@ fn run_domain_inner(
                                     counters.move_evidence_reservation_bytes.into();
                                 let proof = match attempt {
                                     Err(error) if destination_drifted(&error) => {
-                                        uncharge_move(tree, &mut move_bytes, length);
+                                        account_drift(
+                                            tree,
+                                            &mut counters,
+                                            &mut move_bytes,
+                                            &error,
+                                            logical,
+                                            physical,
+                                            length,
+                                        )?;
                                         drifted = Some(error);
                                         break 'pieces;
                                     }
@@ -5229,6 +5345,62 @@ mod move_record_tests {
 #[cfg(test)]
 mod deferred_batch_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_deferred_move_replans_only_its_verified_unmapped_suffix() {
+        let unit = cluster();
+        let step = Deferred {
+            index: 44,
+            logical: 7 * unit,
+            destination: 9836 * unit,
+            length: 1428 * unit,
+            phase: DEFERRED_ORIGINAL,
+            hole_end: 1500 * unit,
+        };
+        let next = Deferred {
+            logical: 1435 * unit,
+            length: 65 * unit,
+            destination: 13_000 * unit,
+            phase: DEFERRED_SCRATCH,
+            ..step
+        };
+        let other = Deferred { index: 45, ..next };
+        for landed in [0, 1, 23, 1427, 1428] {
+            let prefix = landed * unit;
+            let suffix = step.suffix(prefix).unwrap();
+            if let Some(part) = suffix {
+                assert_eq!(part.logical, step.logical + prefix);
+                assert_eq!(part.destination, step.destination + prefix);
+                assert_eq!(part.length, step.length - prefix);
+            } else {
+                assert_eq!(prefix, step.length);
+            }
+            let expected = vec![
+                (44, step.logical + prefix, step.hole_end),
+                (45, next.logical, next.hole_end),
+            ];
+            assert_eq!(
+                remaining_holes(suffix.into_iter().chain([next, other])),
+                expected
+            );
+        }
+        assert!(remaining_holes(next.suffix(next.length).unwrap()).is_empty());
+        assert!(step.suffix(1).is_err());
+        assert!(step.suffix(step.length + unit).is_err());
+        assert!(
+            Deferred {
+                hole_end: 10 * unit,
+                ..step
+            }
+            .suffix(0)
+            .is_err()
+        );
+        let counters = Counters {
+            occupied_submissions: 3,
+            ..Counters::default()
+        };
+        assert_eq!(counters.submissions(5), 8);
+    }
 
     struct Rng(u64);
     impl Rng {

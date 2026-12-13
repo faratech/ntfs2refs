@@ -33,6 +33,9 @@ pub(super) struct OccupiedDestination {
     legacy_allocated: u64,
     metadata_allocated: u64,
     move_error: Option<String>,
+    // Only set after the complete post-failure retrieval map proved this
+    // contiguous prefix and every tracked placement was checked against it.
+    verified_clusters: u32,
 }
 
 impl std::fmt::Display for OccupiedDestination {
@@ -49,6 +52,11 @@ impl std::fmt::Display for OccupiedDestination {
         )?;
         if let Some(error) = &self.move_error {
             write!(f, ", FSCTL_MOVE_FILE failed: {error}")?;
+            write!(
+                f,
+                ", {} clusters verified at the destination",
+                self.verified_clusters
+            )?;
         }
         Ok(())
     }
@@ -66,6 +74,26 @@ impl OccupiedDestination {
 
     pub(super) fn before_submission(&self) -> bool {
         self.move_error.is_none()
+    }
+
+    pub(super) fn verified_bytes(
+        &self,
+        logical: u64,
+        destination: u64,
+        length: u64,
+    ) -> io::Result<u64> {
+        let unit = crate::target_cluster::bytes();
+        if self.vcn.checked_mul(unit) != Some(logical)
+            || self.request.starting_lcn.checked_mul(unit) != Some(destination)
+            || self.request.clusters.checked_mul(unit) != Some(length)
+            || u64::from(self.verified_clusters) > self.request.clusters
+            || (self.before_submission() && self.verified_clusters != 0)
+        {
+            return Err(invalid(&format!(
+                "placement refusal differs from the pending range: {self}"
+            )));
+        }
+        Ok(u64::from(self.verified_clusters) * unit)
     }
 }
 
@@ -1623,6 +1651,7 @@ impl PrivatePlaceholder {
                             legacy_allocated: legacy.allocated_clusters(),
                             metadata_allocated: metadata.allocated_clusters(),
                             move_error: move_error.map(ToString::to_string),
+                            verified_clusters: 0,
                         },
                     ));
                 }
@@ -1653,8 +1682,12 @@ impl PrivatePlaceholder {
             // If FSCTL_MOVE_FILE was rejected because the destination clusters
             // became occupied since the phase bitmap snapshot, return
             // ResourceBusy so the planner re-snapshots and re-plans.
-            if let Err(err) = capture_destination_windows(Some(move_error)) {
-                if OccupiedDestination::from_error(&err).is_some() {
+            if let Err(mut err) = capture_destination_windows(Some(move_error)) {
+                if err.kind() == io::ErrorKind::ResourceBusy
+                    && let Some(drift) = err
+                        .get_mut()
+                        .and_then(|cause| cause.downcast_mut::<OccupiedDestination>())
+                {
                     // The system moves a range cluster by cluster and may
                     // refuse it part of the way, when a later cluster's
                     // destination was taken: the clusters before it are then
@@ -1712,6 +1745,7 @@ impl PrivatePlaceholder {
                             );
                         }
                     }
+                    drift.verified_clusters = landed;
                     self.state.poisoned = false;
                     return Err(err);
                 }
@@ -2303,9 +2337,21 @@ mod occupied_destination_tests {
             legacy_allocated: 1,
             metadata_allocated: 2,
             move_error: None,
+            verified_clusters: 0,
         };
         assert!(occupied.before_submission());
+        let c = crate::target_cluster::bytes();
+        assert_eq!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).unwrap(), 0);
+        occupied.verified_clusters = 1;
+        assert!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).is_err());
         occupied.move_error = Some(io::Error::from_raw_os_error(112).to_string());
+        assert_eq!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).unwrap(), c);
+        assert!(occupied.verified_bytes(4 * c, 70 * c, 3 * c).is_err());
+        assert!(occupied.verified_bytes(5 * c, 71 * c, 3 * c).is_err());
+        assert!(occupied.verified_bytes(5 * c, 70 * c, 4 * c).is_err());
+        occupied.verified_clusters = 4;
+        assert!(occupied.verified_bytes(5 * c, 70 * c, 3 * c).is_err());
+        occupied.verified_clusters = 1;
         let refusal = io::Error::new(io::ErrorKind::ResourceBusy, occupied);
         let message = refusal.to_string();
         for expected in [

@@ -139,6 +139,90 @@ struct Window {
     reduced: std::collections::BTreeSet<usize>,
     order: BTreeMap<u64, usize>,
     clock: u64,
+    // Files which will receive a reparse point cannot use the ordinary
+    // file-ID reopen check once that point has been installed.
+    pins: Pins,
+    active: Option<Box<dyn report_memory::ReportMemoryLease>>,
+    extra: Option<(usize, Box<dyn std::any::Any + Send>)>,
+    touched: u64,
+}
+
+// The same kernel allowance as a placeholder, plus the Arc and the three
+// ordered maps (open, recency and reduced access).
+const SLOT_BYTES: u64 = super::placeholders::HANDLE_BYTES + 1024;
+
+#[derive(Default)]
+pub(super) struct Pins(BTreeMap<usize, Box<dyn report_memory::ReportMemoryLease>>);
+
+impl Pins {
+    pub(super) fn include(
+        &mut self,
+        index: usize,
+        payer: &dyn report_memory::ReportMemoryAccountant,
+    ) -> io::Result<()> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(index) {
+            // Also pay for the entry in this map and its lease.
+            slot.insert(payer.reserve(SLOT_BYTES + 1024 + payer.lease_heap_bytes())?);
+        }
+        Ok(())
+    }
+}
+
+impl Window {
+    fn close_oldest(&mut self) -> bool {
+        let Some((&used, &index)) = self.order.iter().find(|(_, index)| {
+            self.open
+                .get(index)
+                .is_some_and(|(file, _)| Arc::strong_count(file) == 1)
+        }) else {
+            return false;
+        };
+        self.order.remove(&used);
+        self.open.remove(&index);
+        self.reduced.remove(&index);
+        true
+    }
+}
+
+/// Registered on the constructor thread only. Workers hold the window
+/// through its mutex and can never have a borrowed file closed under them.
+pub(super) struct ExtraWindow {
+    window: std::sync::Weak<Mutex<Window>>,
+    minimum: usize,
+}
+
+impl crate::evict::Evict for ExtraWindow {
+    fn evict(&self) -> bool {
+        let Some(shared) = self.window.upgrade() else {
+            return false;
+        };
+        let Ok(mut window) = shared.try_lock() else {
+            return false;
+        };
+        if window.extra.is_none() {
+            return false;
+        }
+        while window.open.len() > self.minimum {
+            if !window.close_oldest() {
+                return false;
+            }
+        }
+        let lease = window.extra.take();
+        drop(window);
+        drop(lease);
+        true
+    }
+    fn last_used(&self) -> u64 {
+        self.window
+            .upgrade()
+            .and_then(|w| w.try_lock().ok().map(|v| v.touched))
+            .unwrap_or(u64::MAX)
+    }
+    fn is_held(&self) -> bool {
+        self.window
+            .upgrade()
+            .is_some_and(|w| w.try_lock().map_or(true, |v| v.extra.is_some()))
+    }
 }
 
 /// Whether a fresh metadata completion holds its file objects' handles with
@@ -162,7 +246,7 @@ pub(in crate::shadow_native) struct WindowedHandles {
     // `None` where nothing is closed.
     volume: Option<File>,
     limit: usize,
-    window: Mutex<Window>,
+    window: Arc<Mutex<Window>>,
     _memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
 }
 
@@ -197,9 +281,76 @@ impl WindowedHandles {
                 usize::MAX
             },
             volume,
-            window: Mutex::new(Window::default()),
+            window: Arc::new(Mutex::new(Window::default())),
             _memory: memory,
         })
+    }
+
+    /// Pay for the handles of a fresh constructor. The index is already
+    /// leased. One active batch and the reparse files are mandatory. Keep
+    /// more ordinary handles only when the ledger has room for them now.
+    /// A recovery has its own already-funded set of identity witnesses.
+    pub(super) fn fund_constructor(
+        &mut self,
+        objects: usize,
+        projected: usize,
+        pins: Pins,
+        payer: &dyn report_memory::ReportMemoryAccountant,
+    ) -> io::Result<Option<std::rc::Rc<ExtraWindow>>> {
+        if self.volume.is_none() || !self.entries.is_empty() {
+            return Err(invalid(
+                "metadata handle funding needs a fresh reopenable window",
+            ));
+        }
+        let ordinary = objects
+            .checked_sub(pins.0.len())
+            .ok_or_else(|| invalid("metadata pins exceed file count"))?;
+        let active = ordinary
+            .min(crate::shadow_native::PARALLEL_BATCH)
+            .min(self.limit.saturating_sub(pins.0.len()));
+        if pins.0.len() > self.limit || (ordinary != 0 && active == 0) {
+            return Err(invalid(
+                "metadata handle budget cannot retain the reparse files and an active file",
+            ));
+        }
+        let minimum = pins.0.len() + active;
+        let ceiling = objects.min(self.limit).min(projected.max(minimum));
+        let required = payer.reserve(active as u64 * SLOT_BYTES + payer.lease_heap_bytes())?;
+        let mut extra = ceiling - minimum;
+        let mut paid = None;
+        while extra > 0 {
+            let bytes = (extra as u64)
+                .checked_mul(SLOT_BYTES)
+                .ok_or_else(|| invalid("metadata window charge overflow"))?;
+            let lease = match crate::evict::pay_for_cache(bytes) {
+                crate::evict::CachePayment::Paid(lease) => Some(lease),
+                crate::evict::CachePayment::Refused => None,
+                crate::evict::CachePayment::NoLedger => payer
+                    .reserve_spare(bytes)
+                    .ok()
+                    .map(|lease| Box::new(lease) as Box<dyn std::any::Any + Send>),
+            };
+            if let Some(lease) = lease {
+                paid = Some((extra, lease));
+                break;
+            }
+            extra /= 2;
+        }
+        self.limit = minimum;
+        let mut window = self.window.lock().map_err(|_| poisoned())?;
+        window.pins = pins;
+        window.active = Some(required);
+        window.extra = paid;
+        window.touched = crate::evict::now();
+        if window.extra.is_none() {
+            return Ok(None);
+        }
+        let cache = std::rc::Rc::new(ExtraWindow {
+            window: Arc::downgrade(&self.window),
+            minimum,
+        });
+        crate::evict::register(&cache);
+        Ok(Some(cache))
     }
 
     pub(in crate::shadow_native) fn len(&self) -> usize {
@@ -210,9 +361,9 @@ impl WindowedHandles {
     /// close in parallel, just as the tree's directory anchors do. Keep
     /// the index, volume and memory lease alive until the workers join.
     pub(in crate::shadow_native) fn take_open(&mut self) -> impl Iterator<Item = File> + Send + '_ {
-        let window = self
+        let mut window = self
             .window
-            .get_mut()
+            .lock()
             .unwrap_or_else(|error| error.into_inner());
         window.order.clear();
         window.reduced.clear();
@@ -300,8 +451,8 @@ impl WindowedHandles {
             identity,
         });
         let narrow = self.narrow;
-        let window = self.window.get_mut().map_err(|_| poisoned())?;
-        Self::admit(window, self.limit, index, Arc::new(handle));
+        let mut window = self.window.lock().map_err(|_| poisoned())?;
+        Self::admit(&mut window, self.limit, index, Arc::new(handle))?;
         if narrow {
             // Taken with metadata rights alone: no data-write rights.
             window.reduced.insert(index);
@@ -311,29 +462,30 @@ impl WindowedHandles {
 
     /// Holds `file` open for `index`, closing those used longest ago that
     /// nothing holds where the window is full.
-    fn admit(window: &mut Window, limit: usize, index: usize, file: Arc<File>) {
+    fn admit(window: &mut Window, limit: usize, index: usize, file: Arc<File>) -> io::Result<()> {
+        let limit = limit + window.extra.as_ref().map_or(0, |(slots, _)| *slots);
+        window.touched = window.touched.max(crate::evict::now());
         while window.open.len() >= limit {
-            let chosen = window
-                .order
-                .iter()
-                .find(|(_, index)| {
-                    window
-                        .open
-                        .get(index)
-                        .is_some_and(|(file, _)| Arc::strong_count(file) == 1)
-                })
-                .map(|(&used, &index)| (used, index));
-            let Some((used, closed)) = chosen else {
+            if !window.close_oldest() {
+                if window.active.is_some() {
+                    return Err(invalid(&format!(
+                        "metadata handle of object {index}: all {limit} funded handles are in use"
+                    )));
+                }
                 break;
-            };
-            window.order.remove(&used);
-            window.open.remove(&closed);
-            window.reduced.remove(&closed);
+            }
         }
-        window.clock += 1;
-        let used = window.clock;
-        window.order.insert(used, index);
+        // Pinned handles never enter the eviction queue. A long prefix of
+        // reparse files must not be scanned again for every ordinary file.
+        let used = if window.pins.0.contains_key(&index) {
+            0
+        } else {
+            window.clock += 1;
+            window.order.insert(window.clock, index);
+            window.clock
+        };
         window.open.insert(index, (file, used));
+        Ok(())
     }
 
     /// The handle of object `index`, opened again by its file ID where it
@@ -344,13 +496,16 @@ impl WindowedHandles {
         };
         {
             let mut window = self.window.lock().map_err(|_| poisoned())?;
+            window.touched = window.touched.max(crate::evict::now());
             window.clock += 1;
             let clock = window.clock;
             if let Some((file, used)) = window.open.get_mut(&index) {
                 let file = Arc::clone(file);
-                let previous = std::mem::replace(used, clock);
-                window.order.remove(&previous);
-                window.order.insert(clock, index);
+                if *used != 0 {
+                    let previous = std::mem::replace(used, clock);
+                    window.order.remove(&previous);
+                    window.order.insert(clock, index);
+                }
                 return Ok(Some(HandleRef::Shared(file)));
             }
         }
@@ -362,7 +517,7 @@ impl WindowedHandles {
             // Another helper opened it meanwhile: its handle is kept.
             return Ok(Some(HandleRef::Shared(Arc::clone(open))));
         }
-        Self::admit(&mut window, self.limit, index, Arc::clone(&file));
+        Self::admit(&mut window, self.limit, index, Arc::clone(&file))?;
         if reduced {
             window.reduced.insert(index);
         }
@@ -457,7 +612,7 @@ impl WindowedHandles {
         }
         let file = Arc::new(file);
         let mut window = self.window.lock().map_err(|_| poisoned())?;
-        Self::admit(&mut window, self.limit, index, Arc::clone(&file));
+        Self::admit(&mut window, self.limit, index, Arc::clone(&file))?;
         Ok(Some(HandleRef::Shared(file)))
     }
 
@@ -633,6 +788,76 @@ fn poisoned() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_handles_step_down_and_lend_their_extra_slots_back_without_losing_pins() {
+        use crate::evict::Evict;
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let count = crate::shadow_native::PARALLEL_BATCH * 4;
+        let payer = Counted::with_limit(4 << 20);
+        let file = tempfile::tempfile().unwrap();
+        let mut files = WindowedHandles::new(
+            count,
+            Some(file.try_clone().unwrap()),
+            count,
+            Some(&payer),
+            true,
+        )
+        .unwrap();
+        let mut pins = Pins::default();
+        pins.include(0, &payer).unwrap();
+        pins.include(0, &payer).unwrap();
+        let cache = files
+            .fund_constructor(count, count, pins, &payer)
+            .unwrap()
+            .unwrap();
+        for index in 0..count {
+            files
+                .insert(index, file.try_clone().unwrap(), [index as u8; 24])
+                .unwrap();
+        }
+        let before = payer.held();
+        let open = files.window.lock().unwrap().open.len();
+        assert!(open > files.limit && open < count);
+        let held = files.held(count - 1).unwrap().unwrap();
+        assert!(cache.evict());
+        assert!(!cache.evict());
+        assert!(payer.held() < before);
+        {
+            let window = files.window.lock().unwrap();
+            assert_eq!(window.open.len(), files.limit);
+            assert!(window.reduced.contains(&0) && !window.order.values().any(|i| *i == 0));
+            assert!(window.open.contains_key(&0) && window.open.contains_key(&(count - 1)));
+            assert!(!window.open.contains_key(&1));
+        }
+        assert_eq!(files.identity(1).unwrap(), [1; 24]);
+        drop(held);
+        drop(files);
+        assert_eq!(payer.held(), 0);
+    }
+
+    #[test]
+    fn a_funded_window_never_discards_a_live_file_to_make_room() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let payer = Counted::with_limit(1 << 20);
+        let file = tempfile::tempfile().unwrap();
+        let mut files =
+            WindowedHandles::new(2, Some(file.try_clone().unwrap()), 1, Some(&payer), false)
+                .unwrap();
+        assert!(
+            files
+                .fund_constructor(2, 1, Pins::default(), &payer)
+                .unwrap()
+                .is_none()
+        );
+        files.insert(0, file.try_clone().unwrap(), [1; 24]).unwrap();
+        let held = files.held(0).unwrap().unwrap();
+        let mut window = files.window.lock().unwrap();
+        assert!(WindowedHandles::admit(&mut window, files.limit, 1, Arc::new(file)).is_err());
+        assert_eq!(window.open.len(), 1);
+        assert!(window.open.contains_key(&0));
+        drop(held);
+    }
 
     #[test]
     fn closing_drains_all_remaining_files_and_does_not_reopen_evicted_ones() {

@@ -57,7 +57,7 @@ const HANDED_TO_METADATA: u64 = u64::MAX - 1;
 /// What an open handle on the shadow takes beside the placeholder in this
 /// process's memory: the kernel's file object and context blocks and the
 /// handle table's entry. Charged with every open placeholder.
-const HANDLE_BYTES: u64 = 4096;
+pub(super) const HANDLE_BYTES: u64 = 4096;
 /// The least a record store in memory grows by at a time.
 const MEMORY_LOG_STEP: u64 = 1024 * 1024;
 /// The most streams a pass holds open at once where nothing else bounds

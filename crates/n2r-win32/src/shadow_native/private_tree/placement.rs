@@ -1542,21 +1542,23 @@ impl<'a> StepMemory<'a> {
     }
 }
 
-/// Owned ranges or moves in one section of a streamed evacuation's plan
-/// record.
+/// Owned ranges or moves in one section of an evacuation record.
 const PLAN_RECORD_PART: usize = 1024;
 
 /// The moves an evacuation plan made: its own list, or a list kept in
 /// working storage beyond the ceiling.
 enum PlannedMoves<'a> {
     Listed(resource::Evacuation),
-    Stored(paged_runs::Spilling<'a, shadow_evacuation::Move>),
+    Stored(
+        paged_runs::Spilling<'a, shadow_evacuation::Move>,
+        resource::StreamedEvacuation,
+    ),
 }
 impl PlannedMoves<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Listed(plan) => plan.moves.len(),
-            Self::Stored(moves) => moves.len(),
+            Self::Stored(moves, _) => moves.len(),
         }
     }
     fn get(&self, at: usize) -> io::Result<shadow_evacuation::Move> {
@@ -1566,8 +1568,106 @@ impl PlannedMoves<'_> {
                 .get(at)
                 .copied()
                 .ok_or_else(|| invalid("evacuation move index beyond its plan")),
-            Self::Stored(moves) => moves.get(at),
+            Self::Stored(moves, _) => moves.get(at),
         }
+    }
+
+    /// Finish recording every owner and movement before the caller submits
+    /// any move. A typed plan may fit in memory even when the JSON encoding
+    /// of its entire list would exhaust the ledger.
+    fn record_parts(
+        &self,
+        owners: &dyn shadow_evacuation::SourceStream,
+        owned_count: usize,
+        payer: &dyn report_memory::ReportMemoryAccountant,
+        evidence: &mut Evidence<'_>,
+    ) -> Result<(), String> {
+        let (legacy, metadata, evacuated, in_place, scanned, blocked) = match self {
+            Self::Listed(plan) => (
+                &plan.legacy_bitmap_sha256,
+                &plan.metadata_bitmap_sha256,
+                plan.evacuated_bytes,
+                plan.already_in_place_bytes,
+                plan.scanned_clusters,
+                plan.remaining_blocked_bytes,
+            ),
+            Self::Stored(moves, summary) => {
+                let plan = summary.plan;
+                if plan.moves != moves.len() || plan.owned_extents != owned_count {
+                    return Err("streamed evacuation plan and retained counts differ".into());
+                }
+                (
+                    &summary.legacy_bitmap_sha256,
+                    &summary.metadata_bitmap_sha256,
+                    plan.evacuated_bytes,
+                    plan.already_in_place_bytes,
+                    0,
+                    plan.remaining_blocked_bytes,
+                )
+            }
+        };
+        let mut batch = owned_count.max(self.len()).clamp(1, PLAN_RECORD_PART);
+        let _work = loop {
+            let bytes =
+                memory::placement_plan_record_bytes(2 * batch).map_err(|e| e.to_string())?;
+            if batch == 1 {
+                break payer.reserve(bytes).map_err(|error| {
+                    format!(
+                        "recording evacuation of {owned_count} extents with {} moves: {error}",
+                        self.len()
+                    )
+                })?;
+            }
+            if let Ok(lease) = payer.reserve_if_room(bytes) {
+                break lease;
+            }
+            batch /= 2;
+        };
+        evidence.charge(&serde_json::json!({
+            "strategy":"selective-user-blockers",
+            "initial_owned_range_count":owned_count,
+            "initial_owned_ranges_in_parts":true,
+            "evacuation_plan":{
+                "legacy_bitmap_sha256":legacy, "metadata_bitmap_sha256":metadata,
+                "evacuated_bytes":evacuated, "already_in_place_bytes":in_place,
+                "scanned_clusters":scanned, "move_count":self.len(), "moves_in_parts":true,
+                "remaining_blocked_bytes":blocked
+            }
+        }))?;
+        let mut part = Vec::with_capacity(batch.min(owned_count));
+        let mut seen = 0;
+        for extent in owners.extents().map_err(|e| e.to_string())? {
+            if seen == owned_count {
+                return Err("evacuation evidence has extra owned ranges".into());
+            }
+            part.push(extent.map_err(|e| e.to_string())?);
+            seen += 1;
+            if part.len() == batch {
+                evidence.charge(&serde_json::json!({"initial_owned_ranges_part":part}))?;
+                part.clear();
+            }
+        }
+        if seen != owned_count {
+            return Err(format!(
+                "evacuation evidence contains {seen} of {owned_count} owned ranges"
+            ));
+        }
+        if !part.is_empty() {
+            evidence.charge(&serde_json::json!({"initial_owned_ranges_part":part}))?;
+        }
+        drop(part);
+        for first in (0..self.len()).step_by(batch) {
+            let count = (self.len() - first).min(batch);
+            let rows = match self {
+                Self::Listed(plan) => std::borrow::Cow::Borrowed(&plan.moves[first..first + count]),
+                Self::Stored(moves, _) => moves.read(first, count).map_err(|e| e.to_string())?,
+            };
+            if rows.len() != count {
+                return Err(format!("evacuation evidence short at move {first}"));
+            }
+            evidence.charge(&serde_json::json!({"evacuation_moves_part":&*rows}))?;
+        }
+        Ok(())
     }
 }
 
@@ -3508,7 +3608,15 @@ fn run_domain_inner(
         } else {
             0
         };
-        let owned_paged = tracked > limits.desired && storage.is_some();
+        // The in-memory planner needs both lists at once. When they exceed
+        // the shared allowance, stream the owners and use the existing
+        // checked source runs. Recovery still constructs unfinished pieces.
+        let owned_slots = if paged || recovered.is_some() {
+            limits.desired
+        } else {
+            limits.desired.saturating_sub(avoid.len())
+        };
+        let owned_paged = tracked > owned_slots && storage.is_some();
         let streamed = paged || owned_paged;
         let _owned_memory = if limits.resource {
             if !owned_paged && tracked > limits.tracked {
@@ -3541,39 +3649,41 @@ fn run_domain_inner(
             && crate::verify_policy::places_once()
             && recovered.is_none();
         let mut eligible = Vec::new();
+        // Both a closed placeholder's state and a reopened file must prove
+        // logical order before the streamed planner reads physical order.
+        let mut add_owner = |index: usize, state: &unwritten::PlaceholderState| -> io::Result<()> {
+            let mut logical_end = 0;
+            for &(v, l, n) in state.tracked_mappings() {
+                let extent = shadow_evacuation::Extent {
+                    file_index: u32::try_from(index)
+                        .map_err(|_| invalid("placement slot exceeds planner identity"))?,
+                    logical_offset: cluster_span(v, n)?.0,
+                    physical_offset: cluster_span(l, n)?.0,
+                    length: u64::from(n) * cluster(),
+                };
+                if streamed && extent.logical_offset < logical_end {
+                    return Err(invalid(&format!(
+                        "tracked placement logical order differs for stream slot {index}, {}",
+                        state.path
+                    )));
+                }
+                logical_end = extent.logical_offset + extent.length;
+                if let Some(sorter) = owned_sorter.as_mut() {
+                    sorter.push(paged_runs::AvoidEntry {
+                        physical: extent.physical_offset,
+                        length: extent.length,
+                        logical: extent.logical_offset,
+                        slot: index as u64,
+                    })?;
+                } else {
+                    owned.push(extent);
+                }
+            }
+            Ok(())
+        };
         for index in &indexes {
             if skip_reopen_for_evacuation {
-                tree.with_state_by_slot(*index, |state| {
-                    let mut logical_end = 0;
-                    for &(v, l, n) in state.tracked_mappings() {
-                        let extent = shadow_evacuation::Extent {
-                            file_index: u32::try_from(*index)
-                                .map_err(|_| invalid("placement slot exceeds planner identity"))?,
-                            logical_offset: cluster_span(v, n)?.0,
-                            physical_offset: cluster_span(l, n)?.0,
-                            length: u64::from(n) * cluster(),
-                        };
-                        match owned_sorter.as_mut() {
-                            Some(sorter) => {
-                                if extent.logical_offset < logical_end {
-                                    return Err(invalid(&format!(
-                                        "tracked placement logical order differs for stream slot {index}, {}",
-                                        state.path
-                                    )));
-                                }
-                                logical_end = extent.logical_offset + extent.length;
-                                sorter.push(paged_runs::AvoidEntry {
-                                    physical: extent.physical_offset,
-                                    length: extent.length,
-                                    logical: extent.logical_offset,
-                                    slot: *index as u64,
-                                })?;
-                            }
-                            None => owned.push(extent),
-                        }
-                    }
-                    Ok(())
-                })?;
+                tree.with_state_by_slot(*index, |state| add_owner(*index, state))?;
                 if paged {
                     continue;
                 }
@@ -3594,37 +3704,7 @@ fn run_domain_inner(
             {
                 file.check_placements()?;
             }
-            let mut logical_end = 0;
-            for &(v, l, n) in file.tracked_mappings() {
-                let extent = shadow_evacuation::Extent {
-                    file_index: u32::try_from(*index)
-                        .map_err(|_| invalid("placement slot exceeds planner identity"))?,
-                    logical_offset: cluster_span(v, n)?.0,
-                    physical_offset: cluster_span(l, n)?.0,
-                    length: u64::from(n) * cluster(),
-                };
-                match owned_sorter.as_mut() {
-                    Some(sorter) => {
-                        // The listed plan holds each file's mappings to
-                        // logical order and no overlap; the streamed one
-                        // takes them as checked here.
-                        if extent.logical_offset < logical_end {
-                            return Err(invalid(&format!(
-                                "tracked placement logical order differs for stream slot {index}, {}",
-                                file.path
-                            )));
-                        }
-                        logical_end = extent.logical_offset + extent.length;
-                        sorter.push(paged_runs::AvoidEntry {
-                            physical: extent.physical_offset,
-                            length: extent.length,
-                            logical: extent.logical_offset,
-                            slot: *index as u64,
-                        })?;
-                    }
-                    None => owned.push(extent),
-                }
-            }
+            add_owner(*index, &file)?;
             if paged {
                 continue;
             }
@@ -3663,7 +3743,7 @@ fn run_domain_inner(
             counters.paged_tracked_mappings = counters.tracked_extents;
             paged_runs::note_paged(
                 "tracked shadow mappings",
-                limits.desired,
+                owned_slots,
                 counters.tracked_extents as u64,
             );
         }
@@ -3792,54 +3872,7 @@ fn run_domain_inner(
                     ),
                 ));
             }
-            // The plan record, complete before any evacuation move, is
-            // written in sections: its summary, then the owned ranges and
-            // the moves a part at a time.
-            let _plan_json_memory = payer
-                .as_deref()
-                .ok_or_else(|| invalid("evacuation JSON payer absent"))?
-                .reserve(memory::placement_plan_record_bytes(2 * PLAN_RECORD_PART)?)?;
-            let header = serde_json::json!({"strategy":"selective-user-blockers",
-                "initial_owned_range_count":counters.tracked_extents,
-                "initial_owned_ranges_in_parts":true,
-                "evacuation_plan":{"legacy_bitmap_sha256":streamed_plan.legacy_bitmap_sha256,
-                    "metadata_bitmap_sha256":streamed_plan.metadata_bitmap_sha256,
-                    "evacuated_bytes":plan.evacuated_bytes,
-                    "already_in_place_bytes":plan.already_in_place_bytes,
-                    "scanned_clusters":0,"move_count":plan.moves,"moves_in_parts":true,
-                    "remaining_blocked_bytes":plan.remaining_blocked_bytes}});
-            let recorded = (|| -> Result<(), String> {
-                let mut charge = |section: serde_json::Value| -> Result<(), String> {
-                    let charged = evidence.charge(&section);
-                    counters.placement_artifact_bytes = evidence.saved_bytes;
-                    charged
-                };
-                charge(header)?;
-                let mut part = Vec::new();
-                for extent in owners.extents().map_err(|e| e.to_string())? {
-                    part.push(extent.map_err(|e| e.to_string())?);
-                    if part.len() == PLAN_RECORD_PART {
-                        charge(serde_json::json!({"initial_owned_ranges_part":part}))?;
-                        part.clear();
-                    }
-                }
-                if !part.is_empty() {
-                    charge(serde_json::json!({"initial_owned_ranges_part":part}))?;
-                }
-                let mut first = 0;
-                while first < moves.len() {
-                    let part = moves
-                        .read(first, PLAN_RECORD_PART)
-                        .map_err(|e| e.to_string())?;
-                    first += part.len();
-                    charge(serde_json::json!({"evacuation_moves_part":&*part}))?;
-                }
-                Ok(())
-            })();
-            if let Err(message) = recorded {
-                return Err(refuse(tree, &counters, message));
-            }
-            PlannedMoves::Stored(moves)
+            PlannedMoves::Stored(moves, streamed_plan)
         } else {
             let evacuation = resource::evacuation(
                 &legacy,
@@ -3880,37 +3913,60 @@ fn run_domain_inner(
                     ));
                 }
             }
-            // The plan record is complete before any evacuation move, so its saved
-            // size is charged before native IO in this phase.
-            let plan_json_memory = if limits.resource {
-                let rows = owned
-                    .len()
-                    .checked_add(evacuation.moves.len())
-                    .ok_or_else(|| invalid("evacuation JSON count overflow"))?;
-                Some(
-                    payer
-                        .as_deref()
-                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?
-                        .reserve(memory::placement_plan_record_bytes(rows)?)?,
-                )
-            } else {
-                None
-            };
-            let plan_record = serde_json::json!({"strategy":"selective-user-blockers","initial_owned_ranges":owned,
-            "evacuation_plan":&*evacuation});
-            let charged = evidence.charge(&plan_record);
-            counters.placement_artifact_bytes = evidence.saved_bytes;
-            if let Err(message) = charged {
-                return Err(refuse(tree, &counters, message));
-            }
-            if limits.resource {
-                drop(plan_record);
-            } else {
-                parked.push(plan_record);
-            }
-            drop(plan_json_memory);
             PlannedMoves::Listed(evacuation)
         };
+        let rows = counters
+            .tracked_extents
+            .checked_add(planned.len())
+            .ok_or_else(|| invalid("evacuation JSON count overflow"))?;
+        let recorded = match &planned {
+            PlannedMoves::Listed(plan) if !limits.resource || rows <= PLAN_RECORD_PART => {
+                let _work = if limits.resource {
+                    Some(payer.as_deref()
+                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?
+                        .reserve(memory::placement_plan_record_bytes(rows)?)
+                        .map_err(|error| io::Error::new(error.kind(), format!(
+                            "recording {rows} rows of the shadow evacuation plan: {error}")))?)
+                } else {
+                    None
+                };
+                let record = serde_json::json!({"strategy":"selective-user-blockers",
+                    "initial_owned_ranges":owned, "evacuation_plan":&**plan});
+                let result = evidence.charge(&record);
+                if !limits.resource && result.is_ok() {
+                    parked.push(record);
+                }
+                result
+            }
+            _ => {
+                let paged_owners = owned_ranges.as_ref().map(paged_runs::Eligible);
+                let listed = paged_runs::Listed(&owned);
+                let owners: &dyn shadow_evacuation::SourceStream = match &paged_owners {
+                    Some(stream) => stream,
+                    None => &listed,
+                };
+                planned.record_parts(
+                    owners,
+                    counters.tracked_extents,
+                    payer
+                        .as_deref()
+                        .ok_or_else(|| invalid("evacuation JSON payer absent"))?,
+                    &mut evidence,
+                )
+            }
+        };
+        counters.placement_artifact_bytes = evidence.saved_bytes;
+        if let Err(message) = recorded {
+            return Err(refuse(
+                tree,
+                &counters,
+                format!("recording shadow evacuation before moves: {message}"),
+            ));
+        }
+        drop(owned_ranges);
+        drop(eligible);
+        drop(owned);
+        drop(_owned_memory);
         let move_count = planned.len();
         for moved in 0..move_count {
             let movement = planned.get(moved)?;
@@ -5078,7 +5134,7 @@ mod move_record_tests {
 
     /// What a sink is given: each record as the compact JSON it stores.
     #[derive(Default)]
-    struct Recorded(Vec<(&'static str, Vec<u8>)>);
+    struct Recorded(Vec<(&'static str, Vec<u8>)>, Option<usize>);
     impl PlacementEvidenceSink for Recorded {
         fn maximum_bytes(&self) -> u64 {
             u64::MAX
@@ -5087,6 +5143,9 @@ mod move_record_tests {
             Ok(())
         }
         fn push(&mut self, kind: &'static str, value: &serde_json::Value) -> io::Result<()> {
+            if self.1 == Some(self.0.len()) {
+                return Err(io::Error::other("injected placement section failure"));
+            }
             self.0.push((kind, serde_json::to_vec(value)?));
             Ok(())
         }
@@ -5097,6 +5156,163 @@ mod move_record_tests {
         fn finish(&mut self) -> io::Result<serde_json::Value> {
             Ok(serde_json::Value::Null)
         }
+    }
+
+    #[test]
+    fn resident_and_streamed_evacuation_records_agree_and_fit_a_small_lease() {
+        use super::super::paged_records::test_storage::Directory;
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let owners: Vec<_> = (0..2 * PLAN_RECORD_PART + 7)
+            .map(|i| shadow_evacuation::Extent {
+                file_index: i as u32,
+                logical_offset: 0,
+                physical_offset: i as u64 * cluster(),
+                length: cluster(),
+            })
+            .collect();
+        let movements: Vec<_> = owners
+            .iter()
+            .skip(5)
+            .map(|extent| shadow_evacuation::Move {
+                file_index: extent.file_index,
+                logical_offset: 0,
+                source_offset: extent.physical_offset,
+                destination_offset: extent.physical_offset + 8192 * cluster(),
+                length: cluster(),
+                starting_vcn: 0,
+                destination_lcn: extent.physical_offset / cluster() + 8192,
+                clusters: 1,
+            })
+            .collect();
+        let listed = PlannedMoves::Listed(resource::Evacuation::Legacy(shadow_evacuation::Plan {
+            legacy_bitmap_sha256: "a".repeat(64),
+            metadata_bitmap_sha256: "b".repeat(64),
+            evacuated_bytes: movements.len() as u64 * cluster(),
+            already_in_place_bytes: 5 * cluster(),
+            scanned_clusters: 0,
+            moves: movements.clone(),
+            remaining_blocked_bytes: 0,
+        }));
+        let directory = Directory::new("evacuation-plan");
+        let storage = directory.source();
+        let page_payer = Counted::with_limit(1 << 20);
+        let mut stored = paged_runs::Spilling::streamed(&*storage, &page_payer, "plan moves");
+        for movement in &movements {
+            stored.push(*movement).unwrap();
+        }
+        let streamed = PlannedMoves::Stored(
+            stored,
+            resource::StreamedEvacuation {
+                legacy_bitmap_sha256: "a".repeat(64),
+                metadata_bitmap_sha256: "b".repeat(64),
+                plan: shadow_evacuation::StreamedPlan {
+                    evacuated_bytes: movements.len() as u64 * cluster(),
+                    already_in_place_bytes: 5 * cluster(),
+                    remaining_blocked_bytes: 0,
+                    moves: movements.len(),
+                    owned_extents: owners.len(),
+                    owned_meeting_source: owners.len(),
+                },
+            },
+        );
+        // Force the part size down. This cannot even hold one default
+        // part, much less a JSON value for all the owned ranges and moves.
+        let payer = Counted::with_limit(1 << 20);
+        let mut outputs = Vec::new();
+        for plan in [&listed, &streamed] {
+            let mut sink = Recorded::default();
+            let mut evidence = Evidence::new(Some(&mut sink), usize::MAX);
+            plan.record_parts(
+                &paged_runs::Listed(&owners),
+                owners.len(),
+                &payer,
+                &mut evidence,
+            )
+            .unwrap();
+            let charged = evidence.saved_bytes;
+            drop(evidence);
+            assert_eq!(payer.held(), 0);
+            assert_eq!(
+                charged,
+                sink.0.iter().map(|(_, row)| row.len()).sum::<usize>()
+            );
+            outputs.push(sink.0);
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        let mut ranges = Vec::new();
+        let mut moves = Vec::new();
+        for (i, (kind, bytes)) in outputs[0].iter().enumerate() {
+            assert_eq!(*kind, "section");
+            let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if i == 0 {
+                assert_eq!(value["initial_owned_range_count"], owners.len());
+                assert_eq!(value["evacuation_plan"]["move_count"], movements.len());
+            } else if let Some(part) = value["initial_owned_ranges_part"].as_array() {
+                assert!(moves.is_empty() && part.len() < PLAN_RECORD_PART);
+                ranges.extend(part.iter().cloned());
+            } else {
+                let part = value["evacuation_moves_part"].as_array().unwrap();
+                assert!(part.len() < PLAN_RECORD_PART);
+                moves.extend(part.iter().cloned());
+            }
+        }
+        assert_eq!(
+            serde_json::Value::Array(ranges),
+            serde_json::to_value(&owners).unwrap()
+        );
+        assert_eq!(
+            serde_json::Value::Array(moves),
+            serde_json::to_value(&movements).unwrap()
+        );
+
+        for reported in [owners.len() - 1, owners.len() + 1] {
+            let mut sink = Recorded::default();
+            let mut evidence = Evidence::new(Some(&mut sink), usize::MAX);
+            assert!(
+                listed
+                    .record_parts(
+                        &paged_runs::Listed(&owners),
+                        reported,
+                        &payer,
+                        &mut evidence
+                    )
+                    .is_err()
+            );
+        }
+        let mut sink = Recorded::default();
+        let mut evidence = Evidence::new(Some(&mut sink), outputs[0][0].1.len());
+        let error = listed
+            .record_parts(
+                &paged_runs::Listed(&owners),
+                owners.len(),
+                &payer,
+                &mut evidence,
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("placement evidence budget exceeded"),
+            "{error}"
+        );
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(payer.held(), 0);
+
+        let last = outputs[0].len() - 1;
+        let mut sink = Recorded(Vec::new(), Some(last));
+        let mut evidence = Evidence::new(Some(&mut sink), usize::MAX);
+        let error = streamed
+            .record_parts(
+                &paged_runs::Listed(&owners),
+                owners.len(),
+                &payer,
+                &mut evidence,
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("injected placement section failure"),
+            "{error}"
+        );
+        assert_eq!(sink.0, outputs[0][..last]);
+        assert_eq!(payer.held(), 0);
     }
 
     fn resource(extents: usize, native_error: Option<i32>) -> resource::MoveProof {

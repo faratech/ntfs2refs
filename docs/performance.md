@@ -567,12 +567,32 @@ with one borrow per probe and 1,022 with one per search. Both searches
 reject an invalid intermediate record. The cold reader stays available
 after eviction.
 
+### Memory use with millions of files
+
 During shadow allocation, earlier jobs could retry a speculative batch
 for nearly every file. One 2 GiB run cut 1,973,348 batches in this step
 alone. The constructor now bases spare grants on the current allocation
 pass. If even the first file cannot be prepared ahead, it creates one
 round in order before trying again. The ordinary path still reads and
 checks every object, including a row that speculative decoding refused.
+
+The memory ledger reports reservations. These examples explain how to
+interpret them on a large tree.
+
+| Stage | What determines the reservation |
+|---|---|
+| Source observation | Both row directories are prepaid at full width. Where the record location, chunk count, row length and repeat flag fit together, each entry takes 8 bytes instead of 24. Two compact directories save about 61 MiB for two million objects. |
+| Payload supply | The plan lives on checked working pages. The current batch and any prefetched batch hold their own leases. A serial write pays for its actual data, path, stream name and the source check. |
+| Checking names | For short records a 32-way merge with 64 KiB pages reserves 10 MiB for readers. The output writer is paid separately. Long records or tighter page-count limits can require larger pages. If the preferred group does not fit, the merge takes fewer readers, down to two. |
+| Capturing the layout | Each expected content digest occupies 17 bytes, including the presence flag. The report still encodes the same hexadecimal strings and nulls. |
+| Verifying contents | Rows held in blocks stay immutable. Verification checks each known stream against its digest, and only mutable rows need storage for a retained copy. |
+
+If the constructor cannot reserve the working file for closed placeholders,
+it can hold records on separately paid memory pages. It retries working
+storage at the next page boundary. A file write failure or a damaged
+record still stops the run. Look for `placeholder records:` in the
+diagnostic log to distinguish a temporary reservation refusal from a
+persistent shortage.
 
 ### Choosing a VHDX path
 

@@ -246,7 +246,11 @@ impl RowsFileWriter {
             sink.emit()?;
         }
         let (chunks, bytes) = (sink.chunks, sink.bytes);
-        // The identities, after the rows, in records of the same form.
+        // Parent and hard-link lookups ask for these identities in
+        // arbitrary order. Keep them and their end record off the large
+        // JSON pages on either side. The measured bound already charges
+        // for a page per record, including both frame and index.
+        self.writer.end_record_group()?;
         let identity_record = add(first_record, u64::from(chunks))?;
         let mut identity_chunks = 0u32;
         for part in rows.chunks(identities_per_chunk(self.chunk_bytes)) {
@@ -278,6 +282,7 @@ impl RowsFileWriter {
             &key(block, END),
             &serde_json::to_vec(&end).map_err(io::Error::other)?,
         )?;
+        self.writer.end_record_group()?;
         self.records = add(
             self.records,
             u64::from(end.chunks) + u64::from(end.identity_chunks) + 1,
@@ -916,6 +921,61 @@ mod tests {
             assert!(json.contains(known));
             let other = json.replace(known, &format!("{known}x"));
             assert!(serde_json::from_str::<ObjectReport>(&other).is_err());
+        }
+    }
+
+    #[test]
+    fn identity_reads_skip_large_json_pages_without_spending_a_tight_page_budget() {
+        let blocks = [
+            [plain_row("file", 7, 12000)],
+            [plain_row("parent", 9, 12000)],
+        ];
+        for (limit, expected_pages) in [(1, 1), (65536, 4)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("walk.pages");
+            let budget = PageBudget {
+                max_page_bytes: 1 << 20,
+                max_file_bytes: 4 << 20,
+                max_pages: limit,
+                ..BUDGET
+            };
+            let mut writer = RowsFileWriter::new(&path, budget).unwrap();
+            for (i, block) in blocks.iter().enumerate() {
+                let bound = writer.measured_block_bound(block).unwrap();
+                let before = writer.projected_file_bytes().unwrap();
+                writer.set_file_limit(before + bound).unwrap();
+                writer.write_block(i as u64, block).unwrap();
+                assert!(writer.projected_file_bytes().unwrap() <= before + bound);
+            }
+            let summary = writer.finish().unwrap();
+            let mut reader =
+                RowsFileReader::open(&path, &summary.sha256, budget, summary.index).unwrap();
+            for i in [1, 0] {
+                let ids = reader.read_identities(i).unwrap();
+                assert_eq!(
+                    ids,
+                    [super::super::identity_of(&blocks[i as usize][0]).ok()]
+                );
+                let loaded = reader.reader.cached_page_body_bytes();
+                if limit > 1 {
+                    assert!(
+                        (1..1024).contains(&loaded),
+                        "identity and end pulled in {loaded} bytes"
+                    );
+                } else {
+                    assert!(
+                        loaded > 100_000,
+                        "the tight case should keep a single packed page"
+                    );
+                }
+            }
+            assert_eq!(reader.reader.page_count(), expected_pages);
+            for i in [0, 1] {
+                assert_eq!(
+                    json(&reader.read_block(i).unwrap()),
+                    json(&blocks[i as usize])
+                );
+            }
         }
     }
 

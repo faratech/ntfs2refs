@@ -676,6 +676,26 @@ impl Writer {
         self.last_key = Some(key.to_vec());
         Ok(())
     }
+    /// Separate records that are read independently. Keep normal packing
+    /// when the page count could run out before the byte or record limit.
+    /// Even a one-record page has a frame, an index entry, two lengths
+    /// and at least one payload byte. This only frames a page, not a
+    /// durability flush. The caller still pays for every frame it adds.
+    pub(crate) fn end_record_group(&mut self) -> io::Result<()> {
+        require(!self.poisoned, "metadata writer is poisoned")?;
+        let available = self.budget.max_file_bytes - Self::EMPTY_FILE_BYTES;
+        let most_pages = (available / (FRAME + INDEX + 8 + 1)).min(self.budget.max_records);
+        if self.budget.max_pages < most_pages
+            || available <= u64::from(self.budget.max_page_bytes) + INDEX
+        {
+            return Ok(());
+        }
+        let result = self.flush_page();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
     fn flush_page(&mut self) -> io::Result<()> {
         if self.pending == 0 {
             return Ok(());
@@ -1536,6 +1556,10 @@ impl Reader {
     }
     pub fn page_count(&self) -> u64 {
         self.pages
+    }
+    #[cfg(test)]
+    pub(crate) fn cached_page_body_bytes(&self) -> usize {
+        self.body.len()
     }
     pub fn byte_len(&self) -> u64 {
         self.snapshot.bytes

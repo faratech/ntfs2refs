@@ -1816,8 +1816,8 @@ impl Coordinates {
                 let mut bytes = Vec::new();
                 stored.read(start as u64, count, &mut bytes)?;
                 Ok(Cow::Owned(
-                    bytes
-                        .chunks_exact(COORDINATE_RECORD)
+                    coordinate_records(&bytes, count)?
+                        .iter()
                         .map(decode_piece)
                         .collect(),
                 ))
@@ -1859,10 +1859,9 @@ impl Coordinates {
             let count = left.min(stored.page_records());
             bytes.clear();
             stored.read(at, count as usize, &mut bytes)?;
+            let records = coordinate_records(&bytes, count as usize)?;
             if !found {
-                found = bytes
-                    .chunks_exact(COORDINATE_RECORD)
-                    .any(|record| test(&decode_piece(record)));
+                found = records.iter().any(|record| test(&decode_piece(record)));
             }
             at += count;
             left -= count;
@@ -1923,7 +1922,14 @@ fn encode_piece(piece: (u64, u64, u64)) -> [u8; COORDINATE_RECORD] {
     out[16..].copy_from_slice(&piece.2.to_le_bytes());
     out
 }
-fn decode_piece(bytes: &[u8]) -> (u64, u64, u64) {
+fn coordinate_records(bytes: &[u8], expected: usize) -> io::Result<&[[u8; COORDINATE_RECORD]]> {
+    let (records, trailing) = bytes.as_chunks::<COORDINATE_RECORD>();
+    if !trailing.is_empty() || records.len() != expected {
+        return Err(invalid("retained coordinate record coverage differs"));
+    }
+    Ok(records)
+}
+fn decode_piece(bytes: &[u8; COORDINATE_RECORD]) -> (u64, u64, u64) {
     let word = |at: usize| u64::from_le_bytes(bytes[at * 8..at * 8 + 8].try_into().unwrap());
     (word(0), word(1), word(2))
 }
@@ -2100,6 +2106,19 @@ mod coordinate_tests {
             }
         }
         coordinates.finish().unwrap();
+    }
+
+    #[test]
+    fn a_coordinate_page_requires_exactly_the_requested_complete_frames() {
+        let record = encode_piece((4096, 8192, 12288));
+        assert_eq!(
+            decode_piece(&coordinate_records(&record, 1).unwrap()[0]),
+            (4096, 8192, 12288)
+        );
+        assert!(coordinate_records(&record[..record.len() - 1], 1).is_err());
+        assert!(coordinate_records(&record, 0).is_err());
+        assert!(coordinate_records(&record, 2).is_err());
+        assert!(coordinate_records(&[], 0).unwrap().is_empty());
     }
 
     #[test]

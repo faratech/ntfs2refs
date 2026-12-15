@@ -7,6 +7,30 @@ will do.
 
 ## How a conversion is timed
 
+For total job time use the **`timing-job:` JSON record** on the error
+stream. Run with `--progress text` to capture the timings. The job clock
+starts at process entry and includes online inspection, optional live
+placement, setup and cleanup. For `vhdx` it also includes staging, the final
+read-only reopen, detachment and publication. A failed job has a nonzero
+`exit`. A clean exit alone cannot establish that a conversion completed,
+since declining a prompt is also a clean exit.
+
+| Field | Interpretation |
+|---|---|
+| `active_seconds` | Elapsed time minus the time waiting for answers. Use this for matched comparisons. |
+| `elapsed_seconds`, `user_wait_seconds` | Wall time and the part spent on user input. Each process of a restart has its own clock. Record restart delays separately. |
+| `device_read_bytes`, `device_write_bytes`, `logical_read_bytes` | Instrumented device and content operations. The process I/O totals cover other operations too. |
+| `image_copy_bytes`, `image_clone_bytes`, `image_verify_bytes` | Bytes transferred, cloned and checked by the image code. A cloned extent is a logical length. These counters are not physical media traffic. |
+| `page_loads`, `page_bytes`, `row_decodes`, `directory_lookups`, `full_directory_searches` | Working-page and index activity, including the fallback when a lookup cannot use a hint. |
+| `batch_cuts`, `evictions`, `peak_required_bytes`, `peak_reservations_bytes` | Batch and ledger pressure. Process memory and sampled handle counts are separate fields. |
+
+Keep `timing: TOTAL` for comparison of the original phases. It starts
+after some of the work a user waits for. On a merged-reference attempt with
+2,002,026 objects in a 2 GiB guest, optional file placement took 568.7 s
+before that total. The attempt stopped during payload planning and restored
+NTFS with an exact listing. It is a reliability case and cannot establish a
+conversion speedup.
+
 Every run prints, to its error stream, a `timing:` line for each phase and a
 `timing-steps:` line with the wall clock of each step, then the totals and
 `memory: the run set aside … MiB at its start (…); its reservations peaked at
@@ -535,6 +559,33 @@ their keys, using 4 KiB pages and no optional caches. It counted 23,392
 chunk decodes starting every search at the root and 256 reusing the
 decoded chunks. Asking for each record, FILE 0, then that record again
 took 454 decodes. These counts measure the work on those lookup sequences.
+
+## End-to-end optimization criteria
+
+The comparison reference is the release build of `541f55f7`. Keep the
+architecture, toolchain, machine, storage arrangement, available memory,
+fixture, verification settings and optional listing choices matched. For a
+standalone VHDX, the reference covers copying the original to private
+storage, attachment, the drive conversion, verification, detachment and
+publication. Timing only the drive command would omit the cost of making
+an independent image. The independent acceptance listing on each side is
+outside the job clock.
+
+Judge dedicated physical data disks, offline Windows, NTFS-hosted images
+and ReFS-hosted images independently. For each scenario, take the median
+of paired candidate/reference active-time ratios. Require three undisturbed
+pairs, or five when the spread of the times or ratios exceeds 10% of their
+median. The target in each route is a geometric mean ratio of at most
+0.70, with at most 0.90 for each of the large-volume and many-file
+families and no scenario over 1.05. These are targets. A missing family,
+an unmatched reference, a failed conversion or a differing independent
+listing cannot qualify a route. A sparse 10 TiB image exercises address
+and bitmap scaling. It does not measure ten terabytes of populated data.
+
+[The lab guide](../lab/README.md#comparing-complete-jobs) describes how to
+score saved trials. The calculator keeps virtual data disks in a separate
+lab series. Always report recovery qualification, memory-limit failures and
+restart overhead separately from the paired times.
 
 ## The cycle: checks and gates
 

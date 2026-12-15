@@ -1077,6 +1077,90 @@ comparison report, binary hashes, recovery output and boot evidence with hashes.
 Do not delete the reference baseline checkpoint: the second VM's disks depend
 on its parent chain. Ask before deleting `.lab` artifacts.
 
+## Standalone VHDX checks
+
+Run the guest scripts elevated in the isolated control OS with copies of
+the same build's `ntfs2refs.exe` and `lab-volume-manifest.exe`. Use fresh
+local directories for every attempt. The tests create their own disk and
+retain evidence. The generated files stay on disposable storage. No host
+disk number is an argument.
+
+```powershell
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case1 -ImageDirectory S:\input1 -OutputDirectory S:\output1 -Check -Diagnose -CompareListing -Siblings -Refusals
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case2 -ImageDirectory C:\images2 -Allocation fixed -Style MBR -Verify thorough -TargetCluster 65536
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case3 -ImageDirectory S:\images3 -SectorBytes 4096 -BlankTemplate S:\empty4kn.vhdx -TargetCluster 65536
+```
+
+For `-BlankTemplate`, supply a **new, detached, unpartitioned** VHDX with
+the selected sector geometry and capacity `PartitionMiB + 512` MiB. The
+script copies it before use. The default capacity is 2560 MiB. A native
+512-byte template is useful for `-SourceCluster 512` when the Windows
+formatter refuses small clusters on a 512e disk. `-FileCount` adds the
+lab's many-file workload and needs `Add-VolumeFeatures.ps1` beside the
+script. `-PayloadMiB` sets the length of the dense test file. Leave enough
+room in the partition for ReFS and in the guest for both images and scratch.
+
+The script hashes the detached input, converts a specific guest partition,
+requires an independent listing comparison and verifies geometry, detachment,
+the NTFS input hash and the job timing record. `-Refusals` adds a live
+attachment, a differencing image, an invalid serial, a missing partition,
+a path alias and an existing output. The generated input and its serial are
+recorded in `image.json`. To test a forced stop during direct export use
+`guest\Test-VhdxInterruption.ps1 -Tools S:\build -Source <original.vhdx>
+-Records <new-directory> -Partition <number> -Serial <XXXX-XXXX> -Restart`.
+Choose a fast job with aligned geometry on NTFS, so it takes the direct
+path. Add `-WindowsBootVolume` for the offline Windows fixture. The test
+holds the original to its hash, checks for detached temporary images and
+an absent output, then starts a new job and compares the listing.
+
+## Comparing complete jobs
+
+`Compare-ConversionJobs.ps1` reads saved evidence only. Each build JSON
+needs `tree` (Git tree ID), `converter` (SHA-256 of the executable),
+`toolchain` and `profile` (`release`). For a new copy-based image
+reference, the optional guest script `Measure-VhdxReferenceJob.ps1` takes
+`-FixtureRecords` from the image test, `-ReferenceTools` from the reference
+build and a new `-Records` folder on the same scratch host volume. It uses
+the same input file. Keep the lab isolated and preserve each trial's
+independent manifest report. A sample file with one pair is deliberately
+incomplete.
+
+```json
+{
+  "reference_build": "reference/build.json",
+  "candidate_build": "candidate/build.json",
+  "scenarios": [{
+    "route": "vhdx-ntfs",
+    "family": "many-files",
+    "name": "grouped",
+    "environment": "Win11 x64, NTFS, same storage and memory",
+    "workload": "same detached GPT image, partition 2, 4 KiB target",
+    "pairs": [{
+      "reference": "reference/first",
+      "candidate": "candidate/first",
+      "quiet": true,
+      "matched": true,
+      "unattended": true
+    }]
+  }]
+}
+```
+
+Run `lab\Compare-ConversionJobs.ps1 -Samples samples.json -Report result.json`.
+Each pair names two different trial folders. Set the three flags only for
+an undisturbed pair with matched fixture, hardware, options and no manual
+wait. The calculator rejects a reused folder or a sampled run. It uses
+the harness's wall time for the reference drive and the full file job's
+active time for the image reference. Candidate runs must have a successful
+`timing-job:` record, and both builds must pass the listing comparison.
+Use `large-volume` and `many-files` for each route. The routes are
+`physical-data` (requires an explicit `physical_disk` verdict),
+`offline-windows`, `vhdx-ntfs`, `vhdx-refs` and `lab-data`. The last one
+is reported separately and cannot qualify a physical disk. See the
+[performance criteria](../docs/performance.md#end-to-end-optimization-criteria).
+`lab\Test-ConversionJobComparison.ps1` tests the calculation on synthetic
+records without invoking the converter.
+
 ## Building a release
 
 `New-Release.ps1` builds the release of the version in `Cargo.toml` from a

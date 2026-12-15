@@ -8,8 +8,13 @@ param(
     [string]$OutputDirectory = $ImageDirectory,
     [ValidateSet('expandable','fixed')][string]$Allocation = 'expandable',
     [ValidateSet('GPT','MBR')][string]$Style = 'GPT',
+    [string]$BlankTemplate,
+    [ValidateSet(512,4096)][int]$SectorBytes = 512,
+    [int]$SourceCluster = 4096,
     [ValidateSet(4096,65536)][int]$TargetCluster = 4096,
-    [ValidateRange(1024,1048576)][int]$PartitionMiB = 2048,
+    [int64]$PartitionMiB = 2048,
+    [int]$PayloadMiB = 48,
+    [int]$FileCount = 0,
     [ValidateSet('fast','thorough')][string]$Verify = 'fast',
     [switch]$Siblings,
     [switch]$Check,
@@ -24,6 +29,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $converter = Join-Path $Tools 'ntfs2refs.exe'
 $manifest = Join-Path $Tools 'lab-volume-manifest.exe'
+if ($PartitionMiB -lt 1024 -or $PayloadMiB -lt 1 -or $FileCount -lt 0 -or $SourceCluster -lt $SectorBytes) { throw 'Inconsistent test geometry or content size' }
+if ($SectorBytes -eq 4096 -and !$BlankTemplate) { throw 'Use a new, detached 4Kn VHDX as -BlankTemplate' }
 if (!(Test-Path -LiteralPath $converter) -or !(Test-Path -LiteralPath $manifest)) { throw 'Missing converter or manifest tool' }
 foreach ($dir in @($Records, $ImageDirectory, $OutputDirectory) | Select-Object -Unique) {
     if ($dir -notmatch '^[A-Za-z]:\\[A-Za-z0-9_\\ -]+$' -or (Test-Path -LiteralPath $dir)) { throw "Expected a new local test directory at $dir" }
@@ -67,19 +74,25 @@ function Get-ImageRoot($Disk, $Number) {
 }
 
 $max = $PartitionMiB + 512
-$scriptPath = Join-Path $Records 'new-disk.txt'
-"create vdisk file=""$source"" maximum=$max type=$Allocation" | Set-Content -LiteralPath $scriptPath -Encoding Ascii
-& diskpart.exe /s $scriptPath | Out-File -LiteralPath (Join-Path $Records 'diskpart.out')
-if ($LASTEXITCODE -or !(Test-Path -LiteralPath $source)) { throw 'No new test image' }
+if ($BlankTemplate) {
+    if ((Get-DiskImage -ImagePath $BlankTemplate).Attached) { throw 'The blank template must be detached' }
+    [IO.File]::Copy($BlankTemplate, $source, $false)
+} else {
+    $scriptPath = Join-Path $Records 'new-disk.txt'
+    "create vdisk file=""$source"" maximum=$max type=$Allocation" | Set-Content -LiteralPath $scriptPath -Encoding Ascii
+    & diskpart.exe /s $scriptPath | Out-File -LiteralPath (Join-Path $Records 'diskpart.out')
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $source)) { throw 'No new test image' }
+}
 $null = Mount-DiskImage -ImagePath $source -NoDriveLetter -Access ReadWrite
 try {
     $disk = Get-ImageDisk $source
-    if ($disk.PartitionStyle -ne 'RAW' -or $disk.Size -ne ($max * 1MB)) { throw 'Expected a new empty VHDX' }
+    if ($disk.PartitionStyle -ne 'RAW' -or $disk.Size -ne ($max * 1MB) -or $disk.LogicalSectorSize -ne $SectorBytes) { throw 'Expected a new empty VHDX with the requested geometry' }
     $disk | Initialize-Disk -PartitionStyle $Style
     $disk = Get-ImageDisk $source
     $partition = $disk | New-Partition -Size ($PartitionMiB * 1MB) -AssignDriveLetter
     $number = $partition.PartitionNumber
-    $volume = $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'N2R_IMAGE' -Force -Confirm:$false
+    $volume = $partition | Format-Volume -FileSystem NTFS -AllocationUnitSize $SourceCluster -NewFileSystemLabel 'N2R_IMAGE' -Force -Confirm:$false
+    if ($volume.AllocationUnitSize -ne $SourceCluster) { throw 'NTFS cluster size differs' }
     $root = "$($volume.DriveLetter):\"
     if ($root -notmatch '^[A-Z]:\\$' -or (Get-Partition -DriveLetter $volume.DriveLetter).DiskNumber -ne $disk.Number) { throw 'Private NTFS mount missing' }
     $sample = Join-Path $root 'sample.bin'
@@ -91,9 +104,13 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $root 'empty.bin'), [byte[]]@())
     $large = [IO.File]::Create((Join-Path $root 'aligned.bin'))
     try {
-        for ($i = 0; $i -lt 48; $i++) { $large.Write($data, 0, 1MB) }
+        for ($i = 0; $i -lt $PayloadMiB; $i++) { $large.Write($data, 0, 1MB) }
         $large.Flush($true)
     } finally { $large.Dispose() }
+    if ($FileCount) {
+        $features = Join-Path $PSScriptRoot 'Add-VolumeFeatures.ps1'
+        & ([scriptblock]::Create([IO.File]::ReadAllText($features))) -Root $root -Features @('manyfiles') -FileCount $FileCount | Out-File (Join-Path $Records 'features.out')
+    }
     if ($Siblings) {
         $sibling = $disk | New-Partition -Size 128MB -AssignDriveLetter | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'N2R_SIBLING' -Force -Confirm:$false
         [IO.File]::WriteAllText("$($sibling.DriveLetter):\marker.txt", 'untouched')
@@ -117,7 +134,15 @@ function Confirm-Input([switch]$Published) {
 }
 if ($Refusals) {
     Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition',"$number",'--output',$source,'--check') 'same-path' -Refuse
-    Invoke-TestProgram $converter ($base + @('--check','--volume-serial','0000-0000')) 'wrong-serial' -Refuse
+    $otherSerial = if ($serial -eq '0000-0000') { '0000-0001' } else { '0000-0000' }
+    Invoke-TestProgram $converter ($base + @('--check','--volume-serial',$otherSerial)) 'wrong-serial' -Refuse
+    $child = Join-Path $ImageDirectory 'unsupported-child.vhdx'
+    $childScript = Join-Path $Records 'new-child.txt'
+    "create vdisk file=""$child"" parent=""$source""" | Set-Content -LiteralPath $childScript -Encoding Ascii
+    & diskpart.exe /s $childScript | Out-File -LiteralPath (Join-Path $Records 'child.out')
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $child)) { throw 'Could not create the differencing test image' }
+    Invoke-TestProgram $converter @('vhdx','--input',$child,'--partition',"$number",'--output',$output,'--check') 'differencing' -Refuse
+    Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition','8000','--output',$output,'--check') 'missing-partition' -Refuse
     Confirm-Input
 }
 if ($Check) {
@@ -150,4 +175,28 @@ if ($Refusals) {
     if ((Get-FileHash -LiteralPath $output).Hash -ne $saved) { throw 'Existing output changed' }
 }
 Confirm-Input -Published
+"Checking the converter's whole-job timing record"
+$clock = @(Get-Content -LiteralPath "$Records\convert.err" | Where-Object { $_ -like 'timing-job: *' } | ForEach-Object { $_.Substring(12) | ConvertFrom-Json })
+if ($clock.Count -ne 1 -or $clock[0].exit -ne 0 -or $clock[0].route -ne 'vhdx' -or $clock[0].active_seconds -le 0) { throw 'Missing complete VHDX job timing' }
+$comparisons = Get-Content -Raw -LiteralPath "$Records\report.json" | ConvertFrom-Json
+if ($comparisons.difference_count -ne 0) { throw 'External manifest comparison differs' }
+[ordered]@{
+    outcome = 'converted'
+    converter_sha256 = (Get-FileHash -LiteralPath $converter).Hash
+    listing_tool_sha256 = (Get-FileHash -LiteralPath $manifest).Hash
+    verify = $Verify
+    host_filesystem = (Get-Volume -DriveLetter $OutputDirectory[0]).FileSystem
+    input_sha256 = $original
+    source_cluster_bytes = $SourceCluster
+    target_cluster_bytes = $TargetCluster
+    sector_bytes = $SectorBytes
+    source_bytes = $fixture.capacity
+    output_bytes = (Get-Item -LiteralPath $output).Length
+    payload_mib = $PayloadMiB
+    file_count = $FileCount
+    manifest = [ordered]@{result = 'identical'; differences = $comparisons.difference_count; before = $comparisons.before_objects; after = $comparisons.after_objects}
+    input_unchanged = $true
+    output_detached = $true
+    timing = $clock[0]
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$Records\verdict.json" -Encoding UTF8
 "Independent output listing identical, original $original unchanged"

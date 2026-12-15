@@ -122,9 +122,14 @@ struct State {
     // The file is being written, and a file was made at all.
     writing: bool,
     made: bool,
+    // Even the slots alone exceed the walk's admitted RAM. Keep the
+    // working file current instead of competing with the reader caches.
+    stream_blocks: bool,
     // The source cannot create a spill file (for example its group was
-    // sealed). A shortage of space is retried at the next block or eviction.
+    // sealed). Temporary RAM and storage pressure can clear at the next block.
     refused: bool,
+    // Report the first refusal while the phase, path and cause are known.
+    reported_refusal: bool,
     // Writing or reading the file failed: every later use says so.
     failed: Option<String>,
     // Dropped after the rows and buffers they pay for.
@@ -266,6 +271,14 @@ impl State {
                     *next_spill_bound = Some(funded);
                     if let Err(error) = spill.extend(funded) {
                         if error.kind() == io::ErrorKind::StorageFull {
+                            if !self.reported_refusal {
+                                eprintln!(
+                                    "ReFS walk: block {number}, object {} could not reserve {funded} bytes in {}: {error}",
+                                    block.first,
+                                    spill.path().display()
+                                );
+                                self.reported_refusal = true;
+                            }
                             break;
                         }
                         return Err(error);
@@ -309,7 +322,18 @@ impl State {
         let mut spill = match self.source.create() {
             Ok(spill) => spill,
             Err(error) => {
-                self.refused = error.kind() != io::ErrorKind::StorageFull;
+                if !self.reported_refusal {
+                    eprintln!(
+                        "ReFS walk: could not create the rows file after {} objects ({:?}): {error}",
+                        self.count,
+                        error.kind()
+                    );
+                    self.reported_refusal = true;
+                }
+                self.refused = !matches!(
+                    error.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+                );
                 return Err(error);
             }
         };
@@ -596,6 +620,7 @@ impl Paged {
             bytes,
             held: Some(Arc::new(rows)),
         });
+        let spare = spare && !state.stream_blocks;
         // No memory to spare: the blocks go to the file now, before the
         // run's caches are pressed for the room the rows take. A file the
         // storage refuses leaves them where they are.
@@ -736,7 +761,9 @@ impl Rows {
                 file: OwnerOnly::new(FileState::None),
                 writing: false,
                 made: false,
+                stream_blocks: false,
                 refused: false,
+                reported_refusal: false,
                 failed: None,
                 _leases: vec![own],
             }),
@@ -754,6 +781,24 @@ impl Rows {
             store: Store::Paged(paged),
             directories: None,
         })
+    }
+
+    /// If even the row slots cannot fit, pay for the working file while
+    /// the query batches have yet to claim the remaining RAM. Its writer
+    /// is covered by STORE_BYTES. Only an actual write failure poisons
+    /// the store. A refused reservation still leaves the RAM path open.
+    pub(super) fn prepare_walk(&self, objects: usize, ram_bytes: u64) -> io::Result<()> {
+        let Store::Paged(paged) = &self.store else {
+            return Ok(());
+        };
+        let slot_bytes = std::mem::size_of::<ObjectReport>() as u64;
+        if objects as u64 > ram_bytes / slot_bytes {
+            let mut state = paged.lock()?;
+            state.stream_blocks = true;
+            let _ = state.make_file();
+            state.check()?;
+        }
+        Ok(())
     }
 
     pub(super) fn set_directory_pages(&mut self, directories: Option<directory_pages::Listing>) {
@@ -888,7 +933,7 @@ impl Rows {
             // kept in memory can still be given up later (`give_up`). Its
             // memory goes now only where there is none to spare.
             let written = state.write_held()?;
-            if !spare {
+            if !spare || state.stream_blocks {
                 drop(state.release_written(written));
             }
             state.finish_file()?;
@@ -1757,6 +1802,82 @@ mod tests {
                 .set_named_stream_logical_sha256(300, 0, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_oversized_walk_funds_its_file_before_the_first_batch_and_keeps_it_current() {
+        let mut walk = Walk::new();
+        let count = BLOCK_ROWS * 2 + 13;
+        let slots = count as u64 * std::mem::size_of::<ObjectReport>() as u64;
+        walk.rows.prepare_walk(count, slots).unwrap();
+        assert!(!walk.file(), "a walk that fits keeps the lazy file policy");
+        walk.rows.prepare_walk(count, slots - 1).unwrap();
+        assert!(walk.file());
+        walk.add(BLOCK_ROWS);
+        assert_eq!(walk.held(), walk.own());
+        assert!(walk.rows.is_spilled());
+        walk.add(count - BLOCK_ROWS);
+        walk.finish();
+        assert!(walk.payer.closed.load(Ordering::SeqCst));
+        assert_eq!(walk.held(), walk.own());
+        assert_eq!(text(&walk.rows), walk.expected);
+    }
+
+    #[test]
+    fn a_failed_writer_cannot_be_mistaken_for_a_temporary_create_refusal() {
+        let mut walk = Walk::new();
+        walk.rows = Rows::paged(
+            &walk.payer,
+            Box::new(Source {
+                path: walk.payer.directory.join("rows.pages"),
+                closed: Arc::clone(&walk.payer.closed),
+                quota: Arc::new(AtomicU64::new(0)),
+            }),
+        )
+        .unwrap();
+        let err = walk.rows.prepare_walk(1, 0).unwrap_err();
+        assert!(err.to_string().contains("test scratch quota exhausted"));
+        assert!(walk.inner().lock().unwrap().check().is_err());
+        assert!(!walk.inner().give_up());
+        assert!(!walk.payer.closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_temporary_registry_refusal_does_not_pin_all_later_rows() {
+        struct RefuseOnce {
+            refused: AtomicBool,
+            source: Box<dyn SpillSource>,
+        }
+        impl SpillSource for RefuseOnce {
+            fn create(&self) -> io::Result<Box<dyn SpillFile>> {
+                if !self.refused.swap(true, Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::OutOfMemory, "registry full"));
+                }
+                self.source.create()
+            }
+        }
+        for eviction in [false, true] {
+            let mut walk = Walk::new();
+            walk.rows = Rows::paged(
+                &walk.payer,
+                Box::new(RefuseOnce {
+                    refused: AtomicBool::new(false),
+                    source: walk.payer.spill_source().unwrap(),
+                }),
+            )
+            .unwrap();
+            walk.payer.spare.store(false, Ordering::SeqCst);
+            walk.add(BLOCK_ROWS);
+            assert!(!walk.file());
+            if eviction {
+                assert!(walk.inner().give_up());
+            }
+            walk.add(BLOCK_ROWS + 3);
+            assert!(walk.file());
+            walk.finish();
+            assert_eq!(walk.held(), walk.own());
+            assert_eq!(text(&walk.rows), walk.expected);
+        }
     }
 
     #[test]

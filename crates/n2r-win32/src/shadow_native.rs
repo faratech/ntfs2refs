@@ -1026,7 +1026,7 @@ fn volume_label_matches(
         Ok(actual == "n2r-retained-shadow".encode_utf16().collect::<Vec<_>>())
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     ProbeRoot,
     RestoreRootOnly,
@@ -7836,6 +7836,9 @@ fn run_role_content_domain_accounted(
             _ => Rows::with_exact_capacity(input.len())?,
         };
         let in_blocks = result.in_blocks();
+        if let Some(admission) = resource_admission {
+            result.prepare_walk(input.len(), admission.budget.ram_bytes)?;
+        }
         if let Some(memory) = &mut retained_memory {
             memory.observe_object_capacity(result.capacity())?;
         }
@@ -7886,11 +7889,13 @@ fn run_role_content_domain_accounted(
                 .transpose()
                 .map(|lease| (lease, peak))
                 .map_err(|error| {
-                    io::Error::other(format!(
+                    if !first {
+                        return error;
+                    }
+                    at_walk_object(item, io::Error::new(error.kind(), format!(
                         "native object row {}/{} query workspace {peak} bytes refused: {error}",
-                        start,
-                        input.len()
-                    ))
+                        start, input.len()
+                    )))
                 })
         };
         // Residual expectations given to batches gathered but not yet taken.
@@ -7903,7 +7908,16 @@ fn run_role_content_domain_accounted(
                 next..(next + BATCH).min(input.len()),
                 |index| input.object(index),
                 |owner, first| pay(next, &owner.input(), first),
-            )?;
+            )
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "walking ReFS for {mode:?}, object {next}/{}: {error}",
+                        input.len()
+                    ),
+                )
+            })?;
             let residuals = assign_residuals(
                 inline_residuals.as_deref_mut(),
                 &mut pending_residuals,

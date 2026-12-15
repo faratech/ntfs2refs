@@ -147,7 +147,13 @@ impl SpillSource for ArenaSpillSource {
         let permit = self
             .group
             .reserve_file(&path, INITIAL_RESERVATION)
-            .map_err(crate::artifact_arena::scratch_write_error)?;
+            .map_err(|error| {
+                let error = crate::artifact_arena::scratch_write_error(error);
+                io::Error::new(
+                    error.kind(),
+                    format!("reserving {}: {error}", path.display()),
+                )
+            })?;
         Ok(Box::new(ArenaSpillFile {
             permit,
             reserved: INITIAL_RESERVATION,

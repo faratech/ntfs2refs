@@ -20,6 +20,7 @@ pub(crate) struct Work<'a> {
     attachment: &'a Attachment<'a>,
     layout: Option<&'a ImageLayout>,
     scratch: &'a HostDirectory,
+    pending_output: Option<(&'a HostDirectory, u64)>,
     completed: Cell<bool>,
     pub(crate) export: Option<&'a Export<'a>>,
     listing: &'a RefCell<Option<(PathBuf, bool)>>,
@@ -51,9 +52,32 @@ impl Work<'_> {
     }
     pub(crate) fn check_room(&self, working: u64) -> Result<()> {
         let available = self.scratch.available()?;
+        let work = if let Some((directory, bytes)) = self.pending_output {
+            let shared = self.scratch.same_volume(directory);
+            let (work, output) = storage_needed(working, bytes, shared)?;
+            if shared {
+                println!(
+                    "Scratch and output share a host volume. The combined estimate is {work} bytes including {bytes} for the pending image."
+                );
+            } else {
+                println!(
+                    "The output on {} needs {bytes} bytes in addition to the working volume.",
+                    directory.path().display()
+                );
+            }
+            let free = directory.available()?;
+            ensure!(
+                output <= free,
+                "the output on {} needs {output} bytes with {free} available",
+                directory.path().display()
+            );
+            work
+        } else {
+            working
+        };
         ensure!(
-            working <= available,
-            "VHDX conversion needs an estimated {working} more working bytes on {}, with {available} free after image staging",
+            work <= available,
+            "VHDX conversion needs an estimated {work} more bytes on {}, with {available} free after staging",
             self.scratch.path().display()
         );
         Ok(())
@@ -64,6 +88,27 @@ impl Work<'_> {
     pub(crate) fn keep_listing(&self, run: PathBuf, marked: bool) {
         self.listing.replace(Some((run, marked)));
     }
+}
+
+fn storage_needed(working: u64, remaining: u64, shared: bool) -> Result<(u64, u64)> {
+    if shared {
+        Ok((
+            working
+                .checked_add(remaining)
+                .context("combined VHDX and scratch estimate overflow")?,
+            0,
+        ))
+    } else {
+        Ok((working, remaining))
+    }
+}
+
+#[test]
+fn one_host_volume_must_fit_both_the_output_and_working_storage() {
+    assert_eq!(storage_needed(11, 17, true).unwrap(), (28, 0));
+    assert_eq!(storage_needed(11, 17, false).unwrap(), (11, 17));
+    assert!(storage_needed(u64::MAX, 17, true).is_err());
+    assert_eq!(storage_needed(11, 0, true).unwrap(), (11, 0));
 }
 
 fn check_serial(args: &DriveArgs, selected: &PartitionSelection) -> Result<()> {
@@ -157,10 +202,29 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         && args.accept_plain.is_none()
     {
         println!("VHDX staging uses a private child and a fresh independent output.");
-        Some(Export::new(&input, output.directory(), layout))
+        Some(Export::new(&input, output.directory(), layout, &scratch))
     } else {
         None
     };
+    let checking_full_image = args.check
+        && (shape.fixed() || !args.verification_policy()?.is_fast() || args.recheck_everything);
+    let pending_output = destination.as_ref().and_then(|output| {
+        let dir = output.directory();
+        if checking_full_image && !input.can_clone_to(dir) || export.is_some() && shape.fixed() {
+            Some((dir, input.file_bytes()))
+        } else {
+            None
+        }
+    });
+    if let Some((dir, bytes)) = pending_output {
+        // Also covers a Windows boot volume, which has no online data-volume estimate.
+        let available = dir.available()?;
+        ensure!(
+            bytes <= available,
+            "the independent VHDX requires {bytes} bytes on {}, with {available} free",
+            dir.path().display()
+        );
+    }
     let private = if read_only || export.is_some() {
         input
             .working_child(&scratch)
@@ -208,6 +272,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             attachment: &attached,
             layout: layout.as_ref(),
             scratch: &scratch,
+            pending_output,
             completed: Cell::new(false),
             export: export.as_ref(),
             listing: &listing,
@@ -225,7 +290,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
     })();
     match result {
         Ok((0, true)) => {
-            let private = if let Some(export) = &export {
+            let mut private = if let Some(export) = &export {
                 private.discard()?;
                 export.finish()?
             } else {
@@ -239,14 +304,14 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
                 private.preserve_siblings(&input, layout)?;
                 perf::step("check independent output");
                 let code = verify(
-                    &private,
+                    &mut private,
                     layout,
                     paths.partition,
                     target_bytes,
                     listing.into_inner(),
                     windows_volume,
                 )?;
-                input.revalidate()?;
+                input.require_detached()?;
                 Ok(code)
             })();
             if !matches!(verified, Ok(0)) {
@@ -284,7 +349,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
 }
 
 fn verify(
-    private: &PrivateImage,
+    private: &mut PrivateImage,
     layout: &ImageLayout,
     partition: u32,
     bytes: u64,

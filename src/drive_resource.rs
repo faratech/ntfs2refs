@@ -321,10 +321,12 @@ pub(crate) fn convert_owned_with_provider_commitment(
         .max(working_provider_floor)
         .checked_add(working_provider_commitment)
         .context("provider and working-storage reserve overflow")?;
+    let image_commitment = export.map_or(0, |target| target.fixed_commitment());
     let usable = first
         .scratch_available_bytes
         .checked_sub(keep)
-        .context("working storage reserve underflow")?;
+        .and_then(|n| n.checked_sub(image_commitment))
+        .context("working storage cannot cover its reserve and any fixed VHDX allocation")?;
     let log_path = run.join("native-events.log");
     let log_ram = FilePreparationObserver::required_ram(&log_path)?;
     let mut observer = FilePreparationObserver::create(
@@ -429,6 +431,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
         available
             .scratch_available_bytes
             .checked_sub(keep)
+            .and_then(|n| n.checked_sub(image_commitment))
             .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
             .context("working storage no longer covers reserve")?,
     );

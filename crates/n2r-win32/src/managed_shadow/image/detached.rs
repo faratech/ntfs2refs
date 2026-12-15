@@ -27,7 +27,7 @@ impl<'a> Device<'a> {
         Self::attach(&source.file, &source.path, source.geometry(), false)
     }
     pub(super) fn output(target: &'a PrivateImage) -> io::Result<Self> {
-        if target.parent.is_some() {
+        if target.parent.is_some() || target.sealed.is_some() {
             return Err(invalid("image writes require an independent private disk"));
         }
         Self::attach(&target.file, &target.path, &target.geometry, true)

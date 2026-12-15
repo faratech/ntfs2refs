@@ -4,6 +4,8 @@ use super::{detached::Device, *};
 
 pub struct FreshImage {
     image: Option<PrivateImage>,
+    directory: HostDirectory,
+    free_floor: u64,
     extent: (u64, u64),
     opened: bool,
     checked: bool,
@@ -26,12 +28,25 @@ impl Drop for FreshImage {
 }
 
 impl FreshImage {
-    pub fn create(input: &Input, layout: &ImageLayout, dir: &HostDirectory) -> io::Result<Self> {
+    pub fn create(
+        input: &Input,
+        layout: &ImageLayout,
+        dir: &HostDirectory,
+        free_floor: u64,
+    ) -> io::Result<Self> {
         input.revalidate()?;
         layout.validate_image(input)?;
         let extent = layout.selected_extent()?;
         let path = dir.temporary("independent")?;
         let shape = input.geometry();
+        let directory = HostDirectory::open(dir.path())?;
+        if !directory.same_volume(dir) {
+            return Err(invalid("the VHDX output volume changed"));
+        }
+        directory.require_space(
+            if shape.fixed() { input.file_bytes() } else { 0 },
+            free_floor,
+        )?;
         let params = CREATE_VIRTUAL_DISK_PARAMETERS_0_1 {
             UniqueId: random_guid()?,
             MaximumSize: shape.bytes,
@@ -49,6 +64,8 @@ impl FreshImage {
         let image = provider::create(path, params, shape.fixed(), shape, false)?;
         Ok(Self {
             image: Some(image),
+            directory,
+            free_floor,
             extent,
             opened: false,
             checked: false,
@@ -78,6 +95,7 @@ impl FreshImage {
         self.opened = true;
         Ok(PartitionWriter {
             device,
+            growth: Growth::new(&self.directory, self.free_floor, &image.geometry)?,
             extent: self.extent,
             checked: &mut self.checked,
             written: blake3::Hasher::new(),
@@ -99,6 +117,7 @@ impl FreshImage {
         let mut source = Device::original(input)?;
         let image = self.owned()?;
         let mut output = Device::output(image)?;
+        let mut growth = Growth::new(&self.directory, self.free_floor, &image.geometry)?;
         let (at, length) = self.extent;
         let end = at
             .checked_add(length)
@@ -116,6 +135,7 @@ impl FreshImage {
                     .map_err(|e| context("reading guest layout from", &input.path, e))?;
                 written.update(data);
                 if !all_zero(data) {
+                    growth.charge(pos, n as u64)?;
                     output
                         .write(pos, data)
                         .map_err(|e| context("writing guest layout to", image.path(), e))?;
@@ -124,6 +144,7 @@ impl FreshImage {
             }
         }
         output.flush()?;
+        self.directory.require_space(0, self.free_floor)?;
         for (mut pos, limit) in sides {
             while pos < limit {
                 let n = (limit - pos).min(buf.len() as u64) as usize;
@@ -243,6 +264,7 @@ fn all_zero(data: &[u8]) -> bool {
 
 pub struct PartitionWriter<'a> {
     device: Device<'a>,
+    growth: Growth<'a>,
     extent: (u64, u64),
     checked: &'a mut bool,
     written: blake3::Hasher,
@@ -279,6 +301,7 @@ impl PartitionWriter<'_> {
         // A new file has no parent. Unwritten guest sectors are zero.
         // Even these sectors participate in the independent readback.
         if !all_zero(data) {
+            self.growth.charge(physical, data.len() as u64)?;
             self.device.write(physical, data)?;
         }
         record(&mut self.written, at, data);
@@ -290,6 +313,7 @@ impl PartitionWriter<'_> {
             return Err(invalid("missing or already flushed private ReFS partition"));
         }
         self.device.flush()?;
+        self.growth.directory.require_space(0, self.growth.floor)?;
         self.next = 0;
         self.reading = true;
         Ok(())
@@ -317,9 +341,89 @@ impl PartitionWriter<'_> {
     }
 }
 
+impl HostDirectory {
+    fn require_space(&self, needed: u64, floor: u64) -> io::Result<u64> {
+        let available = self.available()?;
+        let room=available.checked_sub(floor).filter(|n|*n>=needed).ok_or_else(||
+            io::Error::new(io::ErrorKind::StorageFull,format!("growing the independent VHDX on {} needs {needed} bytes beside the {floor}-byte working reserve, with {available} available",self.path.display())))?;
+        Ok(room)
+    }
+}
+
+// Charge only newly encountered virtual blocks in each ascending pass.
+// Refresh the observed free space after consuming at most a fraction of
+// it, with a bounded interval even when the host has ample free space.
+struct Growth<'a> {
+    directory: &'a HostDirectory,
+    floor: u64,
+    unit: Option<u64>,
+    next_block: u64,
+    credit: u64,
+}
+impl<'a> Growth<'a> {
+    fn new(directory: &'a HostDirectory, floor: u64, shape: &Geometry) -> io::Result<Self> {
+        let unit = (!shape.fixed()).then_some(u64::from(shape.block_bytes));
+        if unit.is_some_and(|n| !n.is_power_of_two()) {
+            return Err(invalid("VHDX block size is invalid"));
+        }
+        directory.require_space(0, floor)?;
+        Ok(Self {
+            directory,
+            floor,
+            unit,
+            next_block: 0,
+            credit: 0,
+        })
+    }
+    fn charge(&mut self, at: u64, len: u64) -> io::Result<()> {
+        let Some(unit) = self.unit else { return Ok(()) };
+        let (next, bytes) = block_growth(self.next_block, unit, at, len)?;
+        if self.credit < bytes {
+            let available = self.directory.require_space(bytes, self.floor)?;
+            self.credit = (available / 16).min(64 << 20).max(bytes);
+        }
+        self.credit -= bytes;
+        self.next_block = next;
+        Ok(())
+    }
+}
+fn block_growth(next: u64, unit: u64, at: u64, len: u64) -> io::Result<(u64, u64)> {
+    if len == 0 || !unit.is_power_of_two() {
+        return Err(invalid("invalid image growth extent"));
+    }
+    let end = at
+        .checked_add(len)
+        .ok_or_else(|| invalid("VHDX growth overflow"))?
+        .div_ceil(unit);
+    let blocks = end.saturating_sub(next.max(at / unit));
+    Ok((
+        end.max(next),
+        blocks
+            .checked_mul(unit)
+            .ok_or_else(|| invalid("VHDX block growth overflow"))?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_dynamic_output_only_pays_for_new_blocks_not_skipped_space() {
+        let unit = 1 << 20;
+        let (next, n) = block_growth(0, unit, 4096, 4096).unwrap();
+        assert_eq!((next, n), (1, unit));
+        assert_eq!(block_growth(next, unit, 8192, 4096).unwrap(), (1, 0));
+        assert_eq!(
+            block_growth(next, unit, unit - 4096, 8192).unwrap(),
+            (2, unit)
+        );
+        assert_eq!(
+            block_growth(2, unit, unit * 100, unit * 2).unwrap(),
+            (102, 2 * unit)
+        );
+        assert!(block_growth(0, unit, u64::MAX, 1).is_err());
+    }
+
     #[test]
     fn image_writer_checks_partition_offsets_order_and_alignment() {
         let extent = (1 << 20, 8192);

@@ -34,6 +34,7 @@ pub(crate) struct Export<'a> {
     input: &'a Input,
     directory: &'a HostDirectory,
     layout: &'a ImageLayout,
+    shared_volume: bool,
     ready: RefCell<Option<Ready>>,
 }
 
@@ -54,12 +55,24 @@ impl<'a> Export<'a> {
         input: &'a Input,
         directory: &'a HostDirectory,
         layout: &'a ImageLayout,
+        scratch: &HostDirectory,
     ) -> Self {
         Self {
             input,
             directory,
             layout,
+            shared_volume: directory.same_volume(scratch),
             ready: RefCell::new(None),
+        }
+    }
+    /// On the same volume, protect the fixed image's allocation from
+    /// the workspace budget until it is created. A dynamic image is
+    /// instead charged for its actual block growth as it is populated.
+    pub(crate) fn fixed_commitment(&self) -> u64 {
+        if self.input.geometry().fixed() && self.shared_volume {
+            self.input.file_bytes()
+        } else {
+            0
         }
     }
     pub(crate) fn prepare<O: PreparationObserver>(
@@ -106,6 +119,7 @@ impl<'a> Export<'a> {
         candidate: &mut ProtectedCapturedCandidate<'_>,
         context: &mut ResourceSourceContext,
         arena: &ArtifactArena,
+        floor: u64,
     ) -> Result<FreshImage> {
         let proof = candidate.protected_proof();
         let required = proof.scope().required();
@@ -118,7 +132,12 @@ impl<'a> Export<'a> {
         );
         self.input.revalidate()?;
         perf::step("create independent image");
-        let mut fresh = FreshImage::create(self.input, self.layout, self.directory)?;
+        let mut fresh = FreshImage::create(
+            self.input,
+            self.layout,
+            self.directory,
+            if self.shared_volume { floor } else { 0 },
+        )?;
         let path = fresh.path()?.to_owned();
         println!(
             "Writing the verified ReFS layout and all referenced data to {}.",

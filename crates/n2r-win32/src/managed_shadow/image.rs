@@ -256,6 +256,15 @@ impl Input {
     pub fn file_bytes(&self) -> u64 {
         self.length
     }
+    pub fn require_detached(&self) -> io::Result<()> {
+        self.revalidate()?;
+        if provider::inspect_standalone(&self.path)? != self.geometry {
+            return Err(invalid(
+                "VHDX input identity or geometry changed before publication",
+            ));
+        }
+        Ok(())
+    }
     pub fn revalidate(&self) -> io::Result<()> {
         self.dir.revalidate()?;
         let actual = backing(&self.path)?;
@@ -430,6 +439,7 @@ pub struct PrivateImage {
     parent: Option<File>,
     path: PathBuf,
     geometry: Geometry,
+    sealed: Option<(u64, u64)>,
 }
 impl PrivateImage {
     fn enroll(path: PathBuf, expected: Option<[u8; 24]>, geometry: Geometry) -> io::Result<Self> {
@@ -444,12 +454,16 @@ impl PrivateImage {
             path,
             geometry,
             parent: None,
+            sealed: None,
         })
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn attach(&self) -> io::Result<Attachment<'_>> {
+        if self.sealed.is_some() {
+            return Err(invalid("cannot reopen a sealed VHDX for changes"));
+        }
         provider::attach(
             &self.file,
             &self.path,
@@ -458,7 +472,24 @@ impl PrivateImage {
             self.parent.as_ref(),
         )
     }
-    pub fn verify_readonly(&self) -> io::Result<Attachment<'_>> {
+    pub fn verify_readonly(&mut self) -> io::Result<Attachment<'_>> {
+        // The provider's writable attachment is gone. Deny other writers
+        // throughout the final reopen, listing, detachment and host checks.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.path)
+            .map_err(|e| context("sealing the verified VHDX", &self.path, e))?;
+        attributes(&file)?;
+        if self.parent.is_some()
+            || file_storage::file_id_bytes(&file)? != file_storage::file_id_bytes(&self.file)?
+        {
+            return Err(invalid("final image must be the held independent VHDX"));
+        }
+        let md = file.metadata()?;
+        self.sealed = Some((md.len(), md.last_write_time()));
+        self.file = file;
         provider::attach(
             &self.file,
             &self.path,
@@ -478,7 +509,12 @@ impl PrivateImage {
             .open(&path)
             .map_err(|e| context("opening detached private VHDX for completion", &path, e))?;
         attributes(&held)?;
-        if file_storage::file_id_bytes(&held)? != id {
+        let metadata = held.metadata()?;
+        if file_storage::file_id_bytes(&held)? != id
+            || self
+                .sealed
+                .is_some_and(|state| state != (metadata.len(), metadata.last_write_time()))
+        {
             return Err(invalid("detached image identity changed"));
         }
         Ok((held, path))
@@ -489,7 +525,10 @@ impl PrivateImage {
             .map_err(|e| context("retiring temporary VHDX", &path, e))
     }
     pub fn publish(self, destination: &Destination) -> io::Result<()> {
-        if self.path.parent() != Some(destination.dir.path()) || self.geometry.kind == 4 {
+        if self.path.parent() != Some(destination.dir.path())
+            || self.geometry.kind == 4
+            || self.sealed.is_none()
+        {
             return Err(invalid(
                 "only a standalone VHDX in the output directory can be published",
             ));

@@ -1813,7 +1813,12 @@ where
                 )?;
             }
             let maps = crate::general_reconstruct::fast_verification::v4_maps::comparator::ImageMaps::capture(&proof,&expected)?;
-            let image = export.materialize(&mut candidate, &mut context, &arena)?;
+            let image = export.materialize(
+                &mut candidate,
+                &mut context,
+                &arena,
+                request.minimum_free_bytes,
+            )?;
             candidate.revalidate(&mut context, &mut shadow, &mut events)?;
             expected.revalidate()?;
             domain.revalidate_layout_only()?;

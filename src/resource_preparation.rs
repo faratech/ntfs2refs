@@ -297,6 +297,9 @@ pub(crate) struct PreShadow<'a> {
     pub projection_wire_bytes: u64,
 }
 pub(crate) trait PreparationObserver {
+    fn private_image(&self) -> bool {
+        false
+    }
     fn capped_arena_ram(&self) -> Option<u64> {
         None
     }
@@ -681,7 +684,7 @@ where
         &serde_json::json!({"kind":"resource-preparation-cancellation-anchor",
         "intent":early_guard.pin(),"source_payload_writes_authorized":false}),
     )?;
-    {
+    if !events.observer.private_image() {
         let pin = early_guard.pin();
         // The way back below names both; the two on their own only explain.
         if crate::explain::on() {
@@ -995,8 +998,9 @@ where
                 &locator_group,
                 output,
             )?)
-        } else if request.pair.source.layout_profile
-            == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
+        } else if !events.observer.private_image()
+            && request.pair.source.layout_profile
+                == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
             && request.verification_policy == VerificationPolicy::ExtentIdentityV1
             && request.marker_use == MarkerStorageUse::QualifiedProduction
         {

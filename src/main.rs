@@ -41,6 +41,8 @@ struct Cli {
 /// `archive/hidden-routes` keeps them.
 #[derive(Subcommand)]
 enum Command {
+    /// Convert one partition of a detached VHDX into a new, independent image.
+    Vhdx(Box<ntfs2refs::drive_cli::image::ImageArgs>),
     /// Print, as JSON, what this executable admits, refuses and does not carry over.
     Capabilities,
     /// Install the newest release in this executable's folder, once its
@@ -115,6 +117,9 @@ fn run(started: std::time::Instant) -> Result<u8> {
         .command
         .context("use --list, --drive, or a subcommand")?
     {
+        Command::Vhdx(args) => {
+            return timed_job(started, args.route(), || args.run());
+        }
         Command::Update { check, force } => {
             return ntfs2refs::update::run(ntfs2refs::update::Request { check, force });
         }
@@ -146,6 +151,8 @@ fn run(started: std::time::Instant) -> Result<u8> {
                     "refs_metadata_builder": "windows",
                     "raw_refs_writes": ["trust-label patch on the temporary shadow"],
                     "conversion_routes": [
+                        {"route": "standalone-vhdx", "option": "vhdx", "in_help": true,
+                         "status": "detached fixed or dynamic VHDX, local NTFS or ReFS, explicit partition, new independent output; input held read-only; never attach both copies of the same disk at once"},
                         {"route": "dedicated-data-volume", "option": "--drive", "in_help": true,
                          "status": "the default route; what the lab showed of it is in docs/feature-matrix.md and docs/recovery-matrix.md"},
                         {"route": "windows-boot-volume", "option": "--windows-boot-volume", "in_help": true,

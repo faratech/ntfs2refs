@@ -8,6 +8,38 @@ fn cli(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn standalone_image_requires_an_explicit_partition_and_new_destination() {
+    let help = cli(&["vhdx", "--help"]);
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    for option in [
+        "--input",
+        "--output",
+        "--partition",
+        "--check",
+        "--diagnose",
+        "--verify",
+        "--windows-boot-volume",
+    ] {
+        assert!(text.contains(option), "{text}");
+    }
+    for invalid in [
+        vec!["--output", r"C:\out.vhdx"],
+        vec!["--partition", "1"],
+        vec!["--partition", "0", "--check"],
+        vec!["--partition", "1", "--drive", "D", "--check"],
+        vec!["--partition", "1", "--check", "--diagnose"],
+        vec!["--partition", "1", "--diagnose", "--minimize-scratch"],
+        vec!["--partition", "1", "--yes", "--output", r"C:\out.vhdx"],
+        vec!["--partition", "1", "--check", "--recover", r"C:\run"],
+    ] {
+        let mut args = vec!["vhdx", "--input", r"C:\sample.vhdx"];
+        args.extend(invalid);
+        assert_eq!(cli(&args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn capabilities_report_what_the_executable_enforces() {
     let capabilities: Value = serde_json::from_slice(&cli(&["capabilities"]).stdout).unwrap();
     assert_eq!(capabilities["schema_version"], 5);
@@ -324,7 +356,7 @@ fn help_lists_the_product_and_capabilities_names_what_it_leaves_out() {
         .take_while(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(listed, ["capabilities", "update", "help"], "{help}");
+    assert_eq!(listed, ["vhdx", "capabilities", "update", "help"], "{help}");
     for option in [
         "--list",
         "--drive",

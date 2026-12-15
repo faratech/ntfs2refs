@@ -35,6 +35,7 @@ pub(crate) struct FilePreparationObserver {
     parent_public_resources: Option<resume_origin::ParentPublicResources>,
     durable_preparation_cancellation: bool,
     preparation_pin: Option<early_guard::GuardPin>,
+    private_image: bool,
     winre: Option<(crate::running_windows::RecoveryDelivery, PathBuf)>,
 }
 struct CountHash {
@@ -71,6 +72,9 @@ impl Write for WrittenHash<'_> {
     }
 }
 impl FilePreparationObserver {
+    pub(crate) fn for_private_image(&mut self) {
+        self.private_image = true;
+    }
     pub(crate) fn attach_winre(
         &mut self,
         delivery: crate::running_windows::RecoveryDelivery,
@@ -292,6 +296,7 @@ impl FilePreparationObserver {
             parent_public_resources: None,
             durable_preparation_cancellation: false,
             preparation_pin: None,
+            private_image: false,
             winre: None,
         })
     }
@@ -501,6 +506,9 @@ impl PreparationObserver for FilePreparationObserver {
     fn restore_source_on_pre_ap_failure(&self) -> bool {
         true
     }
+    fn private_image(&self) -> bool {
+        self.private_image
+    }
     fn prefer_durable_preparation_cancellation(&self) -> bool {
         self.durable_preparation_cancellation
     }
@@ -626,6 +634,9 @@ impl PreparationObserver for FilePreparationObserver {
             delivery.save(output, sha, false)?;
         }
         self.append(&serde_json::json!({"kind":"published-recovery-route","path":path,"sha256":sha,"locator_sha256":hex::encode(locator_sha)}))?;
+        if self.private_image {
+            return Ok(());
+        }
         let directory = path
             .parent()
             .context("published recovery directory absent")?;

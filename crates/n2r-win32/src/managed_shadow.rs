@@ -50,6 +50,8 @@ const GPT_SETTLE_SECONDS: u64 = 30;
 /// partitioned, grown or formatted, from the first look at it.
 const STAGE_PUBLICATION_SECONDS: u64 = 15;
 
+/// Independent, file-owned VHDX conversion. Never adopts a disk by number.
+pub mod image;
 mod recovery;
 pub use recovery::{ReattachedShadow, attached_image_paths, detach_left_behind, reattach_existing};
 mod backing_resources;
@@ -310,16 +312,22 @@ fn control(file: &File, code: u32, input: &[u8], capacity: usize) -> io::Result<
 
 impl CreatedDisk {
     fn attach(self) -> io::Result<AttachedDisk> {
+        self.attach_with_lifetime(ShadowLifetime::Recoverable)
+    }
+    fn attach_with_lifetime(self, lifetime: ShadowLifetime) -> io::Result<AttachedDisk> {
         let mut p = ATTACH_VIRTUAL_DISK_PARAMETERS::default();
         p.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
         // SAFETY: actual newly created provider handle and complete version1
-        // parameters. Permanent lifetime is intentional for crash recovery.
+        // parameters. Drive recovery requires a permanent attachment.
         win(unsafe {
             AttachVirtualDisk(
                 self.handle.0,
                 ptr::null_mut(),
-                ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME
-                    | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER,
+                ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER
+                    | match lifetime {
+                        ShadowLifetime::Recoverable => ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME,
+                        ShadowLifetime::ImageJob => 0,
+                    },
                 0,
                 &p,
                 ptr::null(),
@@ -682,6 +690,31 @@ pub fn create_with_profile(
     physical_sector: u32,
     target_format: TargetFormatProfile,
 ) -> io::Result<ManagedShadow> {
+    create_with_lifetime(
+        path,
+        partition_bytes,
+        logical_sector,
+        physical_sector,
+        target_format,
+        ShadowLifetime::Recoverable,
+    )
+}
+
+pub enum ShadowLifetime {
+    /// A stopped in-place conversion needs its permanent working volume.
+    Recoverable,
+    /// The input is a detached image and failure abandons all work.
+    ImageJob,
+}
+
+pub fn create_with_lifetime(
+    path: &Path,
+    partition_bytes: u64,
+    logical_sector: u32,
+    physical_sector: u32,
+    target_format: TargetFormatProfile,
+    lifetime: ShadowLifetime,
+) -> io::Result<ManagedShadow> {
     if partition_bytes < 4096
         || !partition_bytes.is_multiple_of(4096)
         || !matches!(logical_sector, 512 | 4096)
@@ -784,7 +817,7 @@ pub fn create_with_profile(
     let backing = retirement::OwnedBacking::enroll(path)?;
     capacity.require_backing(&backing)?;
     capacity.check()?;
-    let attached = created.attach()?;
+    let attached = created.attach_with_lifetime(lifetime)?;
     capacity.check()?;
     let binding = attached.initialize(partition_bytes, path)?;
     privileges.restore()?;

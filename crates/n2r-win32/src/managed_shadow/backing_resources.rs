@@ -45,7 +45,10 @@ fn volume_root(path: &str) -> io::Result<String> {
     Ok(path[..end + 2].to_owned())
 }
 
-fn query(provider: &VirtualHandle, version: GET_VIRTUAL_DISK_INFO_VERSION) -> io::Result<Vec<u8>> {
+pub(super) fn query(
+    provider: &VirtualHandle,
+    version: GET_VIRTUAL_DISK_INFO_VERSION,
+) -> io::Result<Vec<u8>> {
     let mut words = [0u64; 32];
     words[0] = version as u64;
     let mut size = mem::size_of_val(&words) as u32;

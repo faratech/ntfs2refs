@@ -152,6 +152,7 @@ pub(crate) enum ConversionOutcome {
 pub(super) struct PreflightHints {
     pub handles: Option<u64>,
     pub working_bytes: Option<u64>,
+    pub private_image: bool,
 }
 
 pub(crate) fn convert_owned(
@@ -331,6 +332,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
         keep,
     )?;
     observer.attach_staging_meter(Ok(staging_meter));
+    if hints.private_image {
+        observer.for_private_image();
+    }
     if let Some(delivery) = winre {
         observer.attach_winre(delivery, run.join("conversion"));
     }

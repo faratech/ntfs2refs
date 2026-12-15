@@ -82,7 +82,8 @@ impl Wanted {
 /// while it waits to be taken.
 #[derive(Default)]
 pub(super) struct Ahead {
-    // Objects below this were looked at; none is looked at again.
+    // Next index to try. An unfunded round leaves the intervening
+    // objects to the caller, which still visits every one in order.
     until: usize,
     files: BTreeMap<usize, io::Result<unwritten::PrivatePlaceholder>>,
     directories: BTreeMap<usize, io::Result<File>>,
@@ -90,7 +91,7 @@ pub(super) struct Ahead {
 }
 
 impl Ahead {
-    /// Whether the objects from `index` on are still to be looked at.
+    /// Whether it is time to try another round.
     pub(super) fn wants_look_at(&self, index: usize) -> bool {
         index >= self.until
     }
@@ -156,7 +157,8 @@ pub(super) fn look_ahead(
     input: &impl InputDomain,
     root: &str,
     partition: u64,
-    payer: &dyn report_memory::ReportMemoryAccountant,
+    memory: &memory::Owner,
+    pass: &report_memory::BatchingPass,
     helpers: usize,
     window: usize,
     mut fence: impl FnMut(usize) -> io::Result<()>,
@@ -167,15 +169,27 @@ pub(super) fn look_ahead(
         ..Ahead::default()
     };
     let most = MOST_AHEAD.min(window / 2);
+    // If there is no room even for the first request, use the existing
+    // serial path for one round. Retrying on every object scanned the
+    // handle window and decoded almost two million extra rows on 2 GiB.
+    // A partial round can try again as soon as its leases have gone.
+    let retry = start.saturating_add(MOST_AHEAD).min(input.len());
+    if most < 2 {
+        ahead.until = retry;
+        return Ok(ahead);
+    }
+    let payer = memory.payer();
     let mut wanted = Vec::new();
     let mut index = start;
+    let mut cut = false;
     while index < input.len()
         && index < start.saturating_add(LOOK_AHEAD)
         && wanted.len() + ahead.directories.len() < most
     {
         // An object that cannot be read now is read again in its turn,
         // where its failure is reported as before.
-        let Ok(owner) = input.object(index) else {
+        let Some(owner) = input.object_spare(index) else {
+            cut = true;
             break;
         };
         let item = owner.input();
@@ -186,11 +200,17 @@ pub(super) fn look_ahead(
         if item.components.is_empty() || system {
             break;
         }
+        // Leave the mandatory allocation workspace beside the pending
+        // objects. A row that fails here is diagnosed at its own index.
+        let Ok(bytes) = memory.row_peak(&item) else {
+            break;
+        };
+        pass.raise(bytes);
         if item.directory || item.sparse.is_none() {
             match payer.reserve_spare(waiting_bytes(root, item.components)) {
                 Ok(lease) => ahead.leases.push(lease),
                 Err(_) => {
-                    crate::perf::add_call(crate::perf::Point::BatchCut);
+                    cut = true;
                     break;
                 }
             }
@@ -216,6 +236,13 @@ pub(super) fn look_ahead(
         index += 1;
     }
     ahead.until = index.max(start.saturating_add(1));
+    if cut {
+        crate::perf::add_call(crate::perf::Point::BatchCut);
+        if index == start {
+            ahead.until = retry;
+            return Ok(ahead);
+        }
+    }
     // The files of each directory, a run of them a task, so that helpers
     // spread over directories and one directory's files go in index order.
     let mut by_directory: BTreeMap<&[String], Vec<usize>> = BTreeMap::new();

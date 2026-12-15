@@ -675,6 +675,77 @@ mod workspace_tests {
     }
 
     #[test]
+    fn refused_creates_return_to_serial_order_then_try_again_with_free_memory() {
+        use crate::shadow_native::input_domain::SliceInputs;
+        use crate::shadow_native::report_memory::{BatchingPass, BatchingPassGuard};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Largest(Arc<AtomicU64>);
+        impl BatchingPassGuard for Largest {
+            fn raise(&self, bytes: u64) {
+                self.0.fetch_max(bytes, Ordering::Relaxed);
+            }
+        }
+        let count = crate::shadow_native::PARALLEL_BATCH;
+        let names = vec!["one".to_owned()];
+        let mut directory = item(&names, 0, vec![]);
+        directory.directory = true;
+        let objects = vec![directory; count + 2];
+        let domain = SliceInputs(&objects);
+        let limit = 128 * MIB;
+        let payer = Arc::new(Counted::with_limit(limit));
+        let owner = Owner::new(payer.clone(), objects.len(), 0, MIB).unwrap();
+        let initial = payer.held();
+        let largest = Arc::new(AtomicU64::new(0));
+        let pass = BatchingPass::new(Box::new(Largest(largest.clone())));
+        let made = Cell::new(None);
+        let attempt = |start, window| {
+            parallel::look_ahead(
+                start,
+                &domain,
+                "root",
+                MIB,
+                &owner,
+                &pass,
+                2,
+                window,
+                |_| panic!("no files in this fixture"),
+                |index, _| {
+                    assert!(made.replace(Some(index)).is_none());
+                    Err(io::Error::other("first directory failed"))
+                },
+            )
+            .unwrap()
+        };
+        let pressure = payer.reserve(limit - initial).unwrap();
+        let mut ahead = attempt(0, count * 2);
+        assert_eq!(
+            largest.load(Ordering::Relaxed),
+            owner.row_peak(&objects[0]).unwrap()
+        );
+        for i in 1..count {
+            assert!(!ahead.wants_look_at(i));
+            assert!(ahead.take_directory(i).is_none());
+        }
+        assert!(ahead.wants_look_at(count));
+        assert_eq!(made.get(), None);
+        drop(pressure);
+        let limited = attempt(0, 1);
+        assert!(!limited.wants_look_at(1));
+        assert!(limited.wants_look_at(count));
+        assert_eq!(made.get(), None);
+
+        let mut next = attempt(count, count * 2);
+        assert_eq!(made.get(), Some(count));
+        assert!(payer.held() > initial);
+        assert!(next.take_directory(count - 1).is_none());
+        let err = next.take_directory(count).unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "first directory failed");
+        assert_eq!(payer.held(), initial);
+        assert!(next.wants_look_at(count + 1));
+    }
+
+    #[test]
     fn the_workspace_of_an_object_follows_its_streams_not_the_machine() {
         let components = vec![
             "feature-manyfiles".to_owned(),

@@ -58,9 +58,10 @@ pub struct ResourceBudget {
     pub handle_slots: u64,
 }
 impl ResourceBudget {
-    pub fn validate(self) -> io::Result<()> {
-        let working = self
-            .max_row_bytes
+    const HANDLE_BYTES: u64 = 256;
+
+    fn metadata_ram(self) -> Option<u64> {
+        self.max_row_bytes
             .checked_mul(8)
             .and_then(|n| {
                 u64::from(self.page_bytes.max(crate::logical_hash::CHUNK as u32))
@@ -68,11 +69,20 @@ impl ResourceBudget {
                     .and_then(|p| n.checked_add(p))
             })
             .and_then(|n| n.checked_add(self.retained_index_bytes))
-            .and_then(|n| {
-                self.handle_slots
-                    .checked_mul(256)
-                    .and_then(|h| n.checked_add(h))
-            });
+    }
+
+    /// Maximum slots that could be funded after paying for the hash chunks,
+    /// pages, rows and index. This does not admit a budget or raise a quota.
+    pub fn affordable_handles(self) -> Option<u64> {
+        Some(self.ram_bytes.checked_sub(self.metadata_ram()?)? / Self::HANDLE_BYTES)
+    }
+
+    pub fn validate(self) -> io::Result<()> {
+        let working = self.metadata_ram().and_then(|n| {
+            self.handle_slots
+                .checked_mul(Self::HANDLE_BYTES)
+                .and_then(|h| n.checked_add(h))
+        });
         if self.schema_version != 1
             || !(256..=METADATA_PAGE_BYTES).contains(&self.page_bytes)
             || self.max_row_bytes == 0
@@ -83,10 +93,18 @@ impl ResourceBudget {
             || self.scratch_bytes / 8 <= u64::from(self.page_bytes) + 192
             || self.max_row_bytes > self.scratch_bytes / 16
             || self.handle_slots < 8
-            || self.handle_slots > self.ram_bytes / 256
+            || self.handle_slots > self.ram_bytes / Self::HANDLE_BYTES
         {
+            let reason = match working {
+                Some(needed) if needed > self.ram_bytes => format!(
+                    "the rows, pages, index and handle slots need {needed} bytes of RAM but only {} bytes are budgeted",
+                    self.ram_bytes
+                ),
+                None => "the metadata and handle RAM calculation overflowed".to_owned(),
+                _ => "invalid metadata, handle or working space limits".to_owned(),
+            };
             return Err(io::Error::other(format!(
-                "the memory and working storage available do not make a workable budget: {} MiB of memory, {} MiB of working storage, {}-byte pages, {} file handles, rows of up to {} bytes. A conversion needs a few GiB of each",
+                "the memory and working storage available do not make a workable budget: {reason}. {} MiB of memory, {} MiB of working storage, {}-byte pages, {} file handles, rows of up to {} bytes",
                 self.ram_bytes >> 20,
                 self.scratch_bytes >> 20,
                 self.page_bytes,

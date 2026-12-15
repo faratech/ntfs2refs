@@ -445,6 +445,25 @@ pub(crate) fn convert_owned_with_provider_commitment(
         budget(available, scratch, observer.ram_bytes())?,
         hints.handles,
     );
+    let resources = if pair.source.layout_profile
+        == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
+    {
+        let fitted = crate::refs_security_integration::TrustRepairAllocation::fit_fresh(
+            resources,
+            hints.handles,
+        )
+        .with_context(|| format!("budgeting offline Windows preparation in {}", run.display()))?;
+        available.validate_budget(fitted)?;
+        if fitted.handle_slots < resources.handle_slots {
+            n2r_win32::perf::print_line(&format!(
+                "windows-budget: handle allowance reduced from {} to {} slots to fit trust repair within {} bytes of RAM",
+                resources.handle_slots, fitted.handle_slots, fitted.ram_bytes
+            ));
+        }
+        fitted
+    } else {
+        resources
+    };
     let capture = aligned(scratch / 3);
     let combined = aligned(scratch - scratch / 6);
     // Literal backing and the journal compete for the same bounded space.
@@ -1474,6 +1493,76 @@ fn detach_after_completed_recovery(directory: &Path) {
 #[cfg(test)]
 mod bootstrap_budget_tests {
     use super::*;
+
+    #[test]
+    fn windows_trust_repair_funds_only_the_handles_that_fit_the_remaining_ram() {
+        use crate::refs_security_integration::TrustRepairAllocation;
+        // The 2 GiB control OS reported this starting share for its 1-in-10
+        // fixture. The old plan charged 313,170 handles against only 209 MiB.
+        let original = budget_layout(320_752_000, 100 << 30).unwrap();
+        assert_eq!(original.page_bytes, 626_468);
+        assert_eq!(original.max_row_bytes, 5_011_750);
+        assert_eq!(original.handle_slots - 64, 313_170);
+        let error = TrustRepairAllocation::split(original).err().unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("reserving 96 MiB"), "{message}");
+        assert!(message.contains("bytes of RAM"), "{message}");
+
+        let fitted = TrustRepairAllocation::fit_fresh(original, None).unwrap();
+        let split = TrustRepairAllocation::split(fitted).unwrap();
+        assert!(fitted.handle_slots < original.handle_slots);
+        assert_eq!(
+            ResourceBudget {
+                handle_slots: original.handle_slots,
+                ..fitted
+            },
+            original
+        );
+        assert_eq!(split.main.ram_bytes + (96 << 20), original.ram_bytes);
+        assert_eq!(split.repair.ram_bytes, 96 << 20);
+        assert_eq!(split.repair.scratch_bytes, 128 << 20);
+        assert_eq!(split.repair.handle_slots, 64);
+        assert_eq!(
+            split.main.handle_slots + split.repair.handle_slots,
+            fitted.handle_slots
+        );
+        let funded = split.main.handle_slots;
+        assert_eq!(split.main.affordable_handles(), Some(funded));
+        assert!(
+            TrustRepairAllocation::split(ResourceBudget {
+                handle_slots: fitted.handle_slots + 1,
+                ..fitted
+            })
+            .is_err()
+        );
+        assert_eq!(
+            TrustRepairAllocation::fit_fresh(original, Some(funded)).unwrap(),
+            fitted
+        );
+        assert!(TrustRepairAllocation::fit_fresh(original, Some(funded + 1)).is_err());
+        // Loading a saved plan must not fit it retroactively.
+        assert!(TrustRepairAllocation::split(original).is_err());
+    }
+
+    #[test]
+    fn windows_trust_repair_keeps_a_funded_plan_and_rejects_an_unfunded_metadata_base() {
+        use crate::refs_security_integration::TrustRepairAllocation;
+        let ample = budget_layout(1 << 30, 100 << 30).unwrap();
+        assert_eq!(
+            TrustRepairAllocation::fit_fresh(ample, None).unwrap(),
+            ample
+        );
+        let small = budget_layout(192 << 20, 100 << 30).unwrap();
+        assert!(TrustRepairAllocation::fit_fresh(small, None).is_err());
+        let short = budget_layout(1 << 30, 128 << 20).unwrap();
+        assert!(TrustRepairAllocation::fit_fresh(short, None).is_err());
+        let overflow = ResourceBudget {
+            max_row_bytes: u64::MAX,
+            ..ample
+        };
+        assert_eq!(overflow.affordable_handles(), None);
+        assert!(TrustRepairAllocation::fit_fresh(overflow, None).is_err());
+    }
 
     #[test]
     fn observed_handles_use_only_fully_funded_space_in_a_new_budget() {

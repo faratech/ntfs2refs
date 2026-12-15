@@ -17,6 +17,7 @@ const MEASURING: &[&str] = &[
     "Before apply: staging backing allocation",
     "Capture file lengths: ",
     "capture-selection: ",
+    "windows-budget: ",
     "Temporary capture payload kept in RAM",
     "Temporary capture packed on disk",
     "placement-drift: ",

@@ -653,6 +653,13 @@ in `ntfs-prealignment-estimate`. It has no role in frozen admission.
 
 ### Windows trust-label inspection
 
+Windows preparation reserves 96 MiB of memory and 128 MiB of working
+storage for trust-label repair. On a small machine the remaining memory
+can fund fewer handle slots than the initial estimate. A fresh plan can
+trim spare slots after paying for rows, pages and the index. It keeps
+measured demand and reports any adjustment in `windows-budget:`. A
+saved plan must still fit with exactly its recorded allowances.
+
 The existing full Windows drive logs recorded 3.6 and 3.9 seconds in
 `shadow-original-trust-label-repair` out of 1,186.1 and 3,097.4 seconds
 of timed phases. A standalone Windows image recorded 2.3 of 1,439.5

@@ -36,7 +36,7 @@ pub(crate) struct TrustRepairAllocation {
     pub(crate) repair: ResourceBudget,
 }
 impl TrustRepairAllocation {
-    pub(crate) fn split(original: ResourceBudget) -> Result<Self> {
+    fn parts(original: ResourceBudget) -> Result<(ResourceBudget, ResourceBudget)> {
         original.validate()?;
         let mut main = original;
         main.ram_bytes = main
@@ -64,7 +64,41 @@ impl TrustRepairAllocation {
             retained_index_bytes: 1 << 20,
             handle_slots: 64,
         };
-        main.validate()?;
+        Ok((main, repair))
+    }
+
+    /// Before writing the parent plan, trim only unneeded handle capacity
+    /// that was derived from the whole RAM share. The main arena now has
+    /// less RAM. Recovery must always split the recorded plan exactly.
+    pub(crate) fn fit_fresh(
+        original: ResourceBudget,
+        observed_handles: Option<u64>,
+    ) -> Result<ResourceBudget> {
+        let (main, repair) = Self::parts(original)?;
+        let mut fitted = original;
+        if let Some(affordable) = main.affordable_handles()
+            && affordable < main.handle_slots
+        {
+            if let Some(demand) = observed_handles {
+                ensure!(
+                    demand <= affordable,
+                    "after reserving Windows trust repair the main arena can fund {affordable} handle slots but the source needs {demand}"
+                );
+            }
+            fitted.handle_slots = affordable
+                .checked_add(repair.handle_slots)
+                .context("Windows trust repair handle budget overflow")?;
+        }
+        Self::split(fitted)?;
+        Ok(fitted)
+    }
+
+    pub(crate) fn split(original: ResourceBudget) -> Result<Self> {
+        let (main, repair) = Self::parts(original)?;
+        main.validate().with_context(|| format!(
+            "validating the Windows conversion budget after reserving {} MiB of RAM and {} MiB of working storage for trust repair",
+            repair.ram_bytes >> 20, repair.scratch_bytes >> 20
+        ))?;
         repair.validate()?;
         ensure!(
             main.ram_bytes.checked_add(repair.ram_bytes) == Some(original.ram_bytes)

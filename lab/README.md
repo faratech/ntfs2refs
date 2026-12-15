@@ -483,10 +483,20 @@ volume), `copy`
 (a directory of the control OS, copied with its security), `usn` (a change
 journal), `casemark` (directories marked case-sensitive, none holding two
 names that differ only by case, and an ordinary directory inside a marked
-one), `casemark-root` (the root directory itself marked: no mark is set on
-such a volume, and the run says so) and `shortnames-stripped` (8.3 names removed
+one), `casemark-root` (mark the NTFS root before filling the fixture and
+verify it again afterwards, then check the reported loss of case marks on
+ReFS) and `shortnames-stripped` (8.3 names removed
 with `fsutil`, the remedy the refusal gives). `-Content lived-in` is the mixed content with `copy`,
 `objectids`, `security`, `ea`, `links`, `longpath`, `deep`, `bigdir` and `usn`.
+
+For `casemark-root`, Windows may create System Volume Information before
+the first call to `fsutil` and refuse the mark with error 0x91. Only on a
+new guest-created GPT VHDX with one data partition, 512-byte logical
+sectors, 4 KiB clusters and 1 KiB records, the harness can then take the
+disk offline and set the root flag with the lab NTFS fixture tool.
+It checks the record on read-back and requires Windows to report a clean,
+healthy volume and the enabled mark on remount. See the original error,
+record hashes and remount checks in `volume.log`.
 
 `manyfiles` makes a volume for measuring how a run grows with the number of
 files: `-FileCount` of them (500,000 by default) in directories of 1,000, nine

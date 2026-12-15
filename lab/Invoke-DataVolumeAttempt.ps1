@@ -393,6 +393,8 @@ if ($PowerOffDuringPreparation) {
 # The features made on the disk itself rather than through Windows.
 $rawFeatures = @('lfs2', 'ntfs30', 'ntfs30-headers', 'ntfs12', 'ntfs12-version')
 $requestedFeatures = @($Features | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$markRoot = $requestedFeatures -contains 'casemark-root'
+if ($markRoot -and $NativeRefsControl) { throw '-Features casemark-root needs a freshly formatted NTFS source' }
 $lfs2 = $requestedFeatures -contains 'lfs2'
 # ntfs30-headers is ntfs30 and more: what is said of ntfs30 holds for it.
 $ntfs30Headers = $requestedFeatures -contains 'ntfs30-headers'
@@ -874,8 +876,8 @@ try {
         Say "working storage: M:\runs on MBR disk $($work.number), signature $($work.signature)"
         $verdict.working_disk = $work
     }
-    $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes -ScriptBlock {
-        param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters)
+    $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes, $markRoot -ScriptBlock {
+        param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters, $markRoot)
         if ($sectorBytes -eq 4096) {
             $deadline = (Get-Date).AddSeconds(60)
             do { Start-Sleep -Milliseconds 500; $new = @(Get-Disk | Where-Object { $_.Number -notin $known -and $_.LogicalSectorSize -eq 4096 }) } until ($new.Count -eq 1 -or (Get-Date) -gt $deadline)
@@ -886,6 +888,9 @@ try {
             $script = "select disk $number`r`nclean`r`nconvert $style`r`ncreate partition primary size=$partitionMB`r`nassign letter=V"
         } else {
             $file = "S:\datalab\$name.$container"
+            if ($markRoot -and ($name -notmatch '^[a-z0-9_-]+$' -or (Test-Path -LiteralPath $file))) {
+                throw "Root case marking needs a new test image in S:\datalab ($name)"
+            }
             $script = "create vdisk file=`"$file`" maximum=$sizeMB type=expandable`r`nattach vdisk`r`nconvert $style`r`ncreate partition primary size=$partitionMB`r`nassign letter=V"
             # A second primary partition beside an MBR source.
             if ($mbrBeside) { $script += "`r`ncreate partition primary size=1024`r`nformat fs=ntfs quick label=BESIDE`r`nassign letter=W" }
@@ -907,7 +912,60 @@ try {
             if ($targetClusters) { $arguments += $(if ($targetClusters -eq 65536) { '/A:64K' } else { "/A:$targetClusters" }) }
             if ($targetFormat -eq 'dev-drive') { $arguments += '/DevDrv' }
         }
+        if ($markRoot) {
+            $fresh = Get-Partition -DriveLetter V -ErrorAction Stop
+            $imageDisk = if ($sectorBytes -eq 4096) { $new[0] } else { Get-DiskImage -ImagePath $file -ErrorAction Stop | Get-Disk -ErrorAction Stop }
+            if ($imageDisk.IsBoot -or $imageDisk.IsSystem -or $imageDisk.Number -in $known -or
+                $imageDisk.Number -ne $fresh.DiskNumber -or $fresh.Size -ne $partitionMB * 1MB) {
+                throw "The new test disk does not own V: before formatting $name for the case-root test"
+            }
+        }
         $format = & "$env:SystemRoot\System32\format.com" $arguments 2>&1 | Out-String
+        if ($markRoot) {
+            # This is the only point before either the fixture or the
+            # storage service normally adds the first directory entry.
+            if ($LASTEXITCODE) { throw "NTFS format failed for V: before setting the root case mark. $format" }
+            $set = & fsutil.exe file setCaseSensitiveInfo 'V:\' enable 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $query = & fsutil.exe file queryCaseSensitiveInfo 'V:\' 2>&1 | Out-String
+            $format += $set + $query
+            if ($set -match '0x00000091\b' -and $LASTEXITCODE -eq 0 -and $query -match 'is disabled' -and
+                $sectorBytes -eq 512 -and $container -eq 'vhdx' -and $style -eq 'gpt' -and !$siblings -and !$largeRecords) {
+                # Windows may create System Volume Information before
+                # format returns. Only shape our own brand new test image.
+                $vol = Get-Volume -DriveLetter V -ErrorAction Stop
+                $part = Get-Partition -DriveLetter V -ErrorAction Stop
+                $extra = @(Get-ChildItem -LiteralPath 'V:\' -Force -ErrorAction Stop | Where-Object Name -ne 'System Volume Information')
+                if ($extra.Count -or $vol.FileSystemLabel -ne 'DATALAB' -or $vol.FileSystem -ne 'NTFS' -or
+                    $vol.AllocationUnitSize -ne 4096 -or $imageDisk.BusType -ne 'File Backed Virtual' -or
+                    !$imageDisk.UniqueId -or !$part.Guid -or $part.Guid -ne $fresh.Guid -or $part.Offset -ne $fresh.Offset -or
+                    $part.DiskNumber -ne $imageDisk.Number -or (Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Unexpected new NTFS volume V: in $file before setting the case-root mark. $set $query"
+                }
+                $tool = [scriptblock]::Create((Get-Content -LiteralPath "$root\rawntfs.ps1" -Raw -ErrorAction Stop))
+                Write-VolumeCache -DriveLetter V -ErrorAction Stop
+                Set-Disk -InputObject $imageDisk -IsOffline $true -ErrorAction Stop
+                try {
+                    $format += (& $tool -Action case-root -Image $file -DiskNumber $part.DiskNumber -FixtureDiskId $imageDisk.UniqueId -PartitionOffset $part.Offset -PartitionBytes $part.Size)
+                } finally {
+                    Set-Disk -InputObject $imageDisk -IsOffline $false -ErrorAction Stop
+                }
+                $back = Get-Partition -DiskNumber $part.DiskNumber -PartitionNumber $part.PartitionNumber -ErrorAction Stop
+                if ($back.Guid -ne $part.Guid -or $back.Offset -ne $part.Offset) { throw "Lost the case-root partition of $file on remount" }
+                if (!$back.DriveLetter -or $back.DriveLetter -eq [char]0) { Set-Partition -InputObject $back -NewDriveLetter V -ErrorAction Stop }
+                if ((Get-Partition -DriveLetter V).Guid -ne $part.Guid -or (Get-Volume -DriveLetter V).HealthStatus -ne 'Healthy') {
+                    throw "Missing or unhealthy V: after setting the case-root mark in $file"
+                }
+                $dirty = & fsutil.exe dirty query V: 2>&1 | Out-String
+                if ($LASTEXITCODE -or $dirty -notmatch 'is NOT Dirty') { throw "Case-root volume V: in $file did not remount cleanly. $dirty" }
+                $query = & fsutil.exe file queryCaseSensitiveInfo 'V:\' 2>&1 | Out-String
+                $code = $LASTEXITCODE
+                $format += $dirty + $query
+            }
+            if ($code -ne 0 -or $LASTEXITCODE -ne 0 -or $query -notmatch 'is enabled') {
+                throw "Initial root mark on V:\ failed before filling $name (fsutil exit $code). $set $query"
+            }
+        }
         if ($siblings) {
             $content = New-Object byte[] 300000; (New-Object Random 7).NextBytes($content)
             foreach ($letter in 'W', 'X') {
@@ -1264,6 +1322,13 @@ public static class N2RLabNamedStreams {
         if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
         $sourceListingSummary = $listed.text
+        if ($markRoot) {
+            $rootEntry = Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 -TotalCount 1 | ConvertFrom-Json
+            if (!$rootEntry -or $rootEntry.path -ne '\' -or !$rootEntry.PSObject.Properties['case_sensitive'] -or $rootEntry.case_sensitive -ne $true) {
+                $verdict.outcome = 'feature-not-made'
+                throw "The independent listing for $Name did not find the case-sensitive NTFS root on V:\"
+            }
+        }
         # Keep the independent WOF observations apart from the converter's ledger.
         if ('wof' -in $Features) {
             $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 |
@@ -1882,6 +1947,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         foreach ($refusal in $checkRefusals) { Say ("check refusal: " + $refusal.Substring(0, [Math]::Min(400, $refusal.Length))) }
         foreach ($line in $verdict.check.takes) { Say "check: $($line.Trim())" }
         if ($checked.exit -notin 0, 3, 5, 7) { $verdict.outcome = 'check-failed'; throw "the check ended with exit $($checked.exit): $(($checked.text | Select-Object -Last 3) -join ' / ')" }
+        if ($markRoot -and $checked.exit -eq 0 -and !($checked.text -match 'The converter does not set the mark on the new volume')) {
+            $verdict.outcome = 'check-failed'
+            throw "--check omitted the case mark warning for the marked NTFS root on V:\ in $Name"
+        }
         # Exit 7: nothing refused, and a list of objects to make plain files, with its checksum.
         $plainSha = [string]($checked.text | ForEach-Object { if ($_ -match '--accept-plain ([0-9a-f]{64})') { $Matches[1] } } | Select-Object -Last 1)
         if ($plainSha) { $verdict.check.plain_list_sha256 = $plainSha; Say "check: a list of objects to make plain files, sha256 $plainSha" }
@@ -2992,6 +3061,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             Say "case-sensitive marks: $($compared.marks_before) listed before, $($compared.marks_after) after; $(if ($marksLeft) { "the run said it does not set them; $($compared.marks_left) counted as not carried" } else { 'the run carries them over' })"
             if ($listing -eq 'identical' -and $marksLeft -and ($compared.marks_after -ne 0 -or $compared.marks_left -ne $compared.marks_before)) { $listing = 'differs' }
             if ($listing -eq 'identical' -and -not $marksLeft -and $compared.marks_after -ne $compared.marks_before) { $listing = 'differs' }
+            if ($markRoot -and !$marksLeft) { $listing = 'differs'; Say 'Missing conversion warning for the marked NTFS root on V:\' }
         }
         if ($converted -and $compared.stage -eq 'compare') {
             # Objects made plain files: the content verdict has to pass for

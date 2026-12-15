@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-Reads, and for one case patches, an NTFS partition's own metadata through
-its disk, in the lab's control OS.
+Reads or shapes an NTFS fixture through its disk in the lab control OS.
 
 .DESCRIPTION
 Invoke-DataVolumeAttempt.ps1 runs this in the guest for the features that
@@ -15,6 +14,11 @@ reads the forms back once Windows has the volume mounted again). The disk
 must be offline for set-version and set-headers-30, so that no file system
 has the volume mounted while its bytes are written; read-version,
 read-headers and read-log only read.
+
+case-root reproduces the case-sensitive bit observed on a Windows-marked
+directory in the root of a new lab VHDX when Windows has already populated
+the root. The guest takes that disk offline first and checks the mark and
+volume health after the disk comes back online.
 
 The two FILE record header forms: NTFS 3.1 (Windows XP and later) holds
 the record's own number at 0x2c and the update sequence array at 0x30; NTFS
@@ -49,7 +53,7 @@ param(
     [Parameter(Mandatory)][int]$DiskNumber,
     # The partition's byte offset on the disk.
     [Parameter(Mandatory)][long]$PartitionOffset,
-    [Parameter(Mandatory)][ValidateSet('read-version', 'set-version', 'read-log', 'set-headers-30', 'read-headers', 'write-image', 'dump-stream')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('read-version', 'set-version', 'read-log', 'set-headers-30', 'read-headers', 'write-image', 'dump-stream', 'case-root')][string]$Action,
     [int]$Major = -1,
     [int]$Minor = -1,
     # read-headers: the records set-headers-30 rewrote, each checked again.
@@ -69,6 +73,8 @@ param(
     # sector has to state.
     [string]$Image,
     [long]$PartitionBytes = 0,
+    # case-root: only the fresh, offline, guest-created lab VHDX.
+    [string]$FixtureDiskId,
     # dump-stream: the stream of MFT record -Records[0] (unnamed, or named
     # -StreamName), at most -MaxBytes of it, written raw to -Output.
     [string]$StreamName = '',
@@ -453,6 +459,49 @@ function Get-MftChunks($Mft) {
 
 $result = [ordered]@{ action = $Action; disk = $DiskNumber; partition_offset = $PartitionOffset; geometry = $geometry }
 switch ($Action) {
+    'case-root' {
+        # Only the layout on which the template was checked against a
+        # directory marked, unmarked and marked again by Windows. The
+        # root has the short form of STANDARD_INFORMATION. The case flag
+        # at value+40 is in both forms and outside the fixup array.
+        if ($Image -notmatch '^S:\\datalab\\[a-z0-9_-]+\.vhdx$' -or !$FixtureDiskId -or
+            $PartitionBytes -le 0 -or $PartitionOffset -lt 1MB -or
+            $sector -ne 512 -or $cluster -ne 4096 -or $recordBytes -ne 1024 -or
+            (Get-VolumeVersion (Read-FileRecord 3 'mft')).version -ne '3.1') {
+            throw "Unexpected case-root fixture $Image on disk $DiskNumber at byte $PartitionOffset"
+        }
+        $mft = Get-MftLayout
+        $mirror = Read-FileRecord 1 'mft'
+        $data = [N2RLabRawNtfs]::Find($mirror.fixed, 0x80)
+        if ($mft.records -lt 6 -or $mft.runs[0] -ne 0 -or $mft.runs[2] -lt 2 -or
+            $data -lt 0 -or $mirror.fixed[$data + 8] -ne 1 -or
+            [BitConverter]::ToInt64($mirror.fixed, $data + 48) -ne 4 * $recordBytes) {
+            throw "Unexpected MFT or mirror coverage for case-root in $Image"
+        }
+        $record = Read-FileRecord 5 'mft'
+        $a = [N2RLabRawNtfs]::Find($record.fixed, 0x10)
+        if ($record.at -lt $PartitionOffset -or $record.at + $recordBytes -gt $PartitionOffset + $PartitionBytes -or
+            [N2RLabRawNtfs]::U32($record.fixed, 44) -ne 5 -or [N2RLabRawNtfs]::U16($record.fixed, 22) -ne 3 -or
+            $a -ne 56 -or $record.fixed[$a + 8] -ne 0 -or [N2RLabRawNtfs]::U32($record.fixed, $a + 4) -ne 72 -or
+            [N2RLabRawNtfs]::U32($record.fixed, $a + 16) -ne 48 -or [N2RLabRawNtfs]::U16($record.fixed, $a + 20) -ne 24 -or
+            [N2RLabRawNtfs]::U32($record.fixed, $a + 24 + 40) -ne 0) {
+            throw "Unexpected case-root layout in $Image, $($record.what)"
+        }
+        $disk = @(Get-DiskImage -ImagePath $Image | Get-Disk)
+        if ($disk.Count -ne 1 -or $disk[0].Number -ne $DiskNumber -or $disk[0].UniqueId -ne $FixtureDiskId -or
+            !$disk[0].IsOffline -or $disk[0].IsBoot -or $disk[0].IsSystem -or
+            $disk[0].BusType -ne 'File Backed Virtual' -or $disk[0].Size -lt $PartitionOffset + $PartitionBytes) {
+            throw "Lost the offline case-root image $Image on disk $DiskNumber"
+        }
+        $marked = [byte[]]$record.raw.Clone()
+        $marked[$a + 24 + 40] = 1
+        [N2RLabRawNtfs]::Write($device, $record.at, $marked)
+        $back = [N2RLabRawNtfs]::Read($device, $record.at, $recordBytes)
+        if (![N2RLabRawNtfs]::Same($marked, $back)) { throw "Case mark read-back differed in $Image, $($record.what)" }
+        $result.record_at = $record.at
+        $result.before_sha256 = Get-Sha256 $record.raw
+        $result.after_sha256 = Get-Sha256 $back
+    }
     'read-version' {
         foreach ($copy in 'mft', 'mirror') {
             $record = Read-FileRecord 3 $copy

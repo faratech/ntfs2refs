@@ -662,7 +662,7 @@ $verdict.drive_optimization = if ($WithDriveOptimization) { 'left on' } else {
     } catch { "not switched off: $($_.Exception.Message)" }
 }
 Say "the control OS's scheduled drive optimisation: $($verdict.drive_optimization)"
-$hostDisk = $null; $worker = $null
+$hostDisk = $null; $worker = $null; $container = $null
 # Restarts the control OS from inside and waits until it answers again, has
 # started since, and has its scratch volume S: back.
 function Restart-ControlOs([string]$Why) {
@@ -3421,25 +3421,26 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
             Say "projfs provider: $($stopped -join '; ')"
         }
-        # A successful use or recovery check ends with the disk attached.
-        # On a guest GPT VHDX close the tested partition and keep the
+        # A successful conversion or recovery ends with the disk attached.
+        # On a guest GPT disk close the tested partition and keep the
         # detach evidence before allowing deletion. The integrity gate
         # already verified its own detach after reboot.
         $afterUse = ($Acceptance -or $NativeRefsControl) -and $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and
             $verdict['acceptance'].passed
+        $afterConversion = $verdict.outcome -eq 'converted' -and $verdict['manifest'].result -eq 'identical'
         $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
             $verdict['manifest'].result -eq 'identical'
         $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back','control-passed' -and
             $verdict['siblings'].kept -and ($NativeRefsControl -or $verdict['manifest'].result -eq 'identical')
         if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
-            !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($afterUse -or $afterRecovery -or $afterSiblings)) {
+            !$WorkingMbr -and ($afterConversion -or $afterUse -or $afterRecovery -or $afterSiblings)) {
             try {
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
                 $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
                 if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container
                 $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
-                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers
+                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
@@ -3452,18 +3453,21 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
         }
         if (-not $KeepVolume) {
-            Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $privateScratch, $integrityDetached -ErrorAction Stop -ScriptBlock {
-                param($root, $name, $privateScratch, $integrityDetached)
-                foreach ($file in "S:\datalab\$name.vhdx", "S:\datalab\$name.vhd") {
+            $guestContainer = if (!$hostDisk) { $container }
+            Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $privateScratch, $integrityDetached, $guestContainer -ErrorAction Stop -ScriptBlock {
+                param($root, $name, $privateScratch, $integrityDetached, $container)
+                # Only the fixture this attempt made can have a detach record.
+                if ($container -in 'vhdx','vhd') {
+                    $file = "S:\datalab\$name.$container"
                     if (Test-Path -LiteralPath $file) {
-                        if ($integrityDetached -and $file -ieq "S:\datalab\$name.vhdx") {
+                        if ($integrityDetached) {
                             Remove-Item -LiteralPath $file -Force -ErrorAction Stop
                             if (Test-Path -LiteralPath $file) { throw "Detached fixture backing file remains at $file" }
-                            continue
+                        } else {
+                            Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$file`"`r`ndetach vdisk") -Encoding ASCII
+                            $null = & diskpart.exe /s "$root\detach.txt" 2>&1
+                            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
                         }
-                        Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$file`"`r`ndetach vdisk") -Encoding ASCII
-                        $null = & diskpart.exe /s "$root\detach.txt" 2>&1
-                        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
                     }
                 }
                 # The run's working files: a shadow as large as the volume.

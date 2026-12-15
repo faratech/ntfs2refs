@@ -26,6 +26,12 @@ $now = [datetime]::UtcNow
 $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=5; verified_detached=$true; filesystem='ReFS'
     started_utc=$now.ToString('o'); finished_utc=$now.AddSeconds(1).ToString('o'); events=@() }
 Assert-AcceptanceDetach $ok example $partition 5
+$small = $ok.Clone()
+$small.image = 'S:\datalab\example.vhd'
+Assert-AcceptanceDetach $small example $partition 5 -Container vhd
+$wrong = $false
+try { Assert-AcceptanceDetach $small example $partition 5 } catch { $wrong = $true }
+if (!$wrong) { throw 'A VHD detach was accepted for a VHDX fixture' }
 $rollback = $ok.Clone()
 $rollback.filesystem = 'NTFS'
 Assert-AcceptanceDetach $rollback example $partition 5 NTFS
@@ -54,6 +60,7 @@ foreach ($change in @(
     @{events=@(@{provider='disk'; id=51; xml='<Event/>'})},
     @{events=@(@{provider='Microsoft-Windows-ReFS'; id=131; xml='<Event/>'})},
     @{events=@(@{provider='Microsoft-Windows-ReFS'; id=134; xml='<Event/>'})},
+    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=135; xml='<Event/>'})},
     @{events=@(@{provider='disk'; id=50; xml=''})}
 )) {
     $trial = $ok.Clone()

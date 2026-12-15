@@ -855,13 +855,13 @@ preserves the guest's System storage events and the ReFS Operational
 events when enabled. Match their UTC times to the steps in `acceptance.json`.
 A successful later mount cannot clear an earlier corruption error.
 
-After a successful use check, sibling comparison, resume or rollback on a GPT
-VHDX in the guest, the harness verifies the original partition identity
+After a successful conversion, use check, resume or rollback on a GPT
+VHD or VHDX in the guest, the harness verifies the original partition identity
 and the resulting filesystem (NTFS for rollback), flushes the volume,
 removes its test drive letter, takes the disk offline and confirms that
 the image detached. It saves the event window in `acceptance-detach.json`
 before retiring the file. Unverified detachment, Disk event 51 or ReFS
-event 131 or 134 in that window gives `acceptance-detach-failed` and
+event 131, 134 or 135 in that window gives `acceptance-detach-failed` and
 keeps the backing file for investigation. For the sibling fixture the
 harness binds both additional drive letters to their original partition
 GUIDs and verifies that X: remains read-only. It flushes only V: and W:.

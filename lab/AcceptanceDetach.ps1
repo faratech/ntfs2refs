@@ -1,13 +1,14 @@
 # For a GPT data fixture created inside the disposable guest. The
 # release integrity run has its own post-reboot observation and validator.
 function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber,
-    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null) {
-    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings -ErrorAction Stop -ScriptBlock {
-        param($name, $partitionGuid, $diskNumber, $expected, $peers)
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx') {
+    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings, $Container -ErrorAction Stop -ScriptBlock {
+        param($name, $partitionGuid, $diskNumber, $expected, $peers, $container)
         $ErrorActionPreference = 'Stop'
         $base = Get-Item -LiteralPath 'S:\datalab'
-        $file = Get-Item -LiteralPath "S:\datalab\$name.vhdx"
-        if ($file.PSIsContainer -or $file.Directory.FullName -ine $base.FullName -or $file.Name -ine "$name.vhdx" -or
+        $file = Get-Item -LiteralPath "S:\datalab\$name.$container"
+        if ($file.PSIsContainer -or $file.Directory.FullName -ine $base.FullName -or $file.Name -ine "$name.$container" -or
             (($file.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint) -or
             [guid]$partitionGuid -eq [guid]::Empty -or $diskNumber -lt 0) {
             throw "Invalid guest fixture or partition for $name"
@@ -79,7 +80,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
         try {
             $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$start; EndTime=$end} -ErrorAction Stop |
                 Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' -and
-                    ($_.Level -le 3 -or $_.Id -in 51, 131, 134) } |
+                    ($_.Level -le 3 -or $_.Id -in 51, 131, 134, 135) } |
                 ForEach-Object { @{provider=$_.ProviderName; id=$_.Id; level=$_.Level; time_utc=$_.TimeCreated.ToUniversalTime().ToString('o')
                     record=$_.RecordId; xml=$_.ToXml()} })
         } catch {
@@ -96,10 +97,11 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
 # Save the guest XML before judging the result or retiring the image. In
 # this isolated test a warning of uncertain origin needs investigation too.
 function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
-    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null) {
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx') {
     $from = [datetimeoffset]::MinValue
     $to = [datetimeoffset]::MinValue
-    if ($Record.verified_detached -isnot [bool] -or !$Record.verified_detached -or $Record.image -ine "S:\datalab\$Name.vhdx" -or
+    if ($Record.verified_detached -isnot [bool] -or !$Record.verified_detached -or $Record.image -ine "S:\datalab\$Name.$Container" -or
         [guid]$Record.partition -ne $Partition -or $Partition -eq [guid]::Empty -or $Record.disk -ne $DiskNumber -or
         $Record.filesystem -ine $ExpectedFileSystem -or
         ![datetimeoffset]::TryParse($Record.started_utc, [ref]$from) -or
@@ -113,7 +115,7 @@ function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]
     }
     foreach ($event in $Record.events) {
         if (!$event.provider -or !$event.id -or !$event.xml) { throw "Incomplete storage event during detach of $Name" }
-        if (($event.provider -ieq 'disk' -and $event.id -eq 51) -or ($event.provider -match 'ReFS' -and $event.id -in 131, 134)) {
+        if (($event.provider -ieq 'disk' -and $event.id -eq 51) -or ($event.provider -match 'ReFS' -and $event.id -in 131, 134, 135)) {
             throw "$($event.provider) event $($event.id) during detach of $Name on disk $DiskNumber. See acceptance-detach.json."
         }
     }

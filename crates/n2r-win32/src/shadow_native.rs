@@ -1135,6 +1135,56 @@ pub struct GeneralReport {
     pub conversion_qualified: bool,
 }
 
+/// The report owns exactly one optional content digest for each object.
+/// Absence and an all-zero digest are distinct. Only the wire form and
+/// emitted payload routes need the original lowercase hexadecimal text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutDigest(Option<[u8; crate::content_digest::HEX_LEN / 2]>);
+
+impl LayoutDigest {
+    fn of(index: usize, item: &Input<'_>) -> io::Result<Self> {
+        if item.directory {
+            return Ok(Self(None));
+        }
+        // Borrow a supplied expectation. Only a complete actual payload
+        // can supply a digest where the source did not have one.
+        let computed;
+        let text = match item.expected_sha256 {
+            Some(digest) => digest,
+            None => {
+                computed = item.logical_sha256();
+                let Some(digest) = computed.as_deref() else {
+                    return Ok(Self(None));
+                };
+                digest
+            }
+        };
+        let mut raw = [0; crate::content_digest::HEX_LEN / 2];
+        if !crate::content_digest::is_hex(text) || hex::decode_to_slice(text, &mut raw).is_err() {
+            return Err(invalid(&format!(
+                "invalid layout digest at object {index}, path {:?}",
+                item.components
+            )));
+        }
+        Ok(Self(Some(raw)))
+    }
+
+    fn text(self) -> Option<String> {
+        self.0.map(hex::encode)
+    }
+}
+
+impl Serialize for LayoutDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(bytes) = self.0 else {
+            return serializer.serialize_none();
+        };
+        let mut text = [0; crate::content_digest::HEX_LEN];
+        hex::encode_to_slice(bytes, &mut text).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_some(std::str::from_utf8(&text).map_err(serde::ser::Error::custom)?)
+    }
+}
+
 /// A strict native metadata and stream-layout observation. This deliberately
 /// cannot stand in for GeneralReport's complete logical-content verification.
 /// Only the protected native lease can construct it; persisted JSON cannot.
@@ -1142,7 +1192,7 @@ pub struct GeneralReport {
 pub struct GeneralLayoutReport {
     pair: GeneralSourceShadowBinding,
     native: Arc<Report>,
-    expected_stream_sha256: Vec<Option<String>>,
+    expected_stream_sha256: Vec<LayoutDigest>,
     metadata_and_namespace_verified: bool,
     complete_stream_mappings_verified: bool,
     storage_validity_verified: bool,
@@ -4674,10 +4724,22 @@ fn observe_general_layout_readonly_domain_accounted_with_alias_overlay(
     expected_stream_sha256
         .try_reserve_exact(input.len())
         .map_err(io::Error::other)?;
-    input.for_each(|_, item| {
-        expected_stream_sha256.push((!item.directory).then(|| item.logical_sha256()).flatten());
+    let count = input.len();
+    if expected_stream_sha256.capacity() != count {
+        return Err(invalid(
+            "layout digest capacity differs from the paid object count",
+        ));
+    }
+    input.for_each(|index, item| {
+        if index != expected_stream_sha256.len() || index >= count {
+            return Err(invalid("layout digest object order differs"));
+        }
+        expected_stream_sha256.push(LayoutDigest::of(index, item)?);
         Ok(())
     })?;
+    if expected_stream_sha256.len() != count {
+        return Err(invalid("layout digest object coverage differs"));
+    }
     Ok(GeneralLayoutReport {
         pair,
         native: Arc::new(native),
@@ -8963,6 +9025,47 @@ mod tests {
             sparse: None,
         }
     }
+    #[test]
+    fn layout_digests_retain_presence_and_the_original_wire_values() {
+        let mut file = case_input(false, None);
+        let directory = case_input(true, None);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let mut add = |item: &Input<'_>| {
+            let digest = LayoutDigest::of(actual.len(), item).unwrap();
+            let text = (!item.directory).then(|| item.logical_sha256()).flatten();
+            assert_eq!(digest.text(), text);
+            actual.push(digest);
+            expected.push(text);
+        };
+        add(&directory);
+        add(&file); // known empty contents
+        file.payload = b"sample";
+        add(&file);
+        file.payload = &[];
+        file.expected_length = Some(4096);
+        add(&file); // absent source-backed digest
+        file.expected_sha256 = Some("00000000000000000000000000000000");
+        add(&file);
+        file.expected_sha256 = Some("0123456789abcdef0123456789abcdef");
+        add(&file);
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_ne!(actual[3], actual[4]);
+        assert_eq!(std::mem::size_of::<LayoutDigest>(), 17);
+        for malformed in [
+            "",
+            "1234",
+            "0123456789abcdef0123456789abcdeF",
+            "0123456789abcdef0123456789abcdez",
+        ] {
+            file.expected_sha256 = Some(malformed);
+            assert!(LayoutDigest::of(8, &file).is_err());
+        }
+    }
+
     fn case_snapshot(answer: Option<Result<u32, i32>>) -> Snapshot {
         Snapshot {
             extended_attributes: None,

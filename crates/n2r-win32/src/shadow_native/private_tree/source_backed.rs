@@ -170,9 +170,12 @@ impl SourceBackedRoutes {
             return Err(invalid("protected route input coverage differs"));
         }
         input.for_each(|index, item| {
-            let digest = (!item.directory).then(|| item.logical_sha256()).flatten();
-            if observed.expected_stream_sha256[index].as_deref() != digest.as_deref() {
-                return Err(invalid("protected route content expectation differs"));
+            let digest = LayoutDigest::of(index, item)?;
+            if observed.expected_stream_sha256.get(index) != Some(&digest) {
+                return Err(invalid(&format!(
+                    "protected route content expectation differs at object {index}, path {:?}",
+                    item.components
+                )));
             }
             Ok(())
         })?;
@@ -299,7 +302,7 @@ impl SourceBackedRoutes {
                     .map(|r| r.length.min(prefix.saturating_sub(r.offset)))
                     .sum()
             });
-            let expected = &observed.expected_stream_sha256[index];
+            let expected = observed.expected_stream_sha256[index].text();
             if expected.is_none() && (prefix == 0 || sparse.is_some() || object.resident_data) {
                 return Err(invalid(
                     "digest-free route requires a complete plain initialized prefix",

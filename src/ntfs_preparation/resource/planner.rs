@@ -64,6 +64,55 @@ impl Span {
             .context("prealignment interval overflow")
     }
 }
+
+/// The ReFS boot margins cover bytes of the entire partition. NTFS may
+/// leave its final partial cluster outside the addressable LCN domain.
+/// With 1 or 2 MiB clusters that can exclude the whole trailing margin.
+/// Retain every cluster that overlaps a margin, and never put an empty
+/// intersection in the sorted interval store.
+fn bootstrap_clusters(
+    anchors: &mut [Span; 2],
+    cluster: u64,
+    domain: u64,
+    partition: u64,
+) -> Result<&[Span]> {
+    ensure!(
+        cluster.is_power_of_two()
+            && domain > 0
+            && domain <= partition
+            && domain.is_multiple_of(cluster),
+        "invalid NTFS cluster domain for bootstrap prealignment"
+    );
+    let original = *anchors;
+    let mut count = 0;
+    for (i, span) in original.iter().enumerate() {
+        let start = span.offset;
+        let end = span
+            .end()
+            .with_context(|| format!("bootstrap margin {i} at byte {start}"))?;
+        // Validate the original interval before intersecting it. A bad
+        // hint must fail even when it begins beyond all movable clusters.
+        ensure!(
+            start < end && end <= partition && (i == 0 || start >= original[i - 1].offset),
+            "invalid prealignment bootstrap margin {i} [{start}, {end}) on a {partition}-byte partition"
+        );
+        if start >= domain {
+            continue;
+        }
+        let offset = start / cluster * cluster;
+        let stop = end
+            .min(domain)
+            .checked_next_multiple_of(cluster)
+            .context("bootstrap margin rounding overflow")?;
+        anchors[count] = Span {
+            offset,
+            length: stop - offset,
+        };
+        count += 1;
+    }
+    Ok(&anchors[..count])
+}
+
 fn key(a: u64, b: u64) -> [u8; 16] {
     let mut k = [0; 16];
     k[..8].copy_from_slice(&a.to_be_bytes());
@@ -244,7 +293,14 @@ impl Cursor<'_> {
         } else {
             self.store.get::<Span>(index)?
         };
-        ensure!(s.length > 0, "empty prealignment input interval");
+        ensure!(
+            s.length > 0,
+            "empty prealignment input interval at byte {} in {} row {index} (NTFS cluster size {}, cluster domain {} bytes)",
+            s.offset,
+            self.store.pin().data.path.display(),
+            self.cluster,
+            self.domain
+        );
         if self.round {
             let end = s
                 .end()?
@@ -537,24 +593,28 @@ impl PreparationPlan {
             &inventory.raw.allocation().physical_ownership,
             &inventory.raw.metadata_scratch(),
         )?;
-        let mut anchors = hints.anchors;
-        for a in &mut anchors {
-            let end = a
-                .end()?
-                .min(domain)
-                .checked_next_multiple_of(cluster)
-                .context("anchor rounding overflow")?
-                .min(domain);
-            a.offset = a.offset.min(domain) / cluster * cluster;
-            a.length = end - a.offset;
-        }
+        let mut margins = hints.anchors;
+        let anchors = bootstrap_clusters(
+            &mut margins,
+            cluster,
+            domain,
+            inventory.source.identity.partition_bytes,
+        )
+        .with_context(|| {
+            format!(
+                "NTFS prealignment of disk {} partition {} using {}",
+                inventory.source.disk_number,
+                inventory.source.identity.partition_number,
+                hints.native_pin.path.display()
+            )
+        })?;
         let mut avoid_writer = SortedRecordWriter::new(&root.join("avoid"), *b"N2RPAVD1", scratch)?;
         union(
             vec![
                 cursor(&hints.legacy, cluster, domain, false, true),
                 cursor(&hints.metadata, cluster, domain, false, true),
             ],
-            &anchors,
+            anchors,
             &mut avoid_writer,
         )?;
         let avoid = close(avoid_writer, scratch)?;
@@ -566,7 +626,7 @@ impl PreparationPlan {
             let mut writer = SortedRecordWriter::new(&root.join("leave"), *b"N2RPAVD1", scratch)?;
             union(
                 vec![cursor(&hints.legacy, cluster, domain, false, true)],
-                &anchors,
+                anchors,
                 &mut writer,
             )?;
             Some(close(writer, scratch)?)
@@ -812,6 +872,134 @@ impl PreparationPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_margins_cover_only_intersecting_ntfs_clusters() -> Result<()> {
+        let partition = 50u64 << 30;
+        let margin = 1 << 20;
+        let original = [
+            Span {
+                offset: 0,
+                length: margin,
+            },
+            Span {
+                offset: partition - margin,
+                length: margin,
+            },
+        ];
+        for power in 9..=21 {
+            let cluster = 1u64 << power;
+            for domain in [partition, partition - cluster, partition - 2 * cluster] {
+                let mut input = original;
+                let active = bootstrap_clusters(&mut input, cluster, domain, partition)?;
+                let covers_end = domain > partition - margin;
+                assert_eq!(active.len(), if covers_end { 2 } else { 1 });
+                assert_eq!(
+                    (active[0].offset, active[0].length),
+                    (0, margin.max(cluster))
+                );
+                if covers_end {
+                    assert_eq!(active[1].end()?, domain);
+                    assert_eq!(active[1].offset, (partition - margin) / cluster * cluster);
+                }
+                for span in active {
+                    assert!(span.length > 0 && span.end()? <= domain);
+                    assert!(
+                        span.offset.is_multiple_of(cluster) && span.length.is_multiple_of(cluster)
+                    );
+                }
+            }
+        }
+        let mut partial = [
+            original[0],
+            Span {
+                offset: partition - margin - 1,
+                length: margin + 1,
+            },
+        ];
+        let last = bootstrap_clusters(&mut partial, margin, partition - margin, partition)?[1];
+        assert_eq!((last.offset, last.length), (partition - 2 * margin, margin));
+        for invalid in [
+            Span {
+                offset: partition,
+                length: 0,
+            },
+            Span {
+                offset: partition,
+                length: 1,
+            },
+            Span {
+                offset: u64::MAX,
+                length: 1,
+            },
+        ] {
+            assert!(
+                bootstrap_clusters(
+                    &mut [original[0], invalid],
+                    margin,
+                    partition - margin,
+                    partition
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_disjoint_boot_margin_never_reaches_the_blocked_cursor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scratch = SourceScratch::new(crate::ntfs_inspect::SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })?;
+        let partition = 50u64 << 30;
+        let cluster = 2u64 << 20;
+        let domain = partition - cluster;
+        let mut anchors = [
+            Span {
+                offset: 0,
+                length: cluster / 2,
+            },
+            Span {
+                offset: partition - cluster / 2,
+                length: cluster / 2,
+            },
+        ];
+        let hints = bootstrap_clusters(&mut anchors, cluster, domain, partition)?;
+        let mut writer =
+            SortedRecordWriter::new(&root.path().join("avoid"), *b"N2RPAVD1", &scratch)?;
+        assert_eq!(union(vec![], hints, &mut writer)?, cluster);
+        let avoid = close(writer, &scratch)?;
+        let mut input = cursor(&avoid, cluster, domain, false, false);
+        assert_eq!(input.peek()?.unwrap().length, cluster);
+        input.advance();
+        assert!(input.peek()?.is_none());
+
+        let mut bad = SortedRecordWriter::new(&root.path().join("bad"), *b"N2RPAVD1", &scratch)?;
+        bad.push(
+            key(domain, 0),
+            &Span {
+                offset: domain,
+                length: 0,
+            },
+        )?;
+        let bad = close(bad, &scratch)?;
+        let error = cursor(&bad, cluster, domain, false, false)
+            .peek()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("empty prealignment input interval")
+                && error.contains("bad")
+                && error.contains("row 0"),
+            "{error}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn ordered_ownership_and_stream_counts_match_independent_intersections() -> Result<()> {

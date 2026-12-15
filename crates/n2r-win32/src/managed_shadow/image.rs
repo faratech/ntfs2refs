@@ -4,10 +4,10 @@ use super::{backing_resources::query, *};
 use crate::{file_storage, perf};
 use std::io::{Read, Seek, SeekFrom};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileRenameInfo, GetDiskFreeSpaceW, GetDriveTypeW, GetVolumeInformationByHandleW,
-    SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileRenameInfo, GetDiskFreeSpaceW, GetDriveTypeW,
+    GetVolumeInformationByHandleW, SetFileInformationByHandle,
 };
 
 mod contents;
@@ -221,6 +221,7 @@ pub struct Input {
     file: File,
     geometry: Geometry,
     length: u64,
+    host_attributes: u32,
     modified: u64,
 }
 impl Input {
@@ -245,6 +246,7 @@ impl Input {
             file,
             geometry,
             length: meta.len(),
+            host_attributes: meta.file_attributes(),
             modified: meta.last_write_time(),
         };
         input.revalidate()?;
@@ -282,7 +284,9 @@ impl Input {
         provider::attach(&self.file, &self.path, &self.geometry, true, None)
     }
     pub fn can_clone_to(&self, dir: &HostDirectory) -> bool {
-        dir.refs && dir.same_volume(&self.dir) && self.length.is_multiple_of(dir.cluster)
+        dir.refs
+            && dir.same_volume(&self.dir)
+            && cloneable_file(self.host_attributes, self.length, dir.cluster)
     }
     /// Windows may have to mount NTFS writable even for operations which
     /// only observe its contents. All such writes end in this private child.
@@ -371,17 +375,25 @@ impl Input {
     }
 }
 
+// The output is an ordinary file. A dynamic VHDX can have large gaps in
+// guest allocation without its host file having the sparse attribute.
+fn cloneable_file(attributes: u32, length: u64, unit: u64) -> bool {
+    attributes & FILE_ATTRIBUTE_SPARSE_FILE == 0
+        && length != 0
+        && unit.is_power_of_two()
+        && length.is_multiple_of(unit)
+}
+
 fn clone_file(input: &File, out: &File, length: u64, unit: u64) -> io::Result<()> {
     use windows_sys::Win32::System::Ioctl::{
         DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
     };
-    // A clone needs a matching sparse attribute. A provider refusing a
-    // clone of a sparse image falls back to a normal file copy.
-    if input.metadata()?.file_attributes() & 0x200 != 0 {
+    // Check again on the held handle before extending the destination.
+    if !cloneable_file(input.metadata()?.file_attributes(), length, unit) {
         return Err(io::Error::from_raw_os_error(50));
     }
     let batch = (u32::MAX as u64 / unit) * unit;
-    if batch == 0 || !length.is_multiple_of(unit) {
+    if batch == 0 {
         return Err(invalid("unaligned ReFS clone request"));
     }
     out.set_len(length)?;
@@ -621,6 +633,21 @@ fn rename_new(file: &File, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_needs_an_aligned_non_sparse_host_file() {
+        for unit in [4096, 65536] {
+            assert!(cloneable_file(0x20, 128 << 20, unit));
+            assert!(!cloneable_file(
+                0x20 | FILE_ATTRIBUTE_SPARSE_FILE,
+                128 << 20,
+                unit
+            ));
+            assert!(!cloneable_file(0, unit + 1, unit));
+            assert!(!cloneable_file(0, 0, unit));
+        }
+        assert!(!cloneable_file(0, 4096, 0));
+    }
 
     #[test]
     fn admission_requires_plain_absolute_local_vhdx_names() {

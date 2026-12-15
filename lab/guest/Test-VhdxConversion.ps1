@@ -41,7 +41,7 @@ $output = Join-Path $OutputDirectory 'converted.vhdx'
 $before = Join-Path $Records 'before.jsonl'
 $after = Join-Path $Records 'after.jsonl'
 
-function Invoke-TestProgram([string]$Executable, [string[]]$Arguments, [string]$Name, [switch]$Refuse) {
+function Invoke-TestProgram([string]$Executable, [string[]]$Arguments, [string]$Name, [string]$Refusal) {
     $stdout = Join-Path $Records "$Name.out"
     $stderr = Join-Path $Records "$Name.err"
     $quoted = foreach ($arg in $Arguments) {
@@ -49,10 +49,11 @@ function Invoke-TestProgram([string]$Executable, [string[]]$Arguments, [string]$
         '"' + ($arg -replace '(\\+)$','$1$1') + '"'
     }
     $process = Start-Process -WindowStyle Hidden -FilePath $Executable -ArgumentList ($quoted -join ' ') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait
-    if (($process.ExitCode -eq 0) -eq [bool]$Refuse) {
+    if (($process.ExitCode -eq 0) -eq [bool]$Refusal -or
+        ($Refusal -and !(Select-String -LiteralPath $stderr -Pattern $Refusal -Quiet))) {
         Get-Content -LiteralPath $stdout -Tail 8
         Get-Content -LiteralPath $stderr -Tail 8
-        throw "$Name exited $($process.ExitCode), refusal expected $Refuse"
+        throw "$Name exited $($process.ExitCode), expected $(if ($Refusal) { $Refusal } else { 'success' })"
     }
     "$Name exited $($process.ExitCode)"
 }
@@ -134,7 +135,7 @@ try {
     $serial = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($volume.DriveLetter):'").VolumeSerialNumber -replace '^(.{4})(.{4})$', '$1-$2'
     if ($serial -notmatch '^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$') { throw 'No volume serial' }
     $base = @('vhdx','--input',$source,'--partition',"$number",'--output',$output,'--scratch-directory',$Records,'--target-cluster-bytes',"$TargetCluster",'--progress','text')
-    if ($Refusals) { Invoke-TestProgram $converter ($base + '--check') 'attached' -Refuse }
+    if ($Refusals) { Invoke-TestProgram $converter ($base + '--check') 'attached' -Refusal 'VHDX is already attached|holding detached VHDX read-only.*os error 32' }
 } finally { Dismount-DiskImage -ImagePath $source | Out-Null }
 $original = (Get-FileHash -LiteralPath $source).Hash
 # Windows can finish creating IndexerVolumeGuid as setup closes. The
@@ -155,35 +156,36 @@ if ($PrepareOnly) { $fixture | ConvertTo-Json -Compress; return }
 function Confirm-Input([switch]$Published) {
     if ((Get-DiskImage -ImagePath $source).Attached -or (Get-FileHash -LiteralPath $source).Hash -ne $original) { throw 'Input changed or remains attached' }
     if ((Test-Path -LiteralPath $output) -ne [bool]$Published) { throw 'Incorrect output publication' }
-    foreach ($dir in @($Records,$OutputDirectory)) {
+    foreach ($dir in @($Records,$OutputDirectory,$ImageDirectory) | Select-Object -Unique) {
         if (Get-ChildItem -LiteralPath $dir -Filter '*.partial.vhdx') { throw "Private temporary file left in $dir" }
     }
 }
 if ($Refusals) {
-    Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition',"$number",'--output',$source,'--check') 'same-path' -Refuse
+    Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition',"$number",'--output',$source,'--check') 'same-path' -Refusal 'VHDX output already exists'
     $otherSerial = if ($serial -eq '0000-0000') { '0000-0001' } else { '0000-0000' }
-    Invoke-TestProgram $converter ($base + @('--check','--volume-serial',$otherSerial)) 'wrong-serial' -Refuse
+    Invoke-TestProgram $converter ($base + @('--check','--volume-serial',$otherSerial)) 'wrong-serial' -Refusal 'different from --volume-serial'
     $child = Join-Path $ImageDirectory 'unsupported-child.vhdx'
     $childScript = Join-Path $Records 'new-child.txt'
     "create vdisk file=""$child"" parent=""$source""" | Set-Content -LiteralPath $childScript -Encoding Ascii
     & diskpart.exe /s $childScript | Out-File -LiteralPath (Join-Path $Records 'child.out')
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $child)) { throw 'Could not create the differencing test image' }
-    Invoke-TestProgram $converter @('vhdx','--input',$child,'--partition',"$number",'--output',$output,'--check') 'differencing' -Refuse
-    Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition','8000','--output',$output,'--check') 'missing-partition' -Refuse
+    Invoke-TestProgram $converter @('vhdx','--input',$child,'--partition',"$number",'--output',$output,'--check') 'differencing' -Refusal 'differencing images are unsupported'
+    Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition','8000','--output',$output,'--check') 'missing-partition' -Refusal 'selected partition is absent or ambiguous'
     Confirm-Input
 }
+$policy = $base + @('--verify',$Verify)
+if ($RecheckEverything) { $policy += '--recheck-everything' }
 if ($Check) {
-    Invoke-TestProgram $converter ($base + '--check') 'check'
+    Invoke-TestProgram $converter ($policy + '--check') 'check'
     Confirm-Input
 }
-$confirmed = $base + @('--yes','--volume-serial',$serial)
+$confirmed = $policy + @('--yes','--volume-serial',$serial)
 if ($Diagnose) {
     Invoke-TestProgram $converter ($confirmed + '--diagnose') 'diagnose'
     Confirm-Input
 }
-$convert = $confirmed + @('--verify',$Verify)
+$convert = $confirmed
 if ($CompareListing) { $convert += '--compare-listing' }
-if ($RecheckEverything) { $convert += '--recheck-everything' }
 Invoke-TestProgram $converter $convert 'convert'
 Confirm-Input -Published
 if ((Get-DiskImage -ImagePath $output).Attached) { throw 'Output remains attached' }
@@ -198,7 +200,7 @@ try {
 Invoke-TestProgram $manifest @('compare','--before',$before,'--after',$after,'--report',(Join-Path $Records 'report.json'),'--short-names-dropped') 'comparison'
 if ($Refusals) {
     $saved = (Get-FileHash -LiteralPath $output).Hash
-    Invoke-TestProgram $converter $convert 'existing' -Refuse
+    Invoke-TestProgram $converter $convert 'existing' -Refusal 'VHDX output already exists'
     if ((Get-FileHash -LiteralPath $output).Hash -ne $saved) { throw 'Existing output changed' }
 }
 Confirm-Input -Published

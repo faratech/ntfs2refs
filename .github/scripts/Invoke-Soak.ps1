@@ -413,52 +413,68 @@ function Save-SparseSourceLayout([string]$root, [string]$records) {
 # as a difference. So, as lab\Invoke-DataVolumeAttempt.ps1 does, the volume is
 # mounted afresh and listed once those files are there and two listings in a
 # row agree. Taking the disk offline also closes what had the new files open.
-function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction) {
+function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction, [Collections.IDictionary]$target) {
+    $evidence = Join-Path (Split-Path -Parent $path) 'baseline-state.jsonl'
+    $boundDisk = {
+        $disk = @(Get-DiskImage -ImagePath $target.image -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+        if ($disk.Count -ne 1 -or $disk[0].Number -ne $diskNumber -or $disk[0].IsBoot -or $disk[0].IsSystem) {
+            throw "Test image $($target.image) lost its binding to disk $diskNumber before capture"
+        }
+        $disk[0]
+    }
+    $checkLetter = {
+        $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
+        if (!$target.partition_guid -or $part.DiskNumber -ne $diskNumber -or $part.Guid -ne $target.partition_guid) {
+            throw "Unexpected partition at ${letter}: while capturing $path on disk $diskNumber"
+        }
+    }
     $afresh = {
-        Set-Disk -Number $diskNumber -IsOffline $true; Set-Disk -Number $diskNumber -IsOffline $false
+        & $checkLetter
+        $disk = & $boundDisk
+        Set-Disk -InputObject $disk -IsOffline $true
+        $offline = & $boundDisk
+        if (!$offline.IsOffline) { throw "Disk $diskNumber never went offline before capture of $path" }
+        Set-Disk -InputObject $offline -IsOffline $false
         # The harness's own remount: if the letter did not come back, it is given back.
         Start-Sleep -Seconds 2
         if (-not (Get-Partition -DriveLetter $letter -ErrorAction SilentlyContinue)) {
-            Get-Partition -DiskNumber $diskNumber | Where-Object Type -eq 'Basic' | Select-Object -First 1 | Set-Partition -NewDriveLetter $letter
+            $parts = @(Get-Partition -DiskNumber $diskNumber | Where-Object Guid -eq $target.partition_guid)
+            if ($parts.Count -ne 1) { throw "No unique test partition on disk $diskNumber before capture of $path" }
+            $parts[0] | Set-Partition -NewDriveLetter $letter
             Say "  (the remount before the listing left the volume without ${letter}:; given back)"
         }
         $null = Wait-Volume 'NTFS'
+        & $checkLetter
     }
     $inventory = { Select-String -LiteralPath $path -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object Line }
-    & $afresh; $arrived = Get-Date; $remount = $arrived.AddSeconds(20); $deadline = $arrived.AddSeconds(150); $previous = $null
+    & $afresh
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $mountedAt = 0; $mounts = 1; $seen = $false; $previous = $null; $finalCapture = $false
     do {
         Start-Sleep -Seconds 2
         Capture $path
         $own = @(& $inventory)
-        $records = @($own | ForEach-Object { ConvertFrom-Json -InputObject $_ })
-        $has = { param($leaf) [bool]($records | Where-Object { $_.path -eq "\System Volume Information\$leaf" }) }
-        # The storage service may first create an empty WPSettings.dat and
-        # populate it on the next mount. Its presence and the entry count can
-        # remain unchanged throughout that transition.
-        $populated = [bool]($records | Where-Object { $_.path -eq '\System Volume Information\WPSettings.dat' -and $_.bytes -gt 0 })
-        # Not every Windows writes it: Windows 11 on ARM64 (the windows-11-arm
-        # image, build 26200) never did in 150 s and seven mounts, and wrote
-        # BitLocker's folders instead (FveDecryptedVolumeFolder and three
-        # others). Where it is still absent 45 s and two mounts after the
-        # volume arrived, it is not waited for: two listings in a row must
-        # agree all the same, and the comparison after the run is unchanged.
-        $settings = $populated -or (-not (& $has 'WPSettings.dat') -and ((Get-Date) - $arrived).TotalSeconds -ge 45)
-        $current = ($own | Sort-Object -CaseSensitive) -join "`n"
-        # Search may be available without indexing this volume. Its records
-        # still participate in both comparisons whenever Windows writes them.
-        $initialized = $settings -and (-not $hasJunction -or (& $has 'MountPointManagerRemoteDatabase'))
-        $settled = $initialized -and $current -ceq $previous
-        $previous = $current
-        $now = Get-Date
-        # A capture can itself take longer than the remount interval. Once
-        # the files exist, keep the mount so a second inventory can agree.
-        if (-not $initialized -and $now -lt $deadline -and $now -ge $remount) {
+        $elapsed = $clock.Elapsed.TotalSeconds
+        $state = Get-SoakBaselineState $own $hasJunction $elapsed ($elapsed - $mountedAt) $mounts $seen $previous $finalCapture
+        $seen = $state.seen
+        $previous = if ($state.initialized) { $state.current }
+        $service = Get-Service -Name StorSvc -ErrorAction SilentlyContinue
+        $status = if ($service) { "$($service.Status)" } else { 'unknown' }
+        @{ mount=$mounts; elapsed_seconds=$elapsed; settings_seen=$seen; settings_bytes=$state.bytes
+           junction_ready=$state.junction_ready; storage_service=$status; entries=$own.Count; action=$state.action
+           partition_guid=$target.partition_guid } | ConvertTo-Json -Compress | Add-Content -LiteralPath $evidence -Encoding utf8
+        if ($state.action -eq 'timeout') {
+            throw "System Volume Information did not settle on ${letter}: disk $diskNumber after $mounts mounts. WPSettings.dat seen=$seen bytes=$($state.bytes), junction ready=$($state.junction_ready), StorSvc=$status. See $evidence"
+        }
+        $finalCapture = $state.action -eq 'confirm'
+        if ($state.action -eq 'remount') {
             & $afresh
-            $remount = (Get-Date).AddSeconds(20)
+            $mountedAt = $clock.Elapsed.TotalSeconds
+            $mounts++
             $previous = $null
         }
-    } until ($settled -or $now -ge $deadline)
-    if (-not $settled) { throw "System Volume Information did not settle before conversion on ${letter}: ($($own.Count) entries)" }
+    } until ($state.action -eq 'ready')
+    & $checkLetter
 
     # The manifest records the root first. Windows can update it during a
     # long capture even if the System Volume Information records agree.
@@ -558,7 +574,7 @@ for ($round = 1; ; $round++) {
             $result.content = 'ordinary files with named streams around the target allocation unit'
         }
         Say "  content: $($result.content)"
-        Capture-Settled (Join-Path $dir 'before.jsonl') $diskNumber ($Scenario -eq 'seeded')
+        Capture-Settled (Join-Path $dir 'before.jsonl') $diskNumber ($Scenario -eq 'seeded') $result.event_observation.target
         $sparseLayout = $null
         if ($Scenario -eq 'seeded' -and $kind -eq 'many' -and $ntfsCluster -lt $refsCluster) {
             $sparseLayout = Save-SparseSourceLayout "${letter}:\" $dir

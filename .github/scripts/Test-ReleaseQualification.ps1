@@ -6,6 +6,37 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/../../lab/ReleaseArchiveDocuments.ps1"
 
+# Exercise the runner's own settling policy. Seed 315781002 left a
+# zero-length settings file in a three-entry inventory on hosted x64.
+$svi = '{"path":"\\System Volume Information","directory":true}'
+$database = '{"path":"\\System Volume Information\\MountPointManagerRemoteDatabase","directory":false,"bytes":64}'
+$emptyWp = '{"path":"\\System Volume Information\\WPSettings.dat","directory":false,"bytes":0}'
+$fullWp = '{"path":"\\System Volume Information\\WPSettings.dat","directory":false,"bytes":12}'
+$emptySvi = @($svi,$database,$emptyWp)
+$readySvi = @($svi,$database,$fullWp)
+$writing = Get-SoakBaselineState $emptySvi $true 22 22 1 $false $null $false
+$retry = Get-SoakBaselineState $emptySvi $true 60 60 1 $true $writing.current $false
+$timedOut = Get-SoakBaselineState $emptySvi $true 151 90 2 $true $retry.current $false
+$lost = Get-SoakBaselineState @($svi,$database) $true 151 91 2 $true $null $false
+$mustWait = Get-SoakBaselineState @($svi,$fullWp) $true 30 30 1 $true $null $false
+$first = Get-SoakBaselineState $readySvi $true 64 2 2 $true $null $false
+$second = Get-SoakBaselineState $readySvi $true 66 4 2 $true $first.current $false
+$changed = Get-SoakBaselineState @($svi,$database,$fullWp.Replace('12','16')) $true 66 4 2 $true $first.current $false
+if (!$writing.seen -or $writing.bytes -ne 0 -or $writing.action -ne 'wait' -or $retry.action -ne 'remount' -or
+    $timedOut.action -ne 'timeout' -or $lost.action -ne 'timeout' -or $mustWait.initialized -or
+    $first.action -ne 'wait' -or $second.action -ne 'ready' -or $changed.action -eq 'ready') {
+    throw 'A missing, empty or changing Windows settings record cannot establish the hosted baseline'
+}
+$neverMade = Get-SoakBaselineState @($svi) $false 46 2 3 $false $null $false
+$neverMadeAgain = Get-SoakBaselineState @($svi) $false 49 5 3 $false $neverMade.current $false
+$long = Get-SoakBaselineState $readySvi $true 175 175 1 $false $null $false
+$confirmed = Get-SoakBaselineState $readySvi $true 351 351 1 $true $long.current $true
+$failed = Get-SoakBaselineState $emptySvi $true 351 351 1 $true $long.current $true
+if ($neverMade.action -ne 'wait' -or $neverMadeAgain.action -ne 'ready' -or
+    $long.action -ne 'confirm' -or $confirmed.action -ne 'ready' -or $failed.action -ne 'timeout') {
+    throw 'Hosted baseline requires two consistent initialized inventories, including slow captures'
+}
+
 $decideListing = [scriptblock]::Create((Get-Content -LiteralPath "$PSScriptRoot/../../lab/guest/Get-FixtureListingState.ps1" -Raw))
 $requiredFiles = @('WPSettings.dat', 'IndexerVolumeGuid')
 $fixtureRows = @('{"path":"\\System Volume Information\\WPSettings.dat"}', '{"path":"\\System Volume Information\\IndexerVolumeGuid"}')

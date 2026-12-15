@@ -567,6 +567,21 @@ with one borrow per probe and 1,022 with one per search. Both searches
 reject an invalid intermediate record. The cold reader stays available
 after eviction.
 
+The `WINAIDX1` data reader uses both of its paid chunk slots. A short-name
+lookup usually alternates between a FILE record and its parent. With all
+optional caches evicted, a test alternating between two such records 64
+times decoded 128 chunks with one slot and two with both slots.
+
+Two other changes reduce how much a lookup reads after eviction.
+The expected tree (`N2REXP01`) targets 64 KiB pages when the validated
+projection could pay for even one frame per record. A larger record
+still fits up to the existing maximum. The tree's semantic digest is
+independent of the grouping. The report (`N2RROW03`) can put each block's
+file IDs and end record on separate pages from the much larger JSON rows.
+Both readers still validate the file, its page index and every loaded page.
+Use `page-loads:` to see the bytes processed by each reader. The count
+includes data that Windows may have satisfied from its cache.
+
 ### Memory use with millions of files
 
 During shadow allocation, earlier jobs could retry a speculative batch

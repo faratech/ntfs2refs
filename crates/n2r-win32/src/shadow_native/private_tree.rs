@@ -1613,7 +1613,7 @@ impl PrivateTree {
         let _working = self
             .memory
             .as_ref()
-            .map(|m| m.materialization(bytes.len(), 0))
+            .map(|m| m.materialization(bytes.len(), components, name))
             .transpose()?;
         let key = StreamKey::named(object_index, name);
         self.require_source_excluded()?;
@@ -1640,7 +1640,9 @@ impl PrivateTree {
                     );
                     m.working(
                         (count as u64)
-                            .checked_mul(1024)
+                            // The per-island JSON proof and its copy in
+                            // the combined sparse write receipt.
+                            .checked_mul(4096)
                             .ok_or_else(|| invalid("private island RAM overflow"))?,
                     )
                 })

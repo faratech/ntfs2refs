@@ -1841,7 +1841,33 @@ impl Coordinates {
         key: &StreamKey,
         test: impl Fn(&(u64, u64, u64)) -> bool,
     ) -> io::Result<bool> {
-        Ok(self.get(key)?.is_some_and(|pieces| pieces.iter().any(test)))
+        let Some(entry) = self.entry(key) else {
+            return Ok(false);
+        };
+        let Some(stored) = &self.stored else {
+            return Ok(self.pieces_of(entry)?.iter().any(test));
+        };
+        // An overlap check for a small write must not copy a fragmented
+        // stream's entire coordinate list into two temporary vectors. The
+        // paid reader page holds both full and partial batches. Finish the
+        // reads even after a hit so a later storage error is still reported.
+        let mut at = u64::from(entry.start);
+        let mut left = u64::from(entry.count);
+        let mut bytes = Vec::new();
+        let mut found = false;
+        while left > 0 {
+            let count = left.min(stored.page_records());
+            bytes.clear();
+            stored.read(at, count as usize, &mut bytes)?;
+            if !found {
+                found = bytes
+                    .chunks_exact(COORDINATE_RECORD)
+                    .any(|record| test(&decode_piece(record)));
+            }
+            at += count;
+            left -= count;
+        }
+        Ok(found)
     }
     /// How many pieces `key` has.
     pub(super) fn count(&self, key: &StreamKey) -> usize {
@@ -2122,6 +2148,8 @@ mod coordinate_tests {
                 assert_eq!(coordinates.count(key), pieces.len());
                 let first = pieces[0];
                 assert!(coordinates.any_piece(key, |p| *p == first).unwrap());
+                let last = *pieces.last().unwrap();
+                assert!(coordinates.any_piece(key, |p| *p == last).unwrap());
                 assert!(!coordinates.any_piece(key, |p| p.2 == 0).unwrap());
             }
         }

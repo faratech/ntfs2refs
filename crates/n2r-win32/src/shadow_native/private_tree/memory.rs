@@ -11,6 +11,9 @@ use std::{
 /// The lease small amounts that objects keep are taken from
 /// ([`Owner::retain`]).
 const POOL_BYTES: u64 = 1024 * 1024;
+// The global disk-state replies and their event copies. Use the same
+// allowance on an individual write that may also perform a source fence.
+const GLOBAL_QUERY_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) struct Owner {
     payer: Arc<dyn ReportMemoryAccountant>,
@@ -348,7 +351,7 @@ impl Owner {
         // Remaining global disk-state queries use 64 KiB replies; this also
         // covers their event copies and the fresh-root/constant-SDDL buffers.
         // Per-file queries and input decoding have their own separate leases.
-        let queries = self.working(4 * 1024 * 1024)?;
+        let queries = self.working(GLOBAL_QUERY_BYTES)?;
         let current = Self::static_bytes(
             pair,
             source_before,
@@ -400,12 +403,26 @@ impl Owner {
     pub(super) fn materialization(
         &self,
         bytes: usize,
-        islands: usize,
+        components: &[String],
+        stream: &[u16],
     ) -> io::Result<Box<dyn ReportMemoryLease>> {
-        self.working(add(
-            add(mul(bytes as u64, 8)?, mul(islands as u64, 1024)?)?,
-            32 * 1024 * 1024,
-        )?)
+        // A single write is at most 64 KiB. The readback array, file
+        // identity, fixed receipt and digest workspace fit beside the
+        // source fence. Other copies, including sparse hole checks, follow
+        // this write. Paths can contain several UTF-8 bytes per component
+        // and a sparse receipt serializes each UTF-16 unit as a JSON value.
+        // Mapping queries, reopening, retained proofs and islands each
+        // have their own leases. The old flat 32 MiB failed on a 1 KiB tail.
+        let path = components
+            .iter()
+            .try_fold(0u64, |length, part| add(length, add(part.len() as u64, 1)?))?;
+        let name = mul(
+            stream.len() as u64,
+            16 + 2 * mem::size_of::<serde_json::Value>() as u64,
+        )?;
+        let fixed = add(GLOBAL_QUERY_BYTES, 2 * 65536)?;
+        let variable = add(add(mul(bytes as u64, 8)?, mul(path, 8)?)?, name)?;
+        self.working(add(fixed, variable)?)
     }
 }
 pub(super) fn object_bytes(
@@ -672,6 +689,35 @@ mod workspace_tests {
             named_streams,
             sparse: None,
         }
+    }
+
+    #[test]
+    fn single_tail_workspace_follows_its_payload_and_path_beside_the_fence() {
+        let limit = 128 * MIB;
+        let payer = Arc::new(Counted::with_limit(limit));
+        let owner = Owner::new(payer.clone(), 2, 2, MIB).unwrap();
+        let initial = payer.held();
+        let pressure = payer.reserve(limit - initial - 8 * MIB).unwrap();
+        let base = payer.held();
+        let components = vec!["feature-manyfiles".into(), "file-0010479.dat".into()];
+        let small = owner.materialization(1087, &components, &[]).unwrap();
+        let charged = payer.held() - base;
+        assert!((GLOBAL_QUERY_BYTES + 65536..8 * MIB).contains(&charged));
+        drop(small);
+        let larger = owner
+            .materialization(65536, &components, &[0x61; 255])
+            .unwrap();
+        assert!(payer.held() > base + charged + (65536 - 1087) * 8);
+        drop(larger);
+        let longer = owner
+            .materialization(1087, &["x".repeat(4096)], &[])
+            .unwrap();
+        assert!(payer.held() > base + charged);
+        drop(longer);
+        assert!(owner.materialization(usize::MAX, &[], &[]).is_err());
+        assert_eq!(payer.held(), base);
+        drop(pressure);
+        assert_eq!(payer.held(), initial);
     }
 
     #[test]

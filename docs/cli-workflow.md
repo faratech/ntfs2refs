@@ -1298,6 +1298,10 @@ plain").
     record again and check both deferred directories for children in one
     walk. Thorough verification and `--recheck-everything` search the
     inventory separately for each role and directory.
+    A payload read keeps the checked FILE row and attribute-list position
+    while opening the stream. The converter still reads the actual MFT
+    record and compares its identity, attributes and allocated ranges.
+    The gate before writing always performs its own checks.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

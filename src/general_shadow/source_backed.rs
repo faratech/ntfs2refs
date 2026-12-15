@@ -979,7 +979,6 @@ impl<'a, 'scope> PagedSourceByteAdapterWithScope<'a, 'scope> {
     }
 
     fn prepare(&mut self, identity: &PagedStreamIdentity<'_>) -> Result<()> {
-        use crate::ntfs_inspect::RootFileDomain;
         ensure!(
             !self.poisoned,
             "failed paged source byte adapter cannot continue"
@@ -997,13 +996,17 @@ impl<'a, 'scope> PagedSourceByteAdapterWithScope<'a, 'scope> {
                 session.finish_domain(&mut self.source, self.raw)?;
             }
             // The record is held, decoded, until the session is open.
-            let _record_ram = self
-                .raw
-                .lease_working_ram(self.raw.record_workspace(identity.record_number)?)?;
             let file = self
                 .raw
-                .find_record(identity.record_number, Some(identity.sequence_number))?
-                .context("paged source byte identity is missing or stale")?;
+                .payload_record(identity.record_number, identity.sequence_number)
+                .with_context(|| {
+                    format!(
+                        "opening paged payload for FILE {}/{} stream {:?}",
+                        identity.record_number,
+                        identity.sequence_number,
+                        String::from_utf16_lossy(identity.name_utf16)
+                    )
+                })?;
             ensure!(
                 !file.is_directory || !identity.name_utf16.is_empty(),
                 "directory cannot supply unnamed DATA payload"
@@ -1031,23 +1034,15 @@ impl<'a, 'scope> PagedSourceByteAdapterWithScope<'a, 'scope> {
                     &scratch,
                     byte_len,
                 )?;
-                if identity.allow_sparse {
-                    crate::ntfs_inspect::PlainStreamRangeSession::open_sparse_named_domain(
-                        &mut reader,
-                        self.raw,
-                        identity.record_number,
-                        identity.name_utf16,
-                        identity.length,
-                    )?
-                } else {
-                    crate::ntfs_inspect::PlainStreamRangeSession::open_named_domain(
-                        &mut reader,
-                        self.raw,
-                        identity.record_number,
-                        identity.name_utf16,
-                        identity.length,
-                    )?
-                }
+                crate::ntfs_inspect::PlainStreamRangeSession::open_domain_policy(
+                    &mut reader,
+                    self.raw,
+                    identity.record_number,
+                    identity.name_utf16,
+                    identity.length,
+                    identity.allow_sparse,
+                    Some(&file),
+                )?
             } else if identity.allow_sparse {
                 crate::ntfs_inspect::PlainStreamRangeSession::open_sparse_named_domain(
                     &mut self.source,

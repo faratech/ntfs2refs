@@ -707,7 +707,6 @@ pub(crate) fn preflight_source_references(
     bytes: &PagedSourceByteAdapterWithScope<'_, '_>,
     expected: &PagedExpectedTree,
 ) -> Result<()> {
-    use crate::ntfs_inspect::RootFileDomain;
     let raw = bytes.raw_source();
     let admission = expected
         .header()
@@ -721,23 +720,30 @@ pub(crate) fn preflight_source_references(
     // loop's own state. (It was eight of the largest row the budget admits
     // for the whole pass.)
     let _working = bytes.lease_working_ram(65536)?;
+    let reuse = raw.can_reuse_payload_row();
     for index in 0..expected.len() {
         let object = expected.object_leased(index)?;
+        let mut current = None;
         for stream in supplied_streams(&object) {
             let prefix = n2r_win32::target_cluster::floor(stream.length);
             if prefix == 0 || (stream.source_offset.is_none() && stream.source_extents.is_empty()) {
                 continue;
             }
-            let _record_ram =
-                bytes.lease_working_ram(raw.record_workspace(object.record_number)?)?;
-            let file = raw
-                .find_record(object.record_number, Some(object.sequence_number))?
-                .with_context(|| {
-                    format!(
-                        "reference preflight missing FILE {}/{} path={:?}",
-                        object.record_number, object.sequence_number, object.path
-                    )
-                })?;
+            if !reuse {
+                current.take();
+            }
+            let file = match &current {
+                Some(row) => row,
+                None => current.insert(
+                    raw.payload_record(object.record_number, object.sequence_number)
+                        .with_context(|| {
+                            format!(
+                                "reference preflight missing FILE {}/{} path={:?}",
+                                object.record_number, object.sequence_number, object.path
+                            )
+                        })?,
+                ),
+            };
             let mut source_streams = file
                 .streams
                 .iter()

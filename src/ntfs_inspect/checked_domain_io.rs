@@ -537,11 +537,27 @@ impl CheckedMftDomain {
         source: &PagedInspection,
         number: u64,
     ) -> Result<CheckedRecord> {
+        self.record_from(reader, source, number, None)
+    }
+
+    fn record_from<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        source: &PagedInspection,
+        number: u64,
+        held: Option<&paged_inspection::PayloadRecord<'_>>,
+    ) -> Result<CheckedRecord> {
         ensure!(
             source.canonical_sha256()? == self.source_pin,
             "checked MFT owner changed"
         );
-        let mut working = row_workspace(source, number)?;
+        let mut working = match held {
+            Some(row) => {
+                row.verify(source, number)?;
+                row.workspace()
+            }
+            None => row_workspace(source, number)?,
+        };
         if number == 0 {
             for attribute in &self.root.attributes {
                 working = working
@@ -566,9 +582,15 @@ impl CheckedMftDomain {
         }
         // Read, never changed: the row the source holds, not a copy of it
         // for every stream that is opened.
-        let file = source
-            .find_record_shared(number, None)?
-            .context("source FILE absent from complete domain")?;
+        let opened;
+        let file: &FileInventory = if let Some(row) = held {
+            row
+        } else {
+            opened = source
+                .find_record_shared(number, None)?
+                .context("source FILE absent from complete domain")?;
+            &opened
+        };
         ensure!(
             file.base_file_reference == 0
                 && source.allocated_record(number)?
@@ -590,8 +612,12 @@ impl CheckedMftDomain {
         // The same ordering is required on all error paths after assembly.
         let assembly_ram;
         let mut record = parse_record(raw.clone(), geometry)?;
-        same_identity(&record, &file)?;
-        assembly_ram = match source.assembly_for_record(number)? {
+        same_identity(&record, file)?;
+        let assembly = match held {
+            Some(row) => row.assembly()?,
+            None => source.assembly_for_record(number)?,
+        };
+        assembly_ram = match assembly {
             Some(assembly) => Some(actual_assembly(
                 reader,
                 source,
@@ -725,21 +751,30 @@ pub(super) fn checked_data_attribute_domain<R: Read + Seek>(
     name: &[u16],
     max_bytes: u64,
     allow_sparse: bool,
+    held: Option<&paged_inspection::PayloadRecord<'_>>,
 ) -> Result<(
     Attribute,
     Option<String>,
     paged_storage::SourceRamLease,
     Option<paged_storage::SourceRamLease>,
 )> {
-    let file_workspace = row_workspace(source, number)?;
-    let _file_ram = source.lease_working_ram(file_workspace).with_context(|| {
-        format!("FILE {number} checked DATA inventory requires {file_workspace} bytes")
-    })?;
-    let file = source
-        .find_record_shared(number, None)?
-        .context("source file absent from complete inventory")?;
+    let held = held.filter(|_| source.can_reuse_payload_row());
+    let (_file_ram, opened);
+    let file: &FileInventory = if let Some(row) = held {
+        row.verify(source, number)?;
+        row
+    } else {
+        let file_workspace = row_workspace(source, number)?;
+        _file_ram = source.lease_working_ram(file_workspace).with_context(|| {
+            format!("FILE {number} checked DATA inventory requires {file_workspace} bytes")
+        })?;
+        opened = source
+            .find_record_shared(number, None)?
+            .context("source file absent from complete inventory")?;
+        &opened
+    };
     ensure!(
-        super::supplies_data_stream(&file, name),
+        super::supplies_data_stream(file, name),
         "FILE {number} stream {:?}: plain standalone file, or a directory's named stream, required",
         String::from_utf16_lossy(name)
     );
@@ -748,7 +783,7 @@ pub(super) fn checked_data_attribute_domain<R: Read + Seek>(
         .iter()
         .find(|s| s.name_utf16 == name)
         .context("requested DATA stream absent")?;
-    let expected = unnamed_inventory_data(&file, name)?;
+    let expected = unnamed_inventory_data(file, name)?;
     let geometry = &source.header().geometry;
     let compressed =
         stream.flags == 1 && crate::ntfs_compression::supported(expected, geometry).is_ok();
@@ -761,11 +796,11 @@ pub(super) fn checked_data_attribute_domain<R: Read + Seek>(
             stream.logical_sha256.is_none()
                 && (if source.is_windows_conversion() {
                     crate::ntfs_attestation::extent_identity_stream_request_windows_domain(
-                        source, &file, stream,
+                        source, file, stream,
                     )
                 } else {
                     crate::ntfs_attestation::extent_identity_stream_request_domain(
-                        source, &file, stream, true, true,
+                        source, file, stream, true, true,
                     )
                 })
                 .with_context(|| {
@@ -786,8 +821,8 @@ pub(super) fn checked_data_attribute_domain<R: Read + Seek>(
         record,
         _ram,
         _assembly_ram,
-    } = mapping.record(reader, source, number)?;
-    same_identity(&record, &file)?;
+    } = mapping.record_from(reader, source, number, held)?;
+    same_identity(&record, file)?;
     let mut attrs = record
         .attributes
         .into_iter()

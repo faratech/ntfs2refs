@@ -96,6 +96,71 @@ pub struct PagedInspection {
     // `canonical_sha256` of the pin above, which never changes once built.
     canonical: std::cell::OnceCell<String>,
 }
+
+/// A single lookup of a FILE row and its optional attribute list. The
+/// borrow ties these ordinals to the actual inventory. Nothing here is
+/// serializable or usable as a witness for a live disk.
+pub(crate) struct PayloadRecord<'a> {
+    owner: &'a PagedInspection,
+    ordinal: u64,
+    assembly: Option<(u64, u64)>,
+    workspace: u64,
+    file: std::sync::Arc<FileInventory>,
+    _ram: paged_storage::SourceRamLease,
+}
+
+impl std::ops::Deref for PayloadRecord<'_> {
+    type Target = FileInventory;
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+impl PayloadRecord<'_> {
+    pub(super) fn verify(&self, owner: &PagedInspection, number: u64) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.owner, owner) && self.record_number == number,
+            "FILE {number} belongs to another inventory or record (ordinal {})",
+            self.ordinal
+        );
+        Ok(())
+    }
+    pub(super) fn workspace(&self) -> u64 {
+        self.workspace
+    }
+    pub(super) fn assembly(&self) -> Result<Option<crate::ntfs_attribute_list::Assembly>> {
+        let Some((ordinal, length)) = self.assembly else {
+            return Ok(None);
+        };
+        let store = &self.owner.assemblies[0];
+        let (key, _, size) = store.entry(ordinal)?;
+        ensure!(
+            key == file_key(self.record_number) && length == size,
+            "FILE {} assembly changed at ordinal {ordinal}",
+            self.record_number
+        );
+        store.get(ordinal).map(Some)
+    }
+}
+
+fn workspace_bytes(file: u64, assembly: Option<u64>, record_bytes: u32) -> Option<u64> {
+    file.checked_mul(32)?
+        .checked_add(assembly.unwrap_or(0).checked_mul(32)?)?
+        .checked_add(u64::from(record_bytes).checked_mul(32)?)?
+        .checked_add(1024 * 1024)
+}
+
+#[test]
+fn payload_workspace_is_charged_from_both_actual_record_lengths() {
+    let base = workspace_bytes(1471, None, 1024).unwrap();
+    assert_eq!(base, (1471 + 1024) * 32 + 1024 * 1024);
+    assert_eq!(
+        workspace_bytes(1471, Some(521), 4096),
+        Some(base + (3072 + 521) * 32)
+    );
+    assert!(workspace_bytes(u64::MAX, None, 1024).is_none());
+    assert!(workspace_bytes(16, Some(u64::MAX), 4096).is_none());
+}
+
 impl PagedInspection {
     /// Historical FACTS only. Every ordinary page must already have a real
     /// adopted lease in the caller's auxiliary group. No source continuity,
@@ -530,13 +595,55 @@ impl PagedInspection {
     /// a workspace for the largest row the budget admits.
     pub(crate) fn record_workspace(&self, number: u64) -> Result<u64> {
         let (file, assembly) = self.checked_record_wire_sizes(number)?;
-        file.checked_mul(32)
-            .and_then(|n| n.checked_add(assembly.unwrap_or(0).checked_mul(32)?))
-            .and_then(|n| {
-                n.checked_add(u64::from(self.header().geometry.file_record_size).checked_mul(32)?)
-            })
-            .and_then(|n| n.checked_add(1024 * 1024))
+        workspace_bytes(file, assembly, self.header().geometry.file_record_size)
             .with_context(|| format!("FILE {number} checked-row workspace overflow"))
+    }
+
+    pub(crate) fn can_reuse_payload_row(&self) -> bool {
+        matches!(
+            self.purpose,
+            InspectionPurpose::Conversion | InspectionPurpose::WindowsConversion
+        ) && n2r_win32::verify_policy::verifies_once()
+            && !n2r_win32::verify_policy::full_unremembered()
+            && n2r_win32::verify_policy::open_gate().is_none()
+    }
+
+    /// Resolve and fund the row before decoding. A consumer may reuse it
+    /// only within the current immutable, fast-mode read scope.
+    pub(crate) fn payload_record(&self, number: u64, sequence: u16) -> Result<PayloadRecord<'_>> {
+        let ordinal = self
+            .files
+            .ordinal(number)?
+            .with_context(|| format!("source FILE {number} absent from complete domain"))?;
+        let length = self.files.ordinal_wire_bytes(ordinal)?;
+        let assembly = self.assemblies[0]
+            .find_ordinal(file_key(number))?
+            .map(|index| {
+                self.assemblies[0]
+                    .record_bytes(index)
+                    .map(|bytes| (index, bytes))
+            })
+            .transpose()?;
+        let workspace = workspace_bytes(
+            length,
+            assembly.map(|row| row.1),
+            self.header().geometry.file_record_size,
+        )
+        .with_context(|| format!("FILE {number} checked-row workspace overflow"))?;
+        let ram = self.lease_working_ram(workspace)?;
+        let file = self.file_shared(ordinal)?;
+        ensure!(
+            file.record_number == number && file.sequence_number == sequence,
+            "paged source FILE {number}/{sequence} missing or stale at ordinal {ordinal}"
+        );
+        Ok(PayloadRecord {
+            owner: self,
+            ordinal,
+            assembly,
+            workspace,
+            file,
+            _ram: ram,
+        })
     }
     #[track_caller]
     pub(crate) fn lease_working_ram(

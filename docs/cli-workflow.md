@@ -1400,6 +1400,12 @@ plain").
     fast standalone Windows image export the read-only walk supplies the
     parent and canonical file IDs for checking each short-name link. The
     link itself, its target, security and directory entry are still checked.
+  - **Windows trust labels.** The frozen shadow's two Object Tables are
+    checked separately. Within one checkpoint, if both name the same
+    security tree by all four address slots and its original checksum, the
+    second uses the first walk's verified descriptor matches and repaired
+    checksum. Every checkpoint uses its own mapping. Thorough verification
+    and `--recheck-everything` walk both references independently.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

@@ -76,6 +76,50 @@ mod workspace_tests {
     use std::io::Cursor;
 
     #[test]
+    fn only_the_identical_security_reference_can_share_a_frozen_walk() {
+        let slots = [31, 32, 33, 34];
+        let calls = std::cell::Cell::new(0);
+        let walk = || {
+            calls.set(calls.get() + 1);
+            Ok(TreeResult {
+                checksum: 47,
+                security_ref: None,
+                matches: vec![1, 0, 1],
+            })
+        };
+        let (root, matches) = security_root(slots, 42, None, walk).unwrap();
+        let first = TreeResult {
+            checksum: 91,
+            security_ref: Some(root),
+            matches,
+        };
+        let (second, matches) = security_root(slots, 42, Some(&first), walk).unwrap();
+        assert_eq!(
+            second.restored, 47,
+            "propagate the child checksum, not its parent's"
+        );
+        assert_eq!(matches, [1, 0, 1]);
+        assert_eq!(calls.get(), 1);
+        for slot in 0..4 {
+            let mut wrong = slots;
+            wrong[slot] += 16;
+            assert!(security_root(wrong, 42, Some(&first), walk).is_err());
+        }
+        assert!(security_root(slots, 43, Some(&first), walk).is_err());
+        let missing = TreeResult {
+            security_ref: None,
+            ..first
+        };
+        assert!(security_root(slots, 42, Some(&missing), walk).is_err());
+        assert_eq!(calls.get(), 1);
+        // A new checkpoint and every non-sharing route supply no prior
+        // observation and must surface errors from their own tree.
+        let _ = security_root(slots, 42, None, walk).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(security_root(slots, 42, None, || anyhow::bail!("unreadable")).is_err());
+    }
+
+    #[test]
     fn a_bootstrap_read_waits_for_its_workspace_reservation() {
         let mut input = Cursor::new([1u8, 2, 3, 4]);
         let mut offered = 0;
@@ -222,19 +266,57 @@ impl Tree {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SecurityRoot {
+    slots: [u64; 4],
+    original: u64,
+    restored: u64,
+}
+
 #[derive(Default)]
-struct Counts {
+struct Counts<'a> {
     leaves: u64,
     last_object: Option<u64>,
-    security_ref: Option<([u64; 4], u64)>,
+    security_ref: Option<SecurityRoot>,
+    first_copy: Option<&'a TreeResult>,
     security_keys: BTreeSet<(u32, u32)>,
     matches: Vec<u32>,
 }
 
 struct TreeResult {
     checksum: u64,
-    security_ref: Option<([u64; 4], u64)>,
+    security_ref: Option<SecurityRoot>,
     matches: Vec<u32>,
+}
+
+/// Both Object Tables must independently decode their security row. When
+/// both point to the same frozen tree under the same checkpoint map, its
+/// checked pages and patches are already in the walker's ownership maps.
+fn security_root(
+    slots: [u64; 4],
+    original: u64,
+    first_copy: Option<&TreeResult>,
+    walk: impl FnOnce() -> Result<TreeResult>,
+) -> Result<(SecurityRoot, Vec<u32>)> {
+    if let Some(first) = first_copy {
+        let checked = first
+            .security_ref
+            .context("OID 0x530 absent from the first Object Table")?;
+        ensure!(
+            checked.slots == slots && checked.original == original,
+            "Object Table copies disagree on OID 0x530 slots or checksum"
+        );
+        return Ok((checked, first.matches.clone()));
+    }
+    let repaired = walk()?;
+    Ok((
+        SecurityRoot {
+            slots,
+            original,
+            restored: repaired.checksum,
+        },
+        repaired.matches,
+    ))
 }
 
 struct Walker<'a, R> {
@@ -556,9 +638,19 @@ impl<R: Read + Seek> Walker<'_, R> {
         slots: [u64; 4],
         checksum: u64,
         map: &ContainerAddressView<'_>,
+        first_copy: Option<&TreeResult>,
     ) -> Result<TreeResult> {
+        ensure!(
+            first_copy.is_none() || kind == Tree::Objects(4),
+            "only the second Object Table can share a security walk"
+        );
         let mut counts = Counts {
-            matches: vec![0; self.replacements.len()],
+            matches: if kind == Tree::Security {
+                vec![0; self.replacements.len()]
+            } else {
+                Vec::new()
+            },
+            first_copy,
             ..Counts::default()
         };
         let mut visited = BTreeSet::new();
@@ -614,7 +706,7 @@ impl<R: Read + Seek> Walker<'_, R> {
         depth: u8,
         map: &ContainerAddressView<'_>,
         visited: &mut BTreeSet<u64>,
-        counts: &mut Counts,
+        counts: &mut Counts<'_>,
     ) -> Result<(u64, Option<u64>)> {
         ensure!(depth <= MAX_DEPTH, "trust-label graph depth exceeded");
         let mut physical = [0; 4];
@@ -729,16 +821,15 @@ impl<R: Read + Seek> Walker<'_, R> {
                         object.trailer.is_none() && counts.security_ref.is_none(),
                         "OID 0x530 has a trailer or duplicate row"
                     );
-                    counts.security_ref = Some((object.virtual_lcn_slots, object.root_crc64_nvme));
-                    let repaired = self.tree(
-                        Tree::Security,
-                        object.virtual_lcn_slots,
-                        object.root_crc64_nvme,
-                        map,
-                    )?;
+                    let slots = object.virtual_lcn_slots;
+                    let crc = object.root_crc64_nvme;
+                    let (root, matches) = security_root(slots, crc, counts.first_copy, || {
+                        self.tree(Tree::Security, slots, crc, map, None)
+                    })?;
                     after[span.start + 0x48..span.start + 0x50]
-                        .copy_from_slice(&repaired.checksum.to_le_bytes());
-                    counts.matches = repaired.matches;
+                        .copy_from_slice(&root.restored.to_le_bytes());
+                    counts.security_ref = Some(root);
+                    counts.matches = matches;
                 }
                 Tree::Security => {
                     if let Some(charge) = self.charge.as_mut() {
@@ -758,7 +849,7 @@ impl<R: Read + Seek> Walker<'_, R> {
         row: &NodeRow<'_>,
         before: &[u8],
         after: &mut [u8],
-        counts: &mut Counts,
+        counts: &mut Counts<'_>,
     ) -> Result<()> {
         let span = value_range(row)?;
         let key_at = row
@@ -896,6 +987,7 @@ pub fn plan_native_trust_label_restoration<R: Read + Seek>(
         max_page_reads,
         max_changed_clusters,
         DescriptorMode::ExactBytes,
+        false,
         None,
     )
 }
@@ -925,13 +1017,15 @@ pub fn plan_native_canonical_trust_label_restoration<R: Read + Seek>(
         max_page_reads,
         max_changed_clusters,
         DescriptorMode::NativeCanonical,
+        false,
         None,
     )
 }
 
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_native_canonical_trust_label_restoration_accounted<R: Read + Seek>(
-    reader: &mut R,
+pub(crate) fn plan_native_canonical_trust_label_restoration_accounted(
+    reader: &mut n2r_win32::GeneralFrozenPartition,
     image_bytes: u64,
     expected_vbr_sha256: &str,
     expected_volume_serial: u64,
@@ -949,6 +1043,7 @@ pub(crate) fn plan_native_canonical_trust_label_restoration_accounted<R: Read + 
         max_page_reads,
         max_changed_clusters,
         DescriptorMode::NativeCanonical,
+        n2r_win32::verify_policy::verifies_once() && !n2r_win32::verify_policy::full_unremembered(),
         Some(charge),
     )
 }
@@ -963,6 +1058,7 @@ fn plan_profile<'a, R: Read + Seek>(
     max_page_reads: u32,
     max_changed_clusters: u32,
     descriptor_mode: DescriptorMode,
+    share_frozen_security: bool,
     mut charge: Option<&'a mut dyn FnMut(u64) -> Result<()>>,
 ) -> Result<SecurityPatchPlan> {
     // A plan that pays for each page it reads reads as many as the volume's
@@ -1187,10 +1283,17 @@ fn plan_profile<'a, R: Read + Seek>(
             "native checkpoint changed during planning"
         );
         let mut after = before.clone();
+        // Scope the observation to this exact checkpoint. Equal virtual
+        // slots in another checkpoint can name different physical pages.
         let mut results = Vec::new();
         for (index, oid) in [(0, 2), (5, 4)] {
             let (at, slots, crc) = checkpoint_reference(&before, checkpoint, index)?;
-            let repaired = walker.tree(Tree::Objects(oid), slots, crc, &map)?;
+            let first = if share_frozen_security {
+                results.first()
+            } else {
+                None
+            };
+            let repaired = walker.tree(Tree::Objects(oid), slots, crc, &map, first)?;
             after[at + 40..at + 48].copy_from_slice(&repaired.checksum.to_le_bytes());
             results.push(repaired);
         }

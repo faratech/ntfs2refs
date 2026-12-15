@@ -644,6 +644,17 @@ file records. A tie or missing scan timing keeps the detailed plan if
 there are any such extents. The decision is recorded with the estimates
 in `ntfs-prealignment-estimate`. It has no role in frozen admission.
 
+### Windows trust-label inspection
+
+The existing full Windows drive logs recorded 3.6 and 3.9 seconds in
+`shadow-original-trust-label-repair` out of 1,186.1 and 3,097.4 seconds
+of timed phases. A standalone Windows image recorded 2.3 of 1,439.5
+seconds. These runs had different resource conditions. The entire repair
+accounted for at most 0.31% in those records. Walking the security tree
+twice is only part of that cost. Fast conversion reuses an identical
+reference within one frozen checkpoint. It still checks both Object
+Tables and each checkpoint independently.
+
 ### Choosing a VHDX path
 
 The direct writer must materialize and verify the entire required ReFS

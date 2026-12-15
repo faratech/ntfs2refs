@@ -594,6 +594,20 @@ record still stops the run. Look for `placeholder records:` in the
 diagnostic log to distinguish a temporary reservation refusal from a
 persistent shortage.
 
+For a ReFS walk whose row slots alone would exceed the admitted RAM, the
+converter requests its working file before it gathers a query batch. It
+writes completed blocks in order and retains the existing read window.
+The first refusal to create the file is logged. A temporary shortage of RAM
+or working space can be retried when a block closes or memory is reclaimed.
+An error writing an admitted file still stops the job.
+
+The first object of each batch has a required reservation. Later objects in
+a paged walk use spare RAM. When even a second object does not fit, the next
+objects are taken individually for the remainder of one scheduling run
+before another batch is tried. A failed speculative decode is always tried
+again in order as a required decode. Look at `batches cut short for memory`
+alongside the object count and the rows written to working storage.
+
 ### Choosing a VHDX path
 
 The direct writer must materialize and verify the entire required ReFS

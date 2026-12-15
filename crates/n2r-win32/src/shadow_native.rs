@@ -5828,11 +5828,12 @@ pub(crate) fn observe_general_converted_metadata_domain_readonly_with_windows_al
         Some(protected),
         Some(aliases),
     )?;
-    let observed = aliases.observe_converted_readonly_volume(
+    let observed = aliases.observe_walked_converted(
         input,
         protected.volume(),
         memory,
         &same_security,
+        &report.native,
     )?;
     Ok((report, observed))
 }

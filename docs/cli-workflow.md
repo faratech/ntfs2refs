@@ -1308,6 +1308,11 @@ plain").
     tracked stream has no whole target cluster and no placed extents, the
     final mapping and valid-prefix passes have no work for it. They leave
     its handle closed. Supply and the final ReFS walk still check the file.
+  - **Directory and alias checks.** The directory pass uses the previously
+    checked object types to skip decoding files that have no listing. In a
+    fast standalone Windows image export the read-only walk supplies the
+    parent and canonical file IDs for checking each short-name link. The
+    link itself, its target, security and directory entry are still checked.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

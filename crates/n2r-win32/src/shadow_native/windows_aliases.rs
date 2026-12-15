@@ -779,6 +779,21 @@ impl VerifiedWindowsAliases {
     ) -> io::Result<ObservedWindowsAliases> {
         self.observe_readonly_target(input, volume, payer, same, true, None)
     }
+    /// The caller has just verified the whole canonical namespace on
+    /// this readonly volume, including each parent and its listing.
+    pub(super) fn observe_walked_converted(
+        &self,
+        input: &impl InputDomain,
+        volume: &File,
+        payer: &dyn report_memory::ReportMemoryAccountant,
+        same: &impl Fn(&[u8], &[u8]) -> io::Result<bool>,
+        native: &Report,
+    ) -> io::Result<ObservedWindowsAliases> {
+        let lookup = |index: usize| native.objects.identity(index);
+        let known = crate::verify_policy::verifies_once()
+            .then_some(&lookup as &dyn Fn(usize) -> io::Result<[u8; 24]>);
+        self.observe_readonly_target(input, volume, payer, same, true, known)
+    }
     fn observe_readonly_target(
         &self,
         input: &impl InputDomain,
@@ -878,6 +893,13 @@ impl VerifiedWindowsAliases {
                         Some(lookup) => Some(lookup(entry.canonical_object_index)?),
                         None => None,
                     };
+                    let walked_parent_id = if converted && crate::verify_policy::verifies_once() {
+                        known_canonicals
+                            .map(|lookup| lookup(entry.parent_object_index))
+                            .transpose()?
+                    } else {
+                        None
+                    };
                     Ok(AliasProbe {
                         components: &entry.components,
                         canonical_components: &entry.canonical_components,
@@ -886,7 +908,7 @@ impl VerifiedWindowsAliases {
                         point: &entry.point,
                         canonical,
                         known_canonical_id,
-                        walked_parent_id: None,
+                        walked_parent_id,
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?;

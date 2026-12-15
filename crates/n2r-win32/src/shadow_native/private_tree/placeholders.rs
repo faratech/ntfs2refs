@@ -1086,19 +1086,6 @@ impl Placeholders {
         let view = self.view();
         self.keys.iter().map(move |key| view.key_of(*key))
     }
-    /// The streams of object `index` with a placeholder, in key order.
-    pub(super) fn object_keys(&self, index: usize) -> Vec<StreamKey> {
-        let view = self.view();
-        let Ok(object) = u32::try_from(index) else {
-            return Vec::new();
-        };
-        let start = self.keys.partition_point(|key| key.object < object);
-        self.keys[start..]
-            .iter()
-            .take_while(|key| key.object == object)
-            .map(|key| view.key_of(*key))
-            .collect()
-    }
     /// What the placeholders of object `index` keep in memory while closed:
     /// their keys and the places of their records, and the names of named
     /// streams. What an open one holds is the window's.

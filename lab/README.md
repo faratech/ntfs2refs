@@ -846,6 +846,18 @@ minimal` with features ReFS can hold) and the same use test runs
 (`control-passed`, `control-use-failed`). A step that fails there too is how
 ReFS or this Windows behaves, not what a conversion left.
 
+After a successful use check on an isolated GPT VHDX in the guest, the
+harness verifies the original partition identity, flushes the volume,
+removes its test drive letter, takes the disk offline and confirms that
+the image detached. It saves the event window in `acceptance-detach.json`
+before retiring the file. Unverified detachment, Disk event 51 or ReFS
+event 131 or 134 in that window gives `acceptance-detach-failed` and
+keeps the backing file for investigation. `-KeepVolume` still leaves it
+attached. `-IntegrityRecords` keeps its separate reboot and detach checks.
+Both a Windows-formatted control and a converted volume have taken about
+three minutes to detach after the use workload without rebooting (#452).
+This cleanup is outside the converter's job clock.
+
 `-Diagnose` builds the shadow, lists every per-object failure and stops before
 publication, writing nothing to the source. It ends `diagnose-clean` (exit 0) or
 `diagnose-found-failures` (exit 3) only once the source is the same online NTFS

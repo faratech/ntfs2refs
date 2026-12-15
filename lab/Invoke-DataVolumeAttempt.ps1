@@ -902,6 +902,7 @@ try {
         $partition = Get-Partition -DriveLetter V
         $os = Get-CimInstance Win32_OperatingSystem
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
+            partition_guid = $(if ($style -eq 'gpt') { $partition.Guid })
             bytes = $partition.Size; offset = $partition.Offset; logical_sector = (Get-Disk -Number $partition.DiskNumber).LogicalSectorSize
             windows_build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
             windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR }
@@ -912,6 +913,7 @@ try {
     $verdict.windows_revision = $made.windows_revision
     # Where the source is, for the steps that look at its disk while it has no letter.
     $sourceDisk = $made.disk; $sourceOffset = $made.offset
+    $fixturePartition = $made.partition_guid
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
     $verdict.source.observed = [ordered]@{ bytes_per_sector = & $field 'Bytes Per Sector'; bytes_per_cluster = & $field 'Bytes Per Cluster'
         ntfs_version = if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] }
@@ -3357,6 +3359,29 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 }
             }
             Say "projfs provider: $($stopped -join '; ')"
+        }
+        # A successful use check ends while the disk is still attached.
+        # On a guest GPT VHDX close the tested partition and keep the
+        # detach evidence before allowing deletion. The integrity gate
+        # already verified its own detach after reboot.
+        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and !$Siblings -and
+            !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($Acceptance -or $NativeRefsControl) -and
+            $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and $verdict['acceptance'].passed) {
+            try {
+                . "$PSScriptRoot\AcceptanceDetach.ps1"
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk
+                $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
+                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk
+                $integrityDetached = $true
+                $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
+                    detach_ms = $record.detach_ms; events = $record.events.Count }
+                Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json."
+            } catch {
+                $verdict.acceptance_detach = @{ verified = $false; error = "$_" }
+                $verdict.outcome = 'acceptance-detach-failed'
+                $KeepVolume = $true
+                Say "fixture detach failed, keeping the backing file: $_"
+            }
         }
         if (-not $KeepVolume) {
             Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $privateScratch, $integrityDetached -ErrorAction Stop -ScriptBlock {

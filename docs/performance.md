@@ -23,6 +23,7 @@ since declining a prompt is also a clean exit.
 | `image_copy_bytes`, `image_clone_bytes`, `image_verify_bytes` | Bytes transferred, cloned and checked by the image code. A cloned extent is a logical length. These counters are not physical media traffic. |
 | `page_loads`, `page_bytes`, `row_decodes`, `directory_lookups`, `full_directory_searches` | Working-page and index activity, including the fallback when a lookup cannot use a hint. |
 | `batch_cuts`, `evictions`, `peak_required_bytes`, `peak_reservations_bytes` | Batch and ledger pressure. Process memory and sampled handle counts are separate fields. |
+| `inline_tails`, `reopened_tails` | Stream tails verified during the ReFS layout walk and in a separate pass that reopens the streams, respectively. |
 
 Keep `timing: TOTAL` for comparison of the original phases. It starts
 after some of the work a user waits for. On a merged-reference attempt with
@@ -622,6 +623,13 @@ objects are taken individually for the remainder of one scheduling run
 before another batch is tried. A failed speculative decode is always tried
 again in order as a required decode. Look at `batches cut short for memory`
 alongside the object count and the rows written to working storage.
+
+In fast mode the closing walk can check the last partial cluster of each
+allocated stream even when the complete list of expected tails exceeds
+the cache budget. The current batch takes its records from the held
+provider in the same order used by the counting pass. The checks still
+cover stream names, offsets, lengths, identities, contents and EOF.
+Thorough verification and `--recheck-everything` retain the separate pass.
 
 ### Cost of optional NTFS moves
 

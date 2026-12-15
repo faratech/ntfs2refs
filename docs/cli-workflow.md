@@ -1404,7 +1404,11 @@ plain").
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a
     second time in between, and its directories are not listed again after
-    their metadata is restored. Where each stream lies on the source is
+    their metadata is restored. The closing walk reads each allocated
+    partial last cluster through the same open stream handle and checks
+    its identity, exact end and digest. If the full list of expected tails
+    cannot stay in memory, the walk reads the checked records from working
+    storage in batches. Where each stream lies on the source is
     checked when its copy is planned and not again when the copy is
     verified: the source stays offline and read-only, and its metadata is
     read again at the gate before the first write. A read-only duplicate of

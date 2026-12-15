@@ -893,46 +893,81 @@ type WalkedRow = (ObjectReport, Vec<([u8; 16], String)>, Option<File>);
 /// The query reservation of a row in a walk, and the peak it was paid for.
 type RowLease = (Option<Box<dyn report_memory::ReportMemoryLease>>, u64);
 
-/// The residual tails of objects `start..start + len` that a closing walk
-/// reads inline, while the walk's residual list is held: each object's run
-/// of the list, from where the batches gathered before it end (`pending`
-/// counts those of them not yet taken). Where the list is no longer held,
-/// the walk gives up reading inline, and the residual pass that follows it
-/// goes on from what was taken.
+/// The residual tails for the current batch, in the order used by the
+/// independent counting pass. A cold reader needs only the paid batch and
+/// the held provider. No helper thread reads the provider itself.
+fn residual_batch(
+    provider: &dyn crate::layout_residual_pages::LayoutResidualProvider,
+    kept: Option<&[LayoutResidualExpectation]>,
+    first: u64,
+    start: usize,
+    owners: &[impl ObjectInput],
+) -> io::Result<(Vec<Vec<LayoutResidualExpectation>>, u64)> {
+    let mut cursor = first;
+    let mut buckets = vec![Vec::new(); owners.len()];
+    for (slot, bucket) in buckets.iter_mut().enumerate() {
+        let index = start + slot;
+        if let Some(list) = kept {
+            while let Some(expected) = list.get(usize::try_from(cursor).map_err(io::Error::other)?)
+            {
+                if expected.object_index != index {
+                    break;
+                }
+                bucket.push(expected.clone());
+                cursor = cursor
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("residual cursor overflow"))?;
+            }
+        } else {
+            let item = owners[slot].input();
+            required_object_residuals(
+                &item,
+                index,
+                &mut cursor,
+                &mut |ordinal, index, name, length| {
+                    let expected = checked_residual(provider, ordinal, index, name, length)?;
+                    bucket.try_reserve(1).map_err(io::Error::other)?;
+                    bucket.push(expected);
+                    Ok(())
+                },
+            )
+            .map_err(|error| at_walk_object(&item, error))?;
+        }
+    }
+    Ok((buckets, cursor))
+}
+
+/// Start after both the written prefix and the batches still on helpers.
+/// Publish the pending count only when the whole batch has been checked.
 fn assign_residuals(
     inline_residuals: Option<&mut InlineResiduals<'_>>,
     pending: &mut u64,
     start: usize,
-    len: usize,
-) -> Vec<Vec<LayoutResidualExpectation>> {
-    let mut batch_residuals: Vec<Vec<LayoutResidualExpectation>> = vec![Vec::new(); len];
-    if let Some(inline) = inline_residuals
-        .filter(|state| !state.abandoned && !crate::verify_policy::full_unremembered())
-    {
-        if let Some(list) = inline.kept.get() {
-            let first = inline.taken.saturating_add(*pending);
-            let mut cursor = usize::try_from(first).unwrap_or(usize::MAX);
-            for (slot, bucket) in batch_residuals.iter_mut().enumerate() {
-                let object_index = start + slot;
-                while let Some(expected) = list.list.get(cursor) {
-                    if expected.object_index != object_index {
-                        break;
-                    }
-                    bucket.push(expected.clone());
-                    cursor += 1;
-                }
-            }
-            *pending = pending.saturating_add(
-                batch_residuals
-                    .iter()
-                    .map(|bucket| bucket.len() as u64)
-                    .sum::<u64>(),
-            );
-        } else {
-            inline.abandoned = true;
-        }
+    owners: &[impl ObjectInput],
+) -> io::Result<Vec<Vec<LayoutResidualExpectation>>> {
+    let Some(inline) = inline_residuals else {
+        return Ok(vec![Vec::new(); owners.len()]);
+    };
+    inline.abandoned |= crate::verify_policy::full_unremembered();
+    if inline.abandoned {
+        return Ok(vec![Vec::new(); owners.len()]);
     }
-    batch_residuals
+    let first = inline
+        .taken
+        .checked_add(*pending)
+        .ok_or_else(|| invalid("pending residual count overflow"))?;
+    let held = inline.kept.and_then(|cache| cache.get());
+    let (batch, cursor) = residual_batch(
+        inline.provider,
+        held.as_ref().map(|list| list.list.as_slice()),
+        first,
+        start,
+        owners,
+    )?;
+    *pending = cursor
+        .checked_sub(inline.taken)
+        .ok_or_else(|| invalid("pending residual count underflow"))?;
+    Ok(batch)
 }
 
 /// Takes an observed batch into a walk's rows, in order: each object's
@@ -948,13 +983,25 @@ fn take_walked_batch(
     in_blocks: bool,
     directory_capture: &mut Option<directory_pages::Capture>,
 ) -> io::Result<()> {
+    if batch.rows.len() != batch.residuals.len() || batch.rows.len() != batch.leases.len() {
+        return Err(invalid(
+            "walked batch lost its row, residual or lease coverage",
+        ));
+    }
     for (((mut row, residual_results, directory), res_expected), (lease, peak)) in batch
         .rows
         .into_iter()
         .zip(batch.residuals)
         .zip(batch.leases)
     {
-        *pending = pending.saturating_sub(res_expected.len() as u64);
+        if res_expected.len() != residual_results.len()
+            || (!res_expected.is_empty() && inline_residuals.is_none())
+        {
+            return Err(invalid("inline residual result coverage differs"));
+        }
+        *pending = pending
+            .checked_sub(res_expected.len() as u64)
+            .ok_or_else(|| invalid("inline residual order differs"))?;
         if let Some(inline) = inline_residuals.as_deref_mut()
             && !res_expected.is_empty()
         {
@@ -974,6 +1021,7 @@ fn take_walked_batch(
                     .checked_add(length)
                     .ok_or_else(|| invalid("paged residual byte count overflow"))?;
                 inline.taken += 1;
+                crate::perf::add_call(crate::perf::Point::InlineTail);
             }
         }
         if let Some(directory) = directory {
@@ -4687,10 +4735,11 @@ pub(crate) fn observe_general_layout_readonly_domain_with_windows_aliases(
 /// State for reading `< target_cluster` residual tails inline during the
 /// closing shadow walk (`observe_object`) on the already-open file handle,
 /// avoiding a second open/FileIdInfo/close pass over every file on the volume.
-/// Borrows `KeptResiduals` only per batch so the ledger may evict it at any
-/// time; if evicted mid-walk, the fallback residual pass resumes from `taken`.
+/// The optional cache can be evicted between any two batches. The paged
+/// provider then supplies the same expectations at the next ordinal.
 struct InlineResiduals<'a> {
-    kept: &'a crate::evict::Evictable<KeptResiduals>,
+    provider: &'a dyn crate::layout_residual_pages::LayoutResidualProvider,
+    kept: Option<&'a crate::evict::Evictable<KeptResiduals>>,
     writer: &'a mut crate::layout_residual_pages::ResidualResultsWriter,
     taken: u64,
     bytes_read: u64,
@@ -4933,6 +4982,23 @@ fn required_residuals(
     mut visit: impl FnMut(u64, usize, &[u16], u64) -> io::Result<()>,
 ) -> io::Result<u64> {
     let mut count = 0u64;
+    for index in 0..input.len() {
+        let owned = input.object(index)?;
+        let item = owned.input();
+        required_object_residuals(&item, index, &mut count, &mut visit)
+            .map_err(|error| at_walk_object(&item, error))?;
+    }
+    Ok(count)
+}
+
+/// The count, the cold inline reader and the separate verification pass
+/// must agree on sparse holes, the default stream and named-stream order.
+fn required_object_residuals(
+    item: &Input<'_>,
+    index: usize,
+    count: &mut u64,
+    visit: &mut impl FnMut(u64, usize, &[u16], u64) -> io::Result<()>,
+) -> io::Result<()> {
     let cluster = crate::target_cluster::bytes();
     let needed = |length: u64, sparse: Option<&crate::sparse_layout::SparseLayout>| {
         let offset = length / cluster * cluster;
@@ -4946,39 +5012,62 @@ fn required_residuals(
                 })
             })
     };
-    for index in 0..input.len() {
-        let owned = input.object(index)?;
-        let item = owned.input();
-        // A directory has no unnamed stream; its named ones are as a file's.
-        if !item.directory && needed(item.logical_length(), item.sparse) {
-            visit(count, index, &[], item.logical_length())?;
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| invalid("residual stream count overflow"))?;
-        }
-        let mut order: Vec<usize> = Vec::new();
-        order
-            .try_reserve_exact(item.named_streams.len())
-            .map_err(io::Error::other)?;
-        for (n, stream) in item.named_streams.iter().enumerate() {
-            if needed(stream.expected_length, stream.sparse) {
-                order.push(n);
-            }
-        }
-        order.sort_unstable_by(|a, b| {
-            item.named_streams[*a]
-                .name_utf16
-                .cmp(item.named_streams[*b].name_utf16)
-        });
-        for n in order {
-            let stream = &item.named_streams[n];
-            visit(count, index, stream.name_utf16, stream.expected_length)?;
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| invalid("residual stream count overflow"))?;
+    let mut emit = |name: &[u16], length: u64| {
+        visit(*count, index, name, length)?;
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid("residual stream count overflow"))?;
+        Ok::<_, io::Error>(())
+    };
+    // A directory has no unnamed stream; its named ones are as a file's.
+    if !item.directory && needed(item.logical_length(), item.sparse) {
+        emit(&[], item.logical_length())?;
+    }
+    let mut order: Vec<usize> = Vec::new();
+    order
+        .try_reserve_exact(item.named_streams.len())
+        .map_err(io::Error::other)?;
+    for (n, stream) in item.named_streams.iter().enumerate() {
+        if needed(stream.expected_length, stream.sparse) {
+            order.push(n);
         }
     }
-    Ok(count)
+    order.sort_unstable_by_key(|n| item.named_streams[*n].name_utf16);
+    for n in order {
+        let stream = &item.named_streams[n];
+        emit(stream.name_utf16, stream.expected_length)?;
+    }
+    Ok(())
+}
+
+fn checked_residual(
+    provider: &dyn crate::layout_residual_pages::LayoutResidualProvider,
+    ordinal: u64,
+    index: usize,
+    name: &[u16],
+    length: u64,
+) -> io::Result<LayoutResidualExpectation> {
+    let context = || format!("paged residual {ordinal}, object {index}, stream {name:?}");
+    let expected = provider
+        .expectation(ordinal)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", context())))?;
+    if expected.object_index != index
+        || expected.stream_name_utf16 != name
+        || expected.logical_offset != crate::target_cluster::floor(length)
+        || expected.length != length % crate::target_cluster::bytes()
+        || expected.length == 0
+        || expected.sha256.len() != 64
+        || !expected
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid(&format!(
+            "{}: coverage/offset/EOF/hash differs",
+            context()
+        )));
+    }
+    Ok(expected)
 }
 /// What something kept with a held input was computed for, as one value
 /// that fits a slot of [`input_domain::InputDigestMemo`]: the parts, each
@@ -5278,29 +5367,6 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
     }
     provider.revalidate()?;
     let input_sha = residual_input_sha(input, admission.semantic_byte_budget())?;
-    let validate_expected = |ordinal: u64,
-                             index: usize,
-                             name: &[u16],
-                             length: u64|
-     -> io::Result<LayoutResidualExpectation> {
-        let expected = provider.expectation(ordinal)?;
-        if expected.object_index != index
-            || expected.stream_name_utf16 != name
-            || expected.logical_offset != crate::target_cluster::floor(length)
-            || expected.length != length % crate::target_cluster::bytes()
-            || expected.length == 0
-            || expected.sha256.len() != 64
-            || !expected
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(invalid(
-                "paged residual expectation coverage/offset/EOF/hash differs",
-            ));
-        }
-        Ok(expected)
-    };
     // What this pass derives and validates is kept for the pass that reads
     // the residuals ([`KeptResiduals`]): where something computed over the
     // held input may be kept at all (the route checks once and no gate is
@@ -5310,7 +5376,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
         .and_then(|payer| KeptResiduals::with_room(payer, provider.len()))
         .map(crate::evict::Evictable::new);
     let count = required_residuals(input, |ordinal, index, name, length| {
-        let expected = validate_expected(ordinal, index, name, length)?;
+        let expected = checked_residual(provider, ordinal, index, name, length)?;
         let held = match (&kept, memory) {
             (Some(list), Some(payer)) => list
                 .get_mut()
@@ -5346,9 +5412,13 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
         count,
     )?;
     let (mut report, inline_taken, mut bytes_read) = {
-        let mut inline = if crate::verify_policy::verifies_once() {
-            kept.as_ref().map(|kept| InlineResiduals {
-                kept,
+        let mut inline = if memory.is_some()
+            && crate::verify_policy::verifies_once()
+            && !crate::verify_policy::full_unremembered()
+        {
+            Some(InlineResiduals {
+                provider,
+                kept: kept.as_ref(),
                 writer: &mut writer,
                 taken: 0,
                 bytes_read: 0,
@@ -5479,6 +5549,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
                 bytes_read: length,
                 eof_observed: true,
             })?;
+            crate::perf::add_call(crate::perf::Point::ReopenedTail);
             bytes_read = bytes_read
                 .checked_add(length)
                 .ok_or_else(|| invalid("paged residual byte count overflow"))?;
@@ -5533,7 +5604,7 @@ fn observe_general_layout_residuals_paged_readonly_domain_accounted_with_alias_o
         let expected = match expectation {
             Expectation::Kept(expected) => expected,
             Expectation::Derived(ordinal, index, name, length) => {
-                validate_expected(ordinal, index, name, length)?
+                checked_residual(provider, ordinal, index, name, length)?
             }
         };
         // The object the expectation names, which is the one it was held to.
@@ -7966,8 +8037,8 @@ fn run_role_content_domain_accounted(
                 inline_residuals.as_deref_mut(),
                 &mut pending_residuals,
                 next,
-                owners.len(),
-            );
+                &owners,
+            )?;
             let mut current = (next, owners, leases, residuals);
             let mut waiting: Option<ObservedBatch> = None;
             loop {
@@ -8014,7 +8085,7 @@ fn run_role_content_domain_accounted(
                                     inline_residuals.as_deref_mut(),
                                     &mut pending_residuals,
                                     after,
-                                    owners.len(),
+                                    &owners,
                                 );
                                 (after, owners, leases, residuals)
                             })
@@ -8038,11 +8109,13 @@ fn run_role_content_domain_accounted(
                     leases,
                 };
                 match ahead {
-                    Some(ahead) => {
+                    Some((after, owners, leases, Ok(tails))) => {
                         waiting = Some(observed);
-                        current = ahead;
+                        current = (after, owners, leases, tails);
                     }
-                    None => {
+                    end => {
+                        // A later provider error cannot preempt the batch
+                        // just observed, including its writer checks.
                         take_walked_batch(
                             observed,
                             &mut result,
@@ -8053,11 +8126,17 @@ fn run_role_content_domain_accounted(
                             in_blocks,
                             &mut directory_capture,
                         )?;
+                        if let Some((_, _, _, Err(error))) = end {
+                            return Err(error);
+                        }
                         next = after;
                         break;
                     }
                 }
             }
+        }
+        if pending_residuals != 0 {
+            return Err(invalid("closing walk left residual results pending"));
         }
         result.finish(memory_accountant)?;
         if let Some(capture) = directory_capture {
@@ -8113,6 +8192,160 @@ fn run_role_content_domain_accounted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestTails {
+        entries: Vec<LayoutResidualExpectation>,
+        reads: std::cell::RefCell<Vec<u64>>,
+    }
+    impl crate::layout_residual_pages::LayoutResidualProvider for TestTails {
+        fn len(&self) -> u64 {
+            self.entries.len() as u64
+        }
+        fn expectation(&self, ordinal: u64) -> io::Result<LayoutResidualExpectation> {
+            self.reads.borrow_mut().push(ordinal);
+            self.entries
+                .get(ordinal as usize)
+                .cloned()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing test tail"))
+        }
+        fn file_sha256(&self) -> &str {
+            "test provider"
+        }
+        fn revalidate(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn tail_input(path: &[String], length: u64) -> Input<'_> {
+        Input {
+            components: path,
+            additional_names: &[],
+            directory: false,
+            times: [0; 4],
+            attributes: 32,
+            security: &[],
+            expected_api_security: None,
+            extended_attributes: None,
+            reparse: None,
+            case_sensitive: None,
+            payload: &[],
+            expected_length: Some(length),
+            expected_sha256: None,
+            source_offset: None,
+            source_runs: Vec::new(),
+            named_streams: Vec::new(),
+            sparse: None,
+        }
+    }
+    fn tail(index: usize, name: &[u16], length: u64) -> LayoutResidualExpectation {
+        LayoutResidualExpectation {
+            object_index: index,
+            stream_name_utf16: name.to_vec(),
+            logical_offset: crate::target_cluster::floor(length),
+            length: length % crate::target_cluster::bytes(),
+            sha256: "ab".repeat(32),
+        }
+    }
+
+    #[test]
+    fn a_cold_residual_batch_resumes_at_the_pending_ordinal_and_orders_named_streams() {
+        let cluster = crate::target_cluster::bytes();
+        let path = [String::from("tails")];
+        let hole = crate::sparse_layout::SparseLayout {
+            initialized_length: cluster + 1,
+            allocated: vec![crate::sparse_layout::LogicalRange {
+                offset: 0,
+                length: cluster,
+            }],
+            holes: vec![crate::sparse_layout::LogicalRange {
+                offset: cluster,
+                length: 1,
+            }],
+        };
+        let first = tail_input(&path, 7);
+        let aligned = tail_input(&path, cluster);
+        let mut sparse = tail_input(&path, cluster + 1);
+        sparse.sparse = Some(&hole);
+        let mut file = tail_input(&path, cluster + 10);
+        file.named_streams = [
+            (&[122u16][..], 3),
+            (&[97][..], cluster + 2),
+            (&[100][..], cluster),
+        ]
+        .into_iter()
+        .map(|(name_utf16, expected_length)| NamedStreamInput {
+            name_utf16,
+            expected_length,
+            expected_sha256: None,
+            source_offset: None,
+            source_runs: vec![],
+            sparse: None,
+        })
+        .collect();
+        let mut directory = file.clone();
+        directory.directory = true;
+        let entries = vec![
+            tail(0, &[], 7),
+            tail(3, &[], cluster + 10),
+            tail(3, &[97], cluster + 2),
+            tail(3, &[122], 3),
+            tail(4, &[97], cluster + 2),
+            tail(4, &[122], 3),
+        ];
+        let provider = TestTails {
+            entries,
+            reads: Default::default(),
+        };
+        let owners = [&first, &aligned, &sparse, &file, &directory];
+        let (warm, count) =
+            residual_batch(&provider, Some(&provider.entries), 0, 0, &owners).unwrap();
+        assert!(provider.reads.borrow().is_empty());
+        assert_eq!(count, 6);
+        assert_eq!(
+            warm.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 0, 0, 3, 2]
+        );
+        for split in 0..=owners.len() {
+            provider.reads.borrow_mut().clear();
+            let (mut got, pending) =
+                residual_batch(&provider, Some(&provider.entries), 0, 0, &owners[..split]).unwrap();
+            let (rest, end) =
+                residual_batch(&provider, None, pending, split, &owners[split..]).unwrap();
+            got.extend(rest);
+            assert_eq!(got, warm);
+            assert_eq!(end, count);
+            assert_eq!(
+                *provider.reads.borrow(),
+                (pending..count).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_paged_tail_cannot_hide_behind_the_earlier_count() {
+        let path = [String::from("changed-file")];
+        let obj = tail_input(&path, 123);
+        for change in 0..6 {
+            let mut provider = TestTails {
+                entries: vec![tail(2, &[], 123)],
+                reads: Default::default(),
+            };
+            checked_residual(&provider, 0, 2, &[], 123).unwrap();
+            match change {
+                0 => provider.entries[0].object_index += 1,
+                1 => provider.entries[0].stream_name_utf16.push(10),
+                2 => provider.entries[0].logical_offset += 1,
+                3 => provider.entries[0].length += 1,
+                4 => provider.entries[0].sha256.replace_range(..1, "x"),
+                _ => provider.entries.clear(),
+            }
+            let error = residual_batch(&provider, None, 0, 2, &[&obj]).unwrap_err();
+            assert!(error.to_string().contains("changed-file"));
+            assert!(error.to_string().contains("residual 0, object 2"));
+            if change == 5 {
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+    }
 
     #[test]
     fn expected_namespace_borrows_exact_parent_and_child_names() {

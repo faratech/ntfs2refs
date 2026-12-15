@@ -18,6 +18,34 @@ fn aligned(bytes: u64) -> u64 {
     bytes / 4096 * 4096
 }
 
+/// Optional NTFS moves each require a live ownership check and a flush.
+/// Compare a conservative 2 ms per move with four transfers at 64 MiB/s.
+/// The retained 500k and 2M profiles spent 3.5–4.3 ms on the flush alone.
+/// Preserve the existing plan on insufficient evidence or headroom.
+fn prefer_copy(
+    moves: u64,
+    bytes: u64,
+    target_cluster: u64,
+    estimated_work: Option<u64>,
+    spare: u64,
+) -> Option<u64> {
+    let estimate = estimated_work?;
+    if moves == 0 || bytes == 0 || estimate == 0 || target_cluster == 0 {
+        return None;
+    }
+    let transfers = u128::from(bytes) * 4;
+    if transfers * 1000 >= u128::from(moves) * 2 * (64 << 20) {
+        return None;
+    }
+    // Allow for extra payload storage, original data in the journal,
+    // capture literals and partially covered clusters at both boundaries.
+    let edges = target_cluster.checked_mul(2)?.checked_add(4096)?;
+    let allowance = bytes
+        .checked_mul(3)?
+        .checked_add(moves.checked_mul(edges)?)?;
+    (estimate.checked_add(allowance)? <= spare).then_some(allowance)
+}
+
 /// All native owners from this pass are dropped before returning. The caller
 /// must sample resources again and obtain a fresh frozen source certificate.
 pub(super) fn run(
@@ -27,6 +55,7 @@ pub(super) fn run(
     resources: ResourceBudget,
     free_reserve: u64,
     evidence_remaining: u64,
+    estimated_work: Option<u64>,
     observer: &mut impl PreparationObserver,
     // Prealignment moves files on the live source and is not undone.
     _authority: &crate::execution_mode::SourceChangeAuthority,
@@ -64,10 +93,14 @@ pub(super) fn run(
     let logged = observer.native_events("ntfs-prealignment-plan", &mut events);
     let plan = planned?;
     logged?;
-    plan.with_summary(|summary| {
+    let proposed = plan.with_summary(|summary| {
+        let proposed = summary["proposed_move_bytes"]
+            .as_u64()
+            .context("prealignment plan did not report proposed bytes")?;
         observer.note(&serde_json::json!({"phase":"ntfs-prealignment-plan",
             "plan":summary, "source_admission":false,
-            "logical_payload_reads_may_have_occurred":true}))
+            "logical_payload_reads_may_have_occurred":true}))?;
+        Ok(proposed)
     })?;
     let free = n2r_win32::resource_native::observe_available_resources(&root)?;
     ensure!(
@@ -89,6 +122,32 @@ pub(super) fn run(
     let minimum_free = free_reserve
         .checked_add(evidence_remaining)
         .context("prealignment reserve overflow")?;
+    let spare = free
+        .scratch_available_bytes
+        .saturating_sub(minimum_free)
+        .min(resources.scratch_bytes);
+    let extra = prefer_copy(
+        plan.move_count(),
+        proposed,
+        n2r_win32::target_cluster::bytes(),
+        estimated_work,
+        spare,
+    );
+    observer.note(&serde_json::json!({
+        "phase":"ntfs-prealignment-choice", "planned_moves":plan.move_count(),
+        "proposed_bytes":proposed, "additional_allowance_bytes":extra,
+        "working_estimate_bytes":estimated_work, "working_spare_bytes":spare,
+        "prefer_copy":extra.is_some(), "source_admission":false
+    }))?;
+    if let Some(extra) = extra {
+        println!(
+            "Leaving {} small NTFS moves to conversion ({} bytes). Working storage allows for up to {extra} additional bytes.",
+            plan.move_count(),
+            proposed
+        );
+        // The caller resamples capacity and re-inspects the frozen source.
+        return Ok(());
+    }
     let executed = resource::execute_plan(
         &plan,
         resources,
@@ -125,4 +184,26 @@ pub(super) fn run(
     drop(plan);
     drop(arena);
     Ok(())
+}
+
+#[test]
+fn optional_moves_need_a_time_advantage_and_space_beside_the_reserves() {
+    let gib = 1 << 30;
+    let extra = prefer_copy(29_681, 546_988_032, 4096, Some(36 * gib), 120 * gib).unwrap();
+    assert!(
+        prefer_copy(
+            29_681,
+            546_988_032,
+            4096,
+            Some(36 * gib),
+            36 * gib + extra - 1
+        )
+        .is_none()
+    );
+    assert!(prefer_copy(29_681, 546_988_032, 4096, Some(36 * gib), 36 * gib + extra).is_some());
+    assert!(prefer_copy(12, 1500 << 20, 4096, Some(14 * gib), 70 * gib).is_none());
+    assert!(prefer_copy(50_000, 500 << 20, 4096, None, u64::MAX).is_none());
+    assert!(prefer_copy(0, 0, 4096, Some(gib), u64::MAX).is_none());
+    assert!(prefer_copy(u64::MAX, u64::MAX, 65536, Some(gib), u64::MAX).is_none());
+    assert!(prefer_copy(1, 4096, 65536, Some(u64::MAX), u64::MAX).is_none());
 }

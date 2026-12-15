@@ -146,6 +146,14 @@ pub(crate) enum ConversionOutcome {
     Diagnosed(crate::resource_preparation::DiagnoseOutcome),
 }
 
+/// Online observations can guide optional work. They never replace a
+/// frozen inspection or increase a spending limit.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PreflightHints {
+    pub handles: Option<u64>,
+    pub working_bytes: Option<u64>,
+}
+
 pub(crate) fn convert_owned(
     pair: GeneralSourceShadowBinding,
     journal: GeneralJournalStorageBinding,
@@ -163,7 +171,7 @@ pub(crate) fn convert_owned(
         0,
         Ok(None),
         crate::execution_mode::ExecutionMode::Convert,
-        None,
+        PreflightHints::default(),
         None,
         None,
     )
@@ -182,7 +190,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     provider_minimum_free_bytes: u64,
     staging_meter: std::io::Result<Option<n2r_win32::managed_shadow::StagingAllocationMeter>>,
     mode: crate::execution_mode::ExecutionMode,
-    observed_handles: Option<u64>,
+    hints: PreflightHints,
     release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
     winre: Option<crate::running_windows::RecoveryDelivery>,
 ) -> Result<ConversionOutcome> {
@@ -362,7 +370,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
             );
             let resources = fund_observed_handles(
                 budget(available, scratch, observer.ram_bytes())?,
-                observed_handles,
+                hints.handles,
             );
             let evidence_remaining = observer.remaining_reservation_bytes();
             preparation::run(
@@ -372,6 +380,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 resources,
                 keep,
                 evidence_remaining,
+                hints.working_bytes,
                 &mut observer,
                 &authority,
             )
@@ -400,7 +409,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     );
     let resources = fund_observed_handles(
         budget(available, scratch, observer.ram_bytes())?,
-        observed_handles,
+        hints.handles,
     );
     let capture = aligned(scratch / 3);
     let combined = aligned(scratch - scratch / 6);

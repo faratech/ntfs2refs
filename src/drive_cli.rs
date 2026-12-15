@@ -2309,7 +2309,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             Some(super::boot::GeometryDecision::Shrink { shrink_bytes, .. }) => Some(shrink_bytes),
             _ => None,
         };
-        let mut observed_handles = None;
+        let mut hints = super::resource::PreflightHints::default();
         if !args.windows_boot_volume {
             // A data volume's objects with a feature ReFS does not have are
             // counted and listed, and made plain only once agreed below.
@@ -2346,7 +2346,15 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         println!("Note: {note}");
                     }
                     if let Some(estimate) = &report.estimate {
-                        observed_handles = Some(estimate.projected_handles()?);
+                        hints.handles = Some(estimate.projected_handles()?);
+                        if verification_policy.is_fast()
+                            && !args.minimize_scratch
+                            && !args.recheck_everything
+                            && !args.winre_converter
+                            && n2r_win32::same_disk::active().is_none()
+                        {
+                            hints.working_bytes = Some(estimate.working_needed_bytes);
+                        }
                         println!("Nothing was found that refuses it. What this run takes:");
                         for line in super::precheck::describe(estimate, target_cluster) {
                             println!("  {line}");
@@ -2439,7 +2447,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             mode,
             boot_geometry,
             listing_root,
-            observed_handles,
+            hints,
             defender,
             &mut exclusion,
             args.running_windows_build.as_ref(),
@@ -3048,7 +3056,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         boot_geometry: Option<super::boot::GeometryDecision>,
         // The drive root to list before and after, for --compare-listing.
         compare_listing: Option<String>,
-        observed_handles: Option<u64>,
+        hints: super::resource::PreflightHints,
         defender: Option<crate::defender_exclusion::Offer>,
         exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
         // The running Windows' record of its build, where this is that
@@ -3287,7 +3295,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             0,
             staging_meter,
             mode,
-            observed_handles,
+            hints,
             release_shadow,
             winre,
         );

@@ -293,6 +293,10 @@ impl Input {
     pub fn working_child(&self, dir: &HostDirectory) -> io::Result<PrivateImage> {
         self.revalidate()?;
         let path = dir.temporary("working")?;
+        let parent_file = self
+            .file
+            .try_clone()
+            .map_err(|e| context("retaining the VHDX parent", &self.path, e))?;
         let parent = path_wide(&self.path)?;
         let params = CREATE_VIRTUAL_DISK_PARAMETERS_0_1 {
             UniqueId: random_guid()?,
@@ -301,8 +305,11 @@ impl Input {
             ..Default::default()
         };
         let mut image = provider::create(path, params, false, &self.geometry, true)?;
-        image.parent = Some(self.file.try_clone()?);
-        self.revalidate()?;
+        image.parent = Some(parent_file);
+        if let Err(error) = self.revalidate() {
+            let path = image.path.clone();
+            return Err(setup_failure(&path, error, image.discard()));
+        }
         Ok(image)
     }
     pub fn copy_to(
@@ -370,7 +377,7 @@ impl Input {
             Ok((file_storage::file_id_bytes(dest)?, cloned))
         })?;
         drop(dest);
-        let staged = PrivateImage::enroll(path, Some(id), self.geometry.clone())?;
+        let staged = PrivateImage::enroll(path, id, Ok(self.geometry.clone()))?;
         Ok((staged, cloned))
     }
 }
@@ -478,13 +485,26 @@ pub struct PrivateImage {
     sealed: Option<(u64, u64)>,
 }
 impl PrivateImage {
-    fn enroll(path: PathBuf, expected: Option<[u8; 24]>, geometry: Geometry) -> io::Result<Self> {
-        let file = backing(&path)?;
-        if let Some(expected) = expected
-            && file_storage::file_id_bytes(&file)? != expected
-        {
-            return Err(invalid("new VHDX file identity changed"));
-        }
+    fn enroll(
+        path: PathBuf,
+        expected: [u8; 24],
+        geometry: io::Result<Geometry>,
+    ) -> io::Result<Self> {
+        let (file, geometry) = geometry
+            .and_then(|shape| {
+                let file = backing(&path)?;
+                if file_storage::file_id_bytes(&file)? != expected {
+                    return Err(invalid("new VHDX file identity changed"));
+                }
+                Ok((file, shape))
+            })
+            .map_err(|error| {
+                // The creator has closed its handle. The path alone never
+                // gives us permission to delete what is now at that name.
+                let cleanup = Self::reopen_for_finish(&path, expected, None)
+                    .and_then(|file| file_storage::mark_delete_on_close(&file));
+                setup_failure(&path, error, cleanup)
+            })?;
         Ok(Self {
             file,
             path,
@@ -538,22 +558,28 @@ impl PrivateImage {
         let id = file_storage::file_id_bytes(&self.file)?;
         let path = self.path;
         drop(self.file);
+        let held = Self::reopen_for_finish(&path, id, self.sealed)?;
+        Ok((held, path))
+    }
+    fn reopen_for_finish(
+        path: &Path,
+        id: [u8; 24],
+        sealed: Option<(u64, u64)>,
+    ) -> io::Result<File> {
         let held = OpenOptions::new()
             .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(|e| context("opening detached private VHDX for completion", &path, e))?;
+            .open(path)
+            .map_err(|e| context("opening detached private VHDX for completion", path, e))?;
         attributes(&held)?;
         let metadata = held.metadata()?;
         if file_storage::file_id_bytes(&held)? != id
-            || self
-                .sealed
-                .is_some_and(|state| state != (metadata.len(), metadata.last_write_time()))
+            || sealed.is_some_and(|state| state != (metadata.len(), metadata.last_write_time()))
         {
             return Err(invalid("detached image identity changed"));
         }
-        Ok((held, path))
+        Ok(held)
     }
     pub fn discard(self) -> io::Result<()> {
         let (held, path) = self.own_for_finish()?;
@@ -577,6 +603,20 @@ impl PrivateImage {
             rename_new(&file, &destination.path)
                 .map_err(|e| context("publishing verified VHDX", &destination.path, e))
         })
+    }
+}
+
+fn setup_failure(path: &Path, error: io::Error, cleanup: io::Result<()>) -> io::Error {
+    let error = context("initializing private VHDX", path, error);
+    match cleanup {
+        Ok(()) => error,
+        Err(reason) => io::Error::new(
+            error.kind(),
+            format!(
+                "{error}. Could not retire unpublished image {}: {reason}",
+                path.display()
+            ),
+        ),
     }
 }
 
@@ -665,6 +705,33 @@ mod tests {
             r"D:\test*.vhdx",
         ] {
             assert!(ordinary_path(Path::new(path), true).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn failed_enrollment_retires_only_the_exact_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.partial.vhdx");
+        let original = dir.path().join("original.vhdx");
+        for replace in [false, true] {
+            fs::write(&path, b"our working file").unwrap();
+            let id = file_storage::file_id_bytes(&backing(&path).unwrap()).unwrap();
+            if replace {
+                fs::rename(&path, &original).unwrap();
+                fs::write(&path, b"other file").unwrap();
+            }
+            let message = PrivateImage::enroll(path.clone(), id, Err(invalid("geometry failure")))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(message.contains("geometry failure") && message.contains("job.partial.vhdx"));
+            assert_eq!(message.contains("Could not retire"), replace);
+            if replace {
+                assert_eq!(fs::read(&path).unwrap(), b"other file");
+                assert_eq!(fs::read(&original).unwrap(), b"our working file");
+            } else {
+                assert!(!path.exists());
+            }
         }
     }
 

@@ -106,18 +106,24 @@ pub(super) fn create(
         )
     })
     .map_err(|e| context("creating private VHDX", &path, e))?;
-    let handle = owned(handle)?;
-    let geometry = Geometry::get(&handle)?;
-    if !shape.same_layout(&geometry)
-        || geometry.kind != if child { DIFFERENCING } else { shape.kind }
-    {
-        return Err(invalid(
-            "new Windows image differs from requested VHDX geometry or type",
-        ));
-    }
-    let image = PrivateImage::enroll(path, None, geometry)?;
+    let handle = owned(handle).map_err(|e| context("opening the newly created VHDX", &path, e))?;
+    // Bind cleanup to the backing file while the provider still holds
+    // the new disk. Leave an unidentified file alone, naming its path.
+    let id = backing(&path)
+        .and_then(|file| file_storage::file_id_bytes(&file))
+        .map_err(|e| context("identifying newly created VHDX, left in place", &path, e))?;
+    let geometry = Geometry::get(&handle).and_then(|geometry| {
+        if !shape.same_layout(&geometry)
+            || geometry.kind != if child { DIFFERENCING } else { shape.kind }
+        {
+            return Err(invalid(
+                "new Windows image differs from requested VHDX geometry or type",
+            ));
+        }
+        Ok(geometry)
+    });
     drop(handle);
-    Ok(image)
+    PrivateImage::enroll(path, id, geometry)
 }
 fn owned(handle: HANDLE) -> io::Result<VirtualHandle> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {

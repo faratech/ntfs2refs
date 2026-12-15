@@ -58,8 +58,9 @@ const HANDED_TO_METADATA: u64 = u64::MAX - 1;
 /// process's memory: the kernel's file object and context blocks and the
 /// handle table's entry. Charged with every open placeholder.
 pub(super) const HANDLE_BYTES: u64 = 4096;
-/// The least a record store in memory grows by at a time.
-const MEMORY_LOG_STEP: u64 = 1024 * 1024;
+/// Prefer a modest page when storage is temporarily unavailable. The
+/// largest single record determines the minimum needed for that append.
+const MEMORY_LOG_STEP: usize = 1024 * 1024;
 /// The most streams a pass holds open at once where nothing else bounds
 /// it (a tree without an admission's handle budget).
 const UNBOUNDED_ROUND: usize = 4096;
@@ -94,18 +95,15 @@ struct Slot {
     _lease: Option<Lease>,
 }
 
-/// Where closed placeholders' records are: a working file of the payer's
-/// for as long as its storage grants room, and memory for the rest (a
-/// record in memory has [`IN_MEMORY`] in its place).
+/// The working file and the records temporarily kept in RAM have
+/// independent offsets. A record never changes its address when the
+/// working file starts accepting new records again.
 #[derive(Default)]
 struct Log {
     spill: Option<Box<dyn SpillSource>>,
-    // Made with the first record; `None` where the payer offers no storage.
     file: Option<FileLog>,
-    file_tried: bool,
-    memory: Vec<u8>,
-    leases: Vec<Lease>,
-    reserved: u64,
+    refused: Option<io::Error>,
+    memory: MemoryRecords,
 }
 const FILE_LOG_BUFFER: usize = 64 * 1024;
 const READ_RECORD_PROBE: usize = 512;
@@ -118,11 +116,94 @@ struct FileLog {
     /// Bytes flushed to `file`; `[flushed..end]` live in `buffer`.
     flushed: u64,
     buffer: Vec<u8>,
-    // The storage refused more room: later records go to memory.
-    refused: bool,
 }
 /// The place of a record kept in memory carries this bit.
 const IN_MEMORY: u64 = 1 << 62;
+
+#[derive(Default)]
+struct MemoryRecords {
+    pages: Vec<MemoryPage>,
+    end: u64,
+}
+struct MemoryPage {
+    start: u64,
+    data: Vec<u8>,
+    _lease: Option<Lease>,
+}
+impl MemoryRecords {
+    fn fits(&self, length: usize) -> bool {
+        self.pages
+            .last()
+            .is_some_and(|p| p.data.capacity() - p.data.len() >= length)
+    }
+    fn append(
+        &mut self,
+        record: &[u8],
+        payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+    ) -> io::Result<u64> {
+        let offset = self.end;
+        let end = offset
+            .checked_add(record.len() as u64)
+            .filter(|n| *n < IN_MEMORY && *n > offset)
+            .ok_or_else(|| invalid("invalid placeholder memory record extent"))?;
+        if !self.fits(record.len()) {
+            // A whole record fits one page. Pay for the data and the
+            // directory slot, including the old slots during reallocation.
+            // Never double a contiguous log or move its earlier bytes.
+            let preferred = MEMORY_LOG_STEP.max(record.len());
+            let (size, lease) = if let Some(payer) = payer {
+                let charge = |n: usize| {
+                    (n as u64)
+                        .checked_add(4 * std::mem::size_of::<MemoryPage>() as u64)
+                        .and_then(|n| n.checked_add(payer.lease_heap_bytes()))
+                        .ok_or_else(|| invalid("placeholder memory page charge overflow"))
+                };
+                match payer.reserve_spare(charge(preferred)?) {
+                    Ok(lease) => (preferred, Some(lease)),
+                    Err(_) => {
+                        let minimum = FILE_LOG_BUFFER.max(record.len());
+                        (minimum, Some(payer.reserve(charge(minimum)?)?))
+                    }
+                }
+            } else {
+                (preferred, None)
+            };
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).map_err(io::Error::other)?;
+            if data.capacity() != size {
+                return Err(invalid("placeholder memory page exceeds its lease"));
+            }
+            self.pages.try_reserve(1).map_err(io::Error::other)?;
+            self.pages.push(MemoryPage {
+                start: offset,
+                data,
+                _lease: lease,
+            });
+        }
+        self.pages
+            .last_mut()
+            .expect("paid page")
+            .data
+            .extend_from_slice(record);
+        self.end = end;
+        Ok(IN_MEMORY | offset)
+    }
+    fn at(&self, tagged: u64) -> io::Result<&[u8]> {
+        let offset = tagged & !IN_MEMORY;
+        let damaged = || invalid("placeholder memory record outside its paid page");
+        if tagged & IN_MEMORY == 0 || offset >= self.end {
+            return Err(damaged());
+        }
+        let i = self
+            .pages
+            .partition_point(|p| p.start <= offset)
+            .checked_sub(1)
+            .ok_or_else(damaged)?;
+        let page = &self.pages[i];
+        let from = usize::try_from(offset - page.start).map_err(|_| damaged())?;
+        page.data.get(from..).ok_or_else(damaged)
+    }
+}
 
 struct Window {
     // Where each stream's latest record is, in the order of `keys`.
@@ -228,13 +309,7 @@ fn write_at(file: &File, mut offset: u64, mut buffer: &[u8]) -> io::Result<()> {
 }
 
 /// The working file of the records, where the payer offers storage.
-fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
-    let Some(source) = source else {
-        return Ok(None);
-    };
-    let Ok(spill) = source.create() else {
-        return Ok(None);
-    };
+fn make_file(spill: Box<dyn SpillFile>) -> io::Result<FileLog> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -251,15 +326,14 @@ fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
                 ),
             )
         })?;
-    Ok(Some(FileLog {
+    Ok(FileLog {
         file,
         reader: Default::default(),
         spill: Some(spill),
         end: 0,
         flushed: 0,
         buffer: Vec::with_capacity(FILE_LOG_BUFFER),
-        refused: false,
-    }))
+    })
 }
 
 /// Appends the record of `state` and says where it is.
@@ -276,12 +350,44 @@ fn write_record(
     record.extend_from_slice(&length.to_le_bytes());
     record.extend_from_slice(&body);
     record.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
-    if !log.file_tried {
-        log.file_tried = true;
-        let made = make_file(log.spill.as_deref())?;
-        log.file = made;
+    append_record(log, payer, &record)
+}
+
+/// A capacity refusal precedes any file write. Keep the first reason
+/// and try storage again at the next memory page boundary. An actual
+/// open, write or checksum failure is never a reason to switch backends.
+fn record_refusal(log: &mut Log, error: io::Error) -> io::Result<()> {
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+    ) {
+        return Err(error);
     }
-    if let Some(file) = log.file.as_mut().filter(|file| !file.refused) {
+    if log.refused.is_none() {
+        crate::perf::print_line(&format!(
+            "placeholder records: working storage declined a reservation ({error}). Retrying at the next memory page."
+        ));
+        log.refused = Some(error);
+    }
+    Ok(())
+}
+
+fn append_record(
+    log: &mut Log,
+    payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+    record: &[u8],
+) -> io::Result<u64> {
+    let try_file = log.refused.is_none() || !log.memory.fits(record.len());
+    if try_file
+        && log.file.is_none()
+        && let Some(source) = &log.spill
+    {
+        match source.create() {
+            Ok(spill) => log.file = Some(make_file(spill)?),
+            Err(error) => record_refusal(log, error)?,
+        }
+    }
+    if try_file && let Some(file) = log.file.as_mut() {
         let room = match file.spill.as_mut() {
             Some(spill) => spill.extend(record.len() as u64),
             None => Ok(()),
@@ -301,35 +407,44 @@ fn write_record(
                     file.buffer.clear();
                 }
                 if record.len() >= FILE_LOG_BUFFER {
-                    write_at(&file.file, offset, &record)?;
+                    write_at(&file.file, offset, record)?;
                     file.flushed = offset + record.len() as u64;
                 } else {
-                    file.buffer.extend_from_slice(&record);
+                    file.buffer.extend_from_slice(record);
                 }
                 file.end += record.len() as u64;
+                if log.refused.take().is_some() {
+                    crate::perf::print_line(
+                        "placeholder records: working storage accepted the next reservation",
+                    );
+                }
                 return Ok(offset);
             }
-            // The working storage has no more room: what is written from
-            // here on is kept in memory, paid for as it is.
-            Err(_) => file.refused = true,
+            Err(error) => record_refusal(log, error)?,
         }
     }
-    let offset = log.memory.len() as u64;
-    let needed = offset + record.len() as u64;
-    if needed > log.reserved {
-        let more = (needed - log.reserved)
-            .max(MEMORY_LOG_STEP)
-            .max(log.reserved);
-        if let Some(payer) = payer {
-            log.leases.push(payer.reserve(more)?);
-        }
-        log.memory
-            .try_reserve_exact(more as usize)
-            .map_err(io::Error::other)?;
-        log.reserved += more;
+    log.memory.append(record,payer).map_err(|error|match log.refused.as_ref(){
+        Some(cause)=>io::Error::new(error.kind(),format!("placeholder storage reservation failed ({cause}), then reserving RAM at byte {} for a {}-byte record failed: {error}",log.memory.end,record.len())),
+        None=>error,
+    })
+}
+
+fn checked_body(record: &[u8]) -> io::Result<&[u8]> {
+    let damaged = || invalid("placeholder record in working storage is damaged");
+    let length = record
+        .get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .ok_or_else(damaged)?;
+    let end = 4usize.checked_add(length).ok_or_else(damaged)?;
+    let body = record.get(4..end).ok_or_else(damaged)?;
+    let sum = record
+        .get(end..)
+        .and_then(|tail| tail.get(..8))
+        .ok_or_else(damaged)?;
+    if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+        return Err(damaged());
     }
-    log.memory.extend_from_slice(&record);
-    Ok(IN_MEMORY | offset)
+    Ok(body)
 }
 
 /// The state the record at `offset` holds.
@@ -340,43 +455,13 @@ fn read_record(
 ) -> io::Result<PlaceholderState> {
     let damaged = || invalid("placeholder record in working storage is damaged");
     let body = if offset & IN_MEMORY != 0 {
-        let start = usize::try_from(offset & !IN_MEMORY).map_err(|_| damaged())?;
-        let bytes = &log.memory;
-        let length = bytes
-            .get(start..start + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-            .ok_or_else(damaged)?;
-        let body = bytes
-            .get(start + 4..start + 4 + length)
-            .ok_or_else(damaged)?;
-        let sum = bytes
-            .get(start + 4 + length..start + 12 + length)
-            .ok_or_else(damaged)?;
-        if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-            return Err(damaged());
-        }
-        return PlaceholderState::decode(body, payer);
+        return PlaceholderState::decode(checked_body(log.memory.at(offset)?)?, payer);
     } else {
         let file = log.file.as_ref().ok_or_else(damaged)?;
         if offset >= file.flushed {
             let start = usize::try_from(offset - file.flushed).map_err(|_| damaged())?;
-            let length = file
-                .buffer
-                .get(start..start + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                .ok_or_else(damaged)?;
-            let body = file
-                .buffer
-                .get(start + 4..start + 4 + length)
-                .ok_or_else(damaged)?;
-            let sum = file
-                .buffer
-                .get(start + 4 + length..start + 12 + length)
-                .ok_or_else(damaged)?;
-            if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-                return Err(damaged());
-            }
-            return PlaceholderState::decode(body, payer);
+            let record = file.buffer.get(start..).ok_or_else(damaged)?;
+            return PlaceholderState::decode(checked_body(record)?, payer);
         }
         if offset.checked_add(4).is_none_or(|n| n > file.flushed) {
             return Err(damaged());
@@ -544,6 +629,195 @@ impl RecordReader {
             self.retry = FILE_LOG_BUFFER / READ_RECORD_PROBE;
         }
         access.unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::shadow_native::report_memory::test_payer::Counted;
+    use std::path::{Path, PathBuf};
+
+    struct TestStorage {
+        path: PathBuf,
+        creates: Arc<AtomicU64>,
+        extensions: Arc<AtomicU64>,
+    }
+    impl SpillSource for TestStorage {
+        fn create(&self) -> io::Result<Box<dyn SpillFile>> {
+            if self.creates.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "registration pressure",
+                ));
+            }
+            Ok(Box::new(Self {
+                path: self.path.clone(),
+                creates: self.creates.clone(),
+                extensions: self.extensions.clone(),
+            }))
+        }
+    }
+    impl SpillFile for TestStorage {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn page_budget(&self) -> crate::metadata_pages::PageBudget {
+            unreachable!()
+        }
+        fn extend(&mut self, _: u64) -> io::Result<()> {
+            if self.extensions.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "space unavailable",
+                ));
+            }
+            Ok(())
+        }
+        fn close(self: Box<Self>, digest: &str) -> io::Result<()> {
+            assert_eq!(digest.len(), 64);
+            assert_eq!(std::fs::metadata(&self.path)?.len(), 0);
+            Ok(())
+        }
+    }
+    fn test_log(dir: &Path, first: u64) -> (Log, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let creates = Arc::new(AtomicU64::new(first));
+        let extensions = Arc::new(AtomicU64::new(0));
+        let source = TestStorage {
+            path: dir.join("records"),
+            creates: creates.clone(),
+            extensions: extensions.clone(),
+        };
+        (
+            Log {
+                spill: Some(Box::new(source)),
+                ..Default::default()
+            },
+            creates,
+            extensions,
+        )
+    }
+    fn frame(bytes: usize, value: u8) -> Vec<u8> {
+        let body = vec![value; bytes - 12];
+        let mut out = ((bytes - 12) as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn transient_storage_refusals_only_cover_one_paid_page_and_keep_prior_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, creates, extensions) = test_log(dir.path(), 0);
+        let paid = Arc::new(Counted::with_limit(192 * 1024));
+        let payer: Arc<dyn ReportMemoryAccountant> = paid.clone();
+        let mut append = |value| {
+            append_record(&mut log, Some(&payer), &frame(FILE_LOG_BUFFER / 2, value)).unwrap()
+        };
+        // First the file registration fails. Next the second growth of
+        // that same file fails. Both failures end at a page boundary.
+        let positions = [
+            append(1),
+            append(2),
+            append(3),
+            append(4),
+            append(5),
+            append(6),
+            append(7),
+        ];
+        let half = FILE_LOG_BUFFER as u64 / 2;
+        assert_eq!(
+            positions,
+            [
+                IN_MEMORY,
+                IN_MEMORY + half,
+                0,
+                IN_MEMORY + 2 * half,
+                IN_MEMORY + 3 * half,
+                half,
+                2 * half
+            ]
+        );
+        assert_eq!(creates.load(Ordering::SeqCst), 2);
+        assert_eq!(extensions.load(Ordering::SeqCst), 4);
+        assert_eq!(log.memory.pages.len(), 2);
+        assert!(log.refused.is_none());
+        assert!((2 * FILE_LOG_BUFFER as u64..192 * 1024).contains(&paid.held()));
+        let file = log.file.as_ref().unwrap();
+        for (i, at) in positions.iter().copied().enumerate() {
+            let mut buf = vec![0; half as usize];
+            let bytes = if at & IN_MEMORY != 0 {
+                log.memory.at(at).unwrap()
+            } else if at < file.flushed {
+                read_at(&file.file, at, &mut buf).unwrap();
+                buf.as_slice()
+            } else {
+                &file.buffer[(at - file.flushed) as usize..]
+            };
+            let body = checked_body(bytes).unwrap();
+            assert_eq!(body.len(), half as usize - 12);
+            assert!(body.iter().all(|v| *v == i as u8 + 1));
+        }
+        assert!(log.memory.at(IN_MEMORY + 4 * half).is_err());
+        assert!(log.memory.at(0).is_err());
+        assert!(checked_body(&file.buffer[..file.buffer.len() - 1]).is_err());
+        log.memory.pages[0].data[7] ^= 1;
+        assert!(checked_body(log.memory.at(IN_MEMORY).unwrap()).is_err());
+        close_log(&mut log).unwrap();
+        assert_eq!(paid.held(), 0);
+        assert_eq!(
+            append_record(&mut log, Some(&payer), &frame(16, 8)).unwrap(),
+            IN_MEMORY
+        );
+        assert_eq!(creates.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn memory_growth_never_doubles_the_history_and_accommodates_a_long_record() {
+        let mut records = MemoryRecords::default();
+        let paid = Arc::new(Counted::with_limit(8 * MEMORY_LOG_STEP as u64));
+        let payer: Arc<dyn ReportMemoryAccountant> = paid.clone();
+        let mut offsets = vec![];
+        for n in 0..6 {
+            let len = if n == 2 {
+                MEMORY_LOG_STEP + 17
+            } else {
+                MEMORY_LOG_STEP - 1
+            };
+            let before = paid.held();
+            offsets.push(records.append(&frame(len, n), Some(&payer)).unwrap());
+            assert!(paid.held() - before < len as u64 + 4096);
+        }
+        for (i, at) in offsets.into_iter().enumerate().rev() {
+            let data = records.at(at).unwrap();
+            assert_eq!(checked_body(data).unwrap()[0], i as u8);
+        }
+        drop(records);
+        assert_eq!(paid.held(), 0);
+    }
+
+    #[test]
+    fn record_reservation_reports_both_causes_and_never_masks_a_file_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, creates, _) = test_log(dir.path(), 0);
+        let payer: Arc<dyn ReportMemoryAccountant> = Arc::new(Counted::with_limit(0));
+        let err = append_record(&mut log, Some(&payer), &frame(32, 7)).unwrap_err();
+        assert!(err.to_string().contains("registration pressure"), "{err}");
+        assert!(err.to_string().contains("32-byte record"), "{err}");
+        assert!(log.memory.pages.is_empty());
+        assert_eq!(log.memory.end, 0);
+        let path = dir.path().join("records");
+        std::fs::write(&path, b"held").unwrap();
+        let err = append_record(&mut log, Some(&payer), &frame(32, 8)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"held");
+        assert_eq!(creates.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            record_refusal(&mut log, invalid("bad reservation"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
 
@@ -1549,7 +1823,9 @@ impl Placeholders {
 /// held was this tree's alone), and closed with the digest of what it then
 /// holds, which its storage checks. Later records are kept in memory.
 fn close_log(log: &mut Log) -> io::Result<()> {
-    log.file_tried = true;
+    log.spill = None;
+    log.refused = None;
+    log.memory = MemoryRecords::default();
     let Some(FileLog {
         mut file, spill, ..
     }) = log.file.take()

@@ -662,6 +662,23 @@ twice is only part of that cost. Fast conversion reuses an identical
 reference within one frozen checkpoint. It still checks both Object
 Tables and each checkpoint independently.
 
+### How much of a volume the capture compares
+
+The `capture-selection:` line gives exact byte counts from the frozen
+target. `allocated_bytes` covers clusters in the Windows allocation bitmap.
+`anchor_bytes` covers the raw metadata anchors and `raw_read_coverage_bytes`
+covers the ranges the raw inspection read. These can overlap. The converter
+takes their union as `required_bytes`, then subtracts only the file data
+proved to be in place. The result is `compare_bytes`.
+
+For a drive conversion, the comparison examines both the original and
+the composed candidate for those ranges. Equal bytes need no journal
+entry. A standalone writer must also materialize the in-place bytes in
+the independent output. Neither the size of the literal file nor the
+number of bytes read by a worker describes the selection by itself.
+The portion of the partition covered depends on the formatted volume,
+its allocation and file placement. No fixed fraction is reserved for it.
+
 ### Choosing a VHDX path
 
 The direct writer must materialize and verify the entire required ReFS

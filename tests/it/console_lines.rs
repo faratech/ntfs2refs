@@ -16,6 +16,7 @@ const MEASURING: &[&str] = &[
     "apply-journal-forward: ",
     "Before apply: staging backing allocation",
     "Capture file lengths: ",
+    "capture-selection: ",
     "Temporary capture payload kept in RAM",
     "Temporary capture packed on disk",
     "placement-drift: ",

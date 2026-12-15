@@ -1144,7 +1144,7 @@ an absent output, then starts a new job and compares the listing.
 ## Comparing complete jobs
 
 `Compare-ConversionJobs.ps1` reads saved evidence only. Each build JSON
-needs `tree` (Git tree ID), `converter` (SHA-256 of the executable),
+needs `tree` (Git tree ID), `converter` and `listing` (SHA-256 of each executable),
 `toolchain` and `profile` (`release`). For a new copy-based image
 reference, the optional guest script `Measure-VhdxReferenceJob.ps1` takes
 `-FixtureRecords` from the image test, `-ReferenceTools` from the reference
@@ -1177,7 +1177,11 @@ incomplete.
 Run `lab\Compare-ConversionJobs.ps1 -Samples samples.json -Report result.json`.
 Each pair names two different trial folders. Set the three flags only for
 an undisturbed pair with matched fixture, hardware, options and no manual
-wait. The calculator rejects a reused folder or a sampled run. It uses
+wait. The calculator rejects a reused folder, a sampled run and a mismatch
+in listing tool, before or after object counts, source and target geometry,
+or Windows checkpoint. For images it compares the original file hashes
+and target cluster sizes. Check the remaining fixture and host details
+before marking the pair matched. It uses
 the harness's wall time for the reference drive and the full file job's
 active time for the image reference. Candidate runs must have a successful
 `timing-job:` record, and both builds must pass the listing comparison.

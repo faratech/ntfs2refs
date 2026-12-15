@@ -40,18 +40,22 @@ function Read-ActiveJob($Build, [string]$Path, [string]$Route, [bool]$Reference)
     $dir = Resolve-Record $Path
     if (!$seen.Add($dir)) { throw "Trial folder reused, $dir" }
     $v = Read-Record (Join-Path $dir 'verdict.json')
-    if ($v.converter_sha256 -ne $Build.converter -or $v.verify -ne 'fast') { throw "Unexpected binary or verification policy in $dir" }
+    if ($v.converter_sha256 -ne $Build.converter -or $v.listing_tool_sha256 -ne $Build.listing -or $v.verify -ne 'fast') {
+        throw "Unexpected converter, listing tool or verification policy in $dir"
+    }
     if ($v.outcome -notin 'converted','converted-not-booted','BOOTED-ON-REFS') { throw "Incomplete conversion in $dir ($($v.outcome))" }
     if ($v.manifest.result -ne 'identical') { throw "No identical listing in $dir" }
     if (Test-Path -LiteralPath (Join-Path $dir 'stacks.txt')) { throw "Profiled run is ineligible, $dir" }
     $image = $Route -like 'vhdx-*'
     $reportName = if ($image) { 'report.json' } else { 'manifest-report.json' }
     $listing = Read-Record (Join-Path $dir $reportName)
-    if ($listing.difference_count -ne 0 -or $listing.before_objects -lt 1) { throw "Listing differs in $dir" }
+    if ($listing.difference_count -ne 0 -or $listing.differences -isnot [Collections.IList] -or $listing.differences.Count -or
+        $listing.before_objects -lt 1 -or $listing.after_objects -lt 1) { throw "Incomplete or differing listing in $dir" }
     $fingerprint = $null
     if ($image) {
-        if ($Route -ne ('vhdx-' + $v.host_filesystem) -or $v.input_unchanged -ne $true -or
-            $v.output_detached -ne $true -or $v.input_sha256 -notmatch '^[0-9a-f]{64}$') {
+        if ($Route -ne ('vhdx-' + $v.host_filesystem) -or $v.input_unchanged -isnot [bool] -or !$v.input_unchanged -or
+            $v.output_detached -isnot [bool] -or !$v.output_detached -or $v.input_sha256 -notmatch '^[0-9a-f]{64}$' -or
+            $v.target_cluster_bytes -notin 4096,65536) {
             throw "Image filesystem, input protection or detachment differs in $dir"
         }
         $fingerprint = "$($v.input_sha256)/$($v.target_cluster_bytes)"
@@ -62,9 +66,21 @@ function Read-ActiveJob($Build, [string]$Path, [string]$Route, [bool]$Reference)
             $seconds = [double]$v.active_seconds
         }
     } else {
-        if ($v.cleanup_ok -ne $true -or $v.converter.exit -ne 0) { throw "Failed drive job or cleanup in $dir" }
-        if ($Route -eq 'physical-data' -and (!$v.PSObject.Properties['physical_disk'] -or $v.physical_disk -ne $true)) {
+        if ($v.cleanup_ok -isnot [bool] -or !$v.cleanup_ok -or $v.converter.exit -ne 0) { throw "Failed drive job or cleanup in $dir" }
+        if ($Route -eq 'physical-data' -and (!$v.PSObject.Properties['physical_disk'] -or $v.physical_disk -isnot [bool] -or !$v.physical_disk)) {
             throw "A virtual lab disk does not qualify physical hardware in $dir"
+        }
+        # Object counts alone cannot tell a thinned Windows run from
+        # another checkpoint or distinguish different disk geometries.
+        if ($Route -eq 'offline-windows') {
+            if (!$v.evidence_complete) { throw "Incomplete Windows evidence in $dir" }
+            $fingerprint = @($v.vm.checkpoint,$v.vm.processors,$v.vm.memory_bytes,$v.guest.build,$v.guest.scratch_filesystem,
+                $v.guest.source_partition,$v.guest.source_bytes,$v.guest.source_guid) -join '/'
+        } else {
+            $g = $v.source.observed
+            $fingerprint = @($v.windows_build,$v.windows_revision,$v.source.content,$g.partition_bytes,$g.bytes_per_sector,
+                $g.bytes_per_physical_sector,$g.bytes_per_cluster,$g.bytes_per_file_record,
+                $v.target.format,$v.target.cluster_bytes_requested,$v.target.windows_reports) -join '/'
         }
         if ($Reference) {
             $seconds = if ($v.converter.PSObject.Properties['wall_seconds']) { [double]$v.converter.wall_seconds } else { [double]$v.converter.seconds }
@@ -83,13 +99,14 @@ function Read-ActiveJob($Build, [string]$Path, [string]$Route, [bool]$Reference)
         $seconds = [double]$clock.active_seconds
     }
     if ($seconds -le 0 -or [double]::IsNaN($seconds) -or [double]::IsInfinity($seconds)) { throw "Invalid active seconds in $dir" }
-    [pscustomobject]@{ seconds=$seconds; objects=$listing.before_objects; image=$fingerprint }
+    [pscustomobject]@{ seconds=$seconds; before=$listing.before_objects; after=$listing.after_objects; workload=$fingerprint }
 }
 $spec = Read-Record $Samples
 $reference = Read-Record (Resolve-Record $spec.reference_build)
 $candidate = Read-Record (Resolve-Record $spec.candidate_build)
 foreach ($build in $reference,$candidate) {
-    if ($build.profile -ne 'release' -or $build.converter -notmatch '^[0-9a-f]{64}$' -or $build.tree -notmatch '^[0-9a-f]{40}$') { throw 'Invalid release build record' }
+    if ($build.profile -ne 'release' -or $build.converter -notmatch '^[0-9a-f]{64}$' -or $build.listing -notmatch '^[0-9a-f]{64}$' -or
+        $build.tree -notmatch '^[0-9a-f]{40}$' -or !$build.toolchain) { throw 'Invalid release build record' }
 }
 if ($reference.tree -ne '2be3eba4000a24749748f6dfd4e51d16de9af16b' -or $candidate.converter -eq $reference.converter -or
     $reference.toolchain -ne $candidate.toolchain) { throw 'Expected matching release toolchains and a distinct candidate against 541f55f7' }
@@ -103,10 +120,14 @@ $cases = @(foreach ($case in $spec.scenarios) {
     $issues = [Collections.Generic.List[string]]::new()
     $pairs = @(foreach ($pair in $case.pairs) {
         try {
-            if ($pair.quiet -ne $true -or $pair.matched -ne $true -or $pair.unattended -ne $true) { throw 'Trial lacked an undisturbed, matched, unattended pair' }
+            foreach ($flag in $pair.quiet,$pair.matched,$pair.unattended) {
+                if ($flag -isnot [bool] -or !$flag) { throw 'Trial lacked an undisturbed, matched, unattended pair' }
+            }
             $prior = Read-ActiveJob $reference $pair.reference $case.route $true
             $current = Read-ActiveJob $candidate $pair.candidate $case.route $false
-            if ($prior.objects -ne $current.objects -or $prior.image -ne $current.image) { throw 'Different input counts, image bytes or target clusters' }
+            if ($prior.before -ne $current.before -or $prior.after -ne $current.after -or $prior.workload -ne $current.workload) {
+                throw 'Different listing counts, image bytes, geometry or Windows fixture'
+            }
             [pscustomobject]@{ before=$prior.seconds; after=$current.seconds; ratio=($current.seconds/$prior.seconds) }
         } catch { $issues.Add($_.Exception.Message) }
     })

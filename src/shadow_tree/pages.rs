@@ -1724,6 +1724,24 @@ fn writer_row_limit(
 }
 
 impl<'c> CompactObjects<'c> {
+    /// The projected objects are already compact JSON. A record holds a
+    /// 16-byte key and a one-byte raw tag beside its share of that JSON.
+    /// Bound partial final chunks by the number of objects. A missing or
+    /// excessive estimate simply keeps the original packing policy.
+    fn prefer_lookup_pages(&mut self, objects: u64, bytes: u64) -> Result<bool> {
+        const TARGET: u32 = 64 * 1024;
+        let Some(chunks) = objects.checked_add(bytes / self.maximum_chunk as u64) else {
+            return Ok(false);
+        };
+        let Some(body) = chunks
+            .checked_mul(17)
+            .and_then(|extra| extra.checked_add(bytes))
+        else {
+            return Ok(false);
+        };
+        Ok(self.writer.prefer_page_bytes(TARGET, chunks, body)?)
+    }
+
     fn begin(
         path: &Path,
         budget: PageBudget,
@@ -2086,6 +2104,9 @@ impl PagedExpectedTree {
                     row_limit,
                     decode_back,
                 )?;
+                if let Some(bytes) = tree.compact_object_bytes() {
+                    compact.prefer_lookup_pages(objects, bytes)?;
+                }
                 for ordinal in 0..tree.object_count() {
                     compact.write(ordinal, tree.object(ordinal)?)?;
                 }
@@ -3991,6 +4012,80 @@ mod created_tests {
 
         let written = serde_json::to_value(&receipt).unwrap();
         assert!(!written.as_object().unwrap().contains_key("created"));
+    }
+
+    #[test]
+    fn projected_lookup_pages_keep_the_digest_budget_and_oversized_rows() {
+        use n2r_win32::tree_resources::{ResourceBudget, SourceResourceAdmission};
+        let directory = tempfile::tempdir().unwrap();
+        let mut objects = vec![object(5, &[], true)];
+        for record in 16..144 {
+            objects.push(object(record, &[&format!("file-{record}")], false));
+        }
+        objects[57].security = vec![1; 48 * 1024];
+        let tree = ExpectedTree {
+            profile: "projected-lookups".into(),
+            logical_bytes: 128 * 5,
+            internal_replacement_pending: Vec::new(),
+            objects,
+        };
+        let budget = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 128 << 20,
+            scratch_bytes: 64 << 20,
+            page_bytes: 1 << 20,
+            max_row_bytes: 2 << 20,
+            retained_index_bytes: 1 << 20,
+            handle_slots: 1024,
+        };
+        let admission =
+            SourceResourceAdmission::new([7; 32], 200, 129, 128, 1, 128, budget).unwrap();
+        let header = HeaderRef {
+            schema_version: 3,
+            profile: tree.profile(),
+            logical_bytes: tree.logical_bytes(),
+            internal_replacement_pending: tree.internal_replacement_pending(),
+            total_objects: tree.object_count() as u64,
+            resource_admission: Some(admission),
+        };
+        let digest = semantic_sha256_for(&tree, admission).unwrap();
+        let bytes = tree
+            .objects
+            .iter()
+            .map(|o| serde_json::to_vec(o).unwrap().len() as u64)
+            .sum();
+        let pages = admission.expected_page_budget().unwrap();
+        for (file, bound) in [("packed", pages.max_file_bytes), ("short", bytes)] {
+            let path = directory.path().join(file);
+            let mut out = CompactObjects::begin(
+                &path,
+                pages,
+                &header,
+                budget.max_row_bytes,
+                Some(budget.max_row_bytes),
+                None,
+            )
+            .unwrap();
+            assert!(!out.prefer_lookup_pages(u64::MAX, u64::MAX).unwrap());
+            assert_eq!(
+                out.prefer_lookup_pages(header.total_objects, bound)
+                    .unwrap(),
+                file == "short"
+            );
+            for (i, object) in tree.objects.iter().enumerate() {
+                out.write(i, Cow::Borrowed(object)).unwrap();
+            }
+            assert_eq!(hex::encode(out.semantic.take().unwrap().finalize()), digest);
+            let summary = out.writer.finish().unwrap();
+            assert_eq!(summary.pages > 1, file == "short");
+            let reader =
+                PagedExpectedTree::open_with_resources(&path, &summary.sha256, &digest, admission)
+                    .unwrap();
+            assert_eq!(reader.budget(), pages);
+            for i in [128, 57, 0, 56, 58, 57] {
+                assert_eq!(reader.object(i).unwrap(), tree.objects[i]);
+            }
+        }
     }
 
     #[test]

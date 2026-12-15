@@ -257,6 +257,11 @@ mod expected_domain_sealed {
         fn largest_compact_object(&self) -> Option<u64> {
             None
         }
+        /// Sum of the compact JSON rows in an authenticated projection.
+        #[cfg(windows)]
+        fn compact_object_bytes(&self) -> Option<u64> {
+            None
+        }
     }
     impl Sealed for super::ExpectedTree {}
     #[cfg(windows)]
@@ -267,6 +272,9 @@ mod expected_domain_sealed {
     impl Sealed for super::source_pages::SourceExpectedDomain {
         fn largest_compact_object(&self) -> Option<u64> {
             Some(self.largest_encoded_object())
+        }
+        fn compact_object_bytes(&self) -> Option<u64> {
+            Some(self.object_pin().data.logical_bytes)
         }
     }
 }

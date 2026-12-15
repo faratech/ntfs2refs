@@ -1,8 +1,9 @@
 # For a single GPT data fixture created inside the disposable guest. The
 # release integrity run has its own post-reboot observation and validator.
-function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber) {
-    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber -ErrorAction Stop -ScriptBlock {
-        param($name, $partitionGuid, $diskNumber)
+function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber,
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS') {
+    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem -ErrorAction Stop -ScriptBlock {
+        param($name, $partitionGuid, $diskNumber, $expected)
         $ErrorActionPreference = 'Stop'
         $base = Get-Item -LiteralPath 'S:\datalab'
         $file = Get-Item -LiteralPath "S:\datalab\$name.vhdx"
@@ -25,8 +26,8 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
         $part = Get-Partition -DriveLetter V
         $volume = $part | Get-Volume
         if ($part.DiskNumber -ne $diskNumber -or [guid]$part.Guid -ne $partitionGuid -or $target.IsOffline -or
-            $volume.FileSystem -ne 'ReFS' -or [string]::IsNullOrWhiteSpace($target.UniqueId)) {
-            throw "V: does not match $($file.FullName) partition $partitionGuid"
+            $volume.FileSystem -ne $expected -or [string]::IsNullOrWhiteSpace($target.UniqueId)) {
+            throw "V: does not match $($file.FullName) partition $partitionGuid with $expected"
         }
 
         $start = Get-Date
@@ -59,7 +60,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
             $events = @()
         }
-        @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString()
+        @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString(); filesystem=$volume.FileSystem
             started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
             unmount_ms=$beforeDetach; detach_ms=($timer.ElapsedMilliseconds - $beforeDetach)
             verified_detached=$true; events=$events}
@@ -68,11 +69,13 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
 
 # Save the guest XML before judging the result or retiring the image. In
 # this isolated test a warning of uncertain origin needs investigation too.
-function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber) {
+function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS') {
     $from = [datetimeoffset]::MinValue
     $to = [datetimeoffset]::MinValue
     if ($Record.verified_detached -isnot [bool] -or !$Record.verified_detached -or $Record.image -ine "S:\datalab\$Name.vhdx" -or
         [guid]$Record.partition -ne $Partition -or $Partition -eq [guid]::Empty -or $Record.disk -ne $DiskNumber -or
+        $Record.filesystem -ine $ExpectedFileSystem -or
         ![datetimeoffset]::TryParse($Record.started_utc, [ref]$from) -or
         ![datetimeoffset]::TryParse($Record.finished_utc, [ref]$to) -or $from -gt $to -or
         $Record.events -isnot [Collections.IList]) {

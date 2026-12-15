@@ -3360,21 +3360,25 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
             Say "projfs provider: $($stopped -join '; ')"
         }
-        # A successful use check ends while the disk is still attached.
+        # A successful use or recovery check ends with the disk attached.
         # On a guest GPT VHDX close the tested partition and keep the
         # detach evidence before allowing deletion. The integrity gate
         # already verified its own detach after reboot.
+        $afterUse = ($Acceptance -or $NativeRefsControl) -and $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and
+            $verdict['acceptance'].passed
+        $afterRecovery = $verdict['interrupted_at'] -and $verdict.outcome -in 'resumed', 'rolled-back' -and
+            $verdict['manifest'].result -eq 'identical'
         if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and !$Siblings -and
-            !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($Acceptance -or $NativeRefsControl) -and
-            $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and $verdict['acceptance'].passed) {
+            !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($afterUse -or $afterRecovery)) {
             try {
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk
+                $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs
                 $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
-                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk
+                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
-                    detach_ms = $record.detach_ms; events = $record.events.Count }
+                    filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
                 Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json."
             } catch {
                 $verdict.acceptance_detach = @{ verified = $false; error = "$_" }

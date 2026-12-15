@@ -29,6 +29,19 @@ Assert-AcceptanceDetach $ok example $partition 5
 $rollback = $ok.Clone()
 $rollback.filesystem = 'NTFS'
 Assert-AcceptanceDetach $rollback example $partition 5 NTFS
+$peers = @{ w=[guid]::NewGuid(); x=[guid]::NewGuid() }
+$shared = $ok.Clone()
+$shared.siblings = $peers.Clone()
+$shared.siblings.read_only = $true
+Assert-AcceptanceDetach $shared example $partition 5 ReFS $peers
+foreach ($bad in @(@{x=[guid]::NewGuid()}, @{w=[guid]::NewGuid()}, @{read_only=$false})) {
+    $fault = $shared.Clone()
+    $fault.siblings = $shared.siblings.Clone()
+    foreach ($key in $bad.Keys) { $fault.siblings[$key] = $bad[$key] }
+    $failed = $false
+    try { Assert-AcceptanceDetach $fault example $partition 5 ReFS $peers } catch { $failed = $true }
+    if (!$failed) { throw "Accepted changed sibling evidence $($bad.Keys)" }
+}
 $wrong = $false
 try { Assert-AcceptanceDetach $ok example $partition 5 NTFS } catch { $wrong = $true }
 if (!$wrong) { throw 'A ReFS receipt was accepted for a rollback to NTFS' }

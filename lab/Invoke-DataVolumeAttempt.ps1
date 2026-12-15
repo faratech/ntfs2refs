@@ -901,7 +901,12 @@ try {
         $ntfs = (& fsutil.exe fsinfo $(if ($native) { 'refsinfo' } else { 'ntfsinfo' }) V: 2>&1 | Out-String)
         $partition = Get-Partition -DriveLetter V
         $os = Get-CimInstance Win32_OperatingSystem
+        # A missing pipeline result can cross PowerShell Direct as a
+        # non-null empty object. Only capture siblings the fixture made.
+        $peers = $null
+        if ($siblings) { $peers = @{ w=(Get-Partition -DriveLetter W).Guid; x=(Get-Partition -DriveLetter X).Guid } }
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
+            sibling_ids = $peers
             partition_guid = $(if ($style -eq 'gpt') { $partition.Guid })
             bytes = $partition.Size; offset = $partition.Offset; logical_sector = (Get-Disk -Number $partition.DiskNumber).LogicalSectorSize
             windows_build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
@@ -914,6 +919,8 @@ try {
     # Where the source is, for the steps that look at its disk while it has no letter.
     $sourceDisk = $made.disk; $sourceOffset = $made.offset
     $fixturePartition = $made.partition_guid
+    $fixturePeers = $null
+    if ($Siblings) { $fixturePeers = $made.sibling_ids }
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
     $verdict.source.observed = [ordered]@{ bytes_per_sector = & $field 'Bytes Per Sector'; bytes_per_cluster = & $field 'Bytes Per Cluster'
         ntfs_version = $(if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] })
@@ -3380,14 +3387,17 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $verdict['acceptance'].passed
         $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
             $verdict['manifest'].result -eq 'identical'
-        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and !$Siblings -and
-            !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($afterUse -or $afterRecovery)) {
+        $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back' -and
+            $verdict['siblings'].kept -and $verdict['manifest'].result -eq 'identical'
+        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
+            !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($afterUse -or $afterRecovery -or $afterSiblings)) {
             try {
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
                 $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs
+                if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers
                 $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
-                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs
+                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }

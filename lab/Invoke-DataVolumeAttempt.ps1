@@ -916,7 +916,7 @@ try {
     $fixturePartition = $made.partition_guid
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
     $verdict.source.observed = [ordered]@{ bytes_per_sector = & $field 'Bytes Per Sector'; bytes_per_cluster = & $field 'Bytes Per Cluster'
-        ntfs_version = if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] }
+        ntfs_version = $(if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] })
         bytes_per_physical_sector = & $field 'Bytes Per Physical Sector'
         bytes_per_file_record = & $field 'Bytes Per FileRecord Segment'; partition_bytes = $made.bytes; partition_offset = $made.offset; disk_logical_sector = $made.logical_sector }
     Say "source V: disk $($made.disk) partition $($made.partition), $($made.bytes) bytes; NTFS reports $($verdict.source.observed.bytes_per_sector)-byte sectors, $($verdict.source.observed.bytes_per_cluster)-byte clusters, $($verdict.source.observed.bytes_per_file_record)-byte file records"

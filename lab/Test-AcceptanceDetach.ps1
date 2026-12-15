@@ -2,6 +2,13 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot\AcceptanceDetach.ps1"
+# The host can be PowerShell 7 while the guest parses remote script
+# blocks with Windows PowerShell. Exercise this file with both shells.
+$tokens = $null
+$parseErrors = $null
+$null = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'Invoke-DataVolumeAttempt.ps1'), [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw "Invalid data fixture script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
 $partition = [guid]::NewGuid()
 $now = [datetime]::UtcNow
 $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=5; verified_detached=$true

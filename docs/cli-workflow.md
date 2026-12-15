@@ -132,9 +132,10 @@ destination. Keep both input and output detached during the job.
   plus VHDX overhead. Dynamic images allocate blocks as they grow. Cloning
   on ReFS initially shares extents, then needs space for changed blocks.
 - **Verify.** Fast mode is the default. `--verify thorough` reads the
-  complete contents. `--compare-listing` adds two independent file listings.
-  A difference or a listing error prevents publication. The reports are in
-  the run's scratch folder.
+  complete contents. `--compare-listing` lists the original input read-only
+  before staging and the sealed output read-only before publication.
+  A difference or a listing error prevents publication. The printed
+  `vhdx-listing-…` folder under scratch holds both listings and their report.
 
 On the same ReFS host volume the converter first tries a block clone.
 For an exceptionally sparse dynamic image it may copy the small container

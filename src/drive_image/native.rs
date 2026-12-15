@@ -16,6 +16,31 @@ use std::{
     path::PathBuf,
 };
 
+/// Listings are taken through the immutable original and the sealed
+/// independent output. Nothing observed on the writable child or copy
+/// substitutes for either snapshot.
+struct OriginalListing {
+    directory: HostDirectory,
+    marked: bool,
+    records: RefCell<Option<PathBuf>>,
+}
+impl OriginalListing {
+    fn capture(scratch: &HostDirectory, root: &str) -> Result<Self> {
+        let dir = scratch
+            .path()
+            .join(format!("vhdx-listing-{}", windows::new_run_id()?));
+        n2r_win32::run_environment::create_private_working_directory(&dir)
+            .with_context(|| format!("creating private VHDX listing folder {}", dir.display()))?;
+        let directory = HostDirectory::open(&dir)?;
+        let marked = super::super::listing::before(root, directory.path())?;
+        Ok(Self {
+            directory,
+            marked,
+            records: RefCell::new(None),
+        })
+    }
+}
+
 pub(crate) struct Work<'a> {
     attachment: &'a Attachment<'a>,
     layout: Option<&'a ImageLayout>,
@@ -23,7 +48,7 @@ pub(crate) struct Work<'a> {
     pending_output: Option<(&'a HostDirectory, u64)>,
     completed: Cell<bool>,
     pub(crate) export: Option<&'a Export<'a>>,
-    listing: &'a RefCell<Option<(PathBuf, bool)>>,
+    listing: Option<&'a OriginalListing>,
 }
 
 impl Work<'_> {
@@ -85,8 +110,10 @@ impl Work<'_> {
     pub(crate) fn complete(&self) {
         self.completed.set(true);
     }
-    pub(crate) fn keep_listing(&self, run: PathBuf, marked: bool) {
-        self.listing.replace(Some((run, marked)));
+    pub(crate) fn keep_records(&self, run: &std::path::Path) {
+        if let Some(listing) = self.listing {
+            listing.records.replace(Some(run.to_owned()));
+        }
     }
 }
 
@@ -262,6 +289,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         );
     }
     let mut target_bytes = 0;
+    let mut listing = None;
     let layout = if read_only {
         None
     } else {
@@ -283,6 +311,13 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             boot::GeometryDecision::Shrink { target_bytes, .. } => target_bytes,
         };
         let layout = original.snapshot(&selected)?;
+        if args.compare_listing {
+            listing = Some(OriginalListing::capture(
+                &scratch,
+                &selected.volume_guid_path,
+            )?);
+            original.verify()?;
+        }
         original.detach()?;
         Some(layout)
     };
@@ -361,7 +396,6 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         private.path().display()
     );
     drop(phase);
-    let listing = RefCell::new(None);
     let result = (|| -> Result<(u8, bool)> {
         let phase = perf::prephase("VHDX work attachment");
         let attached = private
@@ -379,7 +413,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             pending_output,
             completed: Cell::new(false),
             export: export.as_ref(),
-            listing: &listing,
+            listing: listing.as_ref(),
         };
         input.revalidate()?;
         drop(phase);
@@ -412,7 +446,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
                     layout,
                     paths.partition,
                     target_bytes,
-                    listing.into_inner(),
+                    listing.as_ref(),
                     windows_volume,
                 )?;
                 input.require_detached()?;
@@ -457,7 +491,7 @@ fn verify(
     layout: &ImageLayout,
     partition: u32,
     bytes: u64,
-    listing: Option<(PathBuf, bool)>,
+    listing: Option<&OriginalListing>,
     windows_volume: bool,
 ) -> Result<u8> {
     let attached = private
@@ -470,13 +504,18 @@ fn verify(
     );
     layout.require_result(attached.snapshot(&selected)?, bytes)?;
     let mut result = 0;
-    if let Some((run, marked)) = listing {
+    if let Some(before) = listing {
         let case_marks = n2r_win32::directory_case::CaseMarkCarry::of_this_windows(windows_volume)?
-            .with_source_root(marked);
-        let ledger = run.join(n2r_win32::plain_ledger::LEDGER_FILE);
+            .with_source_root(before.marked);
+        let ledger = before
+            .records
+            .borrow()
+            .as_ref()
+            .context("VHDX verification records are missing")?
+            .join(n2r_win32::plain_ledger::LEDGER_FILE);
         if !super::super::listing::after(
             &selected.volume_guid_path,
-            &run,
+            before.directory.path(),
             case_marks,
             ledger.is_file().then_some(ledger.as_path()),
         )? {

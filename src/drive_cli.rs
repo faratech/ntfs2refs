@@ -1964,9 +1964,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
         // The listing reads the volume as its files are opened, through a
         // drive letter, which the volume has again when it is converted.
-        let listing_root = if args.compare_listing && work.is_some() {
-            Some(selected.volume_guid_path.clone())
-        } else if args.compare_listing {
+        // A standalone job compares two separate read-only attachments.
+        // Its writable work disk never supplies a listing.
+        let listing_root = if args.compare_listing && work.is_none() {
             Some(
                 selected
                     .partition
@@ -2728,7 +2728,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     }
 
     /// A name for this run's directory that no other run has.
-    fn new_run_id() -> Result<String> {
+    pub(super) fn new_run_id() -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(
             SystemTime::now()
@@ -3181,6 +3181,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             format!("creating this run's protected directory {}", run.display())
         })?;
         if hints.private_image {
+            work.context("missing private image owner")?
+                .keep_records(&run);
             save_new(
                 &run.join(image::IMAGE_JOB),
                 &serde_json::json!({
@@ -3411,10 +3413,6 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         retirement.phase(),
                         retirement.error().unwrap_or("cleanup incomplete")
                     );
-                }
-                if let Some((_, marked)) = compare_listing {
-                    work.context("missing independent image listing owner")?
-                        .keep_listing(run.clone(), marked);
                 }
                 remove_plain_copies(&run);
                 Ok(0)

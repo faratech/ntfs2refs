@@ -887,6 +887,15 @@ Both a Windows-formatted control and a converted volume have taken about
 three minutes to detach after the use workload without rebooting (#452).
 This cleanup is outside the converter's job clock.
 
+Each data attempt has its own working directory, recorded in the verdict.
+If the harness loses contact with a worker or cannot prove it exited, it
+sets `cleanup_ok` to false, records `cleanup_deferred_for_worker` and leaves
+the disk and working files in place. Preserve the evidence before restoring
+the control checkpoint. Never start a new fixture over a retained V: drive.
+Read live JSON Lines logs with write sharing (for example, a stream opened
+with `FileShare.ReadWrite`) and close it promptly. An append retries a
+sharing conflict only when opening the log, before writing any bytes.
+
 `-Diagnose` builds the shadow, lists every per-object failure and stops before
 publication, writing nothing to the source. It ends `diagnose-clean` (exit 0) or
 `diagnose-found-failures` (exit 3) only once the source is the same online NTFS

@@ -37,4 +37,39 @@ public static class FixtureLogReader {
 } finally {
     [IO.File]::Delete($log)
 }
+$state = @{ pending = 'attempt' }
+foreach ($bad in @($null, @{stopped=$false; receipt=$true}, @{stopped=$true; receipt=$false},
+                   @{stopped='false'; receipt=$true}, @{stopped=$true; receipt='true'})) {
+    $refused = $false
+    try { Confirm-FixtureWorkerExit $state 'attempt' $bad } catch { $refused = $true }
+    if (!$refused -or $state.pending -ne 'attempt') { throw 'Missing or ambiguous exit permitted cleanup' }
+}
+$ended = @{ stopped=$true; receipt=$true }
+$refused = $false
+try { Confirm-FixtureWorkerExit $state 'someone-else' $ended } catch { $refused = $true }
+if (!$refused -or $state.pending -ne 'attempt') { throw 'Another worker released the active fixture' }
+Confirm-FixtureWorkerExit $state 'attempt' $ended
+if ($state.pending) { throw 'Confirmed completion did not release the fixture' }
+
+# Exercise the actual exit guard with a failing resource writer, without
+# opening a session, touching a volume or running the rest of the harness.
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'Invoke-DataVolumeAttempt.ps1'), [ref]$null, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$guard = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.TryStatementAst] -and $node.Finally -and
+        $node.Finally.Extent.Text.Contains('cleanup_deferred_for_worker')
+}, $true))
+if ($guard.Count -ne 1 -or $guard[0].Finally.Statements[0] -isnot [Management.Automation.Language.IfStatementAst]) {
+    throw 'The cleanup guard must precede every cleanup step'
+}
+$workerState = @{ pending='active-worker' }
+$session = $null
+$verdict = @{ error='recording sample failed' }
+function Save-Verdict { $verdict.saved = $true }
+$failure = $null
+try { & ([scriptblock]::Create($guard[0].Finally.Statements[0].Extent.Text)) } catch { $failure = $_.Exception.Message }
+if (!$failure -or !$failure.Contains($verdict.error) -or !$verdict.saved -or $verdict.cleanup_ok -ne $false -or
+    $verdict.cleanup_deferred_for_worker -ne $workerState.pending) { throw 'A lost observation allowed fixture cleanup' }
 'Fixture observation checks passed.'

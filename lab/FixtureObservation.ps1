@@ -19,3 +19,14 @@ function Add-FixtureLogLine([string]$Path, [string]$Text, [int]$OpenTimeoutMs = 
     }
     try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
 }
+
+# A dispatch can succeed even if its caller loses the response. A timeout,
+# sampling error or worker-error.txt alone never proves the process stopped.
+function Confirm-FixtureWorkerExit([hashtable]$State, [string]$Root, $Observation) {
+    if (!$State.pending -or $State.pending -ine $Root -or !$Observation -or
+        $Observation.stopped -isnot [bool] -or !$Observation.stopped -or
+        $Observation.receipt -isnot [bool] -or !$Observation.receipt) {
+        throw "Cannot confirm converter exit for $Root. Retain the fixture and its working files."
+    }
+    $State.pending = $null
+}

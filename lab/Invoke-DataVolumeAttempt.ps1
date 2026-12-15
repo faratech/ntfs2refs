@@ -443,6 +443,7 @@ if ($ExpectProtectedPlainScratch -and (-not $InterruptAt -or 'efs' -notin $Featu
 }
 $originalScratchDacl = $null
 $privateScratch = $null
+$workerState = @{ pending = $null }
 function Save-Verdict { [IO.File]::WriteAllText((Join-Path $records 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false)) }
 
 function Get-MemoryLimitArguments([string[]]$Arguments) {
@@ -714,15 +715,14 @@ try {
                 throw "Expected a fresh guest records directory directly under $recordsParent"
             }
         }
-        $null = New-Item -ItemType Directory -Path $root, 'S:\datalab\runs' -Force
-        # A volume an earlier attempt left at V: is detached, never reused.
-        $old = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
-        if ($old) {
-            $location = (Get-Disk -Number $old.DiskNumber).Location
-            if ($location -like '*.vhd*') {
-                Set-Content -LiteralPath "$root\detach-old.txt" -Value ("select vdisk file=`"$location`"`r`ndetach vdisk") -Encoding ASCII
-                $null = & diskpart.exe /s "$root\detach-old.txt" 2>&1
-            } else { Remove-PartitionAccessPath -DiskNumber $old.DiskNumber -PartitionNumber $old.PartitionNumber -AccessPath 'V:\' }
+        $base = New-Item -ItemType Directory -Path 'S:\datalab' -Force -ErrorAction Stop
+        if ($base.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected data fixture root' }
+        if (Test-Path -LiteralPath $root) { throw "Existing guest records at $root" }
+        $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
+        $null = New-Item -ItemType Directory -Path 'S:\datalab\runs' -Force -ErrorAction Stop
+        if ((Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) -or
+            (Get-Partition -ErrorAction Stop | Where-Object DriveLetter -eq 'V')) {
+            throw 'The control OS has a running converter or an existing V: fixture. Preserve it and use a fresh control checkpoint.'
         }
         (Get-Disk).Number
     }
@@ -865,6 +865,7 @@ try {
         $work = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, ($PartitionMB * 2 + 16384) -ScriptBlock {
             param($root, $name, $sizeMB)
             $file = "S:\datalab\$name-work.vhdx"
+            if (Test-Path -LiteralPath $file) { throw "Existing working disk $file" }
             $script = "create vdisk file=`"$file`" maximum=$sizeMB type=expandable`r`nattach vdisk`r`nconvert mbr`r`ncreate partition primary`r`nformat fs=ntfs quick label=N2RWORK`r`nassign letter=M"
             Set-Content -LiteralPath "$root\make-work.txt" -Value $script -Encoding ASCII
             $diskpart = & diskpart.exe /s "$root\make-work.txt" 2>&1 | Out-String
@@ -877,6 +878,21 @@ try {
         Say "working storage: M:\runs on MBR disk $($work.number), signature $($work.signature)"
         $verdict.working_disk = $work
     }
+    if (!$privateScratch) {
+        # The disk may hold retained evidence from another case. Give this
+        # run an empty parent of its own, including cancellation and recovery.
+        $fresh = [IO.Path]::Combine($working, ('job-' + [guid]::NewGuid().ToString('N')))
+        Invoke-Command -Session $session -ArgumentList $working, $fresh -ErrorAction Stop -ScriptBlock {
+            param($base, $dir)
+            if ((Get-Item -LiteralPath $base -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Redirected test scratch directory $base"
+            }
+            $null = New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+        }
+        $privateScratch = $fresh
+        $working = $fresh
+    }
+    $verdict.working_directory = $working
     $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes, $markRoot -ScriptBlock {
         param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters, $markRoot)
         if ($sectorBytes -eq 4096) {
@@ -889,8 +905,8 @@ try {
             $script = "select disk $number`r`nclean`r`nconvert $style`r`ncreate partition primary size=$partitionMB`r`nassign letter=V"
         } else {
             $file = "S:\datalab\$name.$container"
-            if ($markRoot -and ($name -notmatch '^[a-z0-9_-]+$' -or (Test-Path -LiteralPath $file))) {
-                throw "Root case marking needs a new test image in S:\datalab ($name)"
+            if ($name -notmatch '^[a-z0-9_.-]+$' -or (Test-Path -LiteralPath $file)) {
+                throw "Expected a new test image in S:\datalab ($name)"
             }
             $script = "create vdisk file=`"$file`" maximum=$sizeMB type=expandable`r`nattach vdisk`r`nconvert $style`r`ncreate partition primary size=$partitionMB`r`nassign letter=V"
             # A second primary partition beside an MBR source.
@@ -1529,11 +1545,15 @@ public static class SiblingRaw {
     # folder with these converter arguments: as SYSTEM from a scheduled task,
     # or as the elevated administrator in a session of its own.
     function Start-Worker([string]$Root, [string[]]$Arguments, [string]$Task, [string[]]$Replies = @()) {
+        if ($workerState.pending) { throw "The previous worker at $($workerState.pending) has no confirmed exit" }
+        $workerState.pending = $Root
         # A run that is asked about its plain conversions as well asks twice.
         # $Replies, where given, are typed instead, in order.
         $answers = if ($Unattended) { 0 } elseif ($AcceptPlain) { 2 } else { 1 }
         Invoke-Command -Session $session -ArgumentList $Root, ($Arguments -join "`t"), (-not $Unattended), $answers, ($Replies -join "`t") -ScriptBlock {
             param($root, $joined, $answer, $answers, $replies)
+            if ((Test-Path -LiteralPath "$root\native-terminal.json") -or (Test-Path -LiteralPath "$root\worker-error.txt") -or
+                (Test-Path -LiteralPath "$root\native-process.json")) { throw "Existing worker records at $root" }
             $run = @{ arguments = @([string[]]$joined.Split("`t")); answer = [bool]$answer; answers = [int]$answers }
             if ($replies) { $run.replies = @([string[]]$replies.Split("`t")) }
             [IO.File]::WriteAllText("$root\run.json", ($run | ConvertTo-Json), [Text.UTF8Encoding]::new($false)) }
@@ -1645,8 +1665,16 @@ public static class SiblingRaw {
                     } else { $false } }
                 if ($closed) { Say 'the converter''s downloads are done; the lab provider is stopped, so that the volume can be taken offline'; $script:cloudStopOnDownloads = $null }
             }
-            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources, $ReleaseTakenMemoryAfterSeconds -ScriptBlock {
-                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources, $releaseSeconds)
+            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources, $ReleaseTakenMemoryAfterSeconds, $working -ScriptBlock {
+                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources, $releaseSeconds, $workingRoot)
+                function Stop-FixtureConverter {
+                    $launch = Get-Content -LiteralPath "$root\native-process.json" -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $process = Get-Process -Id $launch.pid -ErrorAction Stop
+                    if ($process.ProcessName -ne 'ntfs2refs' -or $process.Path -ine (Join-Path $root 'ntfs2refs.exe')) {
+                        throw "Cannot bind process $($launch.pid) to the converter in $root for interruption"
+                    }
+                    Stop-Process -InputObject $process -Force -ErrorAction Stop
+                }
                 $ended = (Test-Path "$root\native-terminal.json") -or (Test-Path "$root\worker-error.txt")
                 $atHold = $false; $inPhase = $false; $shown = ''; $taken = $null
                 if ($takeMB -gt 0 -and -not $ended -and -not (Test-Path "$root\memory-taken.txt") -and (Test-Path "$root\stdout.log") -and
@@ -1681,7 +1709,7 @@ public static class SiblingRaw {
                                 $shown = [string](Get-Content -LiteralPath "$root\stdout.log" -Raw -Encoding UTF8)
                                 $inPhase = $true; break
                             }
-                            Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue | Stop-Process -Force
+                            Stop-FixtureConverter
                             $inPhase = $true; break
                         }
                         Start-Sleep -Milliseconds 100
@@ -1691,13 +1719,13 @@ public static class SiblingRaw {
                 if ($watchHold -and -not $ended -and (Test-Path "$root\stdout.log")) {
                     $atHold = [bool](Select-String -LiteralPath "$root\stdout.log" -SimpleMatch -Pattern '"kind":"lab-hold-v1"' -Quiet)
                     # The lab ends a process; it cannot cut power to the storage.
-                    if ($atHold) { Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue | Stop-Process -Force }
+                    if ($atHold) { Stop-FixtureConverter }
                 }
                 # A sample that cannot be taken is left out: the process may end, and
                 # the working files come and go, between the look and the reading.
                 $sample = { param($take) try { [long](& $take) } catch { 0L } }
                 $running = @(Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue)
-                $workingRoot = if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }
+                # Count this attempt's working files only.
                 $workingBytes = & $sample { (Get-ChildItem -LiteralPath $workingRoot -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
                 $sampleLines = if ($measureResources -and $running.Count) {
                     $exe = Join-Path $root 'ntfs2refs.exe'
@@ -1787,6 +1815,22 @@ public static class SiblingRaw {
                 break
             } elseif ($state.in_phase) { $stopped = $true; Say "the converter reported the phase '$StopInPhase' and was ended" }
         } until ($state.ended -or (Get-Date) -gt $deadline)
+        if (!$poweredOff -and !$state.ended) {
+            $verdict.outcome = 'converter-timed-out'
+            throw "The converter at $Root did not stop within $TimeoutMinutes minutes"
+        }
+        $observedExit = Invoke-Command -Session $session -ArgumentList $Root, $poweredOff -ErrorAction Stop -ScriptBlock {
+            param($dir, $restarted)
+            $receipt = [bool]$restarted
+            if (!$restarted -and (Test-Path -LiteralPath "$dir\native-terminal.json")) {
+                $end = Get-Content -LiteralPath "$dir\native-terminal.json" -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $receipt = ($end.native_exit -is [int] -or $end.native_exit -is [long]) -and
+                    (Test-Path -LiteralPath "$dir\native-process.json") -and !(Test-Path -LiteralPath "$dir\worker-error.txt")
+            }
+            $live = @(Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop)
+            [pscustomobject]@{ stopped = ($live.Count -eq 0); receipt = [bool]$receipt }
+        }
+        Confirm-FixtureWorkerExit $workerState $Root $observedExit
         [pscustomobject]@{ ended = [bool]$state.ended; held = $held; stopped = $stopped; powered_off = $poweredOff; back_seconds = $backSeconds }
     }
     # Waits until the control OS answers PowerShell Direct again after the VM
@@ -3348,8 +3392,16 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     }
 } catch {
     $verdict.error = "$($_.Exception.Message)"
+    if ($verdict.outcome -eq 'harness-error') { $KeepVolume = $true }
     Say "error: $($_.Exception.Message)"
 } finally {
+    if ($workerState.pending) {
+        $verdict.cleanup_ok = $false
+        $verdict.cleanup_deferred_for_worker = $workerState.pending
+        Save-Verdict
+        if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue }
+        throw "Unconfirmed worker at $($workerState.pending). Leaving its disk, working files and providers alone. $($verdict['error'])"
+    }
     if ($worker) { Remove-PSSession $worker -ErrorAction SilentlyContinue }
     if ($originalScratchDacl) {
         try {
@@ -3414,7 +3466,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 }
             }
             if ($verdict.outcome -notin 'converted', 'control-passed') {
-                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage
+                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage -WorkingDirectory $privateScratch
             }
         } catch {
             $verdict.integrity_error = "$_"
@@ -3525,49 +3577,50 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         }
         if (-not $KeepVolume) {
             $guestContainer = if (!$hostDisk) { $container }
-            Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $privateScratch, $integrityDetached, $guestContainer -ErrorAction Stop -ScriptBlock {
-                param($root, $name, $privateScratch, $integrityDetached, $container)
-                # Only the fixture this attempt made can have a detach record.
-                if ($container -in 'vhdx','vhd') {
-                    $file = "S:\datalab\$name.$container"
+            Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr) -ErrorAction Stop -ScriptBlock {
+                param($name, $privateScratch, $integrityDetached, $container, $workingMbr)
+                if (Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) {
+                    throw "A converter is running. Refusing to clean up $name."
+                }
+                function Close-DataFixtureFile([string]$file, [bool]$alreadyDetached) {
+                    if ((Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Redirected fixture image $file"
+                    }
+                    if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) {
+                        if ($alreadyDetached) { throw "Previously detached fixture was mounted again at $file" }
+                        Dismount-DiskImage -ImagePath $file -ErrorAction Stop | Out-Null
+                    }
+                    if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) { throw "Still attached at $file" }
+                }
+                function Remove-DataFixtureFile([string]$leaf, [bool]$alreadyDetached) {
+                    $file = Join-Path 'S:\datalab' $leaf
+                    if ((Split-Path -Parent ([IO.Path]::GetFullPath($file))) -ine 'S:\datalab' -or
+                        (Get-Item -LiteralPath 'S:\datalab' -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Unexpected fixture image path $file"
+                    }
                     if (Test-Path -LiteralPath $file) {
-                        if ($integrityDetached) {
-                            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
-                            if (Test-Path -LiteralPath $file) { throw "Detached fixture backing file remains at $file" }
-                        } else {
-                            Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$file`"`r`ndetach vdisk") -Encoding ASCII
-                            $null = & diskpart.exe /s "$root\detach.txt" 2>&1
-                            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-                        }
+                        Close-DataFixtureFile $file $alreadyDetached
+                        Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                        if (Test-Path -LiteralPath $file) { throw "Detached fixture backing file remains at $file" }
                     }
                 }
-                # The run's working files: a shadow as large as the volume.
-                $runs = if ($privateScratch) {
+                if ($privateScratch) {
+                    $parent = if ($workingMbr) { 'M:\runs' } else { 'S:\datalab\runs' }
                     $directory = Get-Item -LiteralPath $privateScratch -ErrorAction Stop
-                    $base = Get-Item -LiteralPath 'S:\datalab\runs' -ErrorAction Stop
-                    if ($directory.Parent.FullName -ine $base.FullName -or $directory.Name -notmatch '^efs-acl-[0-9a-f]{32}$' -or
+                    $base = Get-Item -LiteralPath $parent -ErrorAction Stop
+                    if ($directory.Parent.FullName -ine $base.FullName -or $directory.Name -notmatch '^(job|efs-acl)-[0-9a-f]{32}$' -or
                         (($directory.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint) -or
                         @(Get-ChildItem -LiteralPath $directory.FullName -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop).Count) {
-                        throw 'Unexpected private scratch cleanup directory'
+                        throw "Unexpected private scratch cleanup directory $privateScratch"
                     }
-                    $directory
-                } else {
-                    Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }) -Directory -ErrorAction SilentlyContinue
-                }
-                $runs | ForEach-Object {
-                    Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter '*.vhdx' -ErrorAction SilentlyContinue | ForEach-Object {
-                        Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$($_.FullName)`"`r`ndetach vdisk") -Encoding ASCII
-                        $null = & diskpart.exe /s "$root\detach.txt" 2>&1
+                    foreach ($image in @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse -Filter '*.vhdx' -ErrorAction Stop)) {
+                        Close-DataFixtureFile $image.FullName $false
                     }
-                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction $(if ($privateScratch) { 'Stop' } else { 'SilentlyContinue' })
+                    Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop
+                    if (Test-Path -LiteralPath $privateScratch) { throw "Working files remain in $privateScratch" }
                 }
-                # The MBR working disk of -WorkingMbr, after what it held.
-                $work = "S:\datalab\$name-work.vhdx"
-                if (Test-Path -LiteralPath $work) {
-                    Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$work`"`r`ndetach vdisk") -Encoding ASCII
-                    $null = & diskpart.exe /s "$root\detach.txt" 2>&1
-                    Remove-Item -LiteralPath $work -Force -ErrorAction SilentlyContinue
-                }
+                if ($container -in 'vhdx','vhd') { Remove-DataFixtureFile "$name.$container" $integrityDetached }
+                if ($workingMbr) { Remove-DataFixtureFile "$name-work.vhdx" $false }
             }
             if ($hostDisk) {
                 Get-VMHardDiskDrive -VM $vm | Where-Object Path -EQ $hostDisk | Remove-VMHardDiskDrive

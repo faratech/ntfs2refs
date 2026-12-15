@@ -304,12 +304,13 @@ function Save-IntegrityGuestDumps($Session, [datetime]$Started, [string]$Output)
     $receipts.Count
 }
 
-function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output) {
+function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output, [string]$WorkingDirectory) {
     $image = "S:\datalab\$Name.vhdx"
-    $bytes = Invoke-Command -Session $Session -ArgumentList $image, $GuestRoot -ScriptBlock {
-        param($path, $root)
+    if (!$WorkingDirectory) { throw "No owned working directory for $Name" }
+    $bytes = Invoke-Command -Session $Session -ArgumentList $image, $GuestRoot, $WorkingDirectory -ScriptBlock {
+        param($path, $root, $work)
         $files = @(Get-Item -LiteralPath $path) + @(Get-ChildItem -LiteralPath $root -Recurse -File -Force) +
-            @(Get-ChildItem -LiteralPath 'S:\datalab\runs' -Recurse -File -Force -ErrorAction SilentlyContinue)
+            @(Get-ChildItem -LiteralPath $work -Recurse -File -Force -ErrorAction Stop)
         ($files | Measure-Object Length -Sum).Sum
     }
     if ((Get-Volume -FilePath $Output).SizeRemaining -lt $bytes) { throw 'Insufficient private storage for the failed image and recovery records' }
@@ -320,7 +321,10 @@ function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [str
     }
     Copy-Item -FromSession $Session -LiteralPath $image -Destination (Join-Path $Output 'after.vhdx')
     Copy-Item -FromSession $Session -LiteralPath $GuestRoot -Destination (Join-Path $Output 'guest') -Recurse
-    $runs = Invoke-Command -Session $Session -ScriptBlock { Get-ChildItem -LiteralPath 'S:\datalab\runs' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName }
+    $runs = Invoke-Command -Session $Session -ArgumentList $WorkingDirectory -ScriptBlock {
+        param($work)
+        Get-ChildItem -LiteralPath $work -Directory -ErrorAction Stop | Select-Object -ExpandProperty FullName
+    }
     $destination = Join-Path $Output 'runs'
     $null = New-Item -ItemType Directory -Path $destination
     foreach ($run in $runs) { Copy-Item -FromSession $Session -LiteralPath $run -Destination $destination -Recurse }

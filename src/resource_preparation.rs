@@ -34,6 +34,7 @@ mod placement_evidence;
 pub(crate) mod abort;
 pub(crate) mod early_guard;
 pub(crate) mod file_observer;
+pub(crate) mod image_export;
 #[path = "resource_partition_preparation.rs"]
 pub(crate) mod partition_preparation;
 #[path = "resource_partition_target.rs"]
@@ -48,9 +49,11 @@ use anyhow::{Context, Result, ensure};
 /// the prepared journal. A diagnose run has none: it collects per-object
 /// failures and stops before publication, so nothing it builds can reach
 /// the source.
-enum Goal<F> {
+enum Goal<'a, F> {
     Convert(F),
     Diagnose,
+    /// No journal consumer and no activation of a source writer.
+    Export(&'a image_export::Export<'a>),
 }
 
 /// How a diagnose run ended, once the source was back as unchanged NTFS.
@@ -576,7 +579,7 @@ fn prepare_with_mode<T, O, F>(
     mut request: ResourcePreparationRequest,
     output: &Path,
     observer: &mut O,
-    goal: Goal<F>,
+    goal: Goal<'_, F>,
     resume: Option<&ResumePreparation>,
 ) -> Result<T>
 where
@@ -1583,9 +1586,10 @@ where
         // yet; returning an error here takes the ordinary cancellation path,
         // which restores NTFS access and reports the outcome. Only a
         // conversion has an apply closure to go on with.
-        let consume = match goal {
+        let (consume, export) = match goal {
             Goal::Diagnose => return Err(anyhow::Error::new(DiagnoseStop)),
-            Goal::Convert(consume) => consume,
+            Goal::Convert(consume) => (Some(consume), None),
+            Goal::Export(export) => (None, Some(export)),
         };
         events.phase("source-after-shadow-construction");
         n2r_win32::lab_hold::reached("preparation-shadow-built");
@@ -1788,6 +1792,52 @@ where
             &mut events,
         )?;
         events.checkpoint()?;
+        if let Some(export) = export {
+            events.phase("independent-image");
+            let gate = n2r_win32::verify_policy::Gate::enter();
+            n2r_win32::plain_copy::reverify_taken()
+                .context("checking private VHDX plain copies")?;
+            _expected_seal.revalidate()?;
+            projection_seal.revalidate()?;
+            domain.revalidate_layout_only()?;
+            candidate.require_domain(&domain)?;
+            candidate.revalidate(&mut context, &mut shadow, &mut events)?;
+            context.require_source_evidence()?;
+            context.require_target_observation(&proof, &expected)?;
+            expected.revalidate()?;
+            if let Some(aliases) = context.windows_aliases() {
+                proof.require_windows_alias_source(
+                    &aliases,
+                    admission.source_inspection_sha256,
+                    &expected,
+                )?;
+            }
+            let maps = crate::general_reconstruct::fast_verification::v4_maps::comparator::ImageMaps::capture(&proof,&expected)?;
+            let image = export.materialize(&mut candidate, &mut context, &arena)?;
+            candidate.revalidate(&mut context, &mut shadow, &mut events)?;
+            expected.revalidate()?;
+            domain.revalidate_layout_only()?;
+            drop(gate);
+            events.checkpoint()?;
+            // Keep live verification owners until the disposable work
+            // disk has been returned and detached. Only then may Windows
+            // see the new disk with the original guest identifiers.
+            drop(alias_inputs);
+            drop(inputs);
+            export.capture(image_export::Ready {
+                image,
+                expected,
+                maps,
+                label: context.expected_label().clone(),
+                pair: request.pair.clone(),
+                admission,
+                aliases: verified_aliases,
+                group: capture_group.clone(),
+                output: output.to_owned(),
+            })?;
+            return Err(anyhow::Error::new(image_export::Complete));
+        }
+        let consume = consume.context("conversion lacks an apply consumer")?;
         events.phase("native-journal-create");
         // The capture and journal layout index now have closed owners. Journal
         // preparation reads them and writes only its separately paid file.

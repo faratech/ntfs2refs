@@ -135,6 +135,7 @@ fn save(path: &Path, value: &impl Serialize) -> Result<()> {
 /// How a confirmed run on the default route ended.
 pub(crate) enum ConversionOutcome {
     Converted,
+    Exported,
     /// `--review` (#110): converted and mounted read-only, no handoff.
     Reviewed {
         directory: PathBuf,
@@ -175,6 +176,7 @@ pub(crate) fn convert_owned(
         PreflightHints::default(),
         None,
         None,
+        None,
     )
     .map(|_| ())
 }
@@ -194,6 +196,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     hints: PreflightHints,
     release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
     winre: Option<crate::running_windows::RecoveryDelivery>,
+    export: Option<&crate::resource_preparation::image_export::Export<'_>>,
 ) -> Result<ConversionOutcome> {
     // The run's rule for file data in the new file system's zone, beside its
     // records: a recovery of this run follows it, whatever it is told.
@@ -352,7 +355,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // through live NTFS before that certificate exists.
     // Free-space accounting is the fast default, even in a diagnosis.
     // Only a conversion may plan live moves.
-    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile, mode) {
+    if export.is_none()
+        && selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile, mode)
+    {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");
@@ -479,7 +484,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // and the apply step below ends before the handoff because of this choice.
     // Journals from older releases that did not record `verify_before_handoff`
     // continue to recover using their recorded apply-time handoff lifecycle.
-    if mode == crate::execution_mode::ExecutionMode::Convert {
+    if mode == crate::execution_mode::ExecutionMode::Convert && export.is_none() {
         crate::verify_first::choose();
         if crate::explain::on() {
             println!(
@@ -507,6 +512,14 @@ pub(crate) fn convert_owned_with_provider_commitment(
             // per-object failure is reported and the source is returned as NTFS.
             return crate::resource_preparation::diagnose(request, &prepared_output, &mut observer)
                 .map(ConversionOutcome::Diagnosed);
+        }
+        if let Some(export) = export {
+            ensure!(
+                hints.private_image,
+                "independent output requires the private-image route"
+            );
+            export.prepare(request, &prepared_output, &mut observer)?;
+            return Ok(ConversionOutcome::Exported);
         }
         let authority = mode.source_change_authority("the journal apply")?;
         let (publication, sha) = crate::resource_preparation::prepare_with(

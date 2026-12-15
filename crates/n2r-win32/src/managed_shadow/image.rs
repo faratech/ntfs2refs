@@ -12,6 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 mod contents;
 mod detached;
+mod fresh;
+pub use fresh::{FreshImage, PartitionWriter};
 mod provider;
 pub use contents::ImageLayout;
 pub use provider::{Attachment, Geometry};

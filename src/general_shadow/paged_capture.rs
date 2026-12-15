@@ -204,7 +204,7 @@ impl DiagnosticCaptureSelection {
             length: r.length,
         })
     }
-    fn range(&self, ordinal: u64) -> Result<ByteRange> {
+    pub(crate) fn range(&self, ordinal: u64) -> Result<ByteRange> {
         self.rows.row(ordinal, || self.decode(ordinal))
     }
     /// The first range that ends after `offset`: its ordinal, or the number

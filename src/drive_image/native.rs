@@ -2,6 +2,7 @@
 //! job. Conversion success and release of that attachment are both required.
 use super::super::{boot, windows};
 use super::{DriveArgs, Paths};
+use crate::resource_preparation::image_export::Export;
 use anyhow::{Context, Result, ensure};
 use n2r_win32::{
     drive_inventory::{DriveInventory, PartitionSelection},
@@ -10,13 +11,18 @@ use n2r_win32::{
     },
     perf,
 };
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+};
 
 pub(crate) struct Work<'a> {
     attachment: &'a Attachment<'a>,
     layout: Option<&'a ImageLayout>,
     scratch: &'a HostDirectory,
     completed: Cell<bool>,
+    pub(crate) export: Option<&'a Export<'a>>,
+    listing: &'a RefCell<Option<(PathBuf, bool)>>,
 }
 
 impl Work<'_> {
@@ -54,6 +60,9 @@ impl Work<'_> {
     }
     pub(crate) fn complete(&self) {
         self.completed.set(true);
+    }
+    pub(crate) fn keep_listing(&self, run: PathBuf, marked: bool) {
+        self.listing.replace(Some((run, marked)));
     }
 }
 
@@ -138,10 +147,24 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
     };
     drop(phase);
     let phase = perf::prephase("VHDX staging");
-    let private = if read_only {
+    let windows_volume = args.windows_boot_volume;
+    let export = if let (Some(layout), Some(output)) = (&layout, &destination)
+        && layout.selected_extent()?.1 == target_bytes
+        && !input.can_clone_to(output.directory())
+        && args.verification_policy()?.is_fast()
+        && !args.recheck_everything
+        && !args.minimize_scratch
+        && args.accept_plain.is_none()
+    {
+        println!("VHDX staging uses a private child and a fresh independent output.");
+        Some(Export::new(&input, output.directory(), layout))
+    } else {
+        None
+    };
+    let private = if read_only || export.is_some() {
         input
             .working_child(&scratch)
-            .context("creating a private VHDX for read-only inspection")?
+            .context("creating private VHDX working storage")?
     } else {
         let output = destination
             .as_ref()
@@ -170,6 +193,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         private.path().display()
     );
     drop(phase);
+    let listing = RefCell::new(None);
     let result = (|| -> Result<(u8, bool)> {
         let phase = perf::prephase("VHDX work attachment");
         let attached = private
@@ -185,6 +209,8 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             layout: layout.as_ref(),
             scratch: &scratch,
             completed: Cell::new(false),
+            export: export.as_ref(),
+            listing: &listing,
         };
         input.revalidate()?;
         drop(phase);
@@ -195,29 +221,44 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         }
         attached.detach().context("detaching private work image")?;
         input.revalidate()?;
-        if publish {
-            perf::step("preserve sibling partitions");
-            private
-                .preserve_siblings(&input, layout.as_ref().context("missing original layout")?)?;
-            perf::step("check independent output");
-            verify(
-                &private,
-                layout
-                    .as_ref()
-                    .context("missing original VHDX comparison")?,
-                paths.partition,
-                target_bytes,
-            )?;
-        }
         Ok((status, publish))
     })();
     match result {
         Ok((0, true)) => {
+            let private = if let Some(export) = &export {
+                private.discard()?;
+                export.finish()?
+            } else {
+                private
+            };
+            let layout = layout
+                .as_ref()
+                .context("missing original VHDX comparison")?;
+            let verified = (|| -> Result<u8> {
+                perf::step("preserve sibling partitions");
+                private.preserve_siblings(&input, layout)?;
+                perf::step("check independent output");
+                let code = verify(
+                    &private,
+                    layout,
+                    paths.partition,
+                    target_bytes,
+                    listing.into_inner(),
+                    windows_volume,
+                )?;
+                input.revalidate()?;
+                Ok(code)
+            })();
+            if !matches!(verified, Ok(0)) {
+                if let Err(error) = private.discard() {
+                    eprintln!("Could not retire unpublished image: {error}");
+                }
+                return verified;
+            }
             let output = destination
                 .as_ref()
                 .context("no VHDX output was requested")?;
             perf::step("publish VHDX");
-            input.revalidate()?;
             private.publish(output)?;
             println!(
                 "Published independent VHDX {}. Attach only one copy of the disk at a time.",
@@ -242,7 +283,14 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
     }
 }
 
-fn verify(private: &PrivateImage, layout: &ImageLayout, partition: u32, bytes: u64) -> Result<()> {
+fn verify(
+    private: &PrivateImage,
+    layout: &ImageLayout,
+    partition: u32,
+    bytes: u64,
+    listing: Option<(PathBuf, bool)>,
+    windows_volume: bool,
+) -> Result<u8> {
     let attached = private
         .verify_readonly()
         .context("reopening converted VHDX read-only")?;
@@ -252,7 +300,22 @@ fn verify(private: &PrivateImage, layout: &ImageLayout, partition: u32, bytes: u
         "publication stopped because Windows did not recognize VHDX partition {partition} as ReFS"
     );
     layout.require_result(attached.snapshot(&selected)?, bytes)?;
+    let mut result = 0;
+    if let Some((run, marked)) = listing {
+        let case_marks = n2r_win32::directory_case::CaseMarkCarry::of_this_windows(windows_volume)?
+            .with_source_root(marked);
+        let ledger = run.join(n2r_win32::plain_ledger::LEDGER_FILE);
+        if !super::super::listing::after(
+            &selected.volume_guid_path,
+            &run,
+            case_marks,
+            ledger.is_file().then_some(ledger.as_path()),
+        )? {
+            result = super::super::EXIT_LISTING_DIFFERS;
+        }
+    }
     attached
         .detach()
-        .context("detaching the verified image before publication")
+        .context("detaching the verified image before publication")?;
+    Ok(result)
 }

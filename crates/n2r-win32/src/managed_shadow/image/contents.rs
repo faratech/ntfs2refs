@@ -38,6 +38,7 @@ impl Partition {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImageLayout {
+    origin: [u8; 24],
     disk: Option<String>,
     signature: Option<u32>,
     style: String,
@@ -55,7 +56,7 @@ impl ImageLayout {
                 .map(|digest| (part.number, part.start, part.bytes, digest))
         })
     }
-    pub(super) fn selected_extent(&self) -> io::Result<(u64, u64)> {
+    pub fn selected_extent(&self) -> io::Result<(u64, u64)> {
         let p = self.target()?;
         Ok((p.start, p.bytes))
     }
@@ -74,6 +75,14 @@ impl ImageLayout {
         }
         Ok(())
     }
+    pub(super) fn validate_image(&self, input: &Input) -> io::Result<()> {
+        if self.bytes != input.geometry.bytes
+            || self.origin != file_storage::file_id_bytes(&input.file)?
+        {
+            return Err(invalid("the selected layout belongs to another image"));
+        }
+        Ok(())
+    }
     /// Allow only the exact shrink agreed to before converting this partition.
     pub fn require_result(&self, mut after: Self, target_size: u64) -> io::Result<()> {
         let before = self.target()?;
@@ -86,6 +95,9 @@ impl ImageLayout {
             return Err(invalid("converted VHDX partition has an unexpected length"));
         }
         target.bytes = before.bytes;
+        // Host file IDs differ by construction. Only the guest layout and
+        // the sibling byte commitments must compare equal.
+        after.origin = self.origin;
         if after != *self {
             if let Some(p) = self.parts.iter().find(|p| !after.parts.contains(p)) {
                 return Err(invalid(&format!(
@@ -117,6 +129,7 @@ impl Attachment<'_> {
             .filter(|d| d.errors.is_empty() && d.size_bytes == Some(self.shape.bytes))
             .ok_or_else(|| invalid("VHDX layout is missing or incomplete"))?;
         let mut result = ImageLayout {
+            origin: self.backing_id()?,
             disk: disk.disk_guid,
             signature: disk.mbr_signature,
             style: disk
@@ -179,6 +192,7 @@ mod tests {
     use super::*;
     fn example() -> ImageLayout {
         ImageLayout {
+            origin: [0; 24],
             disk: Some("disk".into()),
             signature: None,
             style: "GPT".into(),

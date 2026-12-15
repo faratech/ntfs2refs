@@ -133,7 +133,9 @@ impl PrivateImage {
         if layout.sibling_ranges().next().is_none() {
             return Ok(());
         }
-        if self.geometry != input.geometry {
+        layout.validate_image(input)?;
+        if !self.geometry.same_layout(&input.geometry) || self.geometry.kind != input.geometry.kind
+        {
             return Err(invalid(
                 "only a private copy of this input can have sibling bytes restored",
             ));

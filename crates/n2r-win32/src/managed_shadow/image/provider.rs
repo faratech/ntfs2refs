@@ -257,6 +257,9 @@ pub(super) fn attach<'a>(
 }
 
 impl Attachment<'_> {
+    pub(super) fn backing_id(&self) -> io::Result<[u8; 24]> {
+        file_storage::file_id_bytes(self.backing)
+    }
     pub fn disk_number(&self) -> u32 {
         self.disk
     }

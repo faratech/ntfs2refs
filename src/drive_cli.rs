@@ -2500,6 +2500,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             &mut exclusion,
             args.running_windows_build.as_ref(),
             winre,
+            work,
         );
         if let Some(exclusion) = exclusion {
             exclusion.finish();
@@ -3130,6 +3131,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // Windows converted in its recovery environment.
         running_windows_build: Option<&crate::boot_profile::RunningWindowsBuild>,
         winre: Option<crate::running_windows::RecoveryDelivery>,
+        work: Option<&image::Work<'_>>,
     ) -> Result<u8> {
         // Room on the volume for the new file system itself, before anything
         // is made: a volume short of it was found out only while the new
@@ -3386,11 +3388,31 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             hints,
             release_shadow,
             winre,
+            work.and_then(|image| image.export),
         );
         // `None`: the image was given up when the capture ended.
         let staged = staged.borrow_mut().take();
         let output = run.join("conversion");
         match result {
+            Ok(super::resource::ConversionOutcome::Exported) => {
+                // At this point the private NTFS work disk is restored and
+                // the fresh file still has no exposed partition table.
+                if let Some(staged) = staged {
+                    let retirement = staged.retire_unpublished();
+                    ensure!(
+                        retirement.success(),
+                        "retiring the captured image shadow at {}: {}",
+                        retirement.phase(),
+                        retirement.error().unwrap_or("cleanup incomplete")
+                    );
+                }
+                if let Some((_, marked)) = compare_listing {
+                    work.context("missing independent image listing owner")?
+                        .keep_listing(run.clone(), marked);
+                }
+                remove_plain_copies(&run);
+                Ok(0)
+            }
             Ok(super::resource::ConversionOutcome::Diagnosed(outcome)) => {
                 // The shadow was built only to be examined; nothing was
                 // published from it, so it is detached and removed.

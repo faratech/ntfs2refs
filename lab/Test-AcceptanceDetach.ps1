@@ -51,6 +51,7 @@ foreach ($bad in "unrelated $line", "$line\extra", 'Recovery completed. Records:
 $partition = [guid]::NewGuid()
 $now = [datetime]::UtcNow
 $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=5; verified_detached=$true; filesystem='ReFS'
+    device_absent=$true; failure=$null; event_error=$null
     started_utc=$now.ToString('o'); finished_utc=$now.AddSeconds(1).ToString('o'); events=@() }
 Assert-AcceptanceDetach $ok example $partition 5
 $small = $ok.Clone()
@@ -79,16 +80,21 @@ $wrong = $false
 try { Assert-AcceptanceDetach $ok example $partition 5 NTFS } catch { $wrong = $true }
 if (!$wrong) { throw 'A ReFS receipt was accepted for a rollback to NTFS' }
 $withEvents = $ok.Clone()
-$withEvents.events = @(@{provider='disk'; id=157; xml='<Event/>'})
+$withEvents.events = @(@{provider='disk'; id=157; level=4; xml='<Event/>'})
 Assert-AcceptanceDetach $withEvents example $partition 5
 foreach ($change in @(
     @{verified_detached=$false}, @{verified_detached='true'}, @{image='S:\other.vhdx'}, @{disk=4},
     @{partition=[guid]::NewGuid()}, @{filesystem='NTFS'}, @{events=$null}, @{started_utc=$now.AddMinutes(1).ToString('o')},
-    @{events=@(@{provider='disk'; id=51; xml='<Event/>'})},
-    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=131; xml='<Event/>'})},
-    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=134; xml='<Event/>'})},
-    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=135; xml='<Event/>'})},
-    @{events=@(@{provider='disk'; id=50; xml=''})}
+    @{device_absent=$false}, @{device_absent='false'}, @{failure='Still attached'}, @{event_error='Access denied'},
+    @{events=@(@{provider='disk'; id=51; level=4; xml='<Event/>'})},
+    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=131; level=4; xml='<Event/>'})},
+    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=134; level=4; xml='<Event/>'})},
+    @{events=@(@{provider='Microsoft-Windows-ReFS'; id=135; level=4; xml='<Event/>'})},
+    @{events=@(@{provider='Microsoft-Windows-FilterManager'; id=3; level=2; xml='<Event/>'})},
+    @{events=@(@{provider='Microsoft-Windows-Ntfs'; id=137; level=3; xml='<Event/>'})},
+    @{events=@(@{provider='disk'; id=157; level=3; xml='<Event/>'})},
+    @{events=@(@{provider='disk'; id=50; level=4; xml=''})},
+    @{events=@(@{provider='disk'; id=50; xml='<Event/>'})}
 )) {
     $trial = $ok.Clone()
     foreach ($key in $change.Keys) { $trial[$key] = $change[$key] }

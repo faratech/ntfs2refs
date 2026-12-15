@@ -872,10 +872,13 @@ After a successful conversion, use check, resume or rollback on a GPT
 VHD or VHDX in the guest, the harness verifies the original partition identity
 and the resulting filesystem (NTFS for rollback), flushes the volume,
 removes its test drive letter, takes the disk offline and confirms that
-the image detached. It saves the event window in `acceptance-detach.json`
-before retiring the file. Unverified detachment, Disk event 51 or ReFS
-event 131, 134 or 135 in that window gives `acceptance-detach-failed` and
-keeps the backing file for investigation. For the sibling fixture the
+both the image attachment and the device have disappeared. It saves the
+event window and any cleanup error in `acceptance-detach.json` before
+retiring the file. An incomplete observation or a storage warning or
+error during detach gives `acceptance-detach-failed` and keeps the
+backing file for investigation. This includes Filter Manager errors,
+Disk event 51 and ReFS events 131, 134 and 135, even when the independent
+listing matched and the image eventually detached. For the sibling fixture the
 harness binds both additional drive letters to their original partition
 GUIDs and verifies that X: remains read-only. It flushes only V: and W:.
 `-KeepVolume` still leaves it

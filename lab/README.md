@@ -896,6 +896,14 @@ Read live JSON Lines logs with write sharing (for example, a stream opened
 with `FileShare.ReadWrite`) and close it promptly. An append retries a
 sharing conflict only when opening the log, before writing any bytes.
 
+After `-PowerOffDuringPreparation`, Windows may deny `Get-DiskImage` on the
+interrupted job's private shadow. Only after successful cancellation and
+an exact NTFS comparison can the harness check that specific shadow by
+opening the file exclusively and confirming that the only attached image
+is the original test source on its recorded partition. The verdict retains
+the query error and the independent check in `cancelled_shadow_detach`.
+An uncertain result leaves the files for inspection.
+
 `-Diagnose` builds the shadow, lists every per-object failure and stops before
 publication, writing nothing to the source. It ends `diagnose-clean` (exit 0) or
 `diagnose-found-failures` (exit 3) only once the source is the same online NTFS

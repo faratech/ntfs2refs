@@ -3577,20 +3577,56 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         }
         if (-not $KeepVolume) {
             $guestContainer = if (!$hostDisk) { $container }
-            Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr) -ErrorAction Stop -ScriptBlock {
-                param($name, $privateScratch, $integrityDetached, $container, $workingMbr)
+            $cancelled = if ($PowerOffDuringPreparation -and $guestContainer -eq 'vhdx' -and !$WorkingMbr -and !$SourceMbr) {
+                Get-CancelledFixtureShadow $verdict $privateScratch $fixturePartition
+            }
+            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled -ErrorAction Stop -ScriptBlock {
+                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled)
                 if (Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) {
                     throw "A converter is running. Refusing to clean up $name."
+                }
+                function Confirm-CancelledShadow([string]$file, $proof, [string]$queryError) {
+                    # A power cut can leave a shadow that Windows will not
+                    # open as a disk. Require an exclusive file handle and
+                    # prove that the only attached image is the NTFS source.
+                    $hold = [IO.File]::Open($file, 'Open', 'Read', 'None')
+                    try {
+                        $disks = @(Get-Disk -ErrorAction Stop | Where-Object BusType -eq 'File Backed Virtual')
+                        $source = @(Get-DiskImage -ImagePath $proof.source -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+                        $part = Get-Partition -DriveLetter V -ErrorAction Stop
+                        if ($disks.Count -ne 1 -or $source.Count -ne 1 -or $source[0].IsSystem -or $source[0].IsBoot -or
+                            !$source[0].UniqueId -or $source[0].Number -ne $proof.disk -or $disks[0].Number -ne $proof.disk -or
+                            $source[0].UniqueId -cne $disks[0].UniqueId -or $disks[0].Location -ine $proof.source -or
+                            $part.DiskNumber -ne $proof.disk -or [guid]$part.Guid -ne [guid]$proof.partition -or
+                            ($part | Get-Volume -ErrorAction Stop).FileSystem -ne 'NTFS') {
+                            throw 'Cannot establish the unique attached NTFS fixture'
+                        }
+                        [pscustomobject]@{ image = $file; query_error = $queryError; exclusive_read = $true
+                            only_attached_image = $proof.source; disk = $proof.disk; partition = $proof.partition }
+                    } finally { $hold.Dispose() }
                 }
                 function Close-DataFixtureFile([string]$file, [bool]$alreadyDetached) {
                     if ((Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                         throw "Redirected fixture image $file"
                     }
-                    if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) {
-                        if ($alreadyDetached) { throw "Previously detached fixture was mounted again at $file" }
-                        Dismount-DiskImage -ImagePath $file -ErrorAction Stop | Out-Null
+                    $phase = 'querying the attachment'
+                    try {
+                        if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) {
+                            if ($alreadyDetached) { throw "Previously detached fixture was mounted again at $file" }
+                            $phase = 'detaching'
+                            Dismount-DiskImage -ImagePath $file -ErrorAction Stop | Out-Null
+                        }
+                        $phase = 'verifying detach'
+                        if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) { throw "Still attached at $file" }
+                    } catch {
+                        $detail = "Windows reported an error while $phase for $file during cleanup of $name. $($_.Exception.Message.Trim()) ($($_.FullyQualifiedErrorId))"
+                        if ($phase -eq 'querying the attachment' -and !$alreadyDetached -and $cancelled -and
+                            $file -ieq $cancelled.shadow -and $_.FullyQualifiedErrorId -eq 'HRESULT 0x80070005,Get-DiskImage') {
+                            try { Confirm-CancelledShadow $file $cancelled $detail; return }
+                            catch { throw "$detail Independent detach check failed. $($_.Exception.GetBaseException().Message)" }
+                        }
+                        throw $detail
                     }
-                    if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) { throw "Still attached at $file" }
                 }
                 function Remove-DataFixtureFile([string]$leaf, [bool]$alreadyDetached) {
                     $file = Join-Path 'S:\datalab' $leaf
@@ -3622,13 +3658,21 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 if ($container -in 'vhdx','vhd') { Remove-DataFixtureFile "$name.$container" $integrityDetached }
                 if ($workingMbr) { Remove-DataFixtureFile "$name-work.vhdx" $false }
             }
+            if ($cleanupEvidence) {
+                $verdict.cancelled_shadow_detach = $cleanupEvidence | Select-Object image,query_error,exclusive_read,only_attached_image,disk,partition
+                Say "$($cleanupEvidence.query_error) Verified the cancelled working image by exclusive read and disk inventory."
+            }
             if ($hostDisk) {
                 Get-VMHardDiskDrive -VM $vm | Where-Object Path -EQ $hostDisk | Remove-VMHardDiskDrive
                 Remove-Item -LiteralPath $hostDisk -Force
             }
         } elseif ($hostDisk) { Say "kept: the 4Kn disk stays attached to the VM ($hostDisk)" }
         $verdict.cleanup_ok = -not $KeepVolume -and -not $verdict['scratch_dacl_restore_error']
-    } catch { $verdict.cleanup_ok = $false; Say "cleanup failed: $($_.Exception.Message)" }
+    } catch {
+        $verdict.cleanup_ok = $false
+        $verdict.cleanup_error = $_.Exception.Message
+        Say "cleanup failed: $($verdict.cleanup_error)"
+    }
     if ($lfs2) {
         # NtfsDisableLfsDowngrade as it was before the attempt, as the attempt noted it.
         if (-not $verdict.Contains('lfs2')) { $verdict.lfs2 = [ordered]@{} }

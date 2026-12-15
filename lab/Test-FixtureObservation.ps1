@@ -72,4 +72,30 @@ $failure = $null
 try { & ([scriptblock]::Create($guard[0].Finally.Statements[0].Extent.Text)) } catch { $failure = $_.Exception.Message }
 if (!$failure -or !$failure.Contains($verdict.error) -or !$verdict.saved -or $verdict.cleanup_ok -ne $false -or
     $verdict.cleanup_deferred_for_worker -ne $workerState.pending) { throw 'A lost observation allowed fixture cleanup' }
+$partition = [guid]::NewGuid()
+$scratch = 'S:\datalab\runs\job-' + [guid]::NewGuid().ToString('N')
+$run = [IO.Path]::Combine($scratch, [guid]::NewGuid().ToString('N'))
+$cancelled = @{
+    name = 'cancel'; outcome = 'preparation-cancelled-after-power-off'; interruption = 'vm turned off'
+    after_power_off = @{ reattached=$true; source_disk=5 }; converter=@{ exit=0 }
+    volume_after = @{ filesystem='NTFS'; health='Healthy'; mounted=$true; disk_offline=$false; disk_read_only=$false }
+    manifest = @{ result='identical'; exact=$true; differences=0 }; working_directory=$scratch
+    cancel_arguments = @('--recover', "$run\conversion", '--recovery-sha256', ('a'*64), '--rollback')
+    cancellation_said_of_what_is_left = "Working files at $run (10 files)"
+}
+$expected = Get-CancelledFixtureShadow $cancelled $scratch $partition
+if ($expected.shadow -ine "$run\shadow.vhdx" -or $expected.source -ine 'S:\datalab\cancel.vhdx' -or $expected.disk -ne 5) {
+    throw 'The cancelled shadow was not bound to the original command'
+}
+foreach ($argsChange in @(@{outcome='converted'}, @{converter=@{exit=1}},
+    @{manifest=@{result='identical'; exact=$false; differences=0}}, @{cancellation_said_of_what_is_left='other'},
+    @{working_directory='D:\other'}, @{cancel_arguments=@('--recover', "$run\..\conversion", '--recovery-sha256', ('a'*64), '--rollback')},
+    @{cancel_arguments=$cancelled.cancel_arguments+@('--resume')})) {
+    $wrong = $cancelled.Clone()
+    foreach ($key in $argsChange.Keys) { $wrong[$key]=$argsChange[$key] }
+    if (Get-CancelledFixtureShadow $wrong $scratch $partition) { throw "Accepted different cancellation data: $($argsChange.Keys)" }
+}
+if (Get-CancelledFixtureShadow $cancelled $scratch ([guid]::Empty)) { throw 'Accepted an unidentified source partition' }
+$cancelled.cancel_arguments += '--yes'
+if (!(Get-CancelledFixtureShadow $cancelled $scratch $partition)) { throw 'Missing unattended cancellation' }
 'Fixture observation checks passed.'

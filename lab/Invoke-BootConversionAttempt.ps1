@@ -93,12 +93,10 @@ param(
     # such a cut leaves, made by hand once the converter's process has ended.
     # Recovery has to settle the marker before it can read the journal, and
     # has to say that it did. With -InterruptAt apply-handoff-durable (a run
-    # with --verify thorough, whose apply step writes the handoff with the
-    # disk offline and writable) the whole marker is there and is torn; with
-    # -InterruptAt verify-passed (--verify fast, the default, whose finalizer
-    # writes the handoff after the verification with the disk sealed offline
-    # and read-only) it is not written yet, and the torn image of the marker
-    # that would be written next is made from the apply intent beside it.
+    # using the legacy thorough protocol) the whole marker is already there.
+    # At -InterruptAt verify-passed new runs in both modes still have the
+    # disk sealed offline and read-only. The finalizer writes the handoff
+    # next, so the test constructs that marker from the adjacent apply intent.
     [ValidateSet('handoff')][string]$TearMarker,
     # The converter's --verify: fast (its default) or thorough. Not with
     # -RecoverFrom: a recovery takes the mode its run recorded.
@@ -1112,7 +1110,7 @@ try {
                     $null = $stream.Seek($offset, 'Begin')
                     if ($stream.Read($granule, 0, 4096) -ne 4096) { throw "short read of the $marker marker in $journal" }
                     if ($point -eq 'verify-passed') {
-                        # --verify fast: the finalizer writes the handoff after
+                        # In both modes the finalizer writes the handoff after
                         # this point, so its granule is still clear. The marker
                         # it would write carries the apply intent's digests (the
                         # journal's immutable digest and the new selected digest,
@@ -1145,7 +1143,7 @@ try {
             }
             $verdict.torn_marker = [ordered]@{ marker = $torn.marker; journal = $torn.journal; journal_offset = $torn.offset
                 image = 'first 512-byte sector written, last sector clear'; whole_sha256 = $torn.whole_sha256; torn_sha256 = $torn.torn_sha256
-                whole_marker = $(if ($InterruptAt -eq 'verify-passed') { 'not yet written by the run (--verify fast): made from the apply intent beside it' } else { 'written by the run' })
+                whole_marker = $(if ($InterruptAt -eq 'verify-passed') { "constructed from the apply intent before handoff (--verify $($verdict.verify))" } else { 'written by the run' })
                 evidence_kind = 'marker image made by hand after the process ended; not a power loss'; settled_by_recovery = $false }
             Say "left the $($torn.marker) marker of $($torn.journal) partly written (last sector cleared)"
         }

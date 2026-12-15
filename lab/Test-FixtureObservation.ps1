@@ -98,4 +98,25 @@ foreach ($argsChange in @(@{outcome='converted'}, @{converter=@{exit=1}},
 if (Get-CancelledFixtureShadow $cancelled $scratch ([guid]::Empty)) { throw 'Accepted an unidentified source partition' }
 $cancelled.cancel_arguments += '--yes'
 if (!(Get-CancelledFixtureShadow $cancelled $scratch $partition)) { throw 'Missing unattended cancellation' }
+# Read just the boot harness's receipt assignment. No guest or journal is opened.
+$parseErrors = $null
+$boot = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'Invoke-BootConversionAttempt.ps1'), [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw "Invalid boot fixture script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
+$record = @($boot.FindAll({ param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$verdict.torn_marker'
+}, $true))
+if ($record.Count -ne 1) { throw 'Expected a single torn handoff receipt' }
+$assignment = [scriptblock]::Create($record[0].Extent.Text)
+$torn = @{ marker='handoff'; journal='test'; offset=0; whole_sha256=('a'*64); torn_sha256=('b'*64) }
+foreach ($mode in 'fast','thorough') {
+    $verdict = @{ verify=$mode }
+    $InterruptAt = 'verify-passed'
+    & $assignment
+    if ($verdict.torn_marker.whole_marker -cnotlike "*apply intent*--verify $mode)" -or
+        $verdict.torn_marker.settled_by_recovery -ne $false) { throw "Incorrect simulated $mode handoff receipt" }
+}
+$InterruptAt = 'apply-handoff-durable'
+& $assignment
+if ($verdict.torn_marker.whole_marker -cne 'written by the run') { throw 'Wrong origin for a durable handoff marker' }
 'Fixture observation checks passed.'

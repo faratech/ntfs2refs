@@ -846,7 +846,7 @@ minimal` with features ReFS can hold) and the same use test runs
 (`control-passed`, `control-use-failed`). A step that fails there too is how
 ReFS or this Windows behaves, not what a conversion left.
 
-After a successful use check or interrupted recovery on an isolated GPT
+After a successful use check, resume or rollback on an isolated GPT
 VHDX in the guest, the harness verifies the original partition identity
 and the resulting filesystem (NTFS for rollback), flushes the volume,
 removes its test drive letter, takes the disk offline and confirms that

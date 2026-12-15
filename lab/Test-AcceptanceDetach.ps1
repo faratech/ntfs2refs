@@ -9,6 +9,18 @@ $parseErrors = $null
 $null = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'Invoke-DataVolumeAttempt.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "Invalid data fixture script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
+# Exercise the transcript expression without running the VM harness.
+$patterns = @($tokens | Where-Object { $_.Kind -eq 'StringLiteral' -and $_.Value.Contains('Recovery completed\. Records:') })
+if ($patterns.Count -ne 1) { throw 'Expected one recovery output expression' }
+$linePattern = $patterns[0].Value
+$folder = 'S:\ntfs2refs-recovery-' + [guid]::NewGuid().ToString('N')
+$line = "Recovery completed. Records: $folder"
+foreach ($transcript in $line, "Proceed with this resource-profile recovery? [y/N] $line") {
+    if ($transcript -notmatch $linePattern -or $Matches[1] -cne $folder) { throw "Missed recovery folder in $transcript" }
+}
+foreach ($bad in "unrelated $line", "$line\extra", 'Recovery completed. Records: S:\other', $line.Substring(0,$line.Length-1)) {
+    if ($bad -match $linePattern) { throw "Accepted unexpected output folder in $bad" }
+}
 $partition = [guid]::NewGuid()
 $now = [datetime]::UtcNow
 $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=5; verified_detached=$true; filesystem='ReFS'

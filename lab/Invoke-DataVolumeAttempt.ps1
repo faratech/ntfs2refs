@@ -3062,10 +3062,12 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         elseif ($verdict.outcome -in 'preparation-cancelled', 'preparation-cancelled-after-power-off', 'restart-refused-then-cancelled') { $verdict.outcome = "$($verdict.outcome)-without-naming-what-is-left" }
     }
     $reviewRecovery = $Review -and ($InterruptAt -or $reviewStopped)
-    if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -eq 'rolled-back')) {
+    if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -in 'rolled-back', 'resumed')) {
         # Keep the recovery's own result as well as the independent listing.
         # A review rollback must report the frozen-source fingerprint check.
-        $recordsLine = & $said '^Recovery completed\. Records: (.+)$'
+        # Redirected input does not echo the answer or its newline. Require
+        # the exact optional prompt and the output shape drive_resource uses.
+        $recordsLine = & $said '^(?:Proceed with this resource-profile recovery\? \[y/N\] )?Recovery completed\. Records: ([a-z]:\\ntfs2refs-recovery-[0-9a-f]{32})\s*$'
         $result = $null
         if ($recordsLine) {
             # (A record that cannot be read is one that does not say it: the outcome set above must not stand on an error here.)
@@ -3078,7 +3080,17 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified'] -and
             $parsed.source_fingerprint_verified -is [bool]) { $parsed.source_fingerprint_verified } else { $null }
         $verdict.recovery_result = [ordered]@{ records = "$recordsLine"; direction = $(if ($parsed -and $parsed.PSObject.Properties['direction']) { "$($parsed.direction)" } else { $null }); source_fingerprint_verified = $verified }
-        Say "the recovery's own record: direction $($verdict.recovery_result.direction); source fingerprint verified: $(if ($null -eq $verified) { 'not said' } else { $verified })"
+        $direction = $verdict.recovery_result.direction
+        if ($direction) {
+            Say "the recovery's own record gives direction $direction"
+            if ($null -ne $verified) { Say "the recovery reports source_fingerprint_verified=$verified" }
+            if (($verdict.outcome -eq 'resumed' -and $direction -ne 'resume') -or
+                ($verdict.outcome -eq 'rolled-back' -and $direction -ne 'rollback')) {
+                $verdict.outcome = 'recovery-direction-disagrees'
+            }
+        } else {
+            Say "no recovery direction was available from the recovery record"
+        }
         if ($reviewRecovery -and $verdict.outcome -eq 'rolled-back' -and $verified -ne $true) {
             $verdict.outcome = 'rolled-back-without-the-fingerprint-check'
         }
@@ -3366,7 +3378,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         # already verified its own detach after reboot.
         $afterUse = ($Acceptance -or $NativeRefsControl) -and $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and
             $verdict['acceptance'].passed
-        $afterRecovery = $verdict['interrupted_at'] -and $verdict.outcome -in 'resumed', 'rolled-back' -and
+        $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
             $verdict['manifest'].result -eq 'identical'
         if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and !$Siblings -and
             !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($afterUse -or $afterRecovery)) {

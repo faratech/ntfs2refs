@@ -137,6 +137,9 @@ destination. Keep both input and output detached during the job.
   the run's scratch folder.
 
 On the same ReFS host volume the converter first tries a block clone.
+For an exceptionally sparse dynamic image it may copy the small container
+and convert that private copy when there is enough room. This avoids an
+extra transfer and readback of empty guest ranges.
 For an eligible fast conversion on other storage, it builds the Windows
 ReFS layout using a private child and streams every referenced byte to a
 fresh disk. This includes file data an in-place conversion would leave at

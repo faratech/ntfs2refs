@@ -103,6 +103,102 @@ fn storage_needed(working: u64, remaining: u64, shared: bool) -> Result<(u64, u6
     }
 }
 
+/// Even nearly empty ReFS volumes have large ranges reserved for
+/// metadata. On the 10 TiB fixture a 326 MiB container produced 58.7 GB
+/// of required guest ranges. Use the copy path only well below that
+/// density, and only with room for both staging and the drive protocol.
+fn sparse_copy_fits(
+    file: u64,
+    partition: u64,
+    working: u64,
+    scratch_free: u64,
+    output_free: u64,
+    shared: bool,
+) -> bool {
+    if file == 0 || file > partition / 1024 {
+        return false;
+    }
+    let Some(staging) = file.checked_mul(2) else {
+        return false;
+    };
+    let free = output_free.saturating_sub(super::super::resource::reserve(output_free));
+    if shared {
+        working
+            .checked_add(staging)
+            .is_some_and(|need| need <= free.min(scratch_free))
+    } else {
+        staging <= free
+            && working <= scratch_free.saturating_sub(super::super::resource::reserve(scratch_free))
+    }
+}
+
+fn prefer_private_copy(
+    input: &Input,
+    partition: u64,
+    scratch: &HostDirectory,
+    output: &HostDirectory,
+) -> Result<bool> {
+    let file = input.file_bytes();
+    if input.geometry().fixed() || file > partition / 1024 {
+        return Ok(false);
+    }
+    Ok(sparse_copy_fits(
+        file,
+        partition,
+        super::super::precheck::working_needed(0, file),
+        scratch.available()?,
+        output.available()?,
+        scratch.same_volume(output),
+    ))
+}
+
+#[test]
+fn sparse_container_copy_requires_space_and_a_large_density_margin() {
+    let mib = 1 << 20;
+    let tib = 1 << 40;
+    assert!(sparse_copy_fits(
+        326 * mib,
+        10 * tib,
+        16 << 30,
+        45 << 30,
+        45 << 30,
+        true
+    ));
+    assert!(!sparse_copy_fits(
+        326 * mib,
+        10 * tib,
+        16 << 30,
+        16 << 30,
+        16 << 30,
+        true
+    ));
+    assert!(!sparse_copy_fits(
+        326 * mib,
+        10 * tib,
+        16 << 30,
+        45 << 30,
+        400 * mib,
+        false
+    ));
+    assert!(sparse_copy_fits(
+        326 * mib,
+        10 * tib,
+        16 << 30,
+        45 << 30,
+        2 << 30,
+        false
+    ));
+    assert!(!sparse_copy_fits(2 << 30, tib, 1, tib, tib, true));
+    assert!(!sparse_copy_fits(
+        1,
+        tib,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        true
+    ));
+}
+
 #[test]
 fn one_host_volume_must_fit_both_the_output_and_working_storage() {
     assert_eq!(storage_needed(11, 17, true).unwrap(), (28, 0));
@@ -201,8 +297,16 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         && !args.minimize_scratch
         && args.accept_plain.is_none()
     {
-        println!("VHDX staging uses a private child and a fresh independent output.");
-        Some(Export::new(&input, output.directory(), layout, &scratch))
+        if prefer_private_copy(&input, target_bytes, &scratch, output.directory())? {
+            println!(
+                "The dynamic VHDX occupies {} bytes for a {target_bytes}-byte partition. A private copy avoids streaming large empty guest ranges.",
+                input.file_bytes()
+            );
+            None
+        } else {
+            println!("VHDX staging uses a private child and a fresh independent output.");
+            Some(Export::new(&input, output.directory(), layout, &scratch))
+        }
     } else {
         None
     };

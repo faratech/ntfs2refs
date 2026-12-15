@@ -164,7 +164,7 @@ pub(super) enum Outcome {
 /// `same_disk_carve::working_bytes`) and two copies of the data it writes
 /// anew. Exact space is checked against the actual staging and recovery
 /// files.
-fn working_needed(records: u64, copied_bytes: u64) -> u64 {
+pub(super) fn working_needed(records: u64, copied_bytes: u64) -> u64 {
     crate::same_disk_carve::working_bytes(
         crate::same_disk_carve::Source {
             in_use: 0,

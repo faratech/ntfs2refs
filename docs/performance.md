@@ -560,6 +560,19 @@ chunk decodes starting every search at the root and 256 reusing the
 decoded chunks. Asking for each record, FILE 0, then that record again
 took 454 decodes. These counts measure the work on those lookup sequences.
 
+### Choosing a VHDX path
+
+The direct writer must materialize and verify the entire required ReFS
+layout. On a 10 TiB sparse partition in a 326 MiB dynamic image this meant
+58,705,448,960 bytes, including zero-filled metadata ranges. The independent
+listing matched. The two extra passes took 43.6 s to supply the bytes and
+38.2 s to read them back on that attempt. For a dynamic container at most
+1/1024 of its selected partition's size the converter prefers a private
+copy if the working estimate and two container lengths fit beside the free
+space reserve. This is a planning heuristic. The usual conversion on that
+copy still needs an actual frozen admission, journal and protected checks.
+On ReFS, an eligible block clone takes precedence.
+
 ## End-to-end optimization criteria
 
 The comparison reference is the release build of `541f55f7`. Keep the

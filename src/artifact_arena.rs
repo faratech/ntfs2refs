@@ -246,6 +246,11 @@ pub(crate) fn is_scratch_capacity_error(error: &anyhow::Error) -> bool {
 pub(crate) fn scratch_write_error(error: anyhow::Error) -> std::io::Error {
     if is_scratch_capacity_error(&error) {
         std::io::Error::new(std::io::ErrorKind::StorageFull, error)
+    } else if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+    {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
     } else {
         std::io::Error::other(error)
     }
@@ -3658,12 +3663,36 @@ impl ArtifactGroupPermit {
                 .checked_mul(6)
                 .context("artifact path memory overflow")?,
         )?;
-        let mut state = self
-            .arena
-            .0
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
+        // A spill can be requested *because* memory is tight. An optional
+        // cache must not prevent the small mandatory registry entry from
+        // being made. Release the lock for eviction, then check the whole
+        // admission again under the lock before recording anything.
+        let lock = || {
+            self.arena
+                .0
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("arena lock poisoned"))
+        };
+        let mut state = lock()?;
+        loop {
+            let index = add(state.index_bytes, memory)?;
+            let needed = add(index, state.leased_ram_bytes)?;
+            let ceiling = self.arena.needed_ceiling(&state);
+            if state.ram_poisoned
+                || index > self.arena.0.budget.retained_index_bytes
+                || needed <= ceiling
+                || needed.saturating_sub(state.optional_ram_bytes) > ceiling
+            {
+                break;
+            }
+            drop(state);
+            let freed = n2r_win32::evict::evict_oldest();
+            state = lock()?;
+            if !freed {
+                break;
+            }
+        }
         ensure!(
             !state.prepared_closed && !state.entries.contains_key(&path),
             "artifact path already registered"
@@ -3686,12 +3715,21 @@ impl ArtifactGroupPermit {
             "artifact allocation slack exceeds aggregate budget"
         );
         ensure!(
-            !state.ram_poisoned
-                && add(state.index_bytes, memory)? <= self.arena.0.budget.retained_index_bytes
-                && add(add(state.index_bytes, memory)?, state.leased_ram_bytes)?
-                    <= self.arena.needed_ceiling(&state),
-            "artifact registry RAM exhausted"
+            !state.ram_poisoned,
+            "artifact registry is poisoned for {}",
+            path.display()
         );
+        let index = add(state.index_bytes, memory)?;
+        let ceiling = self.arena.needed_ceiling(&state);
+        if index > self.arena.0.budget.retained_index_bytes
+            || add(index, state.leased_ram_bytes)? > ceiling
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("artifact registry RAM exhausted for {}: requesting {memory} bytes with {} registered, {} leased, index limit {}, live limit {ceiling}",
+                    path.display(),state.index_bytes,state.leased_ram_bytes,self.arena.0.budget.retained_index_bytes),
+            ).into());
+        }
         // Adoption allocates no disk bytes. Its actual allocation is credited
         // only after verify_file has hashed and pinned this exact file object.
         if !existing || growth != 0 {
@@ -4878,6 +4916,45 @@ mod cache_tests {
     fn held(arena: &ArtifactArena) -> (u64, u64) {
         let state = arena.0.state.lock().unwrap();
         (state.leased_ram_bytes, state.optional_ram_bytes)
+    }
+
+    #[test]
+    fn registering_a_spill_releases_only_the_cache_it_needs_and_never_overdraws() {
+        let (directory, arena) = ledger();
+        let group = arena
+            .reserve_group(ArtifactGroup::Capture, 16 << 20)
+            .unwrap();
+        let first = Evictable::new(arena.reserve_cache_ram(LIMIT / 8).unwrap());
+        let second = Evictable::new(arena.reserve_cache_ram(LIMIT / 8).unwrap());
+        let fill = || {
+            let free = {
+                let state = arena.0.state.lock().unwrap();
+                LIMIT - state.leased_ram_bytes - state.index_bytes
+            };
+            arena.reserve_ram(free).unwrap()
+        };
+        let pressure = fill();
+        let path = directory.path().join("placeholder.pages");
+        let permit = group.reserve_file(&path, 256).unwrap();
+        assert!(!first.is_held() && second.is_held());
+        drop(second);
+        let extra = fill();
+        let next = directory.path().join("later.pages");
+        let before = held(&arena);
+        let err = group.reserve_file(&next, 256).err().unwrap();
+        assert!(err.to_string().contains("later.pages"));
+        assert_eq!(
+            scratch_write_error(err).kind(),
+            std::io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(before, held(&arena));
+        assert!(!next.exists());
+        drop((extra, pressure));
+        let later = group.reserve_file(&next, 256).unwrap();
+        for file in [permit, later] {
+            fs::write(file.path(), b"ok").unwrap();
+            file.verify_closed_current().unwrap();
+        }
     }
 
     #[test]

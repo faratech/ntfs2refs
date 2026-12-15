@@ -17,6 +17,7 @@ param(
     [int]$FileCount = 0,
     [ValidateSet('fast','thorough')][string]$Verify = 'fast',
     [switch]$Siblings,
+    [switch]$SparseHostFile,
     [switch]$Check,
     [switch]$Diagnose,
     [switch]$CompareListing,
@@ -125,7 +126,8 @@ try {
         $large.Flush($true)
     } finally { $large.Dispose() }
     if ($FileCount) {
-        $features = Join-Path $PSScriptRoot 'Add-VolumeFeatures.ps1'
+        # A script block staged by PowerShell Direct has no script directory.
+        $features = Join-Path $(if ($PSScriptRoot) { $PSScriptRoot } else { $Tools }) 'Add-VolumeFeatures.ps1'
         & ([scriptblock]::Create([IO.File]::ReadAllText($features))) -Root $root -Features @('manyfiles') -FileCount $FileCount | Out-File (Join-Path $Records 'features.out')
     }
     if ($Siblings) {
@@ -137,6 +139,15 @@ try {
     $base = @('vhdx','--input',$source,'--partition',"$number",'--output',$output,'--scratch-directory',$Records,'--target-cluster-bytes',"$TargetCluster",'--progress','text')
     if ($Refusals) { Invoke-TestProgram $converter ($base + '--check') 'attached' -Refusal 'VHDX is already attached|holding detached VHDX read-only.*os error 32' }
 } finally { Dismount-DiskImage -ImagePath $source | Out-Null }
+if ($SparseHostFile) {
+    if ((Get-DiskImage -ImagePath $source).Attached) { throw "Still attached before setting the sparse attribute on $source" }
+    $hash = (Get-FileHash -LiteralPath $source).Hash
+    $said = & fsutil.exe sparse setflag $source 2>&1 | Out-String
+    if ($LASTEXITCODE -or !((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::SparseFile) -or
+        (Get-FileHash -LiteralPath $source).Hash -ne $hash) {
+        throw "Cannot mark test input $source sparse with its bytes unchanged (fsutil exit $LASTEXITCODE). $said"
+    }
+}
 $original = (Get-FileHash -LiteralPath $source).Hash
 # Windows can finish creating IndexerVolumeGuid as setup closes. The
 # baseline must describe exactly the detached file passed to the converter.
@@ -207,6 +218,10 @@ Confirm-Input -Published
 "Checking the converter's whole-job timing record"
 $clock = @(Get-Content -LiteralPath "$Records\convert.err" | Where-Object { $_ -like 'timing-job: *' } | ForEach-Object { $_.Substring(12) | ConvertFrom-Json })
 if ($clock.Count -ne 1 -or $clock[0].exit -ne 0 -or $clock[0].route -ne 'vhdx' -or $clock[0].active_seconds -le 0) { throw 'Missing complete VHDX job timing' }
+if ($SparseHostFile -and ($clock[0].image_clone_bytes -ne 0 -or
+    !((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::SparseFile))) {
+    throw "The sparse test input $source was cloned or lost its sparse attribute"
+}
 $comparisons = Get-Content -Raw -LiteralPath "$Records\report.json" | ConvertFrom-Json
 if ($comparisons.difference_count -ne 0) { throw 'External manifest comparison differs' }
 [ordered]@{
@@ -216,6 +231,7 @@ if ($comparisons.difference_count -ne 0) { throw 'External manifest comparison d
     verify = $Verify
     host_filesystem = (Get-Volume -DriveLetter $OutputDirectory[0]).FileSystem
     input_sha256 = $original
+    sparse_host_file = [bool]$SparseHostFile
     source_cluster_bytes = $SourceCluster
     target_cluster_bytes = $TargetCluster
     sector_bytes = $SectorBytes

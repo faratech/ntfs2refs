@@ -1130,6 +1130,7 @@ disk number is an argument.
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case1 -ImageDirectory S:\input1 -OutputDirectory S:\output1 -Check -Diagnose -CompareListing -Siblings -Refusals
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case2 -ImageDirectory C:\images2 -Allocation fixed -Style MBR -Verify thorough -TargetCluster 65536
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case3 -ImageDirectory S:\images3 -SectorBytes 4096 -BlankTemplate S:\empty4kn.vhdx -TargetCluster 65536
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case4 -ImageDirectory C:\images4 -SparseHostFile -Check -CompareListing
 ```
 
 For `-BlankTemplate`, supply a **new, detached, unpartitioned** VHDX with
@@ -1140,6 +1141,11 @@ formatter refuses small clusters on a 512e disk. `-FileCount` adds the
 lab's many-file workload and needs `Add-VolumeFeatures.ps1` beside the
 script. `-PayloadMiB` sets the length of the dense test file. Leave enough
 room in the partition for ReFS and in the guest for both images and scratch.
+
+Use a ReFS host for case 4. `-SparseHostFile` sets the sparse attribute on
+the newly created detached input and checks that the contents stay identical.
+The converter should skip block cloning even if the file is cluster-aligned
+and the output is on that same ReFS volume.
 
 The script hashes the detached input, converts a specific guest partition,
 requires an independent listing comparison and verifies geometry, detachment,

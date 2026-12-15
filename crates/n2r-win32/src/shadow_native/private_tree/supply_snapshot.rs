@@ -422,14 +422,14 @@ pub(super) fn with_snapshot<T>(
             ),
             None => (None, None, None),
         };
-        let work = tree
-            .supply_stream_workspace_bytes(index, name)?
-            .checked_add(1024 * 1024)
-            .ok_or_else(|| invalid("supply snapshot RAM overflow"))?;
         // Pay before the first owned key, metadata buffer, or native duplicate.
         let memory = match prepaid_memory {
             Some(lease) => lease,
-            None => payer.reserve(work)?,
+            None => payer.reserve(
+                tree.supply_stream_workspace_bytes(index, name)?
+                    .checked_add(1024 * 1024)
+                    .ok_or_else(|| invalid("supply snapshot RAM overflow"))?,
+            )?,
         };
         let key = tree.validate_stream_shape_metadata(index, name, components, logical)?;
         let placeholder = tree.files.get(&key)?;

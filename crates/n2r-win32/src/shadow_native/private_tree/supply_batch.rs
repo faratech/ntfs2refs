@@ -199,7 +199,7 @@ fn prepare<'tree>(
     let sparse = tree.sparse_targets.get(&key);
     // The two reservations of the stream's snapshot, in its order.
     let snapshot_memory = payer.reserve_spare(add(
-        supply::batch_workspace_bytes(tree, index, name)?,
+        supply::workspace_for(tree, &key, primary.as_deref())?,
         1024 * 1024,
     )?)?;
     let maximum = supply_snapshot::range_window(&admission, maximum_range_bytes)?;

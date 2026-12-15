@@ -31,7 +31,7 @@ fn encode(key: Key, summary: &Summary, offset: u64, length: u64) -> Result<[u8; 
         length,
     ];
     let mut out = [0u8; ROW];
-    for (word, value) in out[..80].chunks_exact_mut(8).zip(fields) {
+    for (word, value) in out[..80].as_chunks_mut::<8>().0.iter_mut().zip(fields) {
         word.copy_from_slice(&value.to_le_bytes());
     }
     hex::decode_to_slice(&summary.ordered_range_sha256, &mut out[80..])
@@ -170,15 +170,25 @@ impl Records {
                     .context("plan entry overflow")?
             };
             batch.hold(more, scratch, ahead)?;
-            let (stored, intervals) = batch
-                .plan
-                .entry(key)
-                .or_insert_with(|| (summary.clone(), Vec::with_capacity(1)));
+            let intervals = match batch.plan.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    &mut slot.insert((summary, Vec::with_capacity(1))).1
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let (stored, intervals) = slot.into_mut();
+                    ensure!(
+                        *stored == summary,
+                        "materialized plan summary differs at object {}, stream {}",
+                        key.0,
+                        key.1
+                    );
+                    intervals
+                }
+            };
             ensure!(
-                *stored == summary
-                    && intervals
-                        .last()
-                        .is_none_or(|(at, n)| at.checked_add(*n).is_some_and(|end| end <= offset)),
+                intervals
+                    .last()
+                    .is_none_or(|(at, n)| at.checked_add(*n).is_some_and(|end| end <= offset)),
                 "materialized plan intervals disagree at object {}, stream {}",
                 key.0,
                 key.1

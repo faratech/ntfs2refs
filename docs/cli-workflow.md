@@ -7,6 +7,9 @@ this guide says how to run it, what it refuses and why, and what to do if a
 run stops. What the lab has shown is in the [feature matrix](feature-matrix.md)
 and the [recovery matrix](recovery-matrix.md).
 
+For a detached image, see [Convert a standalone VHDX](#convert-a-standalone-vhdx).
+For a drive, keep the recovery command printed by the conversion.
+
 ## Before you start
 
 1. **Have a backup you have restored from.** This is a beta, and every volume
@@ -17,7 +20,7 @@ and the [recovery matrix](recovery-matrix.md).
    (Windows Server 2025) and 26300 (Windows 11). On another build, or when
    Windows formats a ReFS other than 3.14,
    the run says before it starts that the lab has not tried that.
-3. **Working storage on another disk than the volume's.** Given with
+3. **For an in-place conversion, working storage on another disk than the volume's.** Given with
    `--scratch-directory`, or chosen by the run: the Windows volume where it
    has room for what the run needs (which follows the volume's number of
    files, not its bytes; `--check` says how much), else the volume of
@@ -91,6 +94,74 @@ became standard ReFS. The conversion of its 220 files took 14 and 17 seconds,
 the whole trial 30 and 135 (on the server most of that was the wait for
 Windows' own files), and in both the two comparisons found every file as it
 was.
+
+## Convert a standalone VHDX
+
+Use an elevated Windows terminal and an executable whose help lists
+`vhdx`. Shut the guest down cleanly, detach the image, verify your backup
+and identify the NTFS partition by its number **inside the guest disk**.
+An installed Windows normally shares the disk with other partitions. The
+number in the example is specific to that disk.
+
+```powershell
+.\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --check
+.\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --output E:\Images\Data-ReFS.vhdx --scratch-directory S:\runs --compare-listing
+.\ntfs2refs.exe vhdx --input D:\Images\Windows.vhdx --output E:\Images\Windows-ReFS.vhdx --partition 3 --windows-boot-volume --scratch-directory S:\runs
+```
+
+The input must be a standalone fixed or dynamic VHDX. Use absolute paths
+on local NTFS or ReFS volumes with existing directories. The converter
+refuses an attached image, a differencing input, a file with another hard
+link, a compressed or encrypted container, a redirected path and an existing
+destination. Keep both input and output detached during the job.
+
+- **Check or rehearse.** `--check` reports the NTFS serial and checks a data
+  partition. For an installed Windows use `--windows-boot-volume --diagnose`.
+  Neither command needs an output. Windows mounts a disposable child during
+  these operations. Both leave the original unchanged and publish no image.
+  A diagnosis never shrinks a partition.
+- **Choose the target.** The same format and geometry rules apply as for a
+  drive. Data volumes support `--target-cluster-bytes 4096` and `65536`.
+  Windows boot volumes require the supported Dev Drive profile and 4096.
+  Use `--yes --volume-serial XXXX-XXXX` for an unattended job, with the
+  serial shown for this input. Consent to a list of plain files is separate.
+- **Allow room.** Scratch defaults to the output directory, or the input
+  directory when no output was named. Input, output and scratch may share
+  a host volume. Leave room for the retained original, temporary files
+  and the independent output. A fixed image needs the whole virtual capacity
+  plus VHDX overhead. Dynamic images allocate blocks as they grow. Cloning
+  on ReFS initially shares extents, then needs space for changed blocks.
+- **Verify.** Fast mode is the default. `--verify thorough` reads the
+  complete contents. `--compare-listing` adds two independent file listings.
+  A difference or a listing error prevents publication. The reports are in
+  the run's scratch folder.
+
+On the same ReFS host volume the converter first tries a block clone.
+For an eligible fast conversion on other storage, it builds the Windows
+ReFS layout using a private child and streams every referenced byte to a
+fresh disk. This includes file data an in-place conversion would leave at
+its old address. It flushes and reads back the result, verifies the mounted
+ReFS filesystem under read-only protection, and checks its stream maps.
+A conversion requiring partition shrink, `--minimize-scratch`, thorough
+verification or `--recheck-everything` uses a private clone or copy with
+the ordinary drive conversion protocol. The original remains held read-only.
+
+The output preserves fixed or dynamic allocation, guest capacity, logical
+and physical sector sizes, the partition identities and sibling contents.
+Only the selected partition can shrink, by the amount announced before
+conversion. The last check reopens the independent image read-only and
+compares the partition layout and every sibling's digest. After detachment
+the converter renames the verified file without replacing an existing file.
+**Never attach both images at once.** Their on-disk identities match.
+
+**After a stop** start a new `vhdx` job from the unchanged input. The
+drive recovery command does not apply to private image jobs. A normal
+refusal or cancellation retires the temporary output. A terminated process
+can leave a scratch folder and files ending in `.partial.vhdx`. Keep the
+log. After the process has ended, verify that Windows has detached the
+images and remove only the temporary files named by that job. Do not use
+a partial file as a guest disk, and do not delete the original. If the
+final name already exists, inspect it before choosing a new output name.
 
 ## Look first: `--list`
 
@@ -285,7 +356,17 @@ check refuses is refused there, online and untouched. Then:
 6. It writes the new file system onto the volume, checks the result, and
    brings the volume online as ReFS under its drive letter and label.
 
-Until step 5 the volume is NTFS and unchanged, with one exception:
+The volume stays NTFS through preparation. Some preparation can change
+the source before the journal takes effect, including partition shrink,
+optional NTFS moves and any approved hydration of placeholders.
+
+**Optional NTFS moves.** A fast data-volume job may leave small moves to
+the conversion when the copy estimate fits beside the working reserve.
+When both cluster sizes are 4 KiB, the initial inspection can rule out
+the need for a separate move plan by allowing for all eligible extents.
+Otherwise the decision uses the actual proposed moves. The converter
+always inspects the frozen volume again. `--minimize-scratch` keeps the
+full placement pass. Completed NTFS moves survive cancellation and rollback.
 
 **A partition whose length is not a multiple of 64 MiB is shrunk first.** ReFS
 covers a volume in whole units of that size, so the converter asks the Windows

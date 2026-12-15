@@ -1,7 +1,7 @@
 <h1 align="center">ntfs2refs</h1>
 
 <p align="center">
-  <b>Convert an NTFS drive to ReFS in place, without reformatting.</b><br>
+  <b>Convert NTFS to ReFS in place or create a new standalone VHDX.</b><br>
   For Windows 11 and Windows Server 2025.
 </p>
 
@@ -21,8 +21,9 @@
 ntfs2refs turns an NTFS volume into a ReFS (Resilient File System) volume on
 the machine that owns the disk. Files, folders, streams, permissions, links
 and timestamps come across; file data stays where it is on the disk wherever
-ReFS can use it there, and only the file system around it is rebuilt. A run
-that is interrupted is resumed or rolled back with the command it prints.
+ReFS can use it there, and only the file system around it is rebuilt. A
+drive conversion prints its recovery instructions. The file command keeps
+its input read-only and publishes a separate verified disk image.
 
 ## What it converts
 
@@ -31,6 +32,7 @@ that is interrupted is resumed or rolled back with the command it prints.
 | **A data drive** on a disk other than Windows' (GPT or MBR; partitions beside it go offline with it for the run) | `--drive E` |
 | **A data partition beside Windows** on the system disk, through a restart | `--drive D --restart-media E:\` |
 | **An installed Windows** that is not running, from a second Windows | `--drive D --windows-boot-volume` |
+| **A detached standalone VHDX** with a data or offline Windows partition | [`vhdx --input ... --output ... --partition 3`](docs/cli-workflow.md#convert-a-standalone-vhdx) |
 
 The new volume is a Dev Drive or standard ReFS (`--target-format`).
 
@@ -49,10 +51,23 @@ To watch a whole conversion first with none of your drives in it, run
 virtual disk, converts it and compares every file:
 [try it on a virtual disk first](docs/cli-workflow.md#try-it-on-a-virtual-disk-first).
 
+For an existing standalone image, use a build that lists `vhdx` in its
+help. Shut the VM down and detach the input. Use absolute paths and a new
+output name. Add `--windows-boot-volume` for an installed Windows partition.
+
+```powershell
+ntfs2refs vhdx --input D:\Images\Data.vhdx --partition 2 --check
+ntfs2refs vhdx --input D:\Images\Data.vhdx --partition 2 --output E:\Images\Data-ReFS.vhdx --scratch-directory S:\runs
+```
+
+Attach only one copy at a time. Both images have the same guest disk and
+partition identities. If interrupted, start the file job again from the original.
+
 ## Requirements
 
 - Windows 11 24H2 or Windows Server 2025 (build 26100 or later), as administrator, on x64 or ARM64: each release has an archive for each (`ntfs2refs-<version>-windows-x64.zip`, `-windows-arm64.zip`)
-- Working storage on a second disk; `--check` says how much
+- Working storage on a second disk for an in-place drive conversion.
+  A VHDX job can share one local host volume for its files and scratch.
 - A backup you have restored from
 
 ## Update

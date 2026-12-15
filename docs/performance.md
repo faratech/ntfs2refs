@@ -590,7 +590,33 @@ Both readers still validate the file, its page index and every loaded page.
 Use `page-loads:` to see the bytes processed by each reader. The count
 includes data that Windows may have satisfied from its cache.
 
+### Data volume size and allocation
+
+In `wrbench6dense` (#86), Windows 11 build 26300 converted a 100 GiB
+virtual data partition from NTFS to Dev Drive ReFS 3.14 with 4 KiB
+clusters. One file had 60 GiB allocated plus a 1 MiB named stream. A
+second file had the same 60 GiB logical length but occupied only 2 MiB in
+two ranges. The main payload stayed in place. Both listings covered 80
+objects and 128,928,645,798 logical bytes with no unreadable objects or
+differences. The subsequent use test passed.
+
+The harness recorded 167.5 seconds for that converter process in fast
+mode. The earlier phase total excluded part of the job. The process
+reported peaks of 256 MiB of working set and 296 MiB of private memory.
+The highest sampled working file total was 144 MiB. Two-second samples
+can miss temporary files, so use `--check` to size working storage for a
+new job. This run used a virtual disk and gives no physical-disk throughput
+estimate.
+
 ### Memory use with millions of files
+
+The [earlier interrupted conversion](completion-plan.md#payload-and-resource-evidence)
+on a 22 GiB guest reached the apply seal, then resumed in a new process.
+The independent comparison covered all 2,002,026 objects and 4,724,987,376
+logical bytes. There were no differences or unreadable entries. The
+original worker peaked at 2,003,422 handles, 15,900 MiB of private memory
+and 50.8 GiB of logical working files. These figures describe the older
+constructor in `scale-compact-constructor-1128-1836-2m-resume`.
 
 During shadow allocation, earlier jobs could retry a speculative batch
 for nearly every file. One 2 GiB run cut 1,973,348 batches in this step

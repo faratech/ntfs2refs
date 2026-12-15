@@ -760,15 +760,17 @@ as NTFS allows and a sparse file as many islands as it has; one stream may be
 in as many separate extents as a sixty-fourth of the memory budget can
 describe (about 200,000 with 13 GB available), and never fewer than 65,536.
 
-The largest volume converted in the lab was the Windows volume: 23 GB in
-about 190,000 files and directories. The largest data volume held 500,000
-small files. One historical 500,000-file conversion took 1,815 seconds.
-Disk activity, memory and workload shape affect timing. See the
-[recorded performance measurements](performance.md).
+The lab has converted a 100 GiB virtual volume containing a fully
+allocated 60 GiB file and a separate 60 GiB sparse file with only 2 MiB
+allocated. A different test on a 22 GiB Windows guest resumed an
+interrupted conversion and matched all 2,002,026 objects. The tests
+exercise different limits. All lab disks were virtual. See the
+[volume and memory measurements](performance.md#data-volume-size-and-allocation).
 
 **Object count still affects memory and handle use.** The native walks spill
-their rows to working storage. Constructor handles, identity tables and
-some validation indexes still grow with the number and shape of objects.
+their rows to working storage. The constructor can reopen files by ID when
+its handle window fills. Identity tables and some validation indexes still
+grow with the number and shape of objects.
 Use `--check` for the estimate on this source and consult the
 [recorded resource measurements](performance.md) for tested workloads.
 

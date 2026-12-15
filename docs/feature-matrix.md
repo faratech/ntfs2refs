@@ -21,6 +21,8 @@ converter prints.
 | Named data streams on directories, as the same directory's named streams on ReFS: one of 31 bytes, and one of 1,115,200 bytes that ends inside a cluster. Converted with identical listings and passed acceptance alone (`ds3-dirstream-minimal`) and with a lived-in volume (`ds3-dirstream-lived-in`), each with `-Check -Acceptance`. One on the root directory, on a reparse-point directory, or one that is encrypted, compressed or sparse is still refused, by name | `dirstream` |
 | Hard links, in one directory and across two | `mixed` |
 | Sparse files, up to 70,000 separately allocated islands | `mixed`, `many` |
+| A fully allocated 60 GiB file and a 60 GiB sparse file with two allocated ranges on the same 100 GiB virtual volume. All 80 objects compared identically and the use test passed. | `wrbench6dense` ([allocation and memory](performance.md#data-volume-size-and-allocation)) |
+| Two million generated files on a 22 GiB Windows guest. Recovery after the apply seal returned healthy ReFS 3.14 with 4 KiB clusters. All 2,002,026 objects compared identically. | `scale-compact-constructor-1128-1836-2m-resume` ([memory measurements](performance.md#memory-use-with-millions-of-files)) |
 | Fragmented files | `mixed` |
 | Read-only, hidden and system attributes; creation and write times of any age | `mixed` |
 | Explicit and deny access entries, a protected directory, another owner, an audit entry | `security` |
@@ -112,11 +114,9 @@ These take the same paths as rows above, or are checked by tests only.
 
 ## Not shown at all
 
-- A physical disk, and a volume holding more than 23 GB of data: every lab
-  disk is virtual.
-- Data volumes beyond the recorded 500,511-object experiment (#129). Constructor
-  handles and some validation indexes still grow with the object count. See
-  [recorded resource measurements](performance.md).
+- A physical disk or several hundred GiB of fully allocated user data
+  (#86). The capacity of a virtual disk and the logical length of a sparse
+  file can each be much larger than the data stored.
 - Native conversion of NTFS file-record sizes besides 1 KiB and 4 KiB. The
   converter admits every size the boot sector can state (512 bytes to
   64 KiB); 2 KiB records, which NTFS formats on a disk of 2048-byte sectors,

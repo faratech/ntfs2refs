@@ -260,6 +260,36 @@ fn gather_batch<O, L>(
     Ok((objects, leases))
 }
 
+/// When even a second object cannot fit, avoid allocating a full set
+/// of slots and attempting that same decode twice on every subsequent
+/// object. Try another batch after one scheduler run, by which time the
+/// preceding objects and their temporary workspaces have been returned.
+#[derive(Default)]
+struct WalkBatches {
+    serial_until: usize,
+}
+impl WalkBatches {
+    fn gather<O, L>(
+        &mut self,
+        start: usize,
+        count: usize,
+        decode: impl FnMut(usize) -> io::Result<O>,
+        pay: impl FnMut(&O, bool) -> io::Result<L>,
+    ) -> io::Result<(Vec<O>, Vec<L>)> {
+        let width = if start < self.serial_until {
+            1
+        } else {
+            PARALLEL_BATCH
+        };
+        let end = count.min(start.saturating_add(width));
+        let batch = gather_batch(start..end, decode, pay)?;
+        if batch.0.len() == 1 && end - start > 1 {
+            self.serial_until = start.saturating_add(crate::ordered_observation::RUN);
+        }
+        Ok(batch)
+    }
+}
+
 /// [`gather_batch`] for the batch after one that is still held, gathered
 /// while helpers observe that one, from memory the run can do without
 /// alone: every object is decoded from spare memory (`decode` answers
@@ -7903,21 +7933,35 @@ fn run_role_content_domain_accounted(
         let several_cores =
             std::thread::available_parallelism().map_or(1, |cores| cores.get()) >= 2;
         let mut next = 0;
+        let mut batches = WalkBatches::default();
         while next < input.len() {
-            let (owners, leases) = gather_batch(
-                next..(next + BATCH).min(input.len()),
-                |index| input.object(index),
-                |owner, first| pay(next, &owner.input(), first),
-            )
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "walking ReFS for {mode:?}, object {next}/{}: {error}",
-                        input.len()
-                    ),
+            let (owners, leases) = batches
+                .gather(
+                    next,
+                    input.len(),
+                    |index| {
+                        if in_blocks && index != next {
+                            // A speculative row must not make a required RAM
+                            // request or wait for Windows commit. Every refusal
+                            // is retried as the next batch's required first row.
+                            input
+                                .object_spare(index)
+                                .ok_or_else(|| io::ErrorKind::WouldBlock.into())
+                        } else {
+                            input.object(index)
+                        }
+                    },
+                    |owner, first| pay(next, &owner.input(), first),
                 )
-            })?;
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "walking ReFS for {mode:?}, object {next}/{}: {error}",
+                            input.len()
+                        ),
+                    )
+                })?;
             let residuals = assign_residuals(
                 inline_residuals.as_deref_mut(),
                 &mut pending_residuals,
@@ -8306,6 +8350,75 @@ mod tests {
             8,
             "every object is decoded once: a refused decoding does no work"
         );
+    }
+
+    #[test]
+    fn serial_walk_retries_once_per_run_and_resumes_parallel_batches() {
+        let mut walk = WalkBatches::default();
+        let run = crate::ordered_observation::RUN;
+        let count = 2 * run + 8;
+        let mut decoded = Vec::new();
+        let mut seen = Vec::new();
+        while seen.len() < count {
+            let start = seen.len();
+            let (batch, _) = walk
+                .gather(
+                    start,
+                    count,
+                    |i| {
+                        decoded.push(i);
+                        Ok(i)
+                    },
+                    |_, first| {
+                        if first || start >= 2 * run {
+                            Ok(())
+                        } else {
+                            Err(invalid("no spare workspace"))
+                        }
+                    },
+                )
+                .unwrap();
+            if start < 2 * run {
+                assert_eq!(batch.len(), 1);
+            } else {
+                assert_eq!(batch.len(), 8);
+            }
+            seen.extend(batch);
+        }
+        assert_eq!(seen, (0..count).collect::<Vec<_>>());
+        assert_eq!(decoded.len(), count + 2);
+        for bad in [1, run - 1, run, run + 1] {
+            let mut walk = WalkBatches::default();
+            let mut next = 0;
+            loop {
+                let result = walk.gather(
+                    next,
+                    count,
+                    |i| {
+                        if i == bad {
+                            Err(invalid("bad object"))
+                        } else {
+                            Ok(i)
+                        }
+                    },
+                    |_, first| {
+                        if first || next != 0 {
+                            Ok(())
+                        } else {
+                            Err(invalid("short batch"))
+                        }
+                    },
+                );
+                match result {
+                    Ok((rows, _)) => next += rows.len(),
+                    Err(error) => {
+                        assert_eq!(next, bad);
+                        assert_eq!(error.to_string(), "bad object");
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

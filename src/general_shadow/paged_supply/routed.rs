@@ -811,7 +811,7 @@ pub(crate) fn preflight_source_references(
                 crate::ntfs_inspect::require_initialized_uncompressed_range(
                     attribute, offset, length,
                 )
-                .with_context(&context)?;
+                .with_context(context)?;
                 let end = offset
                     .checked_add(length)
                     .context("preflight reference end overflow")?;

@@ -840,11 +840,20 @@ frees it again, makes and reads a shadow copy, runs the consistency scan
 Windows offers, takes the volume offline and brings it back five times, reads
 the converted files again, and looks for ReFS errors in the event log. A
 failed step makes the outcome `converted-but-use-failed`; `acceptance.json`
-has every step. `-NativeRefsControl` is its control: nothing is converted,
-Windows formats the volume as ReFS itself, the content goes on it (`-Content
-minimal` with features ReFS can hold) and the same use test runs
-(`control-passed`, `control-use-failed`). A step that fails there too is how
-ReFS or this Windows behaves, not what a conversion left.
+has every step. With `-NativeRefsControl`, Windows formats the volume as
+ReFS and the same use test runs without conversion (`control-passed`,
+`control-use-failed`). Select `-TargetFormat standard` or `dev-drive` and
+`-Content minimal` or `mixed` with features ReFS can hold. The mixed
+control creates the same files with their expanded bytes and skips the
+NTFS compression commands.
+
+For a shared GPT disk, run both the conversion and the native control
+with `-Siblings -Content mixed -Acceptance`. Each records the neighboring
+partitions and checks their contents and the protection on X:. For both
+shared cases and for any failed use test, `acceptance-events.json`
+preserves the guest's System storage events and the ReFS Operational
+events when enabled. Match their UTC times to the steps in `acceptance.json`.
+A successful later mount cannot clear an earlier corruption error.
 
 After a successful use check, sibling comparison, resume or rollback on a GPT
 VHDX in the guest, the harness verifies the original partition identity

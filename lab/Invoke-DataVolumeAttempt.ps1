@@ -234,10 +234,9 @@ param(
     [switch]$Acceptance,
     # The control for -Acceptance: nothing is converted. Windows formats the
     # volume as ReFS itself, the content is put on it, and the same use test
-    # runs. What fails here too is how ReFS or this Windows behaves; what
-    # fails only on a converted volume is the conversion's. Use it with
-    # -Content minimal and features that ReFS can hold (copy, security, ea,
-    # links, longpath, deep, bigdir).
+    # runs. Use -Content minimal or mixed with features that ReFS can
+    # hold (copy, security, ea, links, longpath, deep, bigdir). -Siblings
+    # gives both cases the same GPT layout and independent comparisons.
     [switch]$NativeRefsControl,
     # Run the converter as a script would: `--yes --volume-serial <the volume's
     # serial number>`, with nothing typed at its prompt. A recovery gets --yes.
@@ -589,6 +588,32 @@ function Invoke-UseTest([string]$Root) {
     }
     Set-Content -LiteralPath (Join-Path $records 'acceptance.json') -Value ($useJson | Select-Object -Last 1) -Encoding UTF8
     $verdict.acceptance = $use
+    # Keep the actual mount sequence and failure codes alongside the
+    # step verdicts before a reboot or cleanup can remove the evidence.
+    # Only guest timestamps define the use window.
+    if ($Siblings -or !$use.passed) {
+        $window = Invoke-Command -Session $session -ArgumentList $use.steps[0].started_utc -ScriptBlock {
+            param($since)
+            $start = ([datetimeoffset]$since).LocalDateTime
+            $end = Get-Date
+            $logs = @('System')
+            if (Get-WinEvent -ListLog 'Microsoft-Windows-ReFS/Operational' -ErrorAction SilentlyContinue |
+                Where-Object IsEnabled) { $logs += 'Microsoft-Windows-ReFS/Operational' }
+            $events = @(foreach ($log in $logs) {
+                try {
+                    Get-WinEvent -FilterHashtable @{LogName=$log; StartTime=$start; EndTime=$end} -ErrorAction Stop |
+                        Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' } |
+                        ForEach-Object { @{log=$log; provider=$_.ProviderName; id=$_.Id; level=$_.Level
+                            record=$_.RecordId; time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml()} }
+                } catch {
+                    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+                }
+            })
+            @{started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
+                events=$events; logs=$logs} | ConvertTo-Json -Depth 5 -Compress
+        } -ErrorAction Stop
+        Set-Content -LiteralPath (Join-Path $records 'acceptance-events.json') -Value $window -Encoding utf8
+    }
     foreach ($step in $use.steps) { Say ("use: {0}: {1} ({2} s): {3}" -f $step.step, $(if ($null -eq $step.ok) { 'skipped' } elseif ($step.ok) { 'ok' } else { 'FAILED' }), $step.seconds, $step.detail) }
     if ($IntegrityRecords -and $use.passed) {
         $script:session = Invoke-IntegrityReboot -Session $session -VmId $VmId -Credential $credential -Name $Name
@@ -669,7 +694,9 @@ $verdict.guest_records_directory = $attemptGuestRoot
 # format.com spells an allocation unit as bytes up to 8192 and as K or M above.
 $unit = if ($ClusterBytes -ge 1048576) { '{0}M' -f ($ClusterBytes / 1048576) } elseif ($ClusterBytes -ge 16384) { '{0}K' -f ($ClusterBytes / 1024) } else { "$ClusterBytes" }
 try {
-    Say "attempt ${Name}: NTFS $ClusterBytes-byte clusters on $SectorBytes-byte sectors$(if ($LargeRecords) { ', 4096-byte file records' }), $PartitionMB MiB, content '$Content', as $RunAs"
+    $sourceDescription = if ($NativeRefsControl) { 'native ReFS control' }
+        else { "NTFS $ClusterBytes-byte clusters$(if ($LargeRecords) { ', 4096-byte file records' })" }
+    Say "attempt ${Name}: $sourceDescription on $SectorBytes-byte sectors, $PartitionMB MiB, content '$Content', as $RunAs"
     $ready = Invoke-Command -Session $session -ArgumentList $guestRoot, ([bool]$GuestRecordsOnScratch) -ScriptBlock {
         param($root, $recordsOnScratch)
         if (-not (Test-Path -LiteralPath 'S:\')) { throw 'The control OS has no scratch volume S:. Prepare it with Invoke-BootConversionAttempt.ps1 -NoConvert -KeepScratch.' }
@@ -791,7 +818,7 @@ try {
     }
 
     # The source disk: a VHDX in the guest, or for 4Kn one the host attaches.
-    if ($Siblings -and ($SectorBytes -eq 4096 -or $NativeRefsControl)) { throw '-Siblings is for a converted volume on a 512-byte-sector disk' }
+    if ($Siblings -and $SectorBytes -eq 4096) { throw '-Siblings needs a 512-byte-sector fixture in the guest' }
     if ($SourceMbr -and $Siblings) { throw '-Siblings makes a GPT disk; a partition beside an MBR source is -MbrBeside' }
     if ($MbrBeside -and -not $SourceMbr) { throw '-MbrBeside is something about the disk -SourceMbr makes' }
     if ($SiblingState -and -not $Siblings) { throw '-SiblingState is something about the volume W: that -Siblings makes' }
@@ -827,7 +854,7 @@ try {
     # cluster smaller than the physical sector; a VHD reports 512.
     $container = if ($ClusterBytes -lt 4096) { 'vhd' } else { 'vhdx' }
     if ($NativeRefsControl -and $TargetFormat -eq 'default') { throw '-NativeRefsControl formats the volume itself: name -TargetFormat dev-drive or standard' }
-    if ($NativeRefsControl -and $Content -ne 'minimal') { throw '-NativeRefsControl takes -Content minimal: the mixed content uses what only NTFS has' }
+    if ($NativeRefsControl -and $Content -notin 'minimal','mixed') { throw '-NativeRefsControl takes -Content minimal or mixed' }
     if ($WorkingMbr) {
         # Working storage on an MBR disk: a virtual disk of its own, so that
         # the disk a run keeps its shadow and its records on has a signature
@@ -877,7 +904,7 @@ try {
         $arguments = @('V:', '/FS:NTFS', "/A:$unit", '/Q', '/Y', '/V:DATALAB'); if ($largeRecords) { $arguments += '/L' }
         if ($native) {
             $arguments = @('V:', '/FS:ReFS', '/Q', '/Y', '/V:DATALAB')
-            if ($targetClusters) { $arguments += "/A:$targetClusters" }
+            if ($targetClusters) { $arguments += $(if ($targetClusters -eq 65536) { '/A:64K' } else { "/A:$targetClusters" }) }
             if ($targetFormat -eq 'dev-drive') { $arguments += '/DevDrv' }
         }
         $format = & "$env:SystemRoot\System32\format.com" $arguments 2>&1 | Out-String
@@ -926,7 +953,12 @@ try {
         ntfs_version = $(if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] })
         bytes_per_physical_sector = & $field 'Bytes Per Physical Sector'
         bytes_per_file_record = & $field 'Bytes Per FileRecord Segment'; partition_bytes = $made.bytes; partition_offset = $made.offset; disk_logical_sector = $made.logical_sector }
-    Say "source V: disk $($made.disk) partition $($made.partition), $($made.bytes) bytes; NTFS reports $($verdict.source.observed.bytes_per_sector)-byte sectors, $($verdict.source.observed.bytes_per_cluster)-byte clusters, $($verdict.source.observed.bytes_per_file_record)-byte file records"
+    $fileSystem = if ($NativeRefsControl) { 'ReFS' } else { 'NTFS' }
+    $verdict.source.observed.file_system = $fileSystem
+    Say "source V: disk $($made.disk) partition $($made.partition), $($made.bytes) bytes; $fileSystem reports $($verdict.source.observed.bytes_per_sector)-byte sectors, $($verdict.source.observed.bytes_per_cluster)-byte clusters$(if (!$NativeRefsControl) { ", $($verdict.source.observed.bytes_per_file_record)-byte file records" })"
+    if ($NativeRefsControl -and $TargetClusterBytes -and $verdict.source.observed.bytes_per_cluster -ne $TargetClusterBytes) {
+        throw "ReFS control V: on disk $($made.disk) partition $($made.partition) has $($verdict.source.observed.bytes_per_cluster)-byte clusters, expected $TargetClusterBytes. See volume.log."
+    }
     if (-not $NativeRefsControl -and $verdict.source.observed.bytes_per_cluster -ne $ClusterBytes) { throw "the volume has $($verdict.source.observed.bytes_per_cluster)-byte clusters, not the $ClusterBytes asked for" }
     if ($LargeRecords -and -not $NativeRefsControl -and $verdict.source.observed.bytes_per_file_record -ne 4096) {
         throw "format /L on V: (disk $($made.disk), partition $($made.partition)) did not produce 4096-byte NTFS file records. Observed: $($verdict.source.observed.bytes_per_file_record). See volume.log for the native format and fsutil output."
@@ -1002,8 +1034,8 @@ public static class N2RLabNamedStreams {
         }
         $ranges
     }
-    $filled = Invoke-Command -Session $session -ArgumentList $Content, $ClusterBytes, $Islands, $NamedStreams, $makeNamedStreams.ToString(), $measureSparseIslands.ToString() -ScriptBlock {
-        param($content, $cluster, $islands, $namedStreams, $makeNamedStreams, $measureSparseIslands)
+    $filled = Invoke-Command -Session $session -ArgumentList $Content, $ClusterBytes, $Islands, $NamedStreams, $makeNamedStreams.ToString(), $measureSparseIslands.ToString(), ([bool]$NativeRefsControl) -ScriptBlock {
+        param($content, $cluster, $islands, $namedStreams, $makeNamedStreams, $measureSparseIslands, $native)
         $random = [Random]::new(20261112)
         $bytes = { param([int]$n) $b = New-Object byte[] $n; $random.NextBytes($b); , $b }
         if ($content -eq 'minimal') { [IO.File]::WriteAllBytes('V:\one.bin', (& $bytes 100000)); return 'one file' }
@@ -1073,12 +1105,15 @@ public static class N2RLabNamedStreams {
         if ($cluster -le 4096) {
             $text = [Text.Encoding]::ASCII.GetBytes(('compressible text line ' * 30000))
             [IO.File]::WriteAllBytes('V:\compressed.txt', $text)
-            $null = & compact.exe /c 'V:\compressed.txt'
             $null = New-Item -ItemType Directory -Path 'V:\compressed directory' -Force
-            $null = & compact.exe /c 'V:\compressed directory'
+            # The ReFS control holds the same names and expanded bytes.
+            if (!$native) {
+                $null = & compact.exe /c 'V:\compressed.txt'
+                $null = & compact.exe /c 'V:\compressed directory'
+            }
             [IO.File]::WriteAllBytes('V:\compressed directory\inherits.txt', $text[0..199999])
             [IO.File]::WriteAllBytes('V:\compressed directory\random.bin', (& $bytes 250000))
-            $made.Add('compressed files')
+            $made.Add($(if ($native) { 'expanded files' } else { 'compressed files' }))
         }
         # Two files grown in turns, so that each is in many separate runs.
         $a = [IO.File]::Open('V:\fragmented-a.bin', 'Create'); $b = [IO.File]::Open('V:\fragmented-b.bin', 'Create')
@@ -1213,30 +1248,29 @@ public static class N2RLabNamedStreams {
         }
     }
     if ($IntegrityRecords) { $integrityBeforeVolumes = Get-IntegrityVolumePaths $session }
-    if ($NativeRefsControl) {
-        # Nothing to convert: the volume is ReFS as Windows made it.
-        $use = Invoke-UseTest $guestRoot
-        $verdict.outcome = if ($use.passed) { 'control-passed' } else { 'control-use-failed' }
-        return
-    }
-    if ($IntegrityRecords) {
-        Save-IntegritySource -Session $session -Name $Name -Output $integrityStorage
-    }
+    # A fresh mount is also needed on the control for X: to become
+    # write-protected. Capture V: before the use test on the same layout.
+    if (!$NativeRefsControl -or $Siblings) {
+        if ($IntegrityRecords) {
+            Save-IntegritySource -Session $session -Name $Name -Output $integrityStorage
+        }
 
-    # A volume the bitlocker feature encrypted locks whenever it is mounted
-    # again (the converter's freeze and return are such a remount, and so is
-    # the one below); a volume in use is unlocked, so the lab unlocks it.
-    $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
-    $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl'
-    if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
-    Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
-    $sourceListingSummary = $listed.text
-    # Keep the independent WOF observations apart from the converter's ledger.
-    if ('wof' -in $Features) {
-        $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 |
-            Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
-        [IO.File]::WriteAllLines((Join-Path $records 'wof-listed-before.jsonl'), [string[]]$wofListed, [Text.UTF8Encoding]::new($false))
-        Say "WOF files as listed before: $($wofListed.Count), in wof-listed-before.jsonl"
+        # A volume the bitlocker feature encrypted locks whenever it is mounted
+        # again (the converter's freeze and return are such a remount, and so is
+        # the one below); a volume in use is unlocked, so the lab unlocks it.
+        $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
+        if ($NativeRefsControl) { $unlock = ' ' }
+        $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl'
+        if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
+        Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
+        $sourceListingSummary = $listed.text
+        # Keep the independent WOF observations apart from the converter's ledger.
+        if ('wof' -in $Features) {
+            $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 |
+                Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
+            [IO.File]::WriteAllLines((Join-Path $records 'wof-listed-before.jsonl'), [string[]]$wofListed, [Text.UTF8Encoding]::new($false))
+            Say "WOF files as listed before: $($wofListed.Count), in wof-listed-before.jsonl"
+        }
     }
     # The volumes beside the source, as they are before the run and after.
     # (Their listings are kept in the attempt's first folder: a recovery works in one of its own.)
@@ -1409,6 +1443,14 @@ public static class SiblingRaw {
         }
         $verdict.siblings = [ordered]@{ before = $siblingsBefore }
         Say "siblings before the run: W: $($siblingsBefore.a_filesystem), listed; X: $($siblingsBefore.b_filesystem), write-protected; SHA-256 of the EFI system partition $($siblingsBefore.raw_sha256.efi.Substring(0, 12)), of X: $($siblingsBefore.raw_sha256.x.Substring(0, 12)), of the other system's partition $($siblingsBefore.raw_sha256.other.Substring(0, 12))"
+    }
+    if ($NativeRefsControl) {
+        # Windows formatted this volume directly. Run the same use and
+        # sibling checks as a conversion, without invoking the converter.
+        $use = Invoke-UseTest $guestRoot
+        $verdict.outcome = if ($use.passed) { 'control-passed' } else { 'control-use-failed' }
+        if ($Siblings) { & $holdSiblings $null }
+        return
     }
     $verdict.source.windows_files_settled = $listed.settled; $verdict.source.search_indexer = $listed.indexer
     $verdict.source.baseline_captures = $listed.captures
@@ -3387,8 +3429,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $verdict['acceptance'].passed
         $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
             $verdict['manifest'].result -eq 'identical'
-        $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back' -and
-            $verdict['siblings'].kept -and $verdict['manifest'].result -eq 'identical'
+        $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back','control-passed' -and
+            $verdict['siblings'].kept -and ($NativeRefsControl -or $verdict['manifest'].result -eq 'identical')
         if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
             !$WorkingMbr -and $ClusterBytes -ge 4096 -and ($afterUse -or $afterRecovery -or $afterSiblings)) {
             try {

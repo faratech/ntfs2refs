@@ -560,6 +560,20 @@ chunk decodes starting every search at the root and 256 reusing the
 decoded chunks. Asking for each record, FILE 0, then that record again
 took 454 decodes. These counts measure the work on those lookup sequences.
 
+When the whole directory is resident, a lookup borrows it once and
+checks each probed entry's range in the borrowed slice. A test with 511
+records and 1,022 alternating hits and misses counted 8,696 cache borrows
+with one borrow per probe and 1,022 with one per search. Both searches
+reject an invalid intermediate record. The cold reader stays available
+after eviction.
+
+During shadow allocation, earlier jobs could retry a speculative batch
+for nearly every file. One 2 GiB run cut 1,973,348 batches in this step
+alone. The constructor now bases spare grants on the current allocation
+pass. If even the first file cannot be prepared ahead, it creates one
+round in order before trying again. The ordinary path still reads and
+checks every object, including a row that speculative decoding refused.
+
 ### Choosing a VHDX path
 
 The direct writer must materialize and verify the entire required ReFS

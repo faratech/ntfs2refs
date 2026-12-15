@@ -551,27 +551,31 @@ impl SortedRecordStore {
         if key == [0; 16] {
             return Ok((!self.is_empty() && self.key(0)? == key).then_some(0));
         }
-        if !self
-            .directory_cache
-            .as_ref()
-            .is_some_and(n2r_win32::evict::Evictable::is_held)
-        {
-            if let Some(found) = self.find_ordinal_sparse(key)? {
-                return Ok(found);
-            }
-            // With both indexes evicted, a search from the middle of the
-            // directory displaces the page that the caller will usually
-            // ask for again (sizing a FILE row, then reading it and its
-            // neighbours). Only an exact, checked hit can end this search.
-            if let Some(found) = self.directory.with_recent_chunks(|offset, bytes| {
-                // A chunk can start or end part way through an entry.
-                // A split entry must go through the ordinary reader.
-                let first = offset.div_ceil(DIRECTORY_BYTES);
-                let skip = (DIRECTORY_BYTES - offset % DIRECTORY_BYTES) % DIRECTORY_BYTES;
-                self.find_in_block(key, first, bytes.get(skip as usize..).unwrap_or_default())
-            })? {
-                return Ok(Some(found));
-            }
+        // The entire authenticated directory is one block. Borrow it once
+        // for this lookup. Each probe still validates the record range.
+        if let Some(cache) = self.directory_cache.as_ref().and_then(|cache| cache.get()) {
+            n2r_win32::perf::add_call(n2r_win32::perf::Point::IndexFallback);
+            ensure!(
+                cache.bytes.len() as u64 == self.directory.byte_len(),
+                "resident record index differs from complete directory length"
+            );
+            return self.find_in_block(key, 0, &cache.bytes);
+        }
+        if let Some(found) = self.find_ordinal_sparse(key)? {
+            return Ok(found);
+        }
+        // With both indexes evicted, a search from the middle of the
+        // directory displaces the page that the caller will usually
+        // ask for again (sizing a FILE row, then reading it and its
+        // neighbours). Only an exact, checked hit can end this search.
+        if let Some(found) = self.directory.with_recent_chunks(|offset, bytes| {
+            // A chunk can start or end part way through an entry.
+            // A split entry must go through the ordinary reader.
+            let first = offset.div_ceil(DIRECTORY_BYTES);
+            let skip = (DIRECTORY_BYTES - offset % DIRECTORY_BYTES) % DIRECTORY_BYTES;
+            self.find_in_block(key, first, bytes.get(skip as usize..).unwrap_or_default())
+        })? {
+            return Ok(Some(found));
         }
         self.search_directory(key)
     }
@@ -658,6 +662,77 @@ impl SortedRecordStore {
 mod tests {
     use super::*;
     use crate::ntfs_inspect::SourceMetadataBudget;
+
+    #[test]
+    fn resident_lookup_borrows_once_and_checks_every_probed_range() {
+        use crate::ntfs_inspect::paged_files::file_key;
+        let root = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&root.path().join("files"), *b"N2RFILE1", &scratch).unwrap();
+        let count = 511;
+        for i in 0..count {
+            writer.push(file_key(i * 2), &i).unwrap();
+        }
+        let store = SortedRecordStore::open(&writer.finish().unwrap(), &scratch).unwrap();
+        let cache = store.directory_cache.as_ref().unwrap();
+        assert!(cache.is_held());
+        let lookups = |resident: bool| {
+            let start = n2r_win32::evict::now();
+            for i in 0..(count * 2) {
+                let actual = if resident {
+                    store.find_ordinal(file_key(i))
+                } else {
+                    store.search_directory(file_key(i))
+                };
+                assert_eq!(actual.unwrap(), (i % 2 == 0).then_some(i / 2));
+            }
+            n2r_win32::evict::now() - start - 1
+        };
+        let per_probe = lookups(false);
+        let per_key = lookups(true);
+        assert_eq!(per_key, count * 2);
+        assert!(per_probe > 7 * per_key);
+        eprintln!("{per_probe} per-probe directory borrows, {per_key} per-key borrows");
+
+        // Damage a middle entry, then ask for a different key. Even an
+        // intermediate probe must validate the full range before comparing.
+        let at = (count / 2 * DIRECTORY_BYTES) as usize + 24;
+        cache.get_mut().unwrap().bytes[at..at + 8].fill(0);
+        for result in [
+            store.find_ordinal(file_key(2)),
+            store.search_directory(file_key(2)),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("record range exceeds")
+            );
+        }
+        cache.get_mut().unwrap().bytes.pop();
+        assert!(
+            store
+                .find_ordinal(file_key(2))
+                .unwrap_err()
+                .to_string()
+                .contains("complete directory length")
+        );
+        cache.clear();
+        for i in 0..(count * 2) {
+            assert_eq!(
+                store.find_ordinal(file_key(i)).unwrap(),
+                (i % 2 == 0).then_some(i / 2)
+            );
+        }
+    }
 
     #[test]
     fn nearby_file_searches_reuse_the_last_checked_chunk_when_both_indexes_are_evicted() {

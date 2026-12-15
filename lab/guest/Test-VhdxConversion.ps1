@@ -91,7 +91,23 @@ try {
     $disk = Get-ImageDisk $source
     $partition = $disk | New-Partition -Size ($PartitionMiB * 1MB) -AssignDriveLetter
     $number = $partition.PartitionNumber
-    $volume = $partition | Format-Volume -FileSystem NTFS -AllocationUnitSize $SourceCluster -NewFileSystemLabel 'N2R_IMAGE' -Force -Confirm:$false
+    if ($SourceCluster -lt $disk.PhysicalSectorSize) {
+        # As in Invoke-DataVolumeAttempt, use the NTFS formatter for small
+        # allocation units on a disk with emulated 512-byte sectors.
+        $letter = $partition.DriveLetter
+        $bound = Get-Partition -DriveLetter $letter
+        if ($bound.DiskNumber -ne $disk.Number -or $bound.PartitionNumber -ne $number -or
+            (Get-ImageDisk $source).Number -ne $bound.DiskNumber) { throw 'Lost the private test partition before formatting' }
+        $format = & "$env:SystemRoot\System32\format.com" "${letter}:" '/FS:NTFS' "/A:$SourceCluster" '/Q' '/Y' '/V:N2R_IMAGE' 2>&1 | Out-String
+        $exit = $LASTEXITCODE
+        $format | Set-Content -LiteralPath "$Records\format.out" -Encoding UTF8
+        $volume = Get-Volume -DriveLetter $letter
+        if ($volume.FileSystem -ne 'NTFS' -or $volume.FileSystemLabel -ne 'N2R_IMAGE') {
+            throw "Formatting $source partition $number with $SourceCluster-byte clusters failed (format.com exit $exit). Check format.out or use a native 512-byte blank template."
+        }
+    } else {
+        $volume = $partition | Format-Volume -FileSystem NTFS -AllocationUnitSize $SourceCluster -NewFileSystemLabel 'N2R_IMAGE' -Force -Confirm:$false
+    }
     if ($volume.AllocationUnitSize -ne $SourceCluster) { throw 'NTFS cluster size differs' }
     $root = "$($volume.DriveLetter):\"
     if ($root -notmatch '^[A-Z]:\\$' -or (Get-Partition -DriveLetter $volume.DriveLetter).DiskNumber -ne $disk.Number) { throw 'Private NTFS mount missing' }

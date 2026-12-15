@@ -684,7 +684,7 @@ impl PrivateTree {
             ));
         }
         let backing_guard = self.backing_guard.clone();
-        self.files.for_each_mut(|_, file| {
+        self.files.for_each_prefix_mut(|_, file| {
             let prefix = crate::target_cluster::floor(file.logical_length());
             if prefix > 0 && !file.revalidate_recovered_prefix(prefix)? {
                 if let Some(guard) = &backing_guard {

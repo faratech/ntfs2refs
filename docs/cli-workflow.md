@@ -1302,6 +1302,12 @@ plain").
     while opening the stream. The converter still reads the actual MFT
     record and compares its identity, attributes and allocated ranges.
     The gate before writing always performs its own checks.
+  - **Planning file placement.** The fast path reads each private file's
+    checked path and length from its working record. The subsequent tracking
+    pass opens each stream and checks its identity before any move. When a
+    tracked stream has no whole target cluster and no placed extents, the
+    final mapping and valid-prefix passes have no work for it. They leave
+    its handle closed. Supply and the final ReFS walk still check the file.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a

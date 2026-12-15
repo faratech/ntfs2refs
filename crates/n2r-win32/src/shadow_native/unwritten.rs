@@ -550,6 +550,20 @@ impl std::ops::Deref for PrivatePlaceholder {
 const STATE_RECORD_VERSION: u8 = 1;
 
 impl PlaceholderState {
+    /// No complete target cluster, no tracked pieces and no possible
+    /// valid-data advancement. The initial live tracking pass has already
+    /// opened this exact stream. A recovered or failed state always goes
+    /// through the original live checks.
+    pub(super) fn no_prefix_work(&self) -> bool {
+        self.initial_mapping_tracked
+            && !self.recovered_origin
+            && !self.poisoned
+            && self.bytes < crate::target_cluster::bytes()
+            && self.placed.is_empty()
+            && !self.valid_data_submitted
+            && self.valid_prefix == 0
+            && self.move_submissions == 0
+    }
     fn fresh_for_resource(&self) -> bool {
         self.resource.is_none()
             && !self.poisoned
@@ -2449,6 +2463,46 @@ mod reopen_route_tests {
     };
 
     const ROOT: &str = r"\\?\Volume{48d9b640-aafd-45d9-b372-3894df444011}";
+
+    #[test]
+    fn only_a_clean_tracked_short_stream_has_no_prefix_work() {
+        let mut state = PlaceholderState {
+            path: "placeholder".into(),
+            bytes: crate::target_cluster::bytes() - 1,
+            partition: 1 << 30,
+            placed: vec![],
+            valid_data_submitted: false,
+            valid_prefix: 0,
+            materialized_bytes: 0,
+            readback_bytes: 0,
+            verification_read_bytes: 0,
+            poisoned: false,
+            move_submissions: 0,
+            initial_mapping_tracked: false,
+            retrieval_extents: 0,
+            retire_identity: None,
+            resource: None,
+            recovered_origin: false,
+            identity: [1; 24],
+            access: 0,
+            flags: 0,
+        };
+        assert!(!state.no_prefix_work());
+        state.initial_mapping_tracked = true;
+        assert!(state.no_prefix_work());
+        state.bytes += 1;
+        assert!(!state.no_prefix_work());
+        state.bytes = 0;
+        assert!(state.no_prefix_work());
+        state.recovered_origin = true;
+        assert!(!state.no_prefix_work());
+        state.recovered_origin = false;
+        state.placed.push((0, 0, 1));
+        assert!(!state.no_prefix_work());
+        state.placed.clear();
+        state.poison();
+        assert!(!state.no_prefix_work());
+    }
 
     #[test]
     fn a_carrier_is_opened_again_by_its_path_and_other_streams_as_before() {

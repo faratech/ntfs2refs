@@ -635,10 +635,31 @@ impl<'a> Parts<'a> {
     /// `None` where the tree has no placeholder for it. With `batch` it is
     /// held open for the calling thread's batch.
     fn load(&self, window: &mut Window, key: &StreamKey, batch: bool) -> io::Result<Option<Held>> {
+        self.load_for(window, key, batch, false)
+    }
+
+    // For passes visiting every existing key, skip a closed placeholder
+    // where the pass would do no work. Inspect the checked state exactly
+    // once, including for the streams that do need a native handle.
+    fn load_for(
+        &self,
+        window: &mut Window,
+        key: &StreamKey,
+        batch: bool,
+        prefix_only: bool,
+    ) -> io::Result<Option<Held>> {
         if let Some(message) = &window.failed {
             return Err(unusable(message));
         }
         if window.open.contains_key(key) {
+            if prefix_only
+                && window
+                    .open
+                    .get(key)
+                    .is_some_and(|slot| slot.file.no_prefix_work())
+            {
+                return Ok(None);
+            }
             window.clock += 1;
             let clock = window.clock;
             let slot = window.open.get_mut(key).expect("open placeholder");
@@ -654,6 +675,9 @@ impl<'a> Parts<'a> {
             return Ok(Some(Arc::clone(&slot.file)));
         }
         let Ok(position) = self.position(key) else {
+            if prefix_only {
+                return Err(invalid("private prefix pass lost an existing stream"));
+            }
             return Ok(None);
         };
         let offset = window.records[position];
@@ -681,6 +705,9 @@ impl<'a> Parts<'a> {
             window.failed.get_or_insert_with(|| message.clone());
             io::Error::new(error.kind(), message)
         })?;
+        if prefix_only && state.no_prefix_work() {
+            return Ok(None);
+        }
         let bytes = self.open_bytes(&state, key)?;
         // Pay the state and its retained mappings before asking Windows
         // for the handle. A failed native reopen still poisons the state.
@@ -992,6 +1019,10 @@ impl Placeholders {
         let (parts, mut window) = self.locked()?;
         parts.load(&mut window, key, false)
     }
+    pub(super) fn for_prefix_comparison(&self, key: &StreamKey) -> io::Result<Option<Held>> {
+        let (parts, mut window) = self.locked()?;
+        parts.load_for(&mut window, key, false, true)
+    }
 
     /// A pin that keeps the placeholder of `key` open while a duplicate of
     /// its handle lives, without keeping it from being changed.
@@ -1032,9 +1063,20 @@ impl Placeholders {
         &mut self,
         key: &StreamKey,
     ) -> io::Result<Option<&mut PrivatePlaceholder>> {
+        self.get_mut_for(key, false)
+    }
+
+    fn get_mut_for(
+        &mut self,
+        key: &StreamKey,
+        prefix_only: bool,
+    ) -> io::Result<Option<&mut PrivatePlaceholder>> {
         let file = {
             let (parts, mut window) = self.locked()?;
-            if parts.load(&mut window, key, false)?.is_none() {
+            if parts
+                .load_for(&mut window, key, false, prefix_only)?
+                .is_none()
+            {
                 return Ok(None);
             }
             Self::lend(&mut window, key)?
@@ -1178,17 +1220,20 @@ impl Placeholders {
         })
     }
 
-    /// `change` for every placeholder in key order, each open while it is
-    /// changed.
-    pub(super) fn for_each_mut(
+    /// Advance prefixes in key order, with the file open for every change.
+    pub(super) fn for_each_prefix_mut(
         &mut self,
         mut change: impl FnMut(&StreamKey, &mut PrivatePlaceholder) -> io::Result<()>,
     ) -> io::Result<()> {
+        let prefix_only = crate::verify_policy::verifies_once();
         for position in 0..self.keys.len() {
             let key = self.view().key_of(self.keys[position]);
-            let file = self
-                .get_mut(&key)?
-                .ok_or_else(|| invalid("private placeholder vanished while visited"))?;
+            let Some(file) = self.get_mut_for(&key, prefix_only)? else {
+                if prefix_only {
+                    continue;
+                }
+                return Err(invalid("private placeholder vanished while visited"));
+            };
             change(&key, file)?;
         }
         Ok(())

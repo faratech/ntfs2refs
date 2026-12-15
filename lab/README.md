@@ -852,7 +852,10 @@ with `-Siblings -Content mixed -Acceptance`. Each records the neighboring
 partitions and checks their contents and the protection on X:. For both
 shared cases and for any failed use test, `acceptance-events.json`
 preserves the guest's System storage events and the ReFS Operational
-events when enabled. Match their UTC times to the steps in `acceptance.json`.
+events when enabled. Match their UTC times to the steps and `mounts` in
+`acceptance.json`. Each cycle waits for the disk to be offline and the
+letter to disappear, then verifies that the same disk, partition and
+healthy ReFS volume returned before reading the sample again.
 A successful later mount cannot clear an earlier corruption error.
 
 After a successful conversion, use check, resume or rollback on a GPT

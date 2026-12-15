@@ -9,6 +9,33 @@ $parseErrors = $null
 $null = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'Invoke-DataVolumeAttempt.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "Invalid data fixture script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
+# Run the same identity checks the guest uses without issuing any disk commands.
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'guest/Test-ConvertedVolumeUse.ps1'), [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw "Invalid remount script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
+foreach ($name in 'Assert-UseDisk','Assert-UsePartition') {
+    $checks = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true))
+    if ($checks.Count -ne 1) { throw "Expected one guest check for $name" }
+    . ([scriptblock]::Create($checks[0].Extent.Text))
+}
+$identity = @{UniqueId='disk-id'; Number=7; IsSystem=$false; IsBoot=$false}
+Assert-UseDisk $identity $identity 1
+foreach ($change in @(@{Number=3}, @{UniqueId='other'}, @{IsBoot=$true}, @{IsSystem=$true})) {
+    $other = $identity.Clone()
+    foreach ($key in $change.Keys) { $other[$key] = $change[$key] }
+    $failed = $false
+    try { Assert-UseDisk $identity $other 2 } catch { $failed = $true }
+    if (!$failed) { throw "Accepted changed disk identity during remount: $($change.Keys)" }
+}
+$identity = @{DiskNumber=7; PartitionNumber=2; Guid=[guid]::NewGuid(); Offset=1MB; Size=64GB}
+Assert-UsePartition $identity $identity 1
+foreach ($change in @(@{DiskNumber=1}, @{PartitionNumber=4}, @{Guid=[guid]::NewGuid()}, @{Offset=4MB}, @{Size=1GB})) {
+    $other = $identity.Clone()
+    foreach ($key in $change.Keys) { $other[$key] = $change[$key] }
+    $failed = $false
+    try { Assert-UsePartition $identity $other 2 } catch { $failed = $true }
+    if (!$failed) { throw "Accepted changed partition identity during remount: $($change.Keys)" }
+}
 # Exercise the transcript expression without running the VM harness.
 $patterns = @($tokens | Where-Object { $_.Kind -eq 'StringLiteral' -and $_.Value.Contains('Recovery completed\. Records:') })
 if ($patterns.Count -ne 1) { throw 'Expected one recovery output expression' }

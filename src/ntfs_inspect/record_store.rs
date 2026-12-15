@@ -543,6 +543,7 @@ impl SortedRecordStore {
         })
     }
     pub fn find_ordinal(&self, key: [u8; 16]) -> Result<Option<u64>> {
+        n2r_win32::perf::add_call(n2r_win32::perf::Point::IndexProbe);
         // The directory was checked for strict key order when opened.
         // The smallest possible key (FILE 0 for the MFT) can only be the
         // first entry. Check that entry directly: a binary search for it
@@ -575,6 +576,7 @@ impl SortedRecordStore {
         self.search_directory(key)
     }
     fn search_directory(&self, key: [u8; 16]) -> Result<Option<u64>> {
+        n2r_win32::perf::add_call(n2r_win32::perf::Point::IndexFallback);
         let mut low = 0;
         let mut high = self.len();
         while low < high {

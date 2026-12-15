@@ -77,11 +77,39 @@ fn output(value: &impl Serialize, destination: Option<&Path>) -> Result<()> {
     }
     Ok(())
 }
-fn run() -> Result<u8> {
+fn timed_job(
+    started: std::time::Instant,
+    route: &str,
+    run: impl FnOnce() -> Result<u8>,
+) -> Result<u8> {
+    let result = run();
+    n2r_win32::perf::finish_job(started, route, result.as_ref().copied().unwrap_or(1));
+    result
+}
+fn run(started: std::time::Instant) -> Result<u8> {
     let cli = Cli::parse();
     // The task that gives a run's working partitions back names no drive.
     if cli.drive.requested() || cli.drive.give_back_working_storage {
-        return ntfs2refs::drive_cli::run(cli.drive);
+        if cli.drive.list
+            || cli.drive.give_back_working_storage
+            || cli.drive.running_windows_guard.is_some()
+        {
+            return ntfs2refs::drive_cli::run(cli.drive);
+        }
+        let route = if cli.drive.check {
+            "check"
+        } else if cli.drive.diagnose {
+            "diagnose"
+        } else if cli.drive.recover.is_some() {
+            "recover"
+        } else if cli.drive.running_windows_session.is_some() {
+            "winre"
+        } else if cli.drive.windows_boot_volume {
+            "offline-windows"
+        } else {
+            "drive"
+        };
+        return timed_job(started, route, || ntfs2refs::drive_cli::run(cli.drive));
     }
     match cli
         .command
@@ -417,6 +445,7 @@ fn run() -> Result<u8> {
     Ok(0)
 }
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     // From here on no line is written by the thread that prints it: a
     // window that holds its output (text selected in it) holds no step of a
     // run (`n2r_win32::console`, the output pump).
@@ -425,7 +454,7 @@ fn main() -> ExitCode {
     // before the arguments are read: what refuses them prints by itself.
     ntfs2refs::disclaimer::print();
     n2r_win32::console::flush(None);
-    let code = match run() {
+    let code = match run(started) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             n2r_win32::console::finish();

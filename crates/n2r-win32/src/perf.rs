@@ -157,6 +157,12 @@ points! {
     // threads' added up, and the calls are the times it was read.
     UserCpu => "user CPU",
     KernelCpu => "kernel CPU",
+    UserInput => "waiting for a confirmation",
+    IndexProbe => "checked directory lookups",
+    IndexFallback => "full directory searches",
+    ImageCopy => "image bytes copied",
+    ImageClone => "image bytes cloned",
+    ImageVerify => "image bytes verified",
 }
 const COUNT: usize = LABELS.len();
 
@@ -187,6 +193,7 @@ struct Current {
 }
 static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
 static PROCESS_START: Mutex<Option<Instant>> = Mutex::new(None);
+static SAMPLED_HANDLES: AtomicU64 = AtomicU64::new(0);
 
 /// Adds one call and the time until it is dropped.
 pub struct Scope {
@@ -274,9 +281,18 @@ fn page_fault_count() -> Option<u32> {
 
 /// Writes Windows' counts for this process into their points, as running
 /// totals, and returns the totals of reads, writes, other operations and
-/// page faults. Two system calls: for phase and step boundaries only. A
+/// page faults. OS calls are made at phase and step boundaries only. A
 /// count Windows does not give is left where it was.
 fn sample_os() -> [u64; 4] {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let mut handles = 0;
+        // SAFETY: the current process pseudo-handle and an initialized DWORD.
+        if unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) } != 0 {
+            SAMPLED_HANDLES.fetch_max(u64::from(handles), Relaxed);
+        }
+    }
     let mut last_faults = OS_LAST_FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -616,6 +632,59 @@ pub fn print_line(line: &str) {
     if crate::console::prints_timing() {
         timing_line!("{line}");
     }
+}
+
+/// The command clock starts before CLI parsing. Unlike the existing phase
+/// clock it includes online inspection, NTFS moves and final cleanup.
+/// Counters are process-wide. A restart starts a separate process and job.
+pub fn finish_job(started: Instant, route: &str, exit: u8) {
+    if !crate::console::prints_timing() {
+        return;
+    }
+    sample_os();
+    let row = job_row(started.elapsed(), route, exit, &snapshot());
+    timing_line!("timing-job: {row}");
+}
+
+fn job_row(
+    elapsed: std::time::Duration,
+    route: &str,
+    exit: u8,
+    totals: &[Row; COUNT],
+) -> serde_json::Value {
+    let calls = |point: Point| totals[point as usize].0;
+    let nanos = |point: Point| totals[point as usize].1;
+    let bytes = |point: Point| totals[point as usize].2;
+    let waiting = std::time::Duration::from_nanos(nanos(Point::UserInput)).min(elapsed);
+    let peaks = process_peaks();
+    serde_json::json!({
+        "schema_version": 1, "route":route, "exit":exit,
+        "elapsed_seconds": elapsed.as_secs_f64(),
+        "user_wait_seconds": waiting.as_secs_f64(),
+        "active_seconds": (elapsed - waiting).as_secs_f64(),
+        "process_read_bytes": bytes(Point::ProcessReads),
+        "process_write_bytes": bytes(Point::ProcessWrites),
+        "device_read_bytes": bytes(Point::DeviceRead).saturating_add(bytes(Point::LaneRead)),
+        "device_write_bytes": bytes(Point::DeviceWrite),
+        "logical_read_bytes": bytes(Point::ContentRead),
+        "page_loads": calls(Point::PageLoad),
+        "page_bytes": bytes(Point::PageLoad),
+        "row_decodes": calls(Point::SourceRowDecode),
+        "directory_lookups": calls(Point::IndexProbe),
+        "full_directory_searches": calls(Point::IndexFallback),
+        "parallel_objects": calls(Point::AtOnce),
+        "serial_objects": calls(Point::InTurn),
+        "batch_cuts": calls(Point::BatchCut),
+        "evictions": crate::evict::times_given_up(),
+        "peak_sampled_handles": SAMPLED_HANDLES.load(Relaxed),
+        "peak_reservations_bytes": LEDGER_PEAK.load(Relaxed),
+        "peak_required_bytes": LEDGER_NEEDED_PEAK.load(Relaxed),
+        "peak_working_set_bytes": peaks.map(|p| p.0),
+        "peak_private_bytes": peaks.map(|p| p.1),
+        "image_copy_bytes": bytes(Point::ImageCopy),
+        "image_clone_bytes": bytes(Point::ImageClone),
+        "image_verify_bytes": bytes(Point::ImageVerify),
+    })
 }
 
 fn sample_storage(at: &str) {
@@ -1074,6 +1143,21 @@ pub fn finish() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whole_job_seconds_include_setup_and_cleanup_and_exclude_only_the_question() {
+        let mut counts = [(0, 0, 0); super::COUNT];
+        counts[super::Point::UserInput as usize] = (2, 2_500_000_000, 0);
+        counts[super::Point::DeviceRead as usize] = (1, 0, 4096);
+        counts[super::Point::LaneRead as usize] = (1, 0, 8192);
+        let row = super::job_row(std::time::Duration::from_secs(10), "drive", 3, &counts);
+        assert_eq!(row["elapsed_seconds"], 10.0);
+        assert_eq!(row["active_seconds"], 7.5);
+        assert_eq!(row["user_wait_seconds"], 2.5);
+        assert_eq!(row["exit"], 3);
+        assert_eq!(row["device_read_bytes"], 12288);
+        let short = super::job_row(std::time::Duration::ZERO, "check", 1, &counts);
+        assert_eq!(short["active_seconds"], 0.0);
+    }
     use super::*;
 
     /// A fitted run's set-aside share is not called a ceiling, and the line

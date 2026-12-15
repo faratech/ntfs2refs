@@ -735,6 +735,61 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_windows_alias_index_keeps_the_file_and_its_parent() {
+        use crate::ntfs_inspect::paged_files::file_key;
+
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&directory.path().join("index"), *b"WINAIDX1", &scratch)
+                .unwrap();
+        let row = |i: u64| (i, (i + 3) as u16, i == 0);
+        let key = |i: u64| file_key(i + 5);
+        for i in 0..2048 {
+            writer.push(key(i), &row(i)).unwrap();
+        }
+        let pin = writer.finish().unwrap();
+        let store = SortedRecordStore::open(&pin, &scratch).unwrap();
+        let chunk = u64::from(pin.data.chunk_bytes);
+        let file = (1..store.len())
+            .rev()
+            .find(|i| {
+                let (_, offset, len) = store.entry(*i).unwrap();
+                offset >= chunk && offset / chunk == (offset + len - 1) / chunk
+            })
+            .unwrap();
+        let _pressure = scratch.lease_ram(56 << 20).unwrap();
+        while n2r_win32::evict::evict_oldest() {}
+        assert!(!store.data.is_held_in_memory());
+        assert!(!store.directory.is_held_in_memory());
+        let start = store.data.chunk_decodes();
+        for _ in 0..64 {
+            for ordinal in [file, 0] {
+                assert_eq!(store.find(key(ordinal)).unwrap(), Some(row(ordinal)));
+            }
+        }
+        let decoded = store.data.chunk_decodes() - start;
+        assert!(
+            (1..=2).contains(&decoded),
+            "decoded {decoded} chunks for two records"
+        );
+        assert!(
+            store
+                .find::<(u64, u16, bool)>(key(store.len()))
+                .unwrap()
+                .is_none()
+        );
+        store.revalidate().unwrap();
+    }
+
+    #[test]
     fn nearby_file_searches_reuse_the_last_checked_chunk_when_both_indexes_are_evicted() {
         use crate::ntfs_inspect::paged_files::file_key;
 

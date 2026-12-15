@@ -126,6 +126,12 @@ impl FreshImage {
         let mut written = blake3::Hasher::new();
         let mut observed = blake3::Hasher::new();
         let sides = [(0, at), (end, input.geometry.bytes)];
+        let outside = input.geometry.bytes - length;
+        let copying = crate::progress::activity(
+            "Writing disk layout and sibling partitions",
+            crate::progress::Unit::Bytes,
+            Some(outside),
+        );
         for (mut pos, limit) in sides {
             while pos < limit {
                 let n = (limit - pos).min(buf.len() as u64) as usize;
@@ -141,15 +147,23 @@ impl FreshImage {
                         .map_err(|e| context("writing guest layout to", image.path(), e))?;
                 }
                 pos += n as u64;
+                copying.advance(n as u64);
             }
         }
         output.flush()?;
+        drop(copying);
+        let verifying = crate::progress::activity(
+            "Reading back disk layout and sibling partitions",
+            crate::progress::Unit::Bytes,
+            Some(outside),
+        );
         self.directory.require_space(0, self.free_floor)?;
         for (mut pos, limit) in sides {
             while pos < limit {
                 let n = (limit - pos).min(buf.len() as u64) as usize;
                 output.read(pos, &mut buf[..n])?;
                 observed.update(&buf[..n]);
+                verifying.advance(n as u64);
                 perf::add_bytes(perf::Point::ImageVerify, n as u64);
                 pos += n as u64;
             }
@@ -293,20 +307,31 @@ fn record(hash: &mut blake3::Hasher, at: u64, data: &[u8]) {
     hash.update(data);
 }
 impl PartitionWriter<'_> {
-    pub fn write_at(&mut self, at: u64, data: &[u8]) -> io::Result<()> {
+    /// A single writer, optionally lent to a scoped worker. Its borrow
+    /// must end before the flush and verification pass can start.
+    pub fn ordered_writer(
+        &mut self,
+    ) -> io::Result<impl FnMut(u64, &[u8]) -> io::Result<()> + Send + '_> {
         if self.reading {
             return Err(invalid("cannot write during VHDX readback"));
         }
-        let physical = address(self.extent, self.next, at, data.len() as u64)?;
-        // A new file has no parent. Unwritten guest sectors are zero.
-        // Even these sectors participate in the independent readback.
-        if !all_zero(data) {
-            self.growth.charge(physical, data.len() as u64)?;
-            self.device.write(physical, data)?;
-        }
-        record(&mut self.written, at, data);
-        self.next = at + data.len() as u64;
-        Ok(())
+        let mut write = self.device.writer()?;
+        let extent = self.extent;
+        let growth = &mut self.growth;
+        let written = &mut self.written;
+        let next = &mut self.next;
+        Ok(move |at, data: &[u8]| {
+            let physical = address(extent, *next, at, data.len() as u64)?;
+            // A new file has no parent. Unwritten guest sectors are zero.
+            // Even these sectors participate in the independent readback.
+            if !all_zero(data) {
+                growth.charge(physical, data.len() as u64)?;
+                write(physical, data)?;
+            }
+            record(written, at, data);
+            *next = at + data.len() as u64;
+            Ok(())
+        })
     }
     pub fn flush_for_readback(&mut self) -> io::Result<()> {
         if self.next == 0 || self.reading {

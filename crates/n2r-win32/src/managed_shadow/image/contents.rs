@@ -159,6 +159,11 @@ impl Attachment<'_> {
             }
             last = p.start + p.bytes;
             if p.number != result.selected {
+                let progress = crate::progress::activity(
+                    format!("Checking VHDX partition {}", p.number),
+                    crate::progress::Unit::Bytes,
+                    Some(p.bytes),
+                );
                 let mut hash = blake3::Hasher::new();
                 file.seek(SeekFrom::Start(p.start))?;
                 let mut left = p.bytes;
@@ -175,6 +180,7 @@ impl Attachment<'_> {
                         )
                     })?;
                     hash.update(&bytes[..n]);
+                    progress.advance(n as u64);
                     perf::add_bytes(perf::Point::ImageVerify, n as u64);
                     left -= n as u64;
                 }

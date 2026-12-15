@@ -207,6 +207,9 @@ impl DiagnosticCaptureSelection {
     pub(crate) fn range(&self, ordinal: u64) -> Result<ByteRange> {
         self.rows.row(ordinal, || self.decode(ordinal))
     }
+    pub(crate) fn selected_bytes(&self) -> u64 {
+        self.bytes
+    }
     /// The first range that ends after `offset`: its ordinal, or the number
     /// of ranges when none does.
     fn first_ending_after(&self, offset: u64) -> Result<u64> {

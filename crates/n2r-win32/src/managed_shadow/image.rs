@@ -328,6 +328,23 @@ impl Input {
                 }
             }
             if !cloned {
+                let available = dir.available()?;
+                if self.length > available {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        format!(
+                            "copying {} to {} requires {} bytes with {available} free",
+                            self.path.display(),
+                            path.display(),
+                            self.length
+                        ),
+                    ));
+                }
+                let progress = crate::progress::activity(
+                    "Copying VHDX to private storage",
+                    crate::progress::Unit::Bytes,
+                    Some(self.length),
+                );
                 let mut src = &self.file;
                 src.seek(SeekFrom::Start(0))?;
                 dest.seek(SeekFrom::Start(0))?;
@@ -340,6 +357,7 @@ impl Input {
                     dest.write_all(&buf[..n])
                         .map_err(|e| context("copying VHDX to", &path, e))?;
                     perf::add_bytes(perf::Point::ImageCopy, n as u64);
+                    progress.advance(n as u64);
                     left -= n as u64;
                 }
             }
@@ -367,6 +385,11 @@ fn clone_file(input: &File, out: &File, length: u64, unit: u64) -> io::Result<()
         return Err(invalid("unaligned ReFS clone request"));
     }
     out.set_len(length)?;
+    let progress = crate::progress::activity(
+        "Cloning VHDX blocks",
+        crate::progress::Unit::Bytes,
+        Some(length),
+    );
     let mut at = 0;
     while at < length {
         let n = (length - at).min(batch);
@@ -396,6 +419,7 @@ fn clone_file(input: &File, out: &File, length: u64, unit: u64) -> io::Result<()
         }
         at += n;
         perf::add_bytes(perf::Point::ImageClone, n);
+        progress.advance(n);
     }
     Ok(())
 }

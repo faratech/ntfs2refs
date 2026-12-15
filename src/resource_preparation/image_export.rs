@@ -153,25 +153,64 @@ impl<'a> Export<'a> {
         let (source, _) = context.source_and_inspection()?;
         let mut cursor = Changes::default();
         perf::step("write referenced guest bytes");
-        let total = walk(required, &mut buffer, |at, buf| {
-            cursor
-                .fill(at, buf, index.len(), |i| index.range(i), source, candidate)
-                .with_context(|| format!("supplying guest bytes at {at} in {}", path.display()))?;
-            writer
-                .write_at(at, buf)
-                .with_context(|| format!("writing guest partition at {at} in {}", path.display()))
-        })?;
+        let (extra, queue) = write_buffers(arena, buffer.len(), source.io_profile().queue_depth);
+        let total = {
+            let written = n2r_win32::progress::activity(
+                "Writing independent VHDX data",
+                n2r_win32::progress::Unit::Bytes,
+                Some(required.selected_bytes()),
+            );
+            let mut sink = writer.ordered_writer()?;
+            write_ordered(
+                queue,
+                |at, data| {
+                    sink(at, data).with_context(|| {
+                        format!("writing guest partition at {at} in {}", path.display())
+                    })?;
+                    written.advance(data.len() as u64);
+                    Ok(())
+                },
+                |submit| {
+                    walk(required, buffer.len(), |at, n| {
+                        cursor
+                            .fill(
+                                at,
+                                &mut buffer[..n],
+                                index.len(),
+                                |i| index.range(i),
+                                source,
+                                candidate,
+                            )
+                            .with_context(|| {
+                                format!("supplying guest bytes at {at} in {}", path.display())
+                            })?;
+                        submit(at, &mut buffer, n)
+                    })
+                },
+            )?
+        };
+        drop(extra);
         cursor.complete(index.len())?;
         writer
             .flush_for_readback()
             .context("flushing independent VHDX data before readback")?;
         perf::step("verify guest bytes");
-        let read = walk(required, &mut buffer, |at, buf| {
-            writer
-                .read_back(at, buf)
-                .with_context(|| format!("checking guest partition at {at} in {}", path.display()))
+        let checked = n2r_win32::progress::activity(
+            "Reading back independent VHDX data",
+            n2r_win32::progress::Unit::Bytes,
+            Some(total),
+        );
+        let read = walk(required, buffer.len(), |at, n| {
+            writer.read_back(at, &mut buffer[..n]).with_context(|| {
+                format!("checking guest partition at {at} in {}", path.display())
+            })?;
+            checked.advance(n as u64);
+            Ok(())
         })?;
-        ensure!(read == total && read > 0, "VHDX readback coverage differs");
+        ensure!(
+            read == total && read > 0 && read == required.selected_bytes(),
+            "VHDX readback coverage differs"
+        );
         writer.finish()?;
         self.input.revalidate()?;
         println!(
@@ -243,13 +282,95 @@ impl<'a> Export<'a> {
     }
 }
 
+const WRITER_STACK: usize = 512 << 10;
+fn write_buffers(
+    arena: &ArtifactArena,
+    size: usize,
+    depth: usize,
+) -> (Option<crate::artifact_arena::ArenaRamLease>, Vec<Vec<u8>>) {
+    let Some((lease, count)) = arena.reserve_spare_units(
+        (WRITER_STACK + 65536) as u64,
+        size as u64,
+        depth.clamp(1, 3),
+        1,
+    ) else {
+        return (None, Vec::new());
+    };
+    let mut buffers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut data = Vec::new();
+        if data.try_reserve_exact(size).is_err() {
+            break;
+        }
+        data.resize(size, 0);
+        buffers.push(data);
+    }
+    (Some(lease), buffers)
+}
+
+/// One ordered consumer, and as many reusable buffers as the live
+/// ledger granted. A failed write precedes any later composition error.
+/// The serial fallback is taken only before the first submission.
+fn write_ordered<T>(
+    buffers: Vec<Vec<u8>>,
+    mut write: impl FnMut(u64, &[u8]) -> Result<()> + Send,
+    mut produce: impl FnMut(&mut dyn FnMut(u64, &mut Vec<u8>, usize) -> Result<()>) -> Result<T>,
+) -> Result<T> {
+    use std::sync::mpsc::sync_channel;
+    if !buffers.is_empty() {
+        let attempt = std::thread::scope(|scope| -> Result<Option<T>> {
+            let (send, queue) = sync_channel::<(u64, Vec<u8>, usize)>(buffers.len());
+            let (recycle, available) = sync_channel(buffers.len());
+            for buffer in buffers {
+                recycle
+                    .send(buffer)
+                    .map_err(|_| anyhow::anyhow!("VHDX buffer queue closed"))?;
+            }
+            let write = &mut write;
+            let Ok(helper) = std::thread::Builder::new()
+                .name("n2r-image-write".into())
+                .stack_size(WRITER_STACK)
+                .spawn_scoped(scope, move || -> Result<()> {
+                    let _sampled = n2r_win32::stack_sampler::helper();
+                    for (at, data, len) in queue {
+                        write(at, &data[..len])?;
+                        if recycle.send(data).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+            else {
+                return Ok(None);
+            };
+            let result = produce(&mut |at, buf, n| {
+                let next = available
+                    .recv()
+                    .context("VHDX writer stopped before accepting the next buffer")?;
+                let current = std::mem::replace(buf, next);
+                send.send((at, current, n))
+                    .map_err(|_| anyhow::anyhow!("VHDX writer stopped before guest byte {at}"))
+            });
+            drop(send);
+            helper
+                .join()
+                .map_err(|_| anyhow::anyhow!("VHDX writer stopped unexpectedly"))??;
+            result.map(Some)
+        })?;
+        if let Some(value) = attempt {
+            return Ok(value);
+        }
+    }
+    produce(&mut |at, buf, n| write(at, &buf[..n]))
+}
+
 fn walk(
     required: &DiagnosticCaptureSelection,
-    buffer: &mut [u8],
-    mut visit: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    buffer_size: usize,
+    mut visit: impl FnMut(u64, usize) -> Result<()>,
 ) -> Result<u64> {
     ensure!(
-        !buffer.is_empty() && buffer.len().is_multiple_of(4096),
+        buffer_size > 0 && buffer_size.is_multiple_of(4096),
         "invalid VHDX transfer buffer"
     );
     let mut total = 0u64;
@@ -269,8 +390,8 @@ fn walk(
             .checked_add(r.length)
             .context("VHDX coverage overflow")?;
         while pos < last {
-            let n = (last - pos).min(buffer.len() as u64) as usize;
-            visit(pos, &mut buffer[..n])?;
+            let n = (last - pos).min(buffer_size as u64) as usize;
+            visit(pos, n)?;
             pos += n as u64;
         }
     }
@@ -353,6 +474,46 @@ impl Changes {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn queued_and_serial_writes_stop_at_the_same_piece_and_drain_before_returning() {
+        for depth in 0..=3 {
+            for failed in [None, Some(0), Some(7), Some(29)] {
+                let mut observed = Vec::new();
+                let mut buffer = vec![0; 16];
+                let result = write_ordered(
+                    vec![vec![0; 16]; depth],
+                    |at, data| {
+                        if Some(at) == failed {
+                            anyhow::bail!("write failed at {at}")
+                        }
+                        observed.push((at, data.to_vec()));
+                        Ok(())
+                    },
+                    |submit| {
+                        for i in 0..30 {
+                            buffer.fill(i as u8);
+                            submit(i, &mut buffer, (i % 16 + 1) as usize)?;
+                        }
+                        Ok(30)
+                    },
+                );
+                if let Some(at) = failed {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("write failed at {at}")
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), 30);
+                }
+                assert_eq!(observed.len() as u64, failed.unwrap_or(30));
+                for (i, (at, bytes)) in observed.iter().enumerate() {
+                    assert_eq!(*at, i as u64);
+                    assert_eq!(*bytes, vec![i as u8; i % 16 + 1]);
+                }
+            }
+        }
+    }
 
     fn change(offset: u64, length: u64) -> CaptureIndexRange {
         CaptureIndexRange {

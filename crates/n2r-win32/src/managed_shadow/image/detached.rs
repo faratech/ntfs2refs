@@ -84,34 +84,45 @@ impl<'a> Device<'a> {
         }
         Ok(())
     }
-    fn position(&mut self, at: u64, bytes: usize) -> io::Result<()> {
-        let unit = u64::from(self.shape.logical_sector);
+    fn position(disk: &mut File, shape: &Geometry, at: u64, bytes: usize) -> io::Result<()> {
+        let unit = u64::from(shape.logical_sector);
         if bytes == 0
             || !at.is_multiple_of(unit)
             || !(bytes as u64).is_multiple_of(unit)
             || at
                 .checked_add(bytes as u64)
-                .is_none_or(|end| end > self.shape.bytes)
+                .is_none_or(|end| end > shape.bytes)
         {
             return Err(invalid("unaligned or out-of-range private VHDX transfer"));
         }
-        if self.disk.seek(SeekFrom::Start(at))? != at {
+        if disk.seek(SeekFrom::Start(at))? != at {
             return Err(invalid("private VHDX position differs"));
         }
         Ok(())
     }
     pub(super) fn read(&mut self, at: u64, data: &mut [u8]) -> io::Result<()> {
-        self.position(at, data.len())?;
+        Self::position(&mut self.disk, self.shape, at, data.len())?;
         self.disk.read_exact(data)
     }
     pub(super) fn write(&mut self, at: u64, data: &[u8]) -> io::Result<()> {
+        self.writer()?(at, data)
+    }
+    // Lend only a checked file writer. The Windows virtual-disk provider
+    // handle stays on the thread that made the attachment.
+    pub(super) fn writer(
+        &mut self,
+    ) -> io::Result<impl FnMut(u64, &[u8]) -> io::Result<()> + Send + '_> {
         if !self.writable {
             return Err(invalid("a VHDX input is read-only"));
         }
-        self.position(at, data.len())?;
-        self.disk.write_all(data)?;
-        perf::add_bytes(perf::Point::ImageCopy, data.len() as u64);
-        Ok(())
+        let file = &mut self.disk;
+        let shape = self.shape;
+        Ok(move |at, data: &[u8]| {
+            Self::position(file, shape, at, data.len())?;
+            file.write_all(data)?;
+            perf::add_bytes(perf::Point::ImageCopy, data.len() as u64);
+            Ok(())
+        })
     }
     pub(super) fn flush(&self) -> io::Result<()> {
         self.disk.sync_all()
@@ -146,6 +157,11 @@ impl PrivateImage {
         let mut after = vec![0u8; before.len()];
         let mut wrote = false;
         for (number, start, bytes, expected) in layout.sibling_ranges() {
+            let progress = crate::progress::activity(
+                format!("Preserving VHDX partition {number}"),
+                crate::progress::Unit::Bytes,
+                Some(bytes),
+            );
             let mut hash = blake3::Hasher::new();
             let mut at = start;
             while at < start + bytes {
@@ -170,6 +186,7 @@ impl PrivateImage {
                     )
                 })?;
                 at += n as u64;
+                progress.advance(n as u64);
             }
             if hash.finalize() != expected {
                 return Err(invalid("original VHDX sibling digest changed"));

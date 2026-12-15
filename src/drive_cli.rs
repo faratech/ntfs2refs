@@ -2390,6 +2390,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                             && n2r_win32::same_disk::active().is_none()
                         {
                             hints.working_bytes = Some(estimate.working_needed_bytes);
+                            if shrink.is_none()
+                                && report.plain.is_empty()
+                                && mode == crate::execution_mode::ExecutionMode::Convert
+                            {
+                                hints.moves = estimate.moves;
+                            }
                         }
                         println!("Nothing was found that refuses it. What this run takes:");
                         for line in super::precheck::describe(estimate, target_cluster) {

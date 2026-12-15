@@ -55,6 +55,7 @@ use super::CHECK_DECIDED_WHEN_FROZEN as DECIDED_WHEN_FROZEN;
 /// What a conversion would take, as far as the volume's structures say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Estimate {
+    pub moves: Option<crate::ntfs_preparation::resource::MoveEnvelope>,
     pub files: u64,
     pub directories: u64,
     pub streams: u64,
@@ -681,8 +682,14 @@ fn read(
         }
     }
     let mut deleted_while_open = 0u64;
+    let mut moves = (header.geometry.cluster_size == 4096
+        && n2r_win32::target_cluster::bytes() == 4096)
+        .then(crate::ntfs_preparation::resource::MoveEnvelope::default);
     for ordinal in 0..raw.file_count() {
         let file = raw.file(ordinal)?;
+        if let Some(envelope) = &mut moves {
+            envelope.include(&file);
+        }
         if ntfs_admission::paged::internal_role(&raw, &file)?.is_some() {
             continue;
         }
@@ -743,6 +750,7 @@ fn read(
     }
     let object_ids = indexes.data_object_ids_owned();
     let mut estimate = Estimate {
+        moves,
         files,
         directories,
         streams,
@@ -1261,6 +1269,7 @@ mod tests {
 
     fn estimate(files: u64, directories: u64, logical_bytes: u64) -> Estimate {
         Estimate {
+            moves: None,
             files,
             directories,
             streams: files,

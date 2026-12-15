@@ -7,7 +7,7 @@ mod planner;
 
 pub(crate) use executor::{PreparationExecution, PreparationExecutionOutcome, execute_plan};
 pub(crate) use inventory::PreparationInventory;
-pub(crate) use planner::{PreparationPlan, TargetHintBuilder, TargetHints};
+pub(crate) use planner::{MoveEnvelope, PreparationPlan, TargetHintBuilder, TargetHints};
 
 use crate::{
     artifact_arena::{ArtifactArena, ArtifactGroup},

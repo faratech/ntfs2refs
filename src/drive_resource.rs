@@ -154,6 +154,7 @@ pub(super) struct PreflightHints {
     pub handles: Option<u64>,
     pub working_bytes: Option<u64>,
     pub private_image: bool,
+    pub moves: Option<crate::ntfs_preparation::resource::MoveEnvelope>,
 }
 
 pub(crate) fn convert_owned(
@@ -377,6 +378,21 @@ pub(crate) fn convert_owned_with_provider_commitment(
                     .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
                     .context("prealignment cannot preserve free-space and evidence reserves")?,
             );
+            if let Some(extra) =
+                preparation::skip_live_plan(hints.moves, hints.working_bytes, scratch)
+            {
+                observer.note(&serde_json::json!({
+                    "phase":"ntfs-prealignment-estimate", "optional_move_planning_skipped":true,
+                    "maximum_eligible_bytes":hints.moves.map(|m|m.bytes),
+                    "largest_eligible_extent":hints.moves.map(|m|m.largest),
+                    "copy_allowance_bytes":extra, "spare_after_reserves":scratch,
+                    "source_admission":false
+                }))?;
+                println!(
+                    "Skipping optional NTFS placement planning. Every eligible extent is small and working storage allows for {extra} additional bytes."
+                );
+                return Ok(());
+            }
             let resources = fund_observed_handles(
                 budget(available, scratch, observer.ram_bytes())?,
                 hints.handles,

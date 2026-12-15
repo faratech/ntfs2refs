@@ -21,6 +21,37 @@ use std::{io, path::Path};
 mod eligibility;
 use eligibility::{Eligibility, Outcome};
 
+/// An online upper bound for the cost decision only. Each actual NTFS
+/// move is contained in one of these initialized, whole-cluster spans.
+/// It never authorizes a move or supplies a frozen allocation fact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoveEnvelope {
+    pub bytes: u64,
+    pub largest: u64,
+}
+impl MoveEnvelope {
+    pub(crate) fn include(&mut self, file: &crate::ntfs_inspect::FileInventory) {
+        const UNIT: u64 = 4096;
+        for stream in &file.streams {
+            if stream.initialized_size < UNIT
+                || eligibility::classify(file, stream, UNIT)
+                    != Eligibility::PlainInitializedUnnamedUserData
+            {
+                continue;
+            }
+            let whole = stream.initialized_size / UNIT * UNIT;
+            self.bytes = self.bytes.saturating_add(whole);
+            for extent in &stream.extents {
+                self.largest = self.largest.max(
+                    extent
+                        .length
+                        .min(whole.saturating_sub(extent.logical_offset)),
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(super) struct Span {
     pub offset: u64,

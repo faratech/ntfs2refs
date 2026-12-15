@@ -367,10 +367,12 @@ optional NTFS moves and any approved hydration of placeholders.
 **Optional NTFS moves.** A fast data-volume job may leave small moves to
 the conversion when the copy estimate fits beside the working reserve.
 When both cluster sizes are 4 KiB, the initial inspection can rule out
-the need for a separate move plan by allowing for all eligible extents.
-Otherwise the decision uses the actual proposed moves. The converter
-always inspects the frozen volume again. `--minimize-scratch` keeps the
-full placement pass. Completed NTFS moves survive cancellation and rollback.
+a separate move plan if space covers copying all eligible extents. The
+converter considers both the sizes of the extents and the cost of scanning
+the file records again. Otherwise the decision uses the actual proposed
+moves. The converter always inspects the frozen volume again.
+`--minimize-scratch` keeps the full placement pass. Completed NTFS moves
+survive cancellation and rollback.
 
 **A partition whose length is not a multiple of 64 MiB is shrunk first.** ReFS
 covers a volume in whole units of that size, so the converter asks the Windows

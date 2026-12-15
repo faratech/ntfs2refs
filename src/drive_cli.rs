@@ -2395,6 +2395,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                                 && mode == crate::execution_mode::ExecutionMode::Convert
                             {
                                 hints.moves = estimate.moves;
+                                hints.file_record_ms = report
+                                    .laps
+                                    .iter()
+                                    .find(|(part, _)| *part == "file records")
+                                    .and_then(|(_, elapsed)| {
+                                        u64::try_from(elapsed.as_millis()).ok()
+                                    })
+                                    .unwrap_or_default();
                             }
                         }
                         println!("Nothing was found that refuses it. What this run takes:");

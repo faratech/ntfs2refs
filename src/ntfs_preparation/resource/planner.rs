@@ -28,8 +28,42 @@ use eligibility::{Eligibility, Outcome};
 pub(crate) struct MoveEnvelope {
     pub bytes: u64,
     pub largest: u64,
+    /// Whole initialized bytes in spans that can justify a move on cost.
+    pub larger_bytes: u64,
 }
 impl MoveEnvelope {
+    // Allow four transfers at 64 MiB/s for copying and only 2 ms for
+    // each live move. These estimates decide optional work only.
+    const COPY_BYTES_PER_SECOND: u128 = 64 << 20;
+    const COPY_TRANSFERS: u128 = 4;
+
+    pub(crate) fn copying_costs_less(moves: u64, bytes: u64) -> bool {
+        u128::from(bytes) * Self::COPY_TRANSFERS * 1000
+            < u128::from(moves) * 2 * Self::COPY_BYTES_PER_SECOND
+    }
+
+    pub(crate) fn copy_before_rescan(self, file_record_ms: u64) -> bool {
+        if Self::copying_costs_less(1, self.largest) {
+            return self.larger_bytes == 0;
+        }
+        // Every shorter move costs more than copying its bytes. Even
+        // if every larger span could be moved for free, allow for all of
+        // them to be copied and a repeat scan four times as fast as the
+        // one just observed. Missing timing or a tie keeps the plan.
+        self.larger_bytes >= self.largest
+            && self.larger_bytes <= self.bytes
+            && self.larger_bytes.is_multiple_of(4096)
+            && u128::from(self.larger_bytes) * Self::COPY_TRANSFERS * 1000 * 4
+                < u128::from(file_record_ms) * Self::COPY_BYTES_PER_SECOND
+    }
+
+    fn include_span(&mut self, bytes: u64) {
+        self.largest = self.largest.max(bytes);
+        if !Self::copying_costs_less(1, bytes) {
+            self.larger_bytes = self.larger_bytes.saturating_add(bytes);
+        }
+    }
+
     pub(crate) fn include(&mut self, file: &crate::ntfs_inspect::FileInventory) {
         const UNIT: u64 = 4096;
         for stream in &file.streams {
@@ -42,7 +76,7 @@ impl MoveEnvelope {
             let whole = stream.initialized_size / UNIT * UNIT;
             self.bytes = self.bytes.saturating_add(whole);
             for extent in &stream.extents {
-                self.largest = self.largest.max(
+                self.include_span(
                     extent
                         .length
                         .min(whole.saturating_sub(extent.logical_offset)),
@@ -872,6 +906,27 @@ impl PreparationPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescan_estimate_charges_every_potentially_economic_move_in_full() {
+        let mut plan = MoveEnvelope {
+            bytes: 4 << 20,
+            ..Default::default()
+        };
+        plan.include_span(32 << 10);
+        assert!(plan.copy_before_rescan(0));
+        plan.include_span(1 << 20);
+        plan.include_span(1 << 20);
+        assert_eq!(plan.larger_bytes, 2 << 20);
+        assert!(!plan.copy_before_rescan(0));
+        assert!(!plan.copy_before_rescan(500));
+        assert!(plan.copy_before_rescan(501));
+        plan.include_span(36 << 10);
+        assert_eq!(plan.larger_bytes, (2 << 20) + (36 << 10));
+        assert!(!plan.copy_before_rescan(501));
+        plan.include_span(u64::MAX);
+        assert!(!plan.copy_before_rescan(u64::MAX));
+    }
 
     #[test]
     fn bootstrap_margins_cover_only_intersecting_ntfs_clusters() -> Result<()> {

@@ -18,18 +18,15 @@ fn aligned(bytes: u64) -> u64 {
     bytes / 4096 * 4096
 }
 
-fn copying_costs_less(moves: u64, bytes: u64) -> bool {
-    u128::from(bytes) * 4 * 1000 < u128::from(moves) * 2 * (64 << 20)
-}
-
 /// With both units at 4 KiB each possible move is already target-aligned.
 /// Pay for *all* eligible data, even when just one extent could collide:
 /// three payload copies and one granule per cluster for range overhead.
-/// A single extent suited to moving warrants making the detailed plan.
+/// Keep the detailed plan if moves might save enough to cover a new scan.
 pub(super) fn skip_live_plan(
     envelope: Option<resource::MoveEnvelope>,
     estimate: Option<u64>,
     spare: u64,
+    file_record_ms: u64,
 ) -> Option<u64> {
     let moves = envelope?;
     let work = estimate.filter(|n| *n > 0)?;
@@ -37,7 +34,7 @@ pub(super) fn skip_live_plan(
         || !moves.bytes.is_multiple_of(4096)
         || !moves.largest.is_multiple_of(4096)
         || (moves.bytes > 0 && moves.largest == 0)
-        || !copying_costs_less(1, moves.largest)
+        || !moves.copy_before_rescan(file_record_ms)
     {
         return None;
     }
@@ -60,7 +57,7 @@ fn prefer_copy(
     if moves == 0 || bytes == 0 || estimate == 0 || target_cluster == 0 {
         return None;
     }
-    if !copying_costs_less(moves, bytes) {
+    if !resource::MoveEnvelope::copying_costs_less(moves, bytes) {
         return None;
     }
     // Allow for extra payload storage, original data in the journal,
@@ -217,19 +214,20 @@ fn a_short_move_envelope_must_cover_all_possible_collisions() {
     let upper = resource::MoveEnvelope {
         bytes: 1 << 30,
         largest: 32 << 10,
+        larger_bytes: 0,
     };
     assert_eq!(
-        skip_live_plan(Some(upper), Some(1 << 30), 5 << 30),
+        skip_live_plan(Some(upper), Some(1 << 30), 5 << 30, 0),
         Some(4 << 30)
     );
     assert_eq!(
-        skip_live_plan(Some(upper), Some(1 << 30), (5 << 30) - 1),
+        skip_live_plan(Some(upper), Some(1 << 30), (5 << 30) - 1, 0),
         None
     );
-    assert_eq!(skip_live_plan(None, Some(1), u64::MAX), None);
-    assert_eq!(skip_live_plan(Some(upper), None, u64::MAX), None);
+    assert_eq!(skip_live_plan(None, Some(1), u64::MAX, 0), None);
+    assert_eq!(skip_live_plan(Some(upper), None, u64::MAX, 0), None);
     assert_eq!(
-        skip_live_plan(Some(Default::default()), Some(1), 1),
+        skip_live_plan(Some(Default::default()), Some(1), 1, 0),
         Some(0)
     );
     for rejected in [
@@ -243,8 +241,19 @@ fn a_short_move_envelope_must_cover_all_possible_collisions() {
         },
         resource::MoveEnvelope { bytes: 1, ..upper },
     ] {
-        assert!(skip_live_plan(Some(rejected), Some(1), u64::MAX).is_none());
+        assert!(skip_live_plan(Some(rejected), Some(1), u64::MAX, u64::MAX).is_none());
     }
+    let mixed = resource::MoveEnvelope {
+        largest: 1 << 20,
+        larger_bytes: 1 << 20,
+        ..upper
+    };
+    assert_eq!(
+        skip_live_plan(Some(mixed), Some(1), (4 << 30) + 1, 251),
+        Some(4 << 30)
+    );
+    assert_eq!(skip_live_plan(Some(mixed), Some(1), 4 << 30, 251), None);
+    assert_eq!(skip_live_plan(Some(mixed), Some(1), u64::MAX, 250), None);
 }
 
 #[test]

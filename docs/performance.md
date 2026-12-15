@@ -623,6 +623,19 @@ before another batch is tried. A failed speculative decode is always tried
 again in order as a required decode. Look at `batches cut short for memory`
 alongside the object count and the rows written to working storage.
 
+### Cost of optional NTFS moves
+
+For 4 KiB to 4 KiB fast data conversions, the online inspection counts
+all eligible initialized bytes. Skipping a separate planning pass requires
+space for four times that count above the ordinary working estimate and
+reserves. The cost model allows 2 ms per move and four transfers at
+64 MiB/s for a copy. It charges each extent large enough to benefit from a
+move at its full copy cost, even when only part might collide with ReFS.
+That total must be less than a quarter of the time just spent inspecting
+file records. A tie or missing scan timing keeps the detailed plan if
+there are any such extents. The decision is recorded with the estimates
+in `ntfs-prealignment-estimate`. It has no role in frozen admission.
+
 ### Choosing a VHDX path
 
 The direct writer must materialize and verify the entire required ReFS

@@ -133,11 +133,22 @@ try {
     }
     $serial = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($volume.DriveLetter):'").VolumeSerialNumber -replace '^(.{4})(.{4})$', '$1-$2'
     if ($serial -notmatch '^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$') { throw 'No volume serial' }
-    Invoke-TestProgram $manifest @('capture','--root',$root,'--output',$before) 'before'
     $base = @('vhdx','--input',$source,'--partition',"$number",'--output',$output,'--scratch-directory',$Records,'--target-cluster-bytes',"$TargetCluster",'--progress','text')
     if ($Refusals) { Invoke-TestProgram $converter ($base + '--check') 'attached' -Refuse }
 } finally { Dismount-DiskImage -ImagePath $source | Out-Null }
 $original = (Get-FileHash -LiteralPath $source).Hash
+# Windows can finish creating IndexerVolumeGuid as setup closes. The
+# baseline must describe exactly the detached file passed to the converter.
+$null = Mount-DiskImage -ImagePath $source -Access ReadOnly -NoDriveLetter
+try {
+    $observed = Get-ImageDisk $source
+    $baseline = Get-ImageRoot $observed $number
+    if ($baseline.FileSystemType -ne 'NTFS' -or $baseline.AllocationUnitSize -ne $SourceCluster -or $baseline.FileSystemLabel -ne 'N2R_IMAGE') {
+        throw 'Unexpected filesystem on the detached input'
+    }
+    Invoke-TestProgram $manifest @('capture','--root',$baseline.Path,'--output',$before) 'before'
+} finally { Dismount-DiskImage -ImagePath $source | Out-Null }
+if ((Get-FileHash -LiteralPath $source).Hash -ne $original) { throw 'The baseline read changed the original' }
 $fixture = [ordered]@{arguments=$base; partition=$number; serial=$serial; input=$source; output=$output; sha256=$original; type=$Allocation; style=$Style; sectors=$disk.LogicalSectorSize; physical=$disk.PhysicalSectorSize; capacity=$disk.Size}
 $fixture | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Records 'image.json') -Encoding UTF8
 if ($PrepareOnly) { $fixture | ConvertTo-Json -Compress; return }

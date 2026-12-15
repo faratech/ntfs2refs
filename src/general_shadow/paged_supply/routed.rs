@@ -904,6 +904,8 @@ fn receipt_frame(
         "supply":summary})
 }
 
+mod materialized;
+
 type MaterializedPlan = std::collections::BTreeMap<
     (usize, usize),
     (
@@ -912,11 +914,8 @@ type MaterializedPlan = std::collections::BTreeMap<
     ),
 >;
 
-/// The plan of the streams whose bytes are written to the shadow, with the
-/// memory it holds paid for. It keeps an entry for every such stream of the
-/// volume from planning until the supply is verified (some 97,000 on the
-/// full Windows volume, about 20 MB), so it is leased as it grows (#268),
-/// in steps of at least [`MATERIALIZED_LEASE_STEP`].
+/// Only the streams in the current batch of the materialization pass.
+/// The complete ordered plan stays in the held page store.
 #[derive(Default)]
 struct LeasedMaterializedPlan {
     plan: MaterializedPlan,
@@ -932,14 +931,23 @@ impl std::ops::Deref for LeasedMaterializedPlan {
 }
 impl LeasedMaterializedPlan {
     /// Pays for `more` bytes the plan is about to hold.
-    fn hold(&mut self, more: u64, bytes: &PagedSourceByteAdapterWithScope<'_, '_>) -> Result<()> {
+    fn hold(
+        &mut self,
+        more: u64,
+        scratch: &crate::ntfs_inspect::paged_storage::SourceScratch,
+        ahead: bool,
+    ) -> Result<()> {
         self.held = self
             .held
             .checked_add(more)
             .context("materialized plan RAM overflow")?;
         if self.held > self.leased {
             let step = (self.held - self.leased).max(MATERIALIZED_LEASE_STEP);
-            self.leases.push(bytes.lease_working_ram(step)?);
+            self.leases.push(if ahead {
+                scratch.lease_spare_ram(step)?
+            } else {
+                scratch.lease_ram(step)?
+            });
             self.leased = self
                 .leased
                 .checked_add(step)
@@ -948,7 +956,7 @@ impl LeasedMaterializedPlan {
         Ok(())
     }
 }
-const MATERIALIZED_LEASE_STEP: u64 = 1024 * 1024;
+const MATERIALIZED_LEASE_STEP: u64 = 64 * 1024;
 /// One interval of a stream's plan, with the room its list grows into.
 const MATERIALIZED_INTERVAL_BYTES: u64 = 2 * std::mem::size_of::<(u64, u64)>() as u64;
 /// One stream's entry besides its intervals: its key and summary, the text
@@ -974,7 +982,8 @@ fn scan_plan(
     policy: VerificationPolicy,
     at_once: bool,
     progress: &Reporter,
-) -> Result<(RoutedPlan, LeasedMaterializedPlan, Option<String>)> {
+    mut materialized_streams: materialized::Builder,
+) -> Result<(RoutedPlan, materialized::Records, Option<String>)> {
     let mut hash = Sha256::new();
     hash.update(b"n2r-private-routed-prefix-plan-v1\0");
     // A run that verifies each thing once (`at_once`) does not observe the
@@ -1008,7 +1017,6 @@ fn scan_plan(
             None,
         );
     };
-    let mut materialized_streams = LeasedMaterializedPlan::default();
     std::thread::scope(|scope| -> Result<()> {
         // The next batch, observed by the tree's helpers while this one is
         // taken.
@@ -1116,21 +1124,9 @@ fn scan_plan(
                                             .context("routed total overflow")?;
                                     }
                                     Piece::Materialize => {
-                                        let key = (index, stream_ordinal);
-                                        let more = if materialized_streams.contains_key(&key) {
-                                            MATERIALIZED_INTERVAL_BYTES
-                                        } else {
-                                            materialized_entry_bytes(summary)
-                                                .checked_add(MATERIALIZED_INTERVAL_BYTES)
-                                                .context("materialized plan RAM overflow")?
-                                        };
-                                        materialized_streams.hold(more, bytes)?;
-                                        materialized_streams
-                                            .plan
-                                            .entry(key)
-                                            .or_insert_with(|| (summary.clone(), Vec::new()))
-                                            .1
-                                            .push((offset, length));
+                                        materialized_streams.push(
+                                            (index, stream_ordinal), summary, offset, length,
+                                        )?;
                                         materialized = materialized
                                             .checked_add(length)
                                             .context("materialized total overflow")?
@@ -1192,7 +1188,7 @@ fn scan_plan(
             materialized,
             holes,
         },
-        materialized_streams,
+        materialized_streams.finish()?,
         receipt_hash.map(|receipt| hex::encode(receipt.finalize())),
     ))
 }
@@ -1863,8 +1859,10 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
     // what a helper would have seen before. The budget refusal still stands
     // between the plan and the first write.
     let at_once = policy.verifies_once();
-    let (plan, materialized_streams, planned_receipt) = scan_plan(
-        bytes, expected, template, row_window, policy, at_once, progress,
+    let save_intervals = at_once && tail_output.is_some();
+    let planning = materialized::Builder::start(tail_output.filter(|_| save_intervals))?;
+    let (plan, mut records, planned_receipt) = scan_plan(
+        bytes, expected, template, row_window, policy, at_once, progress, planning,
     )?;
     ensure!(
         plan.materialized <= maximum_materialized_bytes,
@@ -1901,7 +1899,7 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
     // place; every other read, a read ahead that failed among them, is made
     // by the adapter as before. Without lanes, or memory to spare, an
     // object is taken at a time as before.
-    let mut ahead = if at_once {
+    let mut ahead = if save_intervals {
         super::super::source_backed::tails_ahead(
             bytes,
             bytes.metadata_scratch().artifact_group(),
@@ -1954,15 +1952,19 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
         let mut first = 0usize;
         // The batch after the one being written, where its tails were asked
         // of the lanes before that batch's tails were written.
-        let mut asked_next: Option<(Vec<LeasedExpectedObject>, Option<TailBatchReads>)> = None;
+        let mut asked_next: Option<(
+            Vec<LeasedExpectedObject>, Option<TailBatchReads>, LeasedMaterializedPlan
+        )> = None;
+        let scratch = bytes.metadata_scratch();
         while first < expected.len() {
             // An object that does not decode is reported as itself: a batch
             // ends before it, and it is the first of the next.
             failing_object.set(first);
-            let (held, mut tail_reads) = match asked_next.take() {
+            let (held, mut tail_reads, mut materialized_streams) = match asked_next.take() {
                 Some(next) => next,
                 None => {
                     let held = lease_batch(first, ahead.is_some())?;
+                    let materialized_streams = records.batch(first, held.len(), &scratch, false)?;
                     // The tails of the batch's materialized streams are asked
                     // of the lanes at once, in their order on the disk,
                     // coalesced into spans whose bytes, gaps included, stay
@@ -1977,7 +1979,7 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
                             &materialized_streams,
                         )
                     });
-                    (held, reads)
+                    (held, reads, materialized_streams)
                 }
             };
             let mut pending = PendingTails::new(
@@ -2012,8 +2014,8 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
                     } else {
                         None
                     };
-                    let planned = materialized_streams.get(&(index, stream_ordinal));
-                    if at_once && planned.is_none() {
+                    let planned = materialized_streams.plan.remove(&(index, stream_ordinal));
+                    if save_intervals && planned.is_none() {
                         continue;
                     }
                     // A read ahead that failed is left to the adapter to make
@@ -2037,7 +2039,9 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
                         let (summary, intervals) = if let (true, Some((summary, intervals))) =
                             (at_once, planned)
                         {
-                            (summary.clone(), intervals.clone())
+                            ensure!(summary.logical_bytes == stream.length,
+                                "materialized plan stream length changed");
+                            (summary, intervals)
                         } else {
                             let mut observed = leased_ranges(
                                 bytes, template, index, object, stream, row_window, None,
@@ -2220,6 +2224,9 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
                     }
                 }
             }
+            ensure!(materialized_streams.is_empty(),
+                "materialized batch has an unexpected stream ordinal");
+            drop(materialized_streams);
             // Every tail of the batch has been taken: its lane reads are let
             // go before the next batch's are asked.
             if let (Some(reads), Some(batch)) = (ahead.as_mut(), tail_reads.take()) {
@@ -2238,6 +2245,7 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
                 && after < expected.len()
                 && let Some(reads) = ahead.as_mut()
                 && let Ok(next) = lease_batch(after, true)
+                && let Ok(next_plan) = records.batch(after, next.len(), &scratch, true)
             {
                 let next_reads = TailBatchReads::ask(
                     reads,
@@ -2245,9 +2253,9 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
                     bytes,
                     &next,
                     after,
-                    &materialized_streams,
+                    &next_plan,
                 );
-                asked_next = Some((next, Some(next_reads)));
+                asked_next = Some((next, Some(next_reads), next_plan));
             }
             pending.flush(template, tail_writer.as_mut().map(|(writer, _)| writer))?;
             drop(pending);
@@ -2268,6 +2276,8 @@ pub(crate) fn prepare_recording_tails<'a, 'source, 'scope>(
     })?;
     // The lanes are closed before the adapter's scope ends.
     drop(ahead);
+    records.complete()?;
+    drop(records);
     ensure!(
         written == plan.materialized,
         "routed materialization byte count differs from preflight"
@@ -2342,7 +2352,14 @@ pub(crate) fn prepare_recovered<'a, 'source, 'scope>(
     )?;
     // A recovered supply takes one stream at a time, as before.
     let (plan, _, _) = scan_plan(
-        bytes, expected, template, row_window, policy, false, progress,
+        bytes,
+        expected,
+        template,
+        row_window,
+        policy,
+        false,
+        progress,
+        materialized::Builder::default(),
     )?;
     ensure!(
         plan.materialized <= maximum_materialized_bytes && plan.sha256 == prior_plan_sha256,

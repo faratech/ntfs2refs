@@ -206,6 +206,7 @@ try {
     if ($converted.Size -ne $fixture.capacity -or $converted.LogicalSectorSize -ne $fixture.sectors -or $converted.PhysicalSectorSize -ne $fixture.physical -or $converted.PartitionStyle -ne $Style) { throw 'Changed virtual geometry' }
     $result = Get-ImageRoot $converted $number
     if ($result.FileSystemType -ne 'ReFS' -or $result.AllocationUnitSize -ne $TargetCluster) { throw 'Incorrect ReFS target' }
+    $targetBytes = ($converted | Get-Partition -PartitionNumber $number).Size
     Invoke-TestProgram $manifest @('capture','--root',$result.Path,'--output',$after) 'after'
 } finally { Dismount-DiskImage -ImagePath $output | Out-Null }
 Invoke-TestProgram $manifest @('compare','--before',$before,'--after',$after,'--report',(Join-Path $Records 'report.json'),'--short-names-dropped') 'comparison'
@@ -224,6 +225,21 @@ if ($SparseHostFile -and ($clock[0].image_clone_bytes -ne 0 -or
 }
 $comparisons = Get-Content -Raw -LiteralPath "$Records\report.json" | ConvertFrom-Json
 if ($comparisons.difference_count -ne 0) { throw 'External manifest comparison differs' }
+$coverage = @(Select-String -LiteralPath "$Records\convert.err" -Pattern '^capture-selection: ' | ForEach-Object Line)
+if ($coverage.Count -ne 1) { throw "Expected one frozen capture selection for $output" }
+$selection = @{}
+foreach ($field in [regex]::Matches($coverage[0], '([a-z_]+)=(\d+)')) {
+    $selection.Add($field.Groups[1].Value, [long]$field.Groups[2].Value)
+}
+# The anchor and inspection ranges can overlap the allocation bitmap.
+# Only the two disjoint parts of the required union must add up exactly.
+if ($selection.partition_bytes -ne $targetBytes -or $selection.required_bytes -gt $targetBytes -or
+    $selection.allocated_bytes -le 0 -or $selection.required_bytes -lt $selection.allocated_bytes -or
+    $selection.required_bytes -lt $selection.anchor_bytes -or $selection.required_bytes -lt $selection.raw_read_coverage_bytes -or
+    $selection.required_bytes -gt $selection.allocated_bytes + $selection.anchor_bytes + $selection.raw_read_coverage_bytes -or
+    $selection.required_bytes -ne $selection.in_place_bytes + $selection.compare_bytes) {
+    throw "Inconsistent capture coverage for $output partition $number ($targetBytes bytes). $($coverage[0])"
+}
 [ordered]@{
     outcome = 'converted'
     converter_sha256 = (Get-FileHash -LiteralPath $converter).Hash
@@ -232,6 +248,7 @@ if ($comparisons.difference_count -ne 0) { throw 'External manifest comparison d
     host_filesystem = (Get-Volume -DriveLetter $OutputDirectory[0]).FileSystem
     input_sha256 = $original
     sparse_host_file = [bool]$SparseHostFile
+    capture_selection = $selection
     source_cluster_bytes = $SourceCluster
     target_cluster_bytes = $TargetCluster
     sector_bytes = $SectorBytes

@@ -679,6 +679,24 @@ number of bytes read by a worker describes the selection by itself.
 The portion of the partition covered depends on the formatted volume,
 its allocation and file placement. No fixed fraction is reserved for it.
 
+Three fast standalone correctness cases illustrate the difference. Each
+source held seven entries including a 48 MiB test file. In each case the
+required union exactly matched the allocation bitmap. The anchors and
+inspection reads added no ranges outside it. All three independent
+listings matched with zero differences.
+
+| Partition | ReFS cluster | Allocated and required (bytes) | In place (bytes) | Compared (bytes) | Compared share |
+|---|---:|---:|---:|---:|---:|
+| 2 GiB | 4 KiB | 857,608,192 | 51,380,224 | 806,227,968 | 37.54% |
+| 2 GiB | 64 KiB | 861,536,256 | 0 | 861,536,256 | 40.12% |
+| 10 TiB | 4 KiB | 58,705,448,960 | 51,343,360 | 58,654,105,600 | 0.53% |
+
+The 10 TiB image was mostly empty. Even there, the Windows allocation
+map requires coverage far beyond the files' contents. Skipping its
+zero-filled ranges based on the size of the host file would lose that
+coverage. The lab checks the union against the published partition size
+and records these counts in `capture_selection` in the image verdict.
+
 ### Choosing a VHDX path
 
 The direct writer must materialize and verify the entire required ReFS

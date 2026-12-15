@@ -427,7 +427,8 @@ if ($RecordsDirectory -and (Split-Path -Parent ([IO.Path]::GetFullPath($records)
 if (Test-Path -LiteralPath $records) { throw "Attempt '$Name' already has records at $records; choose another -Name" }
 $null = New-Item -ItemType Directory -Path $records
 $progress = Join-Path $records 'progress.log'
-function Say([string]$Text) { $line = '{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text; Add-Content -LiteralPath $progress -Value $line -Encoding UTF8; Write-Host $line }
+. "$PSScriptRoot\FixtureObservation.ps1"
+function Say([string]$Text) { $line = '{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text; Add-FixtureLogLine $progress $line; Write-Host $line }
 $verdict = [ordered]@{
     name = $Name; outcome = 'harness-error'; vm_id = $VmId; run_as = $RunAs
     source = [ordered]@{ cluster_bytes = $ClusterBytes; sector_bytes = $SectorBytes; large_records = [bool]$LargeRecords; partition_mb = $PartitionMB; content = $Content }
@@ -1628,7 +1629,7 @@ public static class SiblingRaw {
             if ($measureResources) {
                 $hostSample = Get-ScaleHostStorageSample $Root $backing.backing_files $backing.volumes | ConvertTo-Json -Depth 4 -Compress
                 try {
-                    [IO.File]::AppendAllText($hostStorageSamples, $hostSample + [Environment]::NewLine)
+                    Add-FixtureLogLine $hostStorageSamples $hostSample
                 } catch {
                     $script:KeepVolume = $true
                     throw "Recording host storage for $Root in $hostStorageSamples failed: $($_.Exception.GetBaseException().Message)"
@@ -1744,7 +1745,7 @@ public static class SiblingRaw {
             foreach ($measure in 'peak_working_set', 'private_bytes', 'working_bytes') { if ($state.$measure -gt $usage[$measure]) { $usage[$measure] = $state.$measure } }
             if ($state.resource_jsonl) {
                 try {
-                    [IO.File]::AppendAllText($resourceSamples, $state.resource_jsonl + [Environment]::NewLine)
+                    Add-FixtureLogLine $resourceSamples $state.resource_jsonl
                 } catch {
                     throw "Recording process resources for $Root in $resourceSamples failed: $($_.Exception.GetBaseException().Message)"
                 }

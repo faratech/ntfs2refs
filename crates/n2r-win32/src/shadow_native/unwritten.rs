@@ -420,7 +420,7 @@ pub(super) struct Placement {
     pub mapping_page_proof: crate::retrieval_paging::Proof,
     pub destination_bitmap: DestinationWindows,
     #[serde(skip)]
-    _resource_memory: Option<Box<dyn super::report_memory::ReportMemoryLease>>,
+    _resource_memory: Option<resource::MoveMemory>,
 }
 
 /// A resource move's proof: every field as JSON except the mapping after the
@@ -435,7 +435,7 @@ pub(super) struct Placement {
 pub(super) struct ResourceMoveValue {
     value: serde_json::Value,
     mapping_after: Vec<u8>,
-    _memory: Box<dyn super::report_memory::ReportMemoryLease>,
+    _memory: resource::MoveMemory,
 }
 const MAPPING_AFTER: &str = "mapping_after";
 impl std::ops::Deref for ResourceMoveValue {
@@ -477,8 +477,8 @@ impl Placement {
         if self._resource_memory.is_none() {
             return Err(invalid("actual prepaid resource proof owner absent"));
         }
-        // This same guard was acquired before FSCTL_MOVE_FILE and covers
-        // native capture, the raw map, and the JSON serialization workspace.
+        // Native capture, the raw map and the serialization workspace
+        // stay paid by the initial guard and all page-growth leases.
         let mapping_after = mem::take(&mut self.mapping_after);
         let mut value = serde_json::to_value(&self).map_err(io::Error::other)?;
         if value
@@ -1525,7 +1525,7 @@ impl PrivatePlaceholder {
             clusters,
             self.state.partition / crate::target_cluster::bytes(),
         )?;
-        let resource_memory = self
+        let mut resource_memory = self
             .resource
             .as_ref()
             .map(|r| {
@@ -1535,6 +1535,9 @@ impl PrivatePlaceholder {
                     self.state.placed.len(),
                     !fast_skip_bitmap,
                 )
+                .map_err(|error| io::Error::new(error.kind(),format!(
+                    "reserving private ReFS placement workspace for {}, {clusters} clusters from VCN {starting_vcn} to LCN {destination_lcn}: {error}",
+                    self.state.path)))
             })
             .transpose()?;
         let max_submissions = self
@@ -1632,12 +1635,25 @@ impl PrivatePlaceholder {
             starting_lcn: destination_lcn,
             clusters: u64::from(clusters),
         };
-        let capture_destination_windows =
+        let mut capture_destination_windows =
             |move_error: Option<&io::Error>| -> io::Result<DestinationWindows> {
-                let legacy = bitmap_window_native::capture(volume, request, &[0; 8], limits)?;
+                let mut fund = |bytes: usize| -> io::Result<()> {
+                    if let Some(resource) = self.state.resource.as_ref() {
+                        let memory = resource_memory
+                            .as_mut()
+                            .ok_or_else(|| invalid("move lost its destination bitmap lease"))?;
+                        resource.fund_bitmap(memory,bytes).map_err(|e|io::Error::new(e.kind(),
+                            format!("reserving destination bitmap for {}, VCN {starting_vcn} to LCN {destination_lcn} ({clusters} clusters, {bytes} bitmap bytes): {e}",self.state.path)))?;
+                    }
+                    Ok(())
+                };
+                let legacy = bitmap_window_native::capture_accounted(
+                    volume, request, &[0; 8], limits, &mut fund,
+                )?;
                 let mut ex = [0u8; 16];
                 ex[8] = 1;
-                let metadata = bitmap_window_native::capture(volume, request, &ex, limits)?;
+                let metadata =
+                    bitmap_window_native::capture_accounted(volume, request, &ex, limits, fund)?;
                 if legacy.request() != request
                     || metadata.request() != request
                     || legacy.proof().declared_volume_clusters != request.volume_clusters
@@ -2296,7 +2312,7 @@ pub(in crate::shadow_native) mod proof_samples {
                 legacy: window(lcn, u64::from(clusters), 8),
                 metadata: window(lcn, u64::from(clusters), 16),
             },
-            _resource_memory: Some(payer.reserve(1).unwrap()),
+            _resource_memory: Some(resource::MoveMemory::test(payer.reserve(1).unwrap())),
         }
     }
 

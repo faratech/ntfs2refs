@@ -112,6 +112,7 @@ const READ_RECORD_PROBE: usize = 512;
 
 struct FileLog {
     file: File,
+    reader: std::cell::RefCell<RecordReader>,
     spill: Option<Box<dyn SpillFile>>,
     end: u64,
     /// Bytes flushed to `file`; `[flushed..end]` live in `buffer`.
@@ -252,6 +253,7 @@ fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
         })?;
     Ok(Some(FileLog {
         file,
+        reader: Default::default(),
         spill: Some(spill),
         end: 0,
         flushed: 0,
@@ -381,7 +383,14 @@ fn read_record(
         }
         let probe = (file.flushed - offset).min(READ_RECORD_PROBE as u64) as usize;
         let mut head = [0u8; READ_RECORD_PROBE];
-        read_at(&file.file, offset, &mut head[..probe])?;
+        if !crate::verify_policy::verifies_once()
+            || !file
+                .reader
+                .borrow_mut()
+                .read(&file.file, file.flushed, offset, &mut head[..probe])
+        {
+            read_at(&file.file, offset, &mut head[..probe])?;
+        }
         let length = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
         let total = 12u64.checked_add(length).ok_or_else(damaged)?;
         if offset.checked_add(total).is_none_or(|n| n > file.flushed) {
@@ -407,6 +416,177 @@ fn read_record(
         return Err(damaged());
     }
     PlaceholderState::decode(body, payer)
+}
+
+/// The working log is append-only. Consecutive short records normally
+/// need one ReadFile each, including when only their state is needed.
+/// Keep one leased window of the *flushed* prefix. Each record still goes
+/// through the length, checksum and state checks above. A random probe,
+/// a refused lease or an unsuccessful speculative read uses read_at.
+#[derive(Default)]
+struct RecordReader {
+    previous: Option<u64>,
+    retry: usize,
+    page: Option<Arc<RecordPage>>,
+}
+
+struct RecordPage {
+    used: AtomicU64,
+    buffer: Mutex<Option<RecordBuffer>>,
+}
+struct RecordBuffer {
+    offset: u64,
+    data: Vec<u8>,
+    _lease: Box<dyn std::any::Any + Send>,
+}
+
+// The log is Send and owned by the placeholder window. As for LastResort,
+// only a weak link to it is registered on the owning thread.
+struct EvictReader(std::sync::Weak<RecordPage>);
+impl crate::evict::Evict for EvictReader {
+    fn last_used(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |p| p.used.load(Ordering::Relaxed))
+    }
+    fn is_held(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|p| p.buffer.try_lock().map_or(true, |b| b.is_some()))
+    }
+    fn evict(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|p| p.buffer.try_lock().is_ok_and(|mut b| b.take().is_some()))
+    }
+}
+thread_local! {
+    static READERS:std::cell::RefCell<Vec<std::rc::Rc<EvictReader>>>=const {std::cell::RefCell::new(Vec::new())};
+}
+
+impl RecordReader {
+    fn obtain(&mut self) -> Option<Arc<RecordPage>> {
+        let crate::evict::CachePayment::Paid(lease) =
+            crate::evict::pay_for_cache(FILE_LOG_BUFFER as u64 + 512)
+        else {
+            return None;
+        };
+        let page = Arc::new(RecordPage {
+            used: AtomicU64::new(crate::evict::now()),
+            buffer: Mutex::new(Some(RecordBuffer {
+                offset: 0,
+                data: Vec::with_capacity(FILE_LOG_BUFFER),
+                _lease: lease,
+            })),
+        });
+        let holder = std::rc::Rc::new(EvictReader(Arc::downgrade(&page)));
+        crate::evict::register(&holder);
+        READERS.with(|owners| {
+            let mut owners = owners.borrow_mut();
+            owners.retain(|o| o.0.strong_count() != 0);
+            owners.push(holder);
+        });
+        Some(page)
+    }
+    fn read(&mut self, file: &File, flushed: u64, offset: u64, output: &mut [u8]) -> bool {
+        if output.is_empty()
+            || output.len() > FILE_LOG_BUFFER
+            || offset
+                .checked_add(output.len() as u64)
+                .is_none_or(|end| end > flushed)
+        {
+            return false;
+        }
+        let near = self.previous.replace(offset).is_some_and(|prior| {
+            offset >= prior && offset - prior <= (READ_RECORD_PROBE * 4) as u64
+        });
+        if self.page.is_none() {
+            if self.retry > 0 {
+                self.retry -= 1;
+                return false;
+            }
+            if !near {
+                return false;
+            }
+            self.page = self.obtain();
+        }
+        let access = self.page.as_ref().and_then(|page| {
+            let mut guard = page.buffer.try_lock().ok()?;
+            let buffer = guard.as_mut()?;
+            let hit = offset
+                .checked_sub(buffer.offset)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&start| {
+                    start
+                        .checked_add(output.len())
+                        .is_some_and(|end| end <= buffer.data.len())
+                });
+            let start = match hit {
+                Some(start) => start,
+                None if near => {
+                    let size = (flushed - offset).min(FILE_LOG_BUFFER as u64) as usize;
+                    buffer.data.resize(size, 0);
+                    if read_at(file, offset, &mut buffer.data).is_err() {
+                        buffer.data.clear();
+                        return Some(false);
+                    }
+                    buffer.offset = offset;
+                    0
+                }
+                None => return Some(false),
+            };
+            output.copy_from_slice(&buffer.data[start..start + output.len()]);
+            page.used.store(crate::evict::now(), Ordering::Relaxed);
+            Some(true)
+        });
+        if access.is_none() {
+            self.page = None;
+            self.retry = FILE_LOG_BUFFER / READ_RECORD_PROBE;
+        }
+        access.unwrap_or(false)
+    }
+}
+
+#[test]
+fn nearby_records_share_a_flushed_window_and_survive_eviction() {
+    use crate::evict::Evict;
+    let mut file = tempfile::tempfile().unwrap();
+    let mut input = vec![0u8; FILE_LOG_BUFFER * 2];
+    for (i, value) in input.iter_mut().enumerate() {
+        *value = (i % 251) as u8;
+    }
+    std::io::Write::write_all(&mut file, &input).unwrap();
+    let page = Arc::new(RecordPage {
+        used: AtomicU64::new(0),
+        buffer: Mutex::new(Some(RecordBuffer {
+            offset: 0,
+            data: Vec::with_capacity(FILE_LOG_BUFFER),
+            _lease: Box::new(()),
+        })),
+    });
+    let holder = EvictReader(Arc::downgrade(&page));
+    let mut reader = RecordReader {
+        previous: Some(0),
+        retry: 0,
+        page: Some(page.clone()),
+    };
+    let mut bytes = [0; READ_RECORD_PROBE];
+    for n in [1, 123, 1024, 1924] {
+        assert!(reader.read(&file, FILE_LOG_BUFFER as u64, n, &mut bytes));
+        assert_eq!(bytes, input[n as usize..n as usize + READ_RECORD_PROBE]);
+        assert_eq!(page.buffer.lock().unwrap().as_ref().unwrap().offset, 1);
+    }
+    assert!(!reader.read(
+        &file,
+        FILE_LOG_BUFFER as u64,
+        FILE_LOG_BUFFER as u64 - 1,
+        &mut bytes
+    ));
+    assert!(holder.evict());
+    assert!(!holder.is_held());
+    assert!(!reader.read(&file, input.len() as u64, 2000, &mut bytes));
+    read_at(&file, 2000, &mut bytes).unwrap();
+    assert_eq!(bytes, input[2000..2000 + READ_RECORD_PROBE]);
 }
 
 /// Closes the placeholder used longest ago that nothing holds, pins, has

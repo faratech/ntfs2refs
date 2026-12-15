@@ -15,6 +15,13 @@ read-only reopen, detachment and publication. A failed job has a nonzero
 `exit`. A clean exit alone cannot establish that a conversion completed,
 since declining a prompt is also a clean exit.
 
+The job counters give exact byte counts. In the accompanying text,
+`GiB` means 1,073,741,824 bytes and `GB` means 1,000,000,000 bytes.
+Logs through 0.0.7 labelled the binary sizes in `timing:`, `page-loads:`,
+`journal-preparation:` and `apply-writes:` as `GB`. Treat those entries as
+GiB when reading older logs. The working-storage and journal-class lines
+use decimal GB throughout.
+
 | Field | Interpretation |
 |---|---|
 | `active_seconds` | Elapsed time minus the time waiting for answers. Use this for matched comparisons. |

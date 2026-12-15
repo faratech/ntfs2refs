@@ -374,7 +374,7 @@ fn line(name: &str, seconds: f64, from: &[Row; COUNT], to: &[Row; COUNT]) -> Str
             nanos as f64 / 1e9
         ));
         if bytes > 0 {
-            text.push_str(&format!(" {:.2} GB", bytes as f64 / (1u64 << 30) as f64));
+            text.push_str(&format!(" {:.2} GiB", bytes as f64 / (1u64 << 30) as f64));
         }
     }
     text
@@ -507,7 +507,7 @@ fn page_loads_line(name: &str) -> Option<String> {
     let mut text = format!("page-loads: {name}");
     for (purpose, calls, bytes) in entries {
         text.push_str(&format!(
-            " | {} x{calls} {:.2} GB",
+            " | {} x{calls} {:.2} GiB",
             purpose_text(&purpose),
             bytes as f64 / (1u64 << 30) as f64
         ));
@@ -1242,7 +1242,7 @@ mod tests {
         let text = line("example", 2.0, &before, &after);
         assert!(text.starts_with("timing: example 2.0s"), "{text}");
         assert!(
-            text.contains("journal read-back") && text.contains("x1 3.00 GB"),
+            text.contains("journal read-back") && text.contains("x1 3.00 GiB"),
             "{text}"
         );
         assert!(!text.contains("freeze check"), "{text}");
@@ -1396,7 +1396,7 @@ mod tests {
         add_bytes(Point::DeviceReadServed, 1 << 30);
         let text = line("example", 1.0, &before, &snapshot());
         assert!(
-            text.contains("device bytes served 0.0s x0 1.00 GB"),
+            text.contains("device bytes served 0.0s x0 1.00 GiB"),
             "{text}"
         );
     }

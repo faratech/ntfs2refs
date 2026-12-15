@@ -986,13 +986,17 @@ fn take_walked_batch(
     Ok(())
 }
 
+fn stream_read_bytes(length: u64) -> u64 {
+    // Allow the one-byte EOF probe even for an empty stream.
+    length.clamp(1, 4 * 1024 * 1024)
+}
+
 /// The [`crate::content_digest`] of exactly `length` bytes, then confirmed EOF.
 /// Reads are at most 4 MiB; the buffer never exceeds the stream.
 fn hash_exact_stream(reader: &mut impl Read, length: u64) -> io::Result<String> {
-    const REQUEST: u64 = 4 * 1024 * 1024;
     let mut hash = crate::content_digest::Hasher::new();
     let mut remaining = length;
-    let mut buffer = vec![0u8; length.clamp(1, REQUEST) as usize];
+    let mut buffer = vec![0u8; stream_read_bytes(length) as usize];
     while remaining > 0 {
         let count = usize::try_from(remaining.min(buffer.len() as u64))
             .map_err(|_| invalid("stream read bound"))?;

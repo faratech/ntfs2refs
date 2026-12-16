@@ -9,6 +9,41 @@ pub(super) struct OwnedBacking {
     identity: ReferenceFileSnapshot,
 }
 
+fn freeze_unpublished_if_online(
+    attributes: u64,
+    freeze: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    match attributes {
+        0 => freeze(),
+        3 => Ok(()), // OFFLINE | READ_ONLY, already frozen by preparation.
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected unpublished shadow attributes {attributes:#x}, expected online and writable or frozen offline and read-only"
+            ),
+        )),
+    }
+}
+
+#[test]
+fn unpublished_retirement_only_freezes_an_online_writable_shadow() {
+    let mut calls = 0;
+    freeze_unpublished_if_online(0, || {
+        calls += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    freeze_unpublished_if_online(3, || panic!("already frozen")).unwrap();
+    for state in [1, 2, 4, 7, u64::MAX] {
+        let error = freeze_unpublished_if_online(state, || panic!("ambiguous state")).unwrap_err();
+        assert!(error.to_string().contains(&format!("{state:#x}")));
+    }
+    let error =
+        freeze_unpublished_if_online(0, || Err(io::Error::from_raw_os_error(32))).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+}
+
 fn ordinary(path: &Path) -> io::Result<()> {
     if !path.is_absolute()
         || path
@@ -176,24 +211,30 @@ impl ManagedShadow {
         receipt
     }
 
-    /// Retire a shadow that was built but never published: a diagnose run's.
-    /// Nothing depends on it. It is first frozen, as a finished shadow is, and
-    /// then retired through the same exact-identity path. Like that path this
-    /// cannot access a source disk or retire any journal or evidence file; a
-    /// failure leaves the shadow attached and says where it stopped.
+    /// A diagnosis or failed preparation may end before or after the
+    /// shadow was frozen. In both cases retirement rechecks the original
+    /// provider, the backing file and the exact frozen disk before detach.
     pub fn retire_unpublished(self) -> ShadowRetirementReceipt {
         let mut receipt = self.retirement_receipt("owned-shadow-unpublished-retirement");
-        receipt.phase = "freeze-unpublished-shadow";
+        receipt.phase = "inspect-unpublished-shadow";
         let mut events = Vec::new();
-        // Lock, dismount and persist OFFLINE|READ_ONLY on the shadow's own
-        // disk. Dropping the frozen owner does not bring it back online.
-        let result =
-            native::GeneralFrozenPartition::isolate(self._owned_binding.clone(), &mut events)
-                .map(drop)
-                .and_then(|()| {
-                    receipt.phase = "verify-owned-shadow";
-                    self.retire_owned(&mut receipt)
-                });
+        let result = (|| {
+            self.require_owned_route()?;
+            self._backing.observe()?;
+            let state = native::observe_general_disk_state_readonly(
+                self._owned_binding.clone(),
+                &mut events,
+            )?;
+            freeze_unpublished_if_online(state.disk_attributes, || {
+                receipt.phase = "freeze-unpublished-shadow";
+                // Dropping the frozen owner does not bring it back online.
+                native::GeneralFrozenPartition::isolate(self._owned_binding.clone(), &mut events)
+                    .map(drop)
+            })?;
+            drop(events);
+            receipt.phase = "verify-owned-shadow";
+            self.retire_owned(&mut receipt)
+        })();
         match result {
             Ok(()) => receipt.success = true,
             Err(error) => {
@@ -230,7 +271,7 @@ impl ManagedShadow {
         }
     }
 
-    fn retire_owned(self, receipt: &mut ShadowRetirementReceipt) -> io::Result<()> {
+    fn require_owned_route(&self) -> io::Result<()> {
         if self.binding != self._owned_binding
             || self.path != self._backing.path
             || self.virtual_disk_id != guid_text(&self._attachment.created.id)
@@ -241,7 +282,11 @@ impl ManagedShadow {
             ));
         }
         self._attachment.verify_provider()?;
-        require_path(&self._attachment)?;
+        require_path(&self._attachment)
+    }
+
+    fn retire_owned(self, receipt: &mut ShadowRetirementReceipt) -> io::Result<()> {
+        self.require_owned_route()?;
         let before_loaded = loaded(&self._attachment)?;
         receipt.provider_loaded_before_detach = Some(before_loaded);
         if !before_loaded {

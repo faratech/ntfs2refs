@@ -7937,8 +7937,8 @@ fn run_role_content_domain_accounted(
             _ => Rows::with_exact_capacity(input.len())?,
         };
         let in_blocks = result.in_blocks();
-        if let Some(admission) = resource_admission {
-            result.prepare_walk(input.len(), admission.budget.ram_bytes)?;
+        if let (Some(admission), Some(payer)) = (resource_admission, memory_accountant) {
+            result.prepare_walk(input.len(), admission.budget.ram_bytes, payer)?;
         }
         if let Some(memory) = &mut retained_memory {
             memory.observe_object_capacity(result.capacity())?;

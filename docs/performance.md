@@ -584,7 +584,7 @@ Two other changes reduce how much a lookup reads after eviction.
 The expected tree (`N2REXP01`) targets 64 KiB pages when the validated
 projection could pay for even one frame per record. A larger record
 still fits up to the existing maximum. The tree's semantic digest is
-independent of the grouping. The report (`N2RROW03`) can put each block's
+independent of the grouping. The report (`N2RROW04`) can put each block's
 file IDs and end record on separate pages from the much larger JSON rows.
 Both readers still validate the file, its page index and every loaded page.
 Use `page-loads:` to see the bytes processed by each reader. The count
@@ -649,6 +649,22 @@ writes completed blocks in order and retains the existing read window.
 The first refusal to create the file is logged. A temporary shortage of RAM
 or working space can be retried when a block closes or memory is reclaimed.
 An error writing an admitted file still stops the job.
+
+The read-only verification report can be larger than the earlier capture.
+In a 2 GiB guest the report reached its file allowance after 1,445,866
+objects. Keeping subsequent rows in RAM exhausted the available commit
+before the handoff (#481). For walks whose row slots exceed the RAM budget,
+the writer now requests a separate lease for a zlib encoder and one output
+page. It can retry at a block boundary if the lease was unavailable. It
+keeps a chunk raw whenever compression would not shrink it. A tight
+reservation measures the encoded records, including the unchanged identity
+records and page framing, before writing.
+
+The reader uses the original lengths in the writer's in-memory index and
+accepts only complete chunks with exactly those lengths. The file digest,
+page checks and independent identity lookups still apply. Only this
+process's temporary report uses the encoding. The journal and recovery
+file formats, scratch allowance and commit reserve are unchanged.
 
 The first object of each batch has a required reservation. Later objects in
 a paged walk use spare RAM. When even a second object does not fit, the next

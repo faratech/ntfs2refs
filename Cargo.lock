@@ -530,6 +530,7 @@ name = "n2r-win32"
 version = "0.0.7"
 dependencies = [
  "blake3",
+ "flate2",
  "hex",
  "serde",
  "serde_json",

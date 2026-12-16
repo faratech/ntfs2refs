@@ -192,7 +192,12 @@ impl SpillFile for ArenaSpillFile {
             if next > self.budget.max_file_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
-                    "report exceeds its pinned file allowance",
+                    format!(
+                        "extending {} from {} to {next} bytes would exceed the pinned report allowance of {} bytes",
+                        self.path().display(),
+                        self.written,
+                        self.budget.max_file_bytes,
+                    ),
                 ));
             }
             let mut growth = needed

@@ -133,6 +133,7 @@ struct State {
     // Writing or reading the file failed: every later use says so.
     failed: Option<String>,
     // Dropped after the rows and buffers they pay for.
+    codec: Option<Lease>,
     _leases: Vec<Lease>,
 }
 struct Block {
@@ -378,6 +379,11 @@ impl State {
             };
             self.writing = false;
             let summary = writer.finish()?;
+            // The encoder and its output page have been dropped. A reader
+            // needs only the decoder in addition to its usual JSON buffer.
+            if let Some(lease) = &mut self.codec {
+                lease.shrink_to(file::DECODER_BYTES)?;
+            }
             spill.close(&summary.sha256)?;
             crate::perf::add_call(crate::perf::Point::NativeReportSpill);
             crate::perf::add_bytes(crate::perf::Point::NativeReportSpill, summary.bytes);
@@ -583,6 +589,34 @@ impl Paged {
         self.touch();
         Ok(rows)
     }
+    // The verification walk can have more bytes per row than capture.
+    // Try before gathering the first batch and again at block boundaries
+    // if creating the file or funding its codec had to wait. Any earlier
+    // raw records stay readable. Never call the payer under the store lock.
+    fn fund_encoding<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        payer: &dyn ReportMemoryAccountant,
+    ) -> io::Result<MutexGuard<'a, State>> {
+        if !state.stream_blocks || state.codec.is_some() || !state.writing {
+            return Ok(state);
+        }
+        let FileState::Writing { writer, .. } = state.file.get()? else {
+            return Err(failed("missing report writer before encoding"));
+        };
+        let bytes = writer.encoding_workspace();
+        drop(state);
+        let lease = payer.reserve_if_room(bytes);
+        let mut state = self.lock()?;
+        state.check()?;
+        if let Ok(lease) = lease
+            && let FileState::Writing { writer, .. } = state.file.get()?
+        {
+            writer.enable_compression()?;
+            state.codec = Some(lease);
+        }
+        Ok(state)
+    }
     /// Closes the block that was being filled. Called with no lock held:
     /// the payer may ask this very store for memory back.
     fn close_block(
@@ -630,6 +664,7 @@ impl Paged {
         state.check()?;
         // Re-evaluate each new block even when earlier blocks already spilled.
         if !spare && state.writing {
+            let mut state = self.fund_encoding(state, payer)?;
             let written = state.write_held()?;
             let written = state.release_written(written);
             drop(state);
@@ -765,6 +800,7 @@ impl Rows {
                 refused: false,
                 reported_refusal: false,
                 failed: None,
+                codec: None,
                 _leases: vec![own],
             }),
             owner: std::thread::current().id(),
@@ -787,7 +823,12 @@ impl Rows {
     /// the query batches have yet to claim the remaining RAM. Its writer
     /// is covered by STORE_BYTES. Only an actual write failure poisons
     /// the store. A refused reservation still leaves the RAM path open.
-    pub(super) fn prepare_walk(&self, objects: usize, ram_bytes: u64) -> io::Result<()> {
+    pub(super) fn prepare_walk(
+        &self,
+        objects: usize,
+        ram_bytes: u64,
+        payer: &dyn ReportMemoryAccountant,
+    ) -> io::Result<()> {
         let Store::Paged(paged) = &self.store else {
             return Ok(());
         };
@@ -797,6 +838,7 @@ impl Rows {
             state.stream_blocks = true;
             let _ = state.make_file();
             state.check()?;
+            drop(paged.fund_encoding(state, payer)?);
         }
         Ok(())
     }
@@ -1432,6 +1474,13 @@ mod tests {
             self.held.fetch_add(bytes, Ordering::SeqCst);
             Ok(Box::new(Counted(Arc::clone(&self.held), bytes)))
         }
+        fn reserve_if_room(&self, bytes: u64) -> io::Result<Lease> {
+            if self.has_memory_to_spare() {
+                self.reserve(bytes)
+            } else {
+                Err(io::ErrorKind::OutOfMemory.into())
+            }
+        }
         fn has_memory_to_spare(&self) -> bool {
             self.spare.load(Ordering::SeqCst)
         }
@@ -1809,17 +1858,92 @@ mod tests {
         let mut walk = Walk::new();
         let count = BLOCK_ROWS * 2 + 13;
         let slots = count as u64 * std::mem::size_of::<ObjectReport>() as u64;
-        walk.rows.prepare_walk(count, slots).unwrap();
+        walk.rows.prepare_walk(count, slots, &walk.payer).unwrap();
         assert!(!walk.file(), "a walk that fits keeps the lazy file policy");
-        walk.rows.prepare_walk(count, slots - 1).unwrap();
+        walk.rows
+            .prepare_walk(count, slots - 1, &walk.payer)
+            .unwrap();
         assert!(walk.file());
+        let writing = walk.held();
+        assert!(writing > walk.own() + file::DECODER_BYTES);
         walk.add(BLOCK_ROWS);
-        assert_eq!(walk.held(), walk.own());
+        assert_eq!(walk.held(), writing);
         assert!(walk.rows.is_spilled());
         walk.add(count - BLOCK_ROWS);
         walk.finish();
         assert!(walk.payer.closed.load(Ordering::SeqCst));
+        assert_eq!(walk.held(), walk.own() + file::DECODER_BYTES);
+        assert_eq!(text(&walk.rows), walk.expected);
+    }
+
+    #[test]
+    fn an_oversized_walk_uses_its_wire_quota_without_retaining_a_growing_suffix() {
+        let count = 4 * BLOCK_ROWS;
+        // Enough for the encoded blocks including all the identity records,
+        // but less than the first block of uncompressed JSON.
+        let quota = BLOCK_ROWS as u64 * serde_json::to_vec(&row("object-0")).unwrap().len() as u64;
+        let mut walk = Walk::new();
+        walk.rows = Rows::paged(
+            &walk.payer,
+            Box::new(Source {
+                path: walk.payer.directory.join("rows.pages"),
+                closed: Arc::clone(&walk.payer.closed),
+                quota: Arc::new(AtomicU64::new(quota)),
+            }),
+        )
+        .unwrap();
+        walk.rows.prepare_walk(count, 1, &walk.payer).unwrap();
+        let writing = walk.held();
+        for block in 1..=4 {
+            walk.add(BLOCK_ROWS);
+            assert_eq!(walk.inner().lock().unwrap().written_blocks, block);
+            assert_eq!(walk.held(), writing);
+        }
+        assert!(
+            walk.expected[..BLOCK_ROWS]
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                > quota as usize
+        );
+        walk.finish();
+        assert!(
+            std::fs::metadata(walk.payer.directory.join("rows.pages"))
+                .unwrap()
+                .len()
+                <= quota
+        );
+        assert_eq!(text(&walk.rows), walk.expected);
+        drop(walk.rows);
+        assert_eq!(walk.payer.held.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_oversized_walk_can_still_spill_raw_chunks_without_a_codec_lease() {
+        let mut walk = Walk::new();
+        walk.payer.spare.store(false, Ordering::SeqCst);
+        walk.rows.prepare_walk(BLOCK_ROWS, 1, &walk.payer).unwrap();
+        walk.add(BLOCK_ROWS);
+        walk.finish();
         assert_eq!(walk.held(), walk.own());
+        assert_eq!(walk.inner().lock().unwrap().written_blocks, 1);
+        assert_eq!(text(&walk.rows), walk.expected);
+    }
+
+    #[test]
+    fn a_returned_codec_lease_can_follow_an_uncompressed_block() {
+        let mut walk = Walk::new();
+        walk.payer.spare.store(false, Ordering::SeqCst);
+        walk.rows
+            .prepare_walk(2 * BLOCK_ROWS, 1, &walk.payer)
+            .unwrap();
+        walk.add(BLOCK_ROWS);
+        assert_eq!(walk.held(), walk.own());
+        walk.payer.spare.store(true, Ordering::SeqCst);
+        walk.add(BLOCK_ROWS);
+        walk.finish();
+        assert_eq!(walk.held(), walk.own() + file::DECODER_BYTES);
+        assert_eq!(walk.inner().lock().unwrap().written_blocks, 2);
         assert_eq!(text(&walk.rows), walk.expected);
     }
 
@@ -1835,7 +1959,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let err = walk.rows.prepare_walk(1, 0).unwrap_err();
+        let err = walk.rows.prepare_walk(1, 0, &walk.payer).unwrap_err();
         assert!(err.to_string().contains("test scratch quota exhausted"));
         assert!(walk.inner().lock().unwrap().check().is_err());
         assert!(!walk.inner().give_up());

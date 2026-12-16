@@ -593,6 +593,106 @@ impl SortedRecordStore {
         }
         Ok(None)
     }
+
+    /// First ordinal with a key strictly greater than the argument. The
+    /// directory was checked for strict ordering when this store opened.
+    /// A physical lookup can include every tie by using an all-ones suffix.
+    pub(crate) fn upper_bound(&self, key: [u8; 16]) -> Result<u64> {
+        if self.is_empty() {
+            return Ok(0);
+        }
+        if let Some(cache) = self.directory_cache.as_ref().and_then(|cache| cache.get()) {
+            ensure!(
+                cache.bytes.len() as u64 == self.directory.byte_len(),
+                "resident record index differs from complete directory length"
+            );
+            return self
+                .upper_bound_in_window(key, 0, &cache.bytes)?
+                .context("complete directory missing upper bound");
+        }
+        // Successive positions in a capture usually belong to the same
+        // directory page. Borrow it without displacing either reader slot.
+        if let Some(at) = self
+            .directory
+            .with_recent_chunks(|offset, bytes| self.upper_bound_in_window(key, offset, bytes))?
+        {
+            return Ok(at);
+        }
+        let first = if let Some(sparse) = self.sparse_keys.as_ref().and_then(|s| s.get()) {
+            ensure!(
+                sparse.keys.len() as u64 == self.len().div_ceil(SPARSE_STRIDE),
+                "sparse record index length differs"
+            );
+            let next = sparse.keys.partition_point(|entry| *entry <= key);
+            Some(next.saturating_sub(1) as u64 * SPARSE_STRIDE)
+        } else {
+            None
+        };
+        if let Some(first) = first {
+            // Include the next block's first entry so even a boundary
+            // answer is justified by the directory itself. No cache
+            // borrow may survive the read.
+            let count = (self.len() - first).min(SPARSE_STRIDE + 1);
+            let mut block = [0u8; ((SPARSE_STRIDE + 1) * DIRECTORY_BYTES) as usize];
+            let bytes = &mut block[..(count * DIRECTORY_BYTES) as usize];
+            let offset = first
+                .checked_mul(DIRECTORY_BYTES)
+                .context("record index overflow")?;
+            self.directory.read_exact_at(offset, bytes)?;
+            return self
+                .upper_bound_in_window(key, offset, bytes)?
+                .context("sparse record index does not bracket the requested key");
+        }
+        // Neither hint is required. Every probe in the cold search
+        // still goes through entry(), including split directory entries.
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.key(mid)? <= key {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(low)
+    }
+
+    /// Use only whole entries. At a partial edge there is no evidence
+    /// about the neighbouring key, so decline and let the reader fetch it.
+    fn upper_bound_in_window(
+        &self,
+        key: [u8; 16],
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<Option<u64>> {
+        let first = offset.div_ceil(DIRECTORY_BYTES);
+        let skip = (DIRECTORY_BYTES - offset % DIRECTORY_BYTES) % DIRECTORY_BYTES;
+        let aligned = bytes.get(skip as usize..).unwrap_or_default();
+        let (entries, _) = aligned.as_chunks::<{ DIRECTORY_BYTES as usize }>();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let end = first
+            .checked_add(entries.len() as u64)
+            .filter(|&end| end <= self.len())
+            .context("record index window outside the directory")?;
+        if (first != 0 && self.decode_entry(&entries[0])?.0 > key)
+            || (end != self.len() && self.decode_entry(&entries[entries.len() - 1])?.0 <= key)
+        {
+            return Ok(None);
+        }
+        let (mut low, mut high) = (0, entries.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.decode_entry(&entries[mid])?.0 <= key {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(Some(first + low as u64))
+    }
+
     /// [`Self::find_ordinal`] through the sparse keys: the block of
     /// [`SPARSE_STRIDE`] records the key would lie in, read with one request
     /// and searched in memory, each entry looked at held to the same checks
@@ -662,6 +762,120 @@ impl SortedRecordStore {
 mod tests {
     use super::*;
     use crate::ntfs_inspect::SourceMetadataBudget;
+
+    #[test]
+    fn offset_bounds_match_the_ordered_keys_with_every_cache_state() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 256 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let mut writer =
+            SortedRecordWriter::new(&root.path().join("routes"), *b"N2RROUT1", &scratch).unwrap();
+        // Repeated offsets straddle sparse blocks. Probe both individual
+        // ordinals and every tie at that offset, including the last key.
+        let pair = |a: u64, b: u64| ((u128::from(a) << 64) | u128::from(b)).to_be_bytes();
+        let mut keys = Vec::new();
+        for i in 0..4098 {
+            keys.push(pair(2 + 7 * (i / 3), i));
+        }
+        keys.push([u8::MAX; 16]);
+        for (i, key) in keys.iter().enumerate() {
+            writer.push(*key, &i).unwrap();
+        }
+        let pin = writer.finish().unwrap();
+        let mut store = SortedRecordStore::open(&pin, &scratch).unwrap();
+        let check = |store: &SortedRecordStore| {
+            for key in [
+                [0; 16],
+                pair(2, 0),
+                pair(2, u64::MAX),
+                pair(u64::MAX, 0),
+                [u8::MAX; 16],
+            ] {
+                let expected = keys.partition_point(|k| *k <= key);
+                assert_eq!(store.upper_bound(key).unwrap(), expected as u64);
+            }
+            for i in (0..4098).rev().step_by(19) {
+                let start = 2 + 7 * (i / 3);
+                for key in [pair(start, i), pair(start, u64::MAX), pair(start + 1, 0)] {
+                    let expected = keys.partition_point(|k| *k <= key);
+                    assert_eq!(store.upper_bound(key).unwrap(), expected as u64);
+                }
+            }
+        };
+        let cache = store.directory_cache.as_ref().unwrap();
+        assert!(cache.is_held());
+        check(&store);
+        {
+            let mut resident = cache.get_mut().unwrap();
+            let data = &mut resident.bytes;
+            // Both edge entries are split. Only complete neighbours can
+            // establish a boundary inside this slice.
+            let slice = &data[5..(DIRECTORY_BYTES as usize * 5 - 1)];
+            assert_eq!(
+                store.upper_bound_in_window(keys[0], 5, slice).unwrap(),
+                None
+            );
+            assert_eq!(
+                store.upper_bound_in_window(keys[2], 5, slice).unwrap(),
+                Some(3)
+            );
+            assert_eq!(
+                store.upper_bound_in_window(keys[3], 5, slice).unwrap(),
+                None
+            );
+            let length = (keys.len() / 2) * DIRECTORY_BYTES as usize + 24;
+            data[length..length + 8].fill(0);
+        }
+        assert!(store.upper_bound(keys[1]).is_err());
+        cache.clear();
+        assert!(store.sparse_keys.as_ref().unwrap().is_held());
+        check(&store);
+        store.directory.clear_resident_cache();
+        let _pressure = scratch.lease_ram(56 << 20).unwrap();
+        while n2r_win32::evict::evict_oldest() {}
+        assert!(!store.sparse_keys.as_ref().unwrap().is_held());
+        assert!(!store.directory.is_held_in_memory());
+        check(&store);
+
+        // The answers below have both neighbours on a single page.
+        // Warming that page must suffice, even with no optional index.
+        let chunk = u64::from(pin.directory.chunk_bytes);
+        assert_ne!(chunk % DIRECTORY_BYTES, 0);
+        let first = (chunk * 2).div_ceil(DIRECTORY_BYTES);
+        let end = chunk * 3 / DIRECTORY_BYTES;
+        assert!(first + 2 < end && end < store.len());
+        store.key(first).unwrap();
+        let loaded = store.directory.chunk_decodes();
+        for i in first..end - 1 {
+            assert_eq!(store.upper_bound(keys[i as usize]).unwrap(), i + 1);
+        }
+        assert_eq!(store.directory.chunk_decodes(), loaded);
+        store.revalidate().unwrap();
+    }
+
+    #[test]
+    fn an_empty_directory_has_only_the_zero_insertion_point() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let writer =
+            SortedRecordWriter::new(&root.path().join("empty"), *b"N2RALPH1", &scratch).unwrap();
+        let store = SortedRecordStore::open(&writer.finish().unwrap(), &scratch).unwrap();
+        assert_eq!(store.upper_bound([0; 16]).unwrap(), 0);
+        assert_eq!(store.upper_bound([u8::MAX; 16]).unwrap(), 0);
+    }
 
     #[test]
     fn resident_lookup_borrows_once_and_checks_every_probed_range() {

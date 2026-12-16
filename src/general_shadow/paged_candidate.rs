@@ -361,17 +361,7 @@ impl<'observation> PagedPayloadRoutes<'observation> {
         // One decoded route is kept at a time: the one that was kept goes,
         // with its lease, before another is decoded.
         self.located.borrow_mut().take();
-        let (mut low, mut high) = (0u64, self.store.len());
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let key = self.store.key(middle)?;
-            let start = u64::from_be_bytes(key[..8].try_into()?);
-            if start <= position {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
+        let low = self.store.upper_bound(route_key(position, u64::MAX))?;
         // Where the gap that holds `position` begins, when no route does.
         let mut gap = 0;
         if low > 0 {

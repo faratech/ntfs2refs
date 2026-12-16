@@ -131,20 +131,12 @@ fn first_ending_after(
     cluster: u64,
     domain: u64,
 ) -> Result<(u64, Option<(u64, u64)>)> {
-    let (mut low, mut high) = (0, store.len());
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let first_cluster = u64::from_be_bytes(store.key(mid)?[..8].try_into()?);
-        // A beginning that does not fit sixty-four bits is after any offset.
-        if first_cluster
-            .checked_mul(cluster)
-            .is_some_and(|start| start <= offset)
-        {
-            low = mid + 1
-        } else {
-            high = mid
-        }
-    }
+    // For a positive cluster size, start * cluster <= offset is
+    // equivalent to start <= offset / cluster even at the u64 boundary.
+    let lcn = offset
+        .checked_div(cluster)
+        .context("zero allocation cluster size")?;
+    let low = store.upper_bound(key(lcn, u64::MAX))?;
     // `low` is the first interval that begins after `offset`. The one before
     // it comes with its bytes, which the caller would decode again.
     if low > 0 {

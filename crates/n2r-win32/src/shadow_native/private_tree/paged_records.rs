@@ -50,6 +50,13 @@ struct CachedPage {
     bytes: Vec<u8>,
 }
 
+/// A known number of records prepaid in working storage. The digest of
+/// each page stays in the process that wrote it, under the store's lease.
+struct Checked {
+    records: u64,
+    pages: Vec<blake3::Hash>,
+}
+
 pub(super) struct RecordFile {
     file: Option<File>,
     spill: Option<Box<dyn SpillFile>>,
@@ -60,6 +67,7 @@ pub(super) struct RecordFile {
     flushed: u64,
     buffer: Vec<u8>,
     cache: Mutex<Cache>,
+    checked: Option<Checked>,
     _lease: Option<Box<dyn ReportMemoryLease>>,
 }
 
@@ -105,8 +113,56 @@ impl RecordFile {
             flushed: 0,
             buffer: Vec::new(),
             cache: Mutex::new(Cache::default()),
+            checked: None,
             _lease: lease,
         })
+    }
+
+    fn checked_pages(record: usize, count: usize) -> io::Result<usize> {
+        if record == 0 || record > PAGE_BYTES {
+            return Err(invalid("checked record width differs"));
+        }
+        Ok(count.div_ceil(PAGE_BYTES / record))
+    }
+
+    pub(super) fn checked_memory(record: usize, count: usize) -> io::Result<u64> {
+        (Self::checked_pages(record, count)? as u64)
+            .checked_mul(std::mem::size_of::<blake3::Hash>() as u64)
+            .and_then(|bytes| STORE_BYTES.checked_add(bytes))
+            .ok_or_else(|| invalid("checked record page index overflow"))
+    }
+
+    /// Reserve every byte of a fixed store before the first record is
+    /// transferred. Failing to fund it leaves the caller free to use RAM.
+    pub(super) fn create_checked(
+        source: &dyn SpillSource,
+        record: usize,
+        count: usize,
+        what: &'static str,
+        payer: &dyn ReportMemoryAccountant,
+    ) -> io::Result<Self> {
+        let total = (record as u64)
+            .checked_mul(count as u64)
+            .ok_or_else(|| invalid("checked record file length overflow"))?;
+        let lease = payer.reserve(Self::checked_memory(record, count)?)?;
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(Self::checked_pages(record, count)?)
+            .map_err(io::Error::other)?;
+        let mut store = Self::create(source, record, what, None)?;
+        let spill = store
+            .spill
+            .as_mut()
+            .ok_or_else(|| invalid("checked store lost its file permit"))?;
+        spill
+            .extend(total)
+            .map_err(|error| storage_error(what, error))?;
+        store.checked = Some(Checked {
+            records: count as u64,
+            pages,
+        });
+        store._lease = Some(lease);
+        Ok(store)
     }
 
     /// Records in the store.
@@ -123,6 +179,13 @@ impl RecordFile {
     pub(super) fn push(&mut self, record: &[u8]) -> io::Result<()> {
         if record.len() != self.record {
             return Err(invalid("paged record size differs"));
+        }
+        if let Some(checked) = &self.checked
+            && (self.len() >= checked.records || !self.flushed.is_multiple_of(self.page_records()))
+        {
+            return Err(invalid(
+                "checked record exceeds its prepaid file or follows a partial page",
+            ));
         }
         if self.buffer.capacity() == 0 {
             self.buffer
@@ -145,7 +208,14 @@ impl RecordFile {
             .file
             .as_ref()
             .ok_or_else(|| invalid("paged store closed"))?;
-        if let Some(spill) = self.spill.as_mut() {
+        if let Some(checked) = &self.checked {
+            if checked.pages.len() >= checked.pages.capacity()
+                || checked.pages.len() as u64 != self.flushed / self.page_records()
+                || self.len() > checked.records
+            {
+                return Err(invalid("checked page exceeds its record reservation"));
+            }
+        } else if let Some(spill) = self.spill.as_mut() {
             spill
                 .extend(self.buffer.len() as u64)
                 .map_err(|error| storage_error(self.what, error))?;
@@ -155,6 +225,9 @@ impl RecordFile {
             .checked_mul(self.record as u64)
             .ok_or_else(|| invalid("paged store offset overflow"))?;
         write_at(file, offset, &self.buffer).map_err(|error| storage_error(self.what, error))?;
+        if let Some(checked) = &mut self.checked {
+            checked.pages.push(blake3::hash(&self.buffer));
+        }
         self.flushed += (self.buffer.len() / self.record) as u64;
         self.buffer.clear();
         // A page read before this write may have been the file's last, and
@@ -202,7 +275,7 @@ impl RecordFile {
         let mut at = first;
         let in_file = end.min(self.flushed);
         if at < in_file {
-            if cached {
+            if cached || self.checked.is_some() {
                 let page_records = self.page_records();
                 let mut cache = self
                     .cache
@@ -303,6 +376,17 @@ impl RecordFile {
         };
         bytes.resize(want, 0);
         read_at(file, first * self.record as u64, &mut bytes)?;
+        if let Some(checked) = &self.checked
+            && checked.pages.get(number as usize) != Some(&blake3::hash(&bytes))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} page {number} differs from its written digest",
+                    self.what
+                ),
+            ));
+        }
         cache.pages.push(CachedPage {
             number,
             used: clock,
@@ -522,6 +606,31 @@ pub(super) mod test_storage {
         assert_eq!(value(&out, 0), count - 1);
         drop(store);
         assert_eq!(directory.closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn checked_pages_reject_changed_identities_before_lending_any_bytes() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let directory = Directory::new("checked-records");
+        let payer = Counted::with_limit(STORE_BYTES + 1024);
+        let mut store =
+            RecordFile::create_checked(&directory, 28, 7, "file identities", &payer).unwrap();
+        for n in 0..7 {
+            store.push(&[n; 28]).unwrap();
+        }
+        assert!(store.push(&[8; 28]).is_err());
+        store.flush().unwrap();
+        write_at(store.file.as_ref().unwrap(), 11, &[1, 2, 3]).unwrap();
+        let error = store
+            .with_page(0, |_, _, _| panic!("corrupt page lent"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("file identities page 0"));
+        let mut bytes = Vec::new();
+        assert!(store.read_direct(0, 1, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+        drop(store);
+        assert_eq!(payer.held(), 0);
     }
 
     #[test]

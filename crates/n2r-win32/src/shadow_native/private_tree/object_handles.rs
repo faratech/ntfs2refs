@@ -32,6 +32,8 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+mod index;
+
 /// A handle on an object, borrowed from its holder or shared with the
 /// window that opened it (which does not close it while it is held).
 pub(in crate::shadow_native) enum HandleRef<'a> {
@@ -122,7 +124,7 @@ impl HandleSource for MetadataHandles<'_> {
         if let Some(file) = self.anchors.get(&index) {
             return Ok(Some(info(file, 18, 24)?));
         }
-        Ok(self.files.identity(index))
+        self.files.identity(index)
     }
 }
 
@@ -238,7 +240,7 @@ pub(in crate::shadow_native) fn narrows_file_handles() -> bool {
 /// The handles of file objects with metadata rights, a window of them open.
 pub(in crate::shadow_native) struct WindowedHandles {
     // In object order: each object's identity.
-    entries: Vec<Entry>,
+    entries: index::Index,
     // Handles taken and opened again with metadata rights alone
     // (`METADATA_FILE_ACCESS`) rather than `METADATA_WRITE_ACCESS`.
     narrow: bool,
@@ -247,7 +249,6 @@ pub(in crate::shadow_native) struct WindowedHandles {
     volume: Option<File>,
     limit: usize,
     window: Arc<Mutex<Window>>,
-    _memory: Option<Box<dyn report_memory::ReportMemoryLease>>,
 }
 
 impl WindowedHandles {
@@ -263,15 +264,21 @@ impl WindowedHandles {
         payer: Option<&dyn report_memory::ReportMemoryAccountant>,
         narrow: bool,
     ) -> io::Result<Self> {
-        let bytes = (objects as u64)
-            .checked_mul(std::mem::size_of::<Entry>() as u64)
-            .and_then(|n| n.checked_add(65536))
-            .ok_or_else(|| invalid("metadata handle index RAM overflow"))?;
-        let memory = payer.map(|payer| payer.reserve(bytes)).transpose()?;
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(objects)
-            .map_err(io::Error::other)?;
+        Self::with_domain(objects, None, volume, limit, payer, narrow)
+    }
+
+    /// Only the fresh constructor can promise ordered insertion and a
+    /// known object domain. Recovery retains its parent-first ordering.
+    pub(super) fn with_domain(
+        objects: usize,
+        domain: Option<usize>,
+        volume: Option<File>,
+        limit: usize,
+        payer: Option<&dyn report_memory::ReportMemoryAccountant>,
+        narrow: bool,
+    ) -> io::Result<Self> {
+        let source = domain.and_then(|_| payer.and_then(|p| p.spill_source()));
+        let entries = index::Index::new(objects, domain, payer, source.as_deref())?;
         Ok(Self {
             entries,
             narrow,
@@ -282,7 +289,6 @@ impl WindowedHandles {
             },
             volume,
             window: Arc::new(Mutex::new(Window::default())),
-            _memory: memory,
         })
     }
 
@@ -297,7 +303,7 @@ impl WindowedHandles {
         pins: Pins,
         payer: &dyn report_memory::ReportMemoryAccountant,
     ) -> io::Result<Option<std::rc::Rc<ExtraWindow>>> {
-        if self.volume.is_none() || !self.entries.is_empty() {
+        if self.volume.is_none() || self.len() != 0 {
             return Err(invalid(
                 "metadata handle funding needs a fresh reopenable window",
             ));
@@ -372,18 +378,20 @@ impl WindowedHandles {
             .filter_map(|(handle, _)| Arc::into_inner(handle))
     }
     fn position(&self, index: usize) -> Option<usize> {
-        let index = u32::try_from(index).ok()?;
-        self.entries
-            .binary_search_by_key(&index, |entry| entry.index)
-            .ok()
+        self.entries.position(index)
     }
     pub(in crate::shadow_native) fn contains(&self, index: usize) -> bool {
         self.position(index).is_some()
     }
     /// The identity recorded for object `index` when its handle was taken.
-    pub(in crate::shadow_native) fn identity(&self, index: usize) -> Option<Vec<u8>> {
+    pub(in crate::shadow_native) fn identity(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
         self.position(index)
-            .map(|position| self.entries[position].identity.to_vec())
+            .map(|position| {
+                self.entries
+                    .identity_at(index, position)
+                    .map(|id| id.to_vec())
+            })
+            .transpose()
     }
 
     /// Adds the handle of object `index`, taken with metadata rights; the
@@ -398,9 +406,6 @@ impl WindowedHandles {
     ) -> io::Result<()> {
         let object = u32::try_from(index)
             .map_err(|_| invalid("metadata handle object index exceeds 32 bits"))?;
-        if self.entries.last().is_some_and(|last| last.index >= object) {
-            return Err(invalid("duplicate canonical metadata handle"));
-        }
         self.push(object, index, handle, Some(identity))
     }
 
@@ -419,15 +424,7 @@ impl WindowedHandles {
 
     /// Puts the objects in order; refuses an object added twice.
     pub(in crate::shadow_native) fn finish(&mut self) -> io::Result<()> {
-        self.entries.sort_unstable_by_key(|entry| entry.index);
-        if self
-            .entries
-            .windows(2)
-            .any(|pair| pair[0].index == pair[1].index)
-        {
-            return Err(invalid("duplicate canonical metadata handle"));
-        }
-        Ok(())
+        self.entries.finish()
     }
 
     fn push(
@@ -437,19 +434,20 @@ impl WindowedHandles {
         handle: File,
         identity: Option<[u8; 24]>,
     ) -> io::Result<()> {
+        let ordered = identity.is_some();
         let identity: [u8; 24] = match identity {
             Some(identity) => identity,
             None => info(&handle, 18, 24)?
                 .try_into()
                 .map_err(|_| invalid("metadata handle identity has another length"))?,
         };
-        if self.entries.len() == self.entries.capacity() {
-            return Err(invalid("metadata handle index exceeds its reservation"));
-        }
-        self.entries.push(Entry {
-            index: object,
-            identity,
-        });
+        self.entries.push(
+            Entry {
+                index: object,
+                identity,
+            },
+            ordered,
+        )?;
         let narrow = self.narrow;
         let mut window = self.window.lock().map_err(|_| poisoned())?;
         Self::admit(&mut window, self.limit, index, Arc::new(handle))?;
@@ -510,7 +508,8 @@ impl WindowedHandles {
             }
         }
         // Opened outside the lock: helpers of a pass open theirs at once.
-        let (file, reduced) = self.reopen(index, &self.entries[position].identity, false)?;
+        let identity = self.entries.identity_at(index, position)?;
+        let (file, reduced) = self.reopen(index, &identity, false)?;
         let file = Arc::new(file);
         let mut window = self.window.lock().map_err(|_| poisoned())?;
         if let Some((open, _)) = window.open.get(&index) {
@@ -549,6 +548,12 @@ impl WindowedHandles {
         if !reduced {
             return Ok(Some(handle));
         }
+        // Authenticate the recorded identity before changing attributes or
+        // giving up the read-only handle.
+        let position = self
+            .position(index)
+            .ok_or_else(|| invalid("held metadata handle has no recorded position"))?;
+        let identity = self.entries.identity_at(index, position)?;
         let failed = |phase: &str, error: io::Error| {
             io::Error::new(
                 error.kind(),
@@ -601,10 +606,7 @@ impl WindowedHandles {
             }
             window.reduced.remove(&index);
         }
-        let Some(position) = self.position(index) else {
-            return Ok(None);
-        };
-        let (file, reduced) = self.reopen(index, &self.entries[position].identity, true)?;
+        let (file, reduced) = self.reopen(index, &identity, true)?;
         if reduced {
             return Err(invalid(&format!(
                 "metadata handle of object {index} still lacks write access with READONLY cleared"
@@ -777,7 +779,7 @@ impl HandleSource for WindowedHandles {
         WindowedHandles::held_writable(self, index)
     }
     fn recorded_identity(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.identity(index))
+        self.identity(index)
     }
 }
 
@@ -830,7 +832,7 @@ mod tests {
             assert!(window.open.contains_key(&0) && window.open.contains_key(&(count - 1)));
             assert!(!window.open.contains_key(&1));
         }
-        assert_eq!(files.identity(1).unwrap(), [1; 24]);
+        assert_eq!(files.identity(1).unwrap().unwrap(), [1; 24]);
         drop(held);
         drop(files);
         assert_eq!(payer.held(), 0);

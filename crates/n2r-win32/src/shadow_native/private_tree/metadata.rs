@@ -584,13 +584,23 @@ fn complete_domain_body(
         None
     };
     let handle_payer = tree.memory.as_ref().map(|memory| memory.payer());
-    let mut metadata_files = super::object_handles::WindowedHandles::new(
+    let mut metadata_files = super::object_handles::WindowedHandles::with_domain(
         file_objects,
+        tree.recovery_origin.is_none().then_some(input.len()),
         reopen_volume,
         handle_limit.unwrap_or(usize::MAX),
         handle_payer.as_deref(),
         narrow,
-    )?;
+    )
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "preparing metadata handles for {file_objects} files on shadow volume {}: {error}",
+                tree.pair.shadow.volume_guid
+            ),
+        )
+    })?;
     let _extra_handles = match (tree.metadata_resource_admission, check_payer.as_deref()) {
         (Some(admission), Some(payer)) => {
             let projected = if admission.schema_version == 3 {
@@ -794,6 +804,14 @@ fn complete_domain_body(
         done += count;
         stream_progress(3, done, total);
     }
+    let files = tree
+        .metadata_files
+        .as_mut()
+        .ok_or_else(|| invalid("metadata file handles absent"))?;
+    if files.len() != file_objects {
+        return Err(invalid("metadata file handle transfer count differs"));
+    }
+    files.finish()?;
     tree.files.clear()?;
     stream_progress(1, total, total);
     stream_progress(3, total, total);

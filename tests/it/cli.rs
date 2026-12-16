@@ -29,6 +29,7 @@ fn standalone_image_requires_an_explicit_partition_and_new_destination() {
         vec!["--partition", "0", "--check"],
         vec!["--partition", "1", "--drive", "D", "--check"],
         vec!["--partition", "1", "--check", "--diagnose"],
+        vec!["--partition", "1", "--check", "--windows-boot-volume"],
         vec!["--partition", "1", "--diagnose", "--minimize-scratch"],
         vec!["--partition", "1", "--yes", "--output", r"C:\out.vhdx"],
         vec!["--partition", "1", "--check", "--recover", r"C:\run"],
@@ -36,6 +37,30 @@ fn standalone_image_requires_an_explicit_partition_and_new_destination() {
         let mut args = vec!["vhdx", "--input", r"C:\sample.vhdx"];
         args.extend(invalid);
         assert_eq!(cli(&args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn standalone_data_check_and_windows_diagnosis_need_no_output() {
+    use clap::{Args, FromArgMatches};
+    use ntfs2refs::drive_cli::image::ImageArgs;
+
+    for (flags, route) in [
+        (&["--check"][..], "vhdx-check"),
+        (
+            &["--windows-boot-volume", "--diagnose"][..],
+            "vhdx-diagnose",
+        ),
+    ] {
+        let mut args = vec!["vhdx", "--input", r"C:\sample.vhdx", "--partition", "3"];
+        args.extend_from_slice(flags);
+        let matches = ImageArgs::augment_args(clap::Command::new("vhdx"))
+            .try_get_matches_from(args)
+            .unwrap();
+        assert_eq!(
+            ImageArgs::from_arg_matches(&matches).unwrap().route(),
+            route
+        );
     }
 }
 

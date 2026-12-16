@@ -28,8 +28,11 @@ pub struct ImageArgs {
     /// The selected volume contains an offline Windows installation.
     #[arg(long)]
     windows_boot_volume: bool,
-    /// Read the input and report conversion requirements. Publish nothing.
-    #[arg(long, conflicts_with_all = ["diagnose", "compare_listing", "minimize_scratch", "yes"])]
+    /// Report requirements for a data partition without publishing an image.
+    /// For an offline Windows installation use --windows-boot-volume --diagnose.
+    #[arg(long, conflicts_with_all = [
+        "windows_boot_volume", "diagnose", "compare_listing", "minimize_scratch", "yes",
+    ])]
     check: bool,
     /// Rehearse on private storage. Publish nothing and never alter the input.
     #[arg(long, conflicts_with_all = ["compare_listing", "minimize_scratch"])]

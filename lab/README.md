@@ -885,6 +885,11 @@ The test waits for the disk to be offline and the letter to disappear,
 then verifies that the same disk, partition and
 healthy ReFS volume returned before reading the sample again.
 
+Even on a successful single-volume test, `acceptance.json` keeps each
+System event evaluated by the use test in `storage_events`. The record
+includes the original XML, event record number, UTC time and whether the
+test classified it as a planned removal.
+
 For ReFS event 135 the use test accepts device removal only when the
 event XML names the test drive and reports `FailureReason=0xc000000e`
 during a single completed remount. Read the matching Operational event

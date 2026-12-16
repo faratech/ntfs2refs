@@ -100,6 +100,37 @@ if ((Test-PlannedReFSRemoval $row 'V:' @()) -or (Test-PlannedReFSRemoval $row 'V
     (Test-PlannedReFSRemoval $row 'V:' @($unfinished)) -or (Test-PlannedReFSRemoval $row 'V:' @($reversed))) {
     throw 'Excused an event without a unique completed remount'
 }
+# Exercise the guest event step with a synthetic System log, including
+# the evidence retained when a single-volume use test passed.
+& {
+    $step = @($ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Step' -and
+            $n.CommandElements[1].Value -eq 'ReFS events'
+    }, $true))
+    if ($step.Count -ne 1) { throw 'Expected one guest event step' }
+    $body = $step[0].CommandElements[2].ScriptBlock.GetScriptBlock()
+    $drive = 'V:'; $started = $stamp.AddSeconds(-2); $mounts = @($cycle)
+    $accepted = $row.PSObject.Copy()
+    $accepted | Add-Member -NotePropertyName Level -NotePropertyValue 2
+    $accepted | Add-Member -NotePropertyName RecordId -NotePropertyValue 120
+    $other = $accepted.PSObject.Copy()
+    $other.Id = 51; $other.Level = 3; $other.ProviderName = 'disk'; $other.RecordId = 121
+    $other.Data = '<Event><System><EventID>51</EventID></System></Event>'
+    function Get-WinEvent { [CmdletBinding()]param($FilterHashtable) $accepted; $other }
+    $storageEvents = New-Object System.Collections.Generic.List[object]
+    $null = & $body
+    $receipt = [pscustomobject]@{ storage_events=$storageEvents } | ConvertTo-Json -Depth 4 -Compress | ConvertFrom-Json
+    $saved = $receipt.storage_events
+    if ($saved.Count -ne 2 -or $saved[0].record -ne 120 -or !$saved[0].planned_removal -or
+        $saved[0].xml -cne $xml -or $saved[1].id -ne 51 -or $saved[1].planned_removal -or
+        $saved[1].xml -cne $other.Data) { throw "Missing or misclassified System evidence: $($saved | ConvertTo-Json -Compress)" }
+    $accepted.Data = $xml.Replace('0xc000000e','0xc0000032')
+    $storageEvents.Clear()
+    $failed = $false
+    try { $null = & $body } catch { $failed = $_.Exception.Message -like 'ReFS logged*' }
+    if (!$failed -or $storageEvents.Count -ne 2 -or $storageEvents[0].planned_removal -or
+        $storageEvents[0].xml -cne $accepted.Data) { throw 'Missing a fatal remount error' }
+}
 # Intercept all volume calls. A flush must reach only the validated
 # writable volumes, with no attempts on the protected sibling or boot disk.
 & {

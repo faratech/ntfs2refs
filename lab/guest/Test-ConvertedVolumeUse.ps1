@@ -314,6 +314,7 @@ Step 'converted files are as they were left' {
     foreach ($path in $digests.Keys) { if ((Hash $path) -ne $digests[$path]) { throw "a converted file reads differently at the end: $path" }; $checked++ }
     "$checked converted files read again"
 }
+$storageEvents = New-Object System.Collections.Generic.List[object]
 Step 'ReFS events' {
     try {
         $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $started } -ErrorAction Stop |
@@ -322,12 +323,23 @@ Step 'ReFS events' {
         if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
         $events = @()
     }
-    $offline = @($events | Where-Object { Test-PlannedReFSRemoval $_ $drive $mounts })
+    # Keep exactly what this step judged. A later event query can span
+    # different records and might not be available after a guest reset.
+    $offline = @(foreach ($event in $events) {
+        $planned = Test-PlannedReFSRemoval $event $drive $mounts
+        $storageEvents.Add([ordered]@{
+            provider=$event.ProviderName; id=$event.Id; level=$event.Level; record=$event.RecordId
+            time_utc=$event.TimeCreated.ToUniversalTime().ToString('o')
+            planned_removal=$planned; xml=$event.ToXml()
+        })
+        if ($planned) { $event }
+    })
     $serious = @($events | Where-Object { $_.ProviderName -match 'ReFS' -and ($_.Level -le 2 -or $_.Id -in 131, 134, 135) -and $_ -notin $offline })
     if ($serious) {
         $first = $serious[0]
         throw "ReFS logged $($serious.Count) error(s) during use of $drive, event $($first.Id) at $($first.TimeCreated.ToUniversalTime().ToString('o')). $($first.Message)"
     }
-    "no ReFS error; $($offline.Count) of event 135 from taking the disk offline; $($events.Count - $offline.Count) storage warning(s) or error(s) of other providers"
+    "no ReFS error; $($offline.Count) of event 135 from taking the disk offline; $($events.Count - $offline.Count) other storage warning(s) or error(s)"
 }
-[pscustomobject]@{ root = $drive; file_system = $volume.FileSystem; passed = -not ($steps | Where-Object { $_.ok -eq $false }); steps = $steps; mounts = $mounts } | ConvertTo-Json -Depth 4 -Compress
+[pscustomobject]@{ root = $drive; file_system = $volume.FileSystem; passed = -not ($steps | Where-Object { $_.ok -eq $false })
+    steps = $steps; mounts = $mounts; storage_events = $storageEvents } | ConvertTo-Json -Depth 4 -Compress

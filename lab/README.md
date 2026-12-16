@@ -863,10 +863,22 @@ partitions and checks their contents and the protection on X:. For both
 shared cases and for any failed use test, `acceptance-events.json`
 preserves the guest's System storage events and the ReFS Operational
 events when enabled. Match their UTC times to the steps and `mounts` in
-`acceptance.json`. Each cycle waits for the disk to be offline and the
-letter to disappear, then verifies that the same disk, partition and
+`acceptance.json`. Each cycle flushes the identified ReFS volume and any
+designated writable NTFS sibling before starting the offline interval.
+The test waits for the disk to be offline and the letter to disappear,
+then verifies that the same disk, partition and
 healthy ReFS volume returned before reading the sample again.
-A successful later mount cannot clear an earlier corruption error.
+
+For ReFS event 135 the use test accepts device removal only when the
+event XML names the test drive and reports `FailureReason=0xc000000e`
+during a single completed remount. Read the matching Operational event
+5 for the volume GUID, status and start of the failed mount. Compare
+it with event 303 (dismounted) and event 4 (mounted) for that GUID.
+Server 2025 has reported `0xc0000032` on both a converted volume and a
+Windows-formatted control during these transitions (#462). Both reported
+the same driver source line and then mounted with a clean last shutdown.
+That status still fails the test. A later successful mount cannot clear
+an earlier corruption error, and event 131 requires its own investigation.
 
 After a successful conversion, use check, resume or rollback on a GPT
 VHD or VHDX in the guest, the harness verifies the original partition identity

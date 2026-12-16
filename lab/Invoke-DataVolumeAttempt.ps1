@@ -581,10 +581,12 @@ function Measure-IntegrityGuestClock {
 function Invoke-UseTest([string]$Root) {
     Copy-Item -ToSession $session -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedVolumeUse.ps1') -Destination "$Root\use.ps1" -Force
     $clockBefore = if ($IntegrityRecords) { Measure-IntegrityGuestClock }
-    $useJson = Invoke-Command -Session $session -ArgumentList $Root -ScriptBlock {
-        param($root)
+    $peerGuid = if ($Siblings) { [string]$fixturePeers.w } else { '' }
+    if ($Siblings -and !$peerGuid) { throw 'Missing writable sibling identity for the use test' }
+    $useJson = Invoke-Command -Session $session -ArgumentList $Root, $peerGuid -ScriptBlock {
+        param($root, $peerGuid)
         $block = [scriptblock]::Create((Get-Content -LiteralPath "$root\use.ps1" -Raw))
-        & $block -Root 'V:\' -WorkDirectory "$root\use" -ProgressFile "$root\use-progress.log"
+        & $block -Root 'V:\' -WorkDirectory "$root\use" -ProgressFile "$root\use-progress.log" -WritableSiblingGuid $peerGuid
     }
     $use = ($useJson | Select-Object -Last 1) | ConvertFrom-Json
     if ($IntegrityRecords) {

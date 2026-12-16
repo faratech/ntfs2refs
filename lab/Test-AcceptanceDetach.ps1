@@ -46,7 +46,7 @@ if ($parseErrors.Count) { throw "Invalid data fixture script on PowerShell $($PS
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'guest/Test-ConvertedVolumeUse.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "Invalid remount script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
-foreach ($name in 'Assert-UseDisk','Assert-UsePartition') {
+foreach ($name in 'Assert-UseDisk','Assert-UsePartition','Sync-UseVolumes','Test-PlannedReFSRemoval') {
     $checks = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true))
     if ($checks.Count -ne 1) { throw "Expected one guest check for $name" }
     . ([scriptblock]::Create($checks[0].Extent.Text))
@@ -68,6 +68,78 @@ foreach ($change in @(@{DiskNumber=1}, @{PartitionNumber=4}, @{Guid=[guid]::NewG
     $failed = $false
     try { Assert-UsePartition $identity $other 2 } catch { $failed = $true }
     if (!$failed) { throw "Accepted changed partition identity during remount: $($change.Keys)" }
+}
+# Use the event's XML, including its status, even if the rendered text
+# would previously have excused a different disk's failure.
+$stamp = [datetime]::UtcNow
+$cycle = @{ started_utc=$stamp.AddSeconds(-1).ToString('o'); offline_utc=$stamp.ToString('o')
+    online_utc=$stamp.AddSeconds(1).ToString('o') }
+$xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>' +
+    '<Data Name="VolumeId">V:</Data><Data Name="FailureReason">0xc000000e</Data></EventData></Event>'
+$row = [pscustomobject]@{ ProviderName='Microsoft-Windows-ReFS'; Id=135; TimeCreated=$stamp.ToLocalTime()
+    Message='A device which does not exist was specified.'; Data=$xml }
+$row | Add-Member -MemberType ScriptMethod -Name ToXml -Value { $this.Data }
+if (!(Test-PlannedReFSRemoval $row 'V:' @($cycle))) { throw 'Expected device removal rejected' }
+foreach ($change in @(
+    @{Id=131}, @{Id=134}, @{ProviderName='disk'}, @{TimeCreated=$stamp.AddSeconds(-2)},
+    @{TimeCreated=$stamp.AddSeconds(2)}, @{Data=$xml.Replace('V:', 'X:')},
+    @{Data=$xml.Replace('0xc000000e', '0xc0000032')}, @{Data=$xml.Replace('FailureReason', 'Unknown')},
+    @{Data=$xml.Replace('</EventData>', '<Data Name="VolumeId">V:</Data></EventData>')},
+    @{Data=$xml.Replace('</EventData>', '<Data Name="FailureReason">0xc0000032</Data></EventData>')},
+    @{Data='<Event/>'}, @{Data='invalid'}
+)) {
+    $trial = $row.PSObject.Copy()
+    foreach ($key in $change.Keys) { $trial.$key = $change[$key] }
+    if (Test-PlannedReFSRemoval $trial 'V:' @($cycle)) { throw "Excused an unrelated or corrupt ReFS event with changed $($change.Keys)" }
+}
+$unfinished = $cycle.Clone()
+$unfinished.online_utc = $null
+$reversed = $cycle.Clone()
+$reversed.offline_utc = $stamp.AddSeconds(3).ToString('o')
+if ((Test-PlannedReFSRemoval $row 'V:' @()) -or (Test-PlannedReFSRemoval $row 'V:' @($cycle, $cycle)) -or
+    (Test-PlannedReFSRemoval $row 'V:' @($unfinished)) -or (Test-PlannedReFSRemoval $row 'V:' @($reversed))) {
+    throw 'Excused an event without a unique completed remount'
+}
+# Intercept all volume calls. A flush must reach only the validated
+# writable volumes, with no attempts on the protected sibling or boot disk.
+& {
+    $testPart = @{DiskNumber=7; PartitionNumber=4; Guid=[guid]::NewGuid()
+        IsBoot=$false; IsSystem=$false; IsReadOnly=$false}
+    $testPeer = @{DiskNumber=7; PartitionNumber=3; Guid=[guid]::NewGuid()
+        IsBoot=$false; IsSystem=$false; IsReadOnly=$false}
+    $testVolume = @{FileSystem='ReFS'; UniqueId='primary'}
+    $other = @{FileSystem='NTFS'; FileSystemLabel='SIBLING-A'; UniqueId='sibling'}
+    $mock = @{calls=@(); fail=$false}
+    function Get-Partition {
+        [CmdletBinding()]param($DriveLetter)
+        if ($DriveLetter -ne 'W') { throw 'Unexpected drive letter' }
+        $testPeer
+    }
+    function Get-Volume {
+        [CmdletBinding()]param([Parameter(ValueFromPipeline)]$InputObject)
+        process { if ($InputObject.Guid -eq $testPart.Guid) { $testVolume } else { $other } }
+    }
+    function Write-VolumeCache {
+        [CmdletBinding()]param($InputObject)
+        if ($mock.fail) { throw 'synthetic flush failure' }
+        $mock.calls += $InputObject.UniqueId
+    }
+    Sync-UseVolumes $testPart $testVolume '' 1
+    Sync-UseVolumes $testPart $testVolume $testPeer.Guid 2
+    if (($mock.calls -join ',') -ne 'primary,sibling,primary') { throw 'Wrong volumes flushed' }
+    foreach ($wrong in 'guid','readonly','otherdisk','failure') {
+        $mock.calls=@(); $testPeer.IsReadOnly=$false; $testPeer.DiskNumber=7
+        $guid=$testPeer.Guid
+        switch ($wrong) {
+            'guid' { $guid=[guid]::NewGuid() }
+            'readonly' { $testPeer.IsReadOnly=$true }
+            'otherdisk' { $testPeer.DiskNumber=8 }
+            'failure' { $mock.fail=$true }
+        }
+        $refused=$false
+        try { Sync-UseVolumes $testPart $testVolume $guid 3 } catch { $refused=$true }
+        if (!$refused -or $mock.calls.Count) { throw "Unsafe flush with test case $wrong" }
+    }
 }
 # Exercise the transcript expression without running the VM harness.
 $patterns = @($tokens | Where-Object { $_.Kind -eq 'StringLiteral' -and $_.Value.Contains('Recovery completed\. Records:') })

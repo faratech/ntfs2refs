@@ -444,6 +444,10 @@ when it starts, so the harness stops it after each change.
 makes its own listings as always, and the run's comparison has to say what
 the harness's says, or the outcome gets `-but-own-listing-disagreed`.
 
+At each baseline remount, the harness checks the disk identity, partition
+number, offset and length before listing `V:`. It also checks the GPT
+partition GUID or, with `-SourceMbr`, the MBR disk signature.
+
 `-Siblings` puts the source on a disk it shares with four other partitions:
 an EFI system partition (FAT32, no letter), `W:` (NTFS), `X:` (NTFS,
 write-protected in the partition table) and a partition of another operating

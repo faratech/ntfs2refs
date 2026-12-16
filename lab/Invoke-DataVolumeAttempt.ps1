@@ -986,8 +986,20 @@ try {
             }
         }
         if ($siblings) {
+            $created = @(Get-DiskImage -ImagePath $file -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+            if ($created.Count -ne 1 -or $created[0].IsBoot -or $created[0].IsSystem -or
+                $created[0].BusType -ne 'File Backed Virtual' -or $created[0].PartitionStyle -ne 'GPT' -or
+                !$created[0].UniqueId -or (Get-Partition -DriveLetter V).DiskNumber -ne $created[0].Number) {
+                throw "Cannot identify the new sibling fixture $file before writing its test files"
+            }
             $content = New-Object byte[] 300000; (New-Object Random 7).NextBytes($content)
             foreach ($letter in 'W', 'X') {
+                $peer = Get-Partition -DriveLetter $letter -ErrorAction Stop
+                $expected = if ($letter -eq 'W') { 'SIBLING-A' } else { 'SIBLING-B' }
+                if ($peer.DiskNumber -ne $created[0].Number -or $peer.IsBoot -or $peer.IsSystem -or
+                    !$peer.Guid -or ($peer | Get-Volume).FileSystemLabel -ne $expected) {
+                    throw "Unexpected partition $letter before populating $file"
+                }
                 $null = New-Item -ItemType Directory -Path "${letter}:\kept\inner" -Force
                 [IO.File]::WriteAllBytes("${letter}:\kept\a.bin", $content); [IO.File]::WriteAllBytes("${letter}:\kept\inner\b.bin", $content[0..99999])
                 Set-Content -LiteralPath "${letter}:\kept\note.txt" -Value "sibling $letter" -Encoding ASCII
@@ -1008,11 +1020,34 @@ try {
         # A missing pipeline result can cross PowerShell Direct as a
         # non-null empty object. Only capture siblings the fixture made.
         $peers = $null
-        if ($siblings) { $peers = @{ w=(Get-Partition -DriveLetter W).Guid; x=(Get-Partition -DriveLetter X).Guid } }
+        if ($siblings) {
+            $peers = @{ w=(Get-Partition -DriveLetter W).Guid; x=(Get-Partition -DriveLetter X).Guid
+                image=$file; disk=$created[0].Number; unique_id=$created[0].UniqueId }
+        }
+        $source = Get-Disk -Number $partition.DiskNumber -ErrorAction Stop
+        if ($source.PartitionStyle -ne $style -or $source.IsBoot -or $source.IsSystem -or !$source.UniqueId) {
+            throw "Unexpected $style fixture disk $($partition.DiskNumber) before capturing V:\ partition $($partition.PartitionNumber)"
+        }
+        # An empty conditional pipeline becomes a truthy object across
+        # PowerShell Direct. Send explicit nulls for the unused identity.
+        $partitionGuid = $null
+        $signature = $null
+        if ($style -eq 'gpt') {
+            $parsed = [guid]::Empty
+            if (![guid]::TryParse([string]$partition.Guid, [ref]$parsed) -or $parsed -eq [guid]::Empty) {
+                throw "Missing GPT identity for V:\ disk $($source.Number) partition $($partition.PartitionNumber) before listing"
+            }
+            $partitionGuid = $partition.Guid
+        } elseif ($style -eq 'mbr' -and $source.Signature) {
+            $signature = $source.Signature
+        } else {
+            throw "Missing MBR signature for V:\ disk $($source.Number) partition $($partition.PartitionNumber) before listing"
+        }
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
+            disk_id = $source.UniqueId; disk_signature = $signature
             sibling_ids = $peers
-            partition_guid = $(if ($style -eq 'gpt') { $partition.Guid })
-            bytes = $partition.Size; offset = $partition.Offset; logical_sector = (Get-Disk -Number $partition.DiskNumber).LogicalSectorSize
+            partition_guid = $partitionGuid
+            bytes = $partition.Size; offset = $partition.Offset; logical_sector = $source.LogicalSectorSize
             windows_build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
             windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR }
     }
@@ -1023,6 +1058,9 @@ try {
     # Where the source is, for the steps that look at its disk while it has no letter.
     $sourceDisk = $made.disk; $sourceOffset = $made.offset
     $fixturePartition = $made.partition_guid
+    $captureBinding = @{ disk=$made.disk; id=$made.disk_id; partition=$made.partition; style=$style; signature=$made.disk_signature
+        guid=$made.partition_guid; offset=$made.offset; bytes=$made.bytes
+        sibling=$(if ($Siblings) { [string]$made.sibling_ids.w } else { '' }) }
     $fixturePeers = $null
     if ($Siblings) { $fixturePeers = $made.sibling_ids }
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
@@ -1234,7 +1272,7 @@ public static class N2RLabNamedStreams {
     }
     $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
     $captureBaseline = {
-        param($root, $unlock, $junctions, $listingState, $previous, $output)
+        param($root, $unlock, $junctions, $listingState, $previous, $output, $binding)
         $state = $null
         $decide = [scriptblock]::Create($listingState)
         $unlock = [scriptblock]::Create($unlock)
@@ -1257,11 +1295,98 @@ public static class N2RLabNamedStreams {
         if ($indexer) { $required += 'IndexerVolumeGuid' }
         if ($junctions) { $required += 'MountPointManagerRemoteDatabase' }
         $deadline = (Get-Date).AddSeconds(150); $captures = 0
-        $mountAfresh = { $number = (Get-Partition -DriveLetter V).DiskNumber; Set-Disk -Number $number -IsOffline $true; Set-Disk -Number $number -IsOffline $false }
+        function Get-BaselineDisk {
+            $disk = Get-Disk -Number $binding.disk -ErrorAction Stop
+            if (!$binding.id -or $disk.UniqueId -cne $binding.id -or $disk.Number -ne $binding.disk -or
+                $binding.style -notin 'gpt','mbr' -or $disk.PartitionStyle -ne $binding.style -or
+                $disk.IsBoot -or $disk.IsSystem) { throw "Unexpected baseline disk $($binding.disk) before listing V:\" }
+            if ($binding.style -eq 'mbr' -and (!$binding.signature -or $disk.Signature -ne $binding.signature)) {
+                throw "Changed MBR signature on disk $($binding.disk) partition $($binding.partition) before listing V:\"
+            }
+            $disk
+        }
+        function Assert-BaselinePartition($part) {
+            if ($part.DiskNumber -ne $binding.disk -or $part.PartitionNumber -ne $binding.partition -or
+                $part.IsBoot -or $part.IsSystem -or $part.Offset -ne $binding.offset -or $part.Size -ne $binding.bytes) {
+                throw "V:\ no longer identifies baseline disk $($binding.disk) partition $($binding.partition)"
+            }
+            if ($binding.style -eq 'gpt') {
+                $expected = [guid]::Empty
+                $found = [guid]::Empty
+                if (![guid]::TryParse([string]$binding.guid, [ref]$expected) -or $expected -eq [guid]::Empty -or
+                    ![guid]::TryParse([string]$part.Guid, [ref]$found) -or $found -ne $expected) {
+                    throw "Missing or changed GPT identity for V:\ disk $($binding.disk) partition $($binding.partition) before listing"
+                }
+            }
+        }
+        function Wait-BaselineRoot([scriptblock]$open) {
+            # An online disk and a returned letter can both precede the
+            # file system. Never retry a listing that has already started.
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            $last = 'V: is absent'
+            do {
+                $part = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue -ErrorVariable absent
+                if ($part) {
+                    Assert-BaselinePartition $part
+                    if ((Get-BaselineDisk).IsOffline) {
+                        $last = 'disk still offline'
+                    } else {
+                        & $unlock
+                        try { & $open; return }
+                        catch {
+                            $reason = $_.Exception.GetBaseException()
+                            $code = $reason.HResult -band 65535
+                            $last = "Windows error $code, $($reason.Message)"
+                            if ($code -notin 2, 3, 21, 1167) { break }
+                        }
+                    }
+                } else {
+                    $last = if ('V:\' -in [IO.Directory]::GetLogicalDrives()) { 'V: is mapped but its partition is unavailable' }
+                        else { 'V: is absent' }
+                    if ($absent) { $last += " ($($absent[0].Exception.Message))" }
+                }
+                Start-Sleep -Milliseconds 250
+            } while ($wait.Elapsed.TotalSeconds -lt 60)
+            throw "Cannot read V:\ for the baseline of disk $($binding.disk) partition $($binding.partition) after remount. $last"
+        }
+        function Wait-BaselineDeparture([scriptblock]$letters) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $present = @(& $letters)
+                if ('V:\' -notin $present -and (!$binding.sibling -or
+                    ('W:\' -notin $present -and 'X:\' -notin $present))) { return }
+                Start-Sleep -Milliseconds 100
+            } while ($clock.Elapsed.TotalSeconds -lt 60)
+            throw "Old drive letters on baseline disk $($binding.disk) did not disappear before remount"
+        }
+        $mountAfresh = {
+            $disk = Get-BaselineDisk
+            $part = Get-Partition -DriveLetter V -ErrorAction Stop
+            Assert-BaselinePartition $part
+            if ($disk.IsOffline) { throw "Baseline disk $($binding.disk) was already offline" }
+            if ($binding.sibling) {
+                $w = Get-Partition -DriveLetter W -ErrorAction Stop
+                if ($w.DiskNumber -ne $binding.disk -or [guid]$w.Guid -ne [guid]$binding.sibling -or
+                    $w.IsReadOnly -or $w.IsBoot -or $w.IsSystem -or $w.PartitionNumber -eq $binding.partition) {
+                    throw "Unexpected W: on baseline disk $($binding.disk) before remount"
+                }
+                Write-VolumeCache -InputObject ($w | Get-Volume -ErrorAction Stop) -ErrorAction Stop
+                Write-VolumeCache -InputObject ($part | Get-Volume -ErrorAction Stop) -ErrorAction Stop
+            }
+            Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop
+            $held = Get-BaselineDisk
+            if (!$held.IsOffline) { throw "Baseline disk $($binding.disk) did not go offline" }
+            try { Wait-BaselineDeparture { [IO.Directory]::GetLogicalDrives() } }
+            finally {
+                $held = Get-BaselineDisk
+                if (!$held.IsOffline) { throw "Baseline disk $($binding.disk) unexpectedly returned online" }
+                Set-Disk -InputObject $held -IsOffline $false -ErrorAction Stop
+            }
+        }
         & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
         do {
             Start-Sleep -Seconds 2
-            & $unlock
+            Wait-BaselineRoot { $null = [IO.File]::GetAttributes('V:\') }
             $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\$output" 2>&1
             $code = $LASTEXITCODE
             $captures++
@@ -1287,7 +1412,7 @@ public static class N2RLabNamedStreams {
     # Only the full capture after adding all features is used for comparison.
     $previousWindowsFiles = ''
     if ($manyFiles -or 'bigfile' -in $wanted -or 'large-sparse' -in $wanted -or 'full' -in $wanted) {
-        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl'
+        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl', $captureBinding -ErrorAction Stop
         if ($initial.exit -ne 0) { throw "listing the NTFS fixture before population failed (exit $($initial.exit)): $($initial.text)" }
         if ($initial.settled) { $previousWindowsFiles = $initial.current }
         $verdict.source.windows_files_initialized = $initial.settled
@@ -1337,7 +1462,7 @@ public static class N2RLabNamedStreams {
         # the one below); a volume in use is unlocked, so the lab unlocks it.
         $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
         if ($NativeRefsControl) { $unlock = ' ' }
-        $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl'
+        $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl', $captureBinding -ErrorAction Stop
         if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
         $sourceListingSummary = $listed.text

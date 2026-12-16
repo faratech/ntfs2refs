@@ -165,4 +165,74 @@ if ($verdict.torn_marker.whole_marker -cne 'written by the run') { throw 'Wrong 
     if (!$refused -or $count -ne $test.clears) { throw 'Changed the DVD of a running guest' }
 }
 
+# A successful online request can precede the partition's return or the
+# file system becoming readable. No host disk command runs in this scope.
+& {
+    foreach ($functionName in 'Get-BaselineDisk','Assert-BaselinePartition','Wait-BaselineRoot','Wait-BaselineDeparture') {
+        $methods = @($ast.FindAll({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
+        }, $true))
+        if ($methods.Count -ne 1) { throw "Expected one $functionName" }
+        . ([scriptblock]::Create($methods[0].Extent.Text))
+    }
+    $binding = @{disk=5; id='fixture'; partition=4; offset=1MB; bytes=50GB; guid=[guid]::NewGuid(); style='gpt'}
+    $preparedDisk = @{Number=5; UniqueId='fixture'; IsBoot=$false; IsSystem=$false; IsOffline=$false; PartitionStyle='GPT'}
+    $preparedPart = @{DiskNumber=5; PartitionNumber=4; Offset=1MB; Size=50GB; Guid=$binding.guid; IsBoot=$false; IsSystem=$false}
+    $state = @{lookups=0; unlocks=0; reads=0; waits=0}
+    function Get-Partition {
+        [CmdletBinding()]param($DriveLetter)
+        $state.lookups++
+        if ($state.lookups -gt 1) { $preparedPart }
+    }
+    function Get-Disk { [CmdletBinding()]param($Number) $preparedDisk }
+    function Start-Sleep([int]$Milliseconds) { $state.waits++; if ($state.waits -gt 5) { throw 'unexpected retry' } }
+    $unlock = { $state.unlocks++ }
+    Wait-BaselineRoot {
+        $state.reads++
+        if ($state.reads -eq 1) { throw [IO.DirectoryNotFoundException]::new('volume not ready') }
+    }
+    if ($state.lookups -ne 3 -or $state.waits -ne 2 -or $state.unlocks -ne 2) { throw 'A late V: was not revalidated' }
+    $gpt = $preparedPart.Guid
+    $binding.style = 'mbr'; $preparedDisk.PartitionStyle = 'MBR'
+    $binding.signature = 3489123456; $preparedDisk.Signature = 3489123456
+    # PowerShell Direct turned an empty conditional result into this
+    # non-null object. An MBR partition still has no GPT GUID.
+    $binding.guid = [pscustomobject]@{}; $preparedPart.Guid = $null
+    Wait-BaselineRoot { $state.reads++ }
+    $binding.guid = $null
+    Wait-BaselineRoot { $state.reads++ }
+    foreach ($mismatch in 'guid','absent','invalid','signature','zero','style','offset','disk','boot','access') {
+        $binding.guid=$gpt; $preparedPart.Guid=$gpt; $binding.offset=1MB; $binding.id='fixture'; $preparedDisk.IsBoot=$false
+        $binding.style='gpt'; $preparedDisk.PartitionStyle='GPT'
+        if ($mismatch -in 'signature','zero','offset') {
+            $binding.style='mbr'; $preparedDisk.PartitionStyle='MBR'
+            $binding.guid=$null; $preparedPart.Guid=$null; $binding.signature=$preparedDisk.Signature
+        }
+        switch ($mismatch) {
+            'guid' { $binding.guid=[guid]::NewGuid() }
+            'absent' { $preparedPart.Guid=$null }
+            'invalid' { $binding.guid=[pscustomobject]@{} }
+            'signature' { $binding.signature=1234 }
+            'zero' { $binding.signature=0 }
+            'style' { $preparedDisk.PartitionStyle='MBR' }
+            'offset' { $binding.offset=2MB }
+            'disk' { $binding.id='other' }
+            'boot' { $preparedDisk.IsBoot=$true }
+        }
+        $message = ''
+        try { Wait-BaselineRoot { if ($mismatch -eq 'access') { throw [UnauthorizedAccessException]::new('denied') }; $state.reads++ } }
+        catch { $message=$_.Exception.Message }
+        if (!$message -or $state.reads -ne 4 -or $state.waits -ne 2 -or
+            ($mismatch -in 'guid','absent','invalid' -and $message -notmatch 'GPT identity') -or
+            ($mismatch -in 'signature','zero' -and $message -notmatch 'MBR signature') -or
+            ($mismatch -eq 'access' -and $message -notmatch 'Windows error 5')) { throw "Accepted or retried $mismatch" }
+    }
+    $binding.sibling = 'test-peer'
+    $state.polls = 0
+    Wait-BaselineDeparture {
+        $state.polls++
+        switch ($state.polls) { 1 { 'V:\' } 2 { 'W:\' } 3 { 'X:\' } default { 'C:\' } }
+    }
+    if ($state.waits -ne 5 -or $state.polls -ne 4) { throw 'Returned online before all fixture letters were absent' }
+}
 'Fixture observation checks passed.'

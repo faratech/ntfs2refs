@@ -1386,7 +1386,10 @@ fn describe(now: &crate::progress::Snapshot) -> String {
 fn settled_left(now: &crate::progress::Snapshot) -> Option<f64> {
     let settled =
         now.seconds >= 5.0 && (now.seconds >= 30.0 || now.fraction().is_some_and(|f| f >= 0.01));
-    now.seconds_left().filter(|_| settled)
+    // span() rounds a positive estimate up to at least ten seconds.
+    // A completed activity can stay visible until the next one begins.
+    now.seconds_left()
+        .filter(|seconds| settled && *seconds > 0.0)
 }
 
 /// What the bar shows of a counted step: its words and how far it is.
@@ -1780,6 +1783,28 @@ mod tests {
         };
         assert!(describe(&later).contains("left"));
         assert!(settled_left(&later).is_some());
+    }
+
+    #[test]
+    fn a_finished_activity_keeps_its_counts_without_rounding_zero_up_to_ten_seconds() {
+        let mut step = crate::progress::Snapshot {
+            label: "Restoring ReFS metadata".into(),
+            unit: crate::progress::Unit::Objects,
+            completed: 8_018,
+            total: Some(8_019),
+            seconds: 20.0,
+            estimated: false,
+        };
+        assert!(describe(&step).contains("left"));
+        step.completed = 8_019;
+        assert_eq!(step.seconds_left(), Some(0.0));
+        assert_eq!(settled_left(&step), None);
+        let line = describe(&step);
+        assert!(
+            line.contains("8,019 of 8,019 objects (100%), 400/s"),
+            "{line}"
+        );
+        assert!(!line.contains("left"), "{line}");
     }
 
     #[test]

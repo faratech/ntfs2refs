@@ -10,7 +10,9 @@ function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeC
     $start = [datetimeoffset]::MinValue
     $end = [datetimeoffset]::MinValue
     $partition = [guid]::Empty
-    if ($observation -isnot [Collections.IDictionary] -or $observation.schema -ne 1 -or
+    if ($observation -isnot [Collections.IDictionary] -or $observation.schema -ne 2 -or
+        ($observation['reads'] -isnot [int] -and $observation['reads'] -isnot [long]) -or
+        $observation.reads -ne 2 -or $observation['error'] -or
         $observation.completed -isnot [bool] -or -not $observation.completed -or $Row.events -isnot [Collections.IList] -or
         $observation.target -isnot [Collections.IDictionary] -or -not $observation.target.image -or
         -not [guid]::TryParse([string]$observation.target.partition_guid, [ref]$partition) -or $partition -eq [guid]::Empty -or
@@ -22,6 +24,23 @@ function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeC
     $aliases = if ($observation -is [Collections.IDictionary] -and $observation.target -is [Collections.IDictionary]) { $observation.target.aliases } else { @() }
     $otherAliases = if ($observation -is [Collections.IDictionary] -and $observation.target -is [Collections.IDictionary]) { $observation.target.other_aliases } else { @() }
     Get-RefsIntegrityFailures $Row.events @($aliases) @($otherAliases)
+    if ($observation -is [Collections.IDictionary] -and $observation.target -is [Collections.IDictionary]) {
+        $target = $observation.target
+        $detach = $observation['detach']
+        if ($detach -isnot [Collections.IDictionary] -or !$target['disk_id'] -or !$target['volume_id'] -or
+            $target.volume_id -notin $target.aliases -or $target.image -ine $detach['image'] -or
+            $detach['volume_id'] -ine $target.volume_id -or $detach['disk_id'] -cne $target.disk_id -or
+            ($target['disk_number'] -isnot [int] -and $target['disk_number'] -isnot [long]) -or
+            $target.disk_number -ne $detach['disk_number'] -or
+            $detach['cache_flushed'] -isnot [bool] -or !$detach.cache_flushed -or
+            $detach['volumes_absent'] -isnot [bool] -or !$detach.volumes_absent) {
+            'hosted fixture detach is missing or does not match the observed image and volume'
+        } else {
+            $scope = @{ partition = $target.partition_guid; detach = $detach
+                started_utc = $observation.started_utc; ended_utc = $observation.ended_utc }
+            Get-IntegrityDetachFailures $scope $Row.events
+        }
+    }
     if (-not $BeforeCleanup -and ($Row.cleanup_ok -isnot [bool] -or -not $Row.cleanup_ok)) { 'cleanup did not pass' }
     if ($Row.retention -eq 'failed') { 'failure evidence retention failed' }
 }
@@ -42,22 +61,28 @@ function Get-RefsIntegrityFailures($Events, [string[]]$Aliases, [string[]]$Other
     }
 }
 
+# JSON readers may return either an ISO string or a DateTime. Passing a
+# DateTime through its default string representation drops subsecond ticks.
+function ConvertTo-StorageEventTime($Value) {
+    if ($Value -is [datetime] -or $Value -is [datetimeoffset]) { return [datetimeoffset]$Value }
+    $time = [datetimeoffset]::MinValue
+    if ($Value -is [string] -and [datetimeoffset]::TryParse($Value, [ref]$time)) { return $time }
+}
+
 function Get-IntegrityDetachFailures($Scope, $Events) {
     if ($Scope -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
     $detach = $Scope.detach
-    $windowStart = [datetimeoffset]::MinValue
-    $windowEnd = [datetimeoffset]::MinValue
-    $detachStart = [datetimeoffset]::MinValue
-    $detachEnd = [datetimeoffset]::MinValue
-    if ($detach -isnot [Collections.IDictionary] -or $detach.schema -ne 1 -or
+    if ($detach -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
+    $windowStart = ConvertTo-StorageEventTime $Scope['started_utc']
+    $windowEnd = ConvertTo-StorageEventTime $Scope['ended_utc']
+    $detachStart = ConvertTo-StorageEventTime $detach['started_utc']
+    $detachEnd = ConvertTo-StorageEventTime $detach['finished_utc']
+    if ($detach.schema -ne 1 -or
         $detach.verified_detached -isnot [bool] -or !$detach.verified_detached -or
         !$detach.partition -or $detach.partition -ne $Scope.partition -or
         ($detach.disk_number -isnot [int] -and $detach.disk_number -isnot [long]) -or $detach.disk_number -lt 0 -or
         $detach.other_disk_numbers -isnot [Collections.IList] -or $detach.disk_number -in $detach.other_disk_numbers -or
-        -not [datetimeoffset]::TryParse($Scope.started_utc, [ref]$windowStart) -or
-        -not [datetimeoffset]::TryParse($Scope.ended_utc, [ref]$windowEnd) -or
-        -not [datetimeoffset]::TryParse($detach.started_utc, [ref]$detachStart) -or
-        -not [datetimeoffset]::TryParse($detach.finished_utc, [ref]$detachEnd) -or
+        !$windowStart -or !$windowEnd -or !$detachStart -or !$detachEnd -or
         $windowStart -gt $detachStart -or $detachStart -gt $detachEnd -or $detachEnd -gt $windowEnd) {
         'fixture detach observation is incomplete'
         return
@@ -69,21 +94,24 @@ function Get-IntegrityDetachFailures($Scope, $Events) {
         }
     }
     foreach ($event in $Events) {
-        if ($event -isnot [Collections.IDictionary] -or $event.provider -ine 'disk' -or $event.id -ne 51) { continue }
-        $time = [datetimeoffset]::MinValue
-        if (-not [datetimeoffset]::TryParse($event.time_utc, [ref]$time) -or $time -lt $windowStart -or $time -gt $windowEnd) {
-            'Disk event 51 has no valid time in the observation window'
+        if ($event -isnot [Collections.IDictionary]) { continue }
+        if ($event.provider -ieq 'disk' -and $event.id -eq 51) { $label = 'Disk event 51' }
+        elseif ($event.provider -match '^(Microsoft-Windows-)?FilterManager$' -and $event.id -eq 3) { $label = 'FilterManager event 3' }
+        else { continue }
+        $time = ConvertTo-StorageEventTime $event['time_utc']
+        if (!$time -or $time -lt $windowStart -or $time -gt $windowEnd) {
+            "$label has no valid time in the observation window"
             continue
         }
         if ($time -lt $detachStart) { continue }
         $number = 0L
-        if ($event.storage_device -notmatch '^\\Device\\Harddisk(\d+)\\DR\d+$' -or
+        if ($event['storage_device'] -isnot [string] -or $event.storage_device -notmatch '^\\Device\\Harddisk(\d+)\\DR\d+$' -or
             -not [long]::TryParse($Matches[1], [ref]$number)) {
-            'Disk event 51 during fixture detach has no attributable device'
+            "$label during fixture detach has no attributable device"
         } elseif ($number -eq $detach.disk_number) {
-            "Disk event 51 on $($event.storage_device) during fixture detach"
+            "$label on $($event.storage_device) during fixture detach"
         } elseif ($number -notin $detach.other_disk_numbers) {
-            "Disk event 51 on unverified device $($event.storage_device) during fixture detach"
+            "$label on unverified device $($event.storage_device) during fixture detach"
         }
     }
 }

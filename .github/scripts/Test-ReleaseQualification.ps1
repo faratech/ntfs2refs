@@ -206,8 +206,13 @@ try {
     $hosted = @{ converter_sha256 = $hashes['ntfs2refs.exe']; listing_tool_sha256 = $hashes['lab-volume-manifest.exe']
         manifest_matches = $true; refs_version = '3.14'; cleanup_ok = $true; outcome = 'converted'; terminated = $true
         passed = $true; failures = @(); retention = 'not requested'; events = @()
-        event_observation = @{ schema = 1; completed = $true; started_utc = '2026-11-26T00:00:00Z'; ended_utc = '2026-11-26T00:01:00Z'
-            target = @{ image = 'C:/test/image.vhdx'; partition_guid = '33333333-3333-3333-3333-333333333333'; aliases = @($targetVolume); other_aliases = @($otherVolume) } } }
+        event_observation = @{ schema = 2; reads = 2; completed = $true; started_utc = '2026-11-26T00:00:00Z'; ended_utc = '2026-11-26T00:01:00Z'
+            target = @{ image = 'C:/test/image.vhdx'; disk_number = 5; disk_id = 'disk-five'; volume_id = $targetVolume
+                partition_guid = '33333333-3333-3333-3333-333333333333'; aliases = @($targetVolume); other_aliases = @($otherVolume) }
+            detach = @{ schema = 1; image = 'C:/test/image.vhdx'; disk_number = 5; disk_id = 'disk-five'; volume_id = $targetVolume
+                partition = '33333333-3333-3333-3333-333333333333'; other_disk_numbers = @(0, 1)
+                started_utc = '2026-11-26T00:00:55.300Z'; finished_utc = '2026-11-26T00:00:58Z'
+                cache_flushed = $true; volumes_absent = $true; verified_detached = $true } } }
     $nativeRows = @{}
     foreach ($case in $NativeRegressionCases.Keys) {
         $spec = $NativeRegressionCases[$case]
@@ -636,6 +641,15 @@ try {
     $otherEvent.events = @(@{ provider = 'Microsoft-Windows-ReFS'; id = 131; attribution = 'other'; volume = $otherVolume; phase = 'conversion' })
     Assert-HostedRoundPassed $otherEvent 'known unrelated volume'
     $invalidObservation = $hosted.event_observation.Clone(); $invalidObservation.completed = $false
+    $noDetach = $hosted.event_observation.Clone(); $noDetach.Remove('detach')
+    $wrongDisk = $hosted.event_observation.Clone(); $wrongDisk.detach = $wrongDisk.detach.Clone(); $wrongDisk.detach.disk_id = 'changed'
+    $oneRead = $hosted.event_observation.Clone(); $oneRead.reads = 1
+    $targetWrite = @{ provider = 'disk'; id = 51; time_utc = '2026-11-26T00:00:57.934Z'; storage_device = '\Device\Harddisk5\DR25' }
+    $filterError = @{ provider = 'Microsoft-Windows-FilterManager'; id = 3; time_utc = '2026-11-26T00:00:56Z'; storage_device = '\Device\Harddisk5\DR25' }
+    $otherWrite = $targetWrite.Clone(); $otherWrite.storage_device = '\Device\Harddisk1\DR1'
+    $earlyWrite = $targetWrite.Clone(); $earlyWrite.time_utc = [datetimeoffset]::Parse('2026-11-26T00:00:55.299Z').UtcDateTime
+    $otherEvent.events = @($otherWrite, $earlyWrite)
+    Assert-HostedRoundPassed $otherEvent 'verified other disk and pre-detach warning'
 
     foreach ($test in @(
         @('fixture10', 'converter_sha256', 'ntfs2refs.exe'),
@@ -1011,6 +1025,13 @@ try {
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 131; attribution = 'target'; volume = $targetVolume; phase = 'conversion'}), 'ReFS event 131'),
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 134; attribution = 'unresolved'}), 'Unattributed ReFS event 134'),
         @('many', 'event_observation', $invalidObservation, 'storage event observation is incomplete'),
+        @('many', 'event_observation', $oneRead, 'storage event observation is incomplete'),
+        @('many', 'event_observation', $noDetach, 'hosted fixture detach is missing'),
+        @('many', 'event_observation', $wrongDisk, 'hosted fixture detach is missing'),
+        @('many', 'events', @($targetWrite), 'Disk event 51 on'),
+        @('many', 'events', @($filterError), 'FilterManager event 3 on'),
+        @('many', 'events', @(@{ provider = 'disk'; id = 51; time_utc = '2026-11-26T00:00:59Z' }), 'no attributable device'),
+        @('many', 'events', @(@{ provider = 'disk'; id = 51; time_utc = '2026-11-26T00:00:59Z'; storage_device = '\Device\Harddisk9\DR1' }), 'unverified device'),
         @('many', 'cleanup_ok', $false, 'cleanup did not pass'),
         @('many', 'retention', 'failed', 'failure evidence retention failed')
     )) {
@@ -1180,6 +1201,15 @@ try {
         $raw = Get-Content -LiteralPath (Join-Path $root 'storage-events.json') -Raw | ConvertFrom-Json -AsHashtable
         if ($raw.events[0].xml -notmatch '<Binary>ABCD</Binary>' -or $raw.detach.partition -ne $partition) {
             throw 'Private detach evidence lost its raw XML or bound partition'
+        }
+        $detach.events = @($raw.events[0], @{
+            provider = 'Microsoft-Windows-FilterManager'; id = 3; record = 1721
+            time = '2026-11-24T12:00:56Z'; time_utc = '2026-11-24T12:00:56Z'
+            xml = '<Event><EventData><Data>\Device\Harddisk5\DR7</Data></EventData></Event>'
+        })
+        $retained = Save-IntegrityEvents -Session $null -Started $started -GuestRoot 'S:\datalab\records\detach-test' -Output $root -Acceptance $null -BeforeVolumes $before -Mounted $mounted -Detach $detach
+        if ($retained.events.Count -ne 2 -or @(Get-IntegrityDetachFailures $retained.event_scope $retained.events).Count -ne 2) {
+            throw 'A separate fixture observation must retain both removal errors and count the duplicate only once'
         }
     }
     & {

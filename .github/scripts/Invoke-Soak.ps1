@@ -181,14 +181,17 @@ function New-SoakDisk([string]$path, [int]$gib, [int]$cluster) {
 }
 
 function Save-SoakTargetIdentity([string]$Path, [string]$Letter, [Collections.IDictionary]$Target) {
-    $disk = Get-DiskImage -ImagePath $Path -ErrorAction Stop | Get-Disk -ErrorAction Stop
+    if ($Path -ine $Target.image) { throw "Unexpected test image $Path" }
+    $disk = Get-SoakFixtureDisk $Target
     $partition = Get-Partition -DriveLetter $Letter -ErrorAction Stop
     $volume = Get-Volume -Partition $partition -ErrorAction Stop
-    if ($partition.DiskNumber -ne $disk.Number -or -not $partition.Guid -or -not $volume.Path) {
+    if ($partition.DiskNumber -ne $disk.Number -or -not $partition.Guid -or -not $volume.Path -or -not $volume.UniqueId) {
         throw "Could not bind ${Letter}: to its test image $Path"
     }
     $first = -not $Target.partition_guid
     if (-not $first -and $Target.partition_guid -ne $partition.Guid) { throw "Test partition changed on $Path" }
+    $Target.disk_id = $disk.UniqueId
+    $Target.volume_id = $volume.UniqueId
     $Target.partition_guid = $partition.Guid
     $Target.aliases += @($volume.Path, $volume.UniqueId | Where-Object { $_ })
     # Some ReFS events report only the kernel name of the mounted volume.
@@ -203,29 +206,6 @@ function Save-SoakTargetIdentity([string]$Path, [string]$Letter, [Collections.ID
     $Target.aliases = @($Target.aliases | Sort-Object -Unique)
     $other = @(Get-Volume -ErrorAction Stop | Where-Object { $_.Path -and $_.Path -notin $Target.aliases } | ForEach-Object Path)
     $Target.other_aliases = if ($first) { @($other) } else { @($other | Where-Object { $_ -in $Target.other_aliases }) }
-}
-
-function Save-SoakEvents([datetime]$Started, $Phases, [Collections.IDictionary]$Row, [string]$Directory) {
-    $end = Get-Date
-    $Row.event_observation.ended_utc = $end.ToUniversalTime().ToString('o')
-    try {
-        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $Started; EndTime = $end } -ErrorAction Stop |
-            Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport' -and ($_.Level -le 3 -or $_.Id -in 131, 134) })
-    } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
-        $events = @()
-    }
-    if ($events) { $events | ForEach-Object { $_.ToXml() } | Set-Content -LiteralPath (Join-Path $Directory 'storage-events.xml.txt') }
-    $Row.events = @(foreach ($event in $events) {
-        $xml = [xml]$event.ToXml()
-        $fields = @($xml.SelectNodes('//*[local-name()="EventData" or local-name()="UserData"]//*[not(*)]') |
-            ForEach-Object InnerText)
-        $scope = Get-HostedEventAttribution $fields $Row.event_observation.target.aliases $Row.event_observation.target.other_aliases
-        $phase = $Phases | Where-Object at -LE $event.TimeCreated | Select-Object -Last 1
-        @{ provider = $event.ProviderName; id = $event.Id; record = $event.RecordId; time = $event.TimeCreated
-            attribution = $scope.attribution; volume = $scope.volume; phase = if ($phase) { $phase.name } }
-    })
-    $Row.event_observation.completed = $true
 }
 
 function Copy-SoakFailureMaterial([string]$Target, [string]$Image, [string]$Work, [string]$Directory) {
@@ -568,11 +548,13 @@ for ($round = 1; ; $round++) {
         hold_at = $hold; reached_hold = $false; terminated = $false; end_after_seconds = $endAfter; content = ''; convert_seconds = $null
         recovery = ''; recovery_mode = 'none'; outcome = ''; detail = ''; findings = @(); manifest_matches = $false; attached_before_cleanup = @(); cleanup_ok = $false
         converter_sha256 = $converterHash; listing_tool_sha256 = $manifestHash; windows_build = $osBuild; refs_version = ''; events = @(); retention = 'not requested'
-        passed = $false; failures = @(); event_observation = @{ schema = 1; completed = $false; started_utc = $roundStarted.ToUniversalTime().ToString('o')
-            ended_utc = $null; target = @{ image = $vhd; partition_guid = $null; aliases = @(); other_aliases = @() }; error = $null } }
+        passed = $false; failures = @(); event_observation = @{ schema = 2; completed = $false; started_utc = $roundStarted.ToUniversalTime().ToString('o')
+            ended_utc = $null; reads = 0; error = $null; detach = $null
+            target = @{ image = $vhd; disk_number = $null; disk_id = $null; partition_guid = $null; volume_id = $null; aliases = @(); other_aliases = @() } } }
     Say "round ${round}: $kind, seed $roundSeed, --verify $verify, NTFS clusters of $ntfsCluster, ReFS clusters of $refsCluster, a $gib GiB disk$(if ($hold) { ", held at $hold" })$(if ($endAfter) { ", ended after $endAfter s" })"
     try {
         $diskNumber = New-SoakDisk $vhd $gib $ntfsCluster
+        $result.event_observation.target.disk_number = [int]$diskNumber
         Save-SoakTargetIdentity $vhd $letter $result.event_observation.target
         if ($Scenario -eq 'seeded') {
             $result.content = New-SoakContent "${letter}:" $roundSeed $ntfsCluster ($kind -eq 'many') ([Math]::Min(1.5GB, [long]$gib * 1GB / 4))
@@ -732,12 +714,7 @@ for ($round = 1; ; $round++) {
                 $result.findings += "the run left $($image.ImagePath) attached; detached for harness cleanup"
                 Dismount-DiskImage -ImagePath $image.ImagePath -ErrorAction Stop | Out-Null
             }
-            if (Test-Path -LiteralPath $vhd) {
-                if ((Get-DiskImage -ImagePath $vhd -ErrorAction Stop).Attached) {
-                    Dismount-DiskImage -ImagePath $vhd -ErrorAction Stop | Out-Null
-                }
-                if ((Get-DiskImage -ImagePath $vhd -ErrorAction Stop).Attached) { throw "Test image still attached: $vhd" }
-            }
+            Dismount-SoakFixture $result.event_observation $letter
             if (@(& $attached).Count) { throw "Working image still attached under $work" }
         } catch {
             $canClean = $false

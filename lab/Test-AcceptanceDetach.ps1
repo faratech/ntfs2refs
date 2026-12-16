@@ -2,6 +2,35 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot\AcceptanceDetach.ps1"
+& {
+    $checks = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
+        param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-AcceptanceEvents'
+    }, $true))
+    if ($checks.Count -ne 1) { throw 'Expected one guest event reader' }
+    . ([scriptblock]::Create($checks[0].Extent.Text))
+    function Start-Sleep($Seconds) { $test.waited = $Seconds -gt 0 }
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable)
+        $test.calls++
+        if ($test.waited -and $test.fail) { throw 'Delayed event query unavailable' }
+        foreach ($record in 11, 12) {
+            if ($record -eq 12 -and !$test.waited) { continue }
+            $event = [pscustomobject]@{ ProviderName='disk'; Id=51; Level=3; TimeCreated=$FilterHashtable.StartTime; RecordId=$record }
+            $event | Add-Member ScriptMethod ToXml { "<Event>$($this.RecordId)</Event>" }
+            $event
+        }
+    }
+    foreach ($failure in $true, $false) {
+        $test = @{ fail=$failure; waited=$false; calls=0 }
+        $seen = Read-AcceptanceEvents (Get-Date)
+        $expected = if ($failure) { 1 } else { 2 }
+        if ($seen.reads -ne $expected -or $seen.events.Count -ne $expected -or $test.calls -ne 2 -or
+            [bool]$seen.error -ne $failure -or !$test.waited -or $seen.events[0].xml -ne '<Event>11</Event>' -or
+            (!$failure -and $seen.events[1].xml -ne '<Event>12</Event>')) {
+            throw 'Duplicate, missed or silently failed late observation'
+        }
+    }
+}
 # Run the guest departure check against simulated Windows mount views.
 & {
     $checks = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
@@ -188,7 +217,7 @@ $partition = [guid]::NewGuid()
 $now = [datetime]::UtcNow
 $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=5; verified_detached=$true; filesystem='ReFS'
     offline_observations=1; offline_volumes=@('target')
-    device_absent=$true; failure=$null; event_error=$null
+    device_absent=$true; failure=$null; event_error=$null; event_reads=2
     started_utc=$now.ToString('o'); finished_utc=$now.AddSeconds(1).ToString('o'); events=@() }
 Assert-AcceptanceDetach $ok example $partition 5
 $small = $ok.Clone()
@@ -231,6 +260,7 @@ foreach ($change in @(
     @{verified_detached=$false}, @{verified_detached='true'}, @{image='S:\other.vhdx'}, @{disk=4},
     @{partition=[guid]::NewGuid()}, @{filesystem='NTFS'}, @{events=$null}, @{started_utc=$now.AddMinutes(1).ToString('o')},
     @{device_absent=$false}, @{device_absent='false'}, @{failure='Still attached'}, @{event_error='Access denied'},
+    @{event_reads=0}, @{event_reads=1}, @{event_reads='2'},
     @{offline_observations=0}, @{offline_observations='1'}, @{offline_volumes=$null}, @{offline_volumes='target'},
     @{events=@(@{provider='disk'; id=51; level=4; xml='<Event/>'})},
     @{events=@(@{provider='Microsoft-Windows-ReFS'; id=131; level=4; xml='<Event/>'})},

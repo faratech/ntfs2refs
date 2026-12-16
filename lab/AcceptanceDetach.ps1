@@ -1,5 +1,5 @@
-# For a GPT data fixture created inside the disposable guest. The
-# release integrity run has its own post-reboot observation and validator.
+# For a GPT data fixture created inside the disposable guest, including
+# reattached disks after reboot. The full integrity window is checked separately.
 function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber,
     [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
     [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx') {
@@ -54,6 +54,33 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
                 Start-Sleep -Milliseconds 100
             }
         }
+        function Read-AcceptanceEvents([datetime]$from) {
+            # Events timestamped during detach can be queued when the
+            # provider returns. Keep the first read even if the next fails.
+            $seen = [ordered]@{}
+            $reads = 0
+            $reason = $null
+            foreach ($pass in 1, 2) {
+                if ($pass -eq 2) { Start-Sleep -Seconds 2 }
+                $end = Get-Date
+                try {
+                    Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$from; EndTime=$end} -ErrorAction Stop |
+                        Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' -and
+                            ($_.Level -le 3 -or $_.Id -in 51, 131, 134, 135) } |
+                        ForEach-Object {
+                            $seen[[string]$_.RecordId] = @{ provider=$_.ProviderName; id=$_.Id; level=$_.Level; time=$_.TimeCreated
+                                time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); record=$_.RecordId; xml=$_.ToXml() }
+                        }
+                } catch {
+                    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+                        $reason = "System event query $pass failed. $($_.Exception.Message)"
+                        break
+                    }
+                }
+                $reads++
+            }
+            @{ events=@($seen.Values); reads=$reads; ended=$end; error=$reason }
+        }
         $target = Get-AcceptanceDisk
         $part = Get-Partition -DriveLetter V
         $volume = $part | Get-Volume
@@ -90,6 +117,11 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             $letters += 'W','X'
             $ids += $ordinary.UniqueId, $protected.UniqueId
         }
+        $otherBefore = @{}
+        foreach ($disk in Get-Disk -ErrorAction Stop) {
+            if ($disk.Number -ne $diskNumber -and $disk.UniqueId) { $otherBefore[[int]$disk.Number] = $disk.UniqueId }
+        }
+        $otherNumbers = @()
         $start = Get-Date
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $beforeDetach = $null
@@ -121,33 +153,30 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
                 throw 'Image still attached or backing file missing'
             }
             if (Get-Partition -ErrorAction Stop | Where-Object { $_.DriveLetter -in $letters }) { throw 'A fixture drive letter remains' }
-            if (Get-Disk -ErrorAction Stop | Where-Object { $_.Number -eq $diskNumber -or $_.UniqueId -ceq $target.UniqueId }) {
+            $after = @(Get-Disk -ErrorAction Stop)
+            if (!$after.Count) { throw 'Windows reported no disks while verifying detach' }
+            if ($after | Where-Object { $_.Number -eq $diskNumber -or $_.UniqueId -ceq $target.UniqueId }) {
                 throw 'The device is still enumerated'
             }
+            # A different disk number excludes the fixture only when its
+            # identity remained stable on both sides of removal.
+            $otherNumbers = @(foreach ($disk in $after) {
+                if ($disk.UniqueId -and $otherBefore[[int]$disk.Number] -ceq $disk.UniqueId) { [int]$disk.Number }
+            })
             $absent = $true
         } catch {
             $failure = "$phase failed for $($file.FullName) on disk $diskNumber. $($_.Exception.Message)"
         } finally {
             $timer.Stop()
         }
-        $end = Get-Date
-        $eventError = $null
-        try {
-            $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$start; EndTime=$end} -ErrorAction Stop |
-                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' -and
-                    ($_.Level -le 3 -or $_.Id -in 51, 131, 134, 135) } |
-                ForEach-Object { @{provider=$_.ProviderName; id=$_.Id; level=$_.Level; time_utc=$_.TimeCreated.ToUniversalTime().ToString('o')
-                    record=$_.RecordId; xml=$_.ToXml()} })
-        } catch {
-            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $eventError = $_.Exception.Message }
-            $events = @()
-        }
+        $log = Read-AcceptanceEvents $start
         @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString(); filesystem=$volume.FileSystem; siblings=$observed
+            schema=1; disk_number=$diskNumber; other_disk_numbers=$otherNumbers
             offline_observations=$offlineObservations; offline_volumes=$ids
-            started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
+            started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$log.ended.ToUniversalTime().ToString('o')
             unmount_ms=$beforeDetach; detach_ms=$(if ($null -ne $beforeDetach) { $timer.ElapsedMilliseconds - $beforeDetach })
-            device_absent=$absent; failure=$failure; event_error=$eventError
-            verified_detached=($absent -and !$failure); events=$events}
+            device_absent=$absent; failure=$failure; event_error=$log.error; event_reads=$log.reads
+            verified_detached=($absent -and !$failure); events=$log.events}
     }
 }
 
@@ -167,7 +196,8 @@ function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]
         $Record.filesystem -ine $ExpectedFileSystem -or
         ![datetimeoffset]::TryParse($Record.started_utc, [ref]$from) -or
         ![datetimeoffset]::TryParse($Record.finished_utc, [ref]$to) -or $from -gt $to -or
-        $Record.events -isnot [Collections.IList]) {
+        ($Record.event_reads -isnot [int] -and $Record.event_reads -isnot [long]) -or
+        $Record.event_reads -ne 2 -or $Record.events -isnot [Collections.IList]) {
         throw "Incomplete detach observation for $Name"
     }
     if ($Siblings -and (!$Record.siblings -or [guid]$Record.siblings.w -ne [guid]$Siblings.w -or

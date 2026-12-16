@@ -3650,8 +3650,12 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     if (!$mounted.partition -or !$integrityBeforeVolumes -or $mounted.partition.Guid -ne $integrityBeforeVolumes.partition) {
                         throw 'The mounted fixture partition differs from the original'
                     }
-                    $detach = Invoke-IntegrityFixtureDetach -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber
+                    . "$PSScriptRoot\AcceptanceDetach.ps1"
+                    $detach = Invoke-AcceptanceDetach -Session $session -Name $Name -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber
                     $integrityDetached = $detach.verified_detached -eq $true
+                    if (!$integrityDetached -or $detach.failure -or $detach.event_error -or $detach.event_reads -ne 2) {
+                        throw "Unverified fixture removal for $Name on disk $($mounted.partition.DiskNumber). $($detach.failure) $($detach.event_error)"
+                    }
                 } catch {
                     $verdict.integrity_detach_error = "$_"
                     $verdict.outcome = 'integrity-detach-incomplete'

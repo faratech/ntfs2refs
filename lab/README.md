@@ -909,17 +909,21 @@ detach it checks that Windows no longer lists the fixture's volumes or
 drive letters and that the same disk remains offline. This includes the
 read-only sibling, whose letter stays assigned until the disk goes offline.
 It then confirms that both the attachment and the device have disappeared.
-It saves the volume identities, event window and any cleanup error in
-`acceptance-detach.json` before
-retiring the file. An incomplete observation or a storage warning or
+It reads the System log immediately and again two seconds later to catch
+events queued during removal. It saves the volume identities, both reads'
+distinct event records and any cleanup error in `acceptance-detach.json`
+before retiring the file. An incomplete observation or a storage warning or
 error during detach gives `acceptance-detach-failed` and keeps the
 backing file for investigation. This includes Filter Manager errors,
 Disk event 51 and ReFS events 131, 134 and 135, even when the independent
 listing matched and the image eventually detached. For the sibling fixture the
 harness binds both additional drive letters to their original partition
 GUIDs and verifies that X: remains read-only. It flushes only V: and W:.
-`-KeepVolume` still leaves it
-attached. `-IntegrityRecords` keeps its separate reboot and detach checks.
+`-KeepVolume` still leaves the image attached. With `-IntegrityRecords`,
+the same removal procedure runs after reboot. The harness combines both
+detach observations with the full event window in `storage-events.json`.
+It checks disk identities before and after removal to distinguish warnings
+on other devices.
 Both a Windows-formatted control and a converted volume have taken about
 three minutes to detach after the use workload without rebooting (#452).
 This cleanup is outside the converter's job clock.

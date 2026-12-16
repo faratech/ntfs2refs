@@ -60,6 +60,19 @@ use `--verify fast`, the default. In both modes the handoff follows verification
 of the converted volume, and rollback rounds can be held up to `verify-passed`.
 Each round prints its mode and records it in `rounds.jsonl`.
 
+Cleanup waits for the converter or recovery process to exit. It checks the
+test VHDX, disk and partition identities, flushes the mounted volume and
+waits for its drive letter and volume ID to disappear before detaching the
+disk. An uncertain exit or detach leaves the files in place.
+
+The runner reads the Windows System log twice, two seconds apart, because
+a warning can reach the log after the disk has gone. It keeps the original
+XML for each distinct storage event. The runner and the release check both
+reject incomplete removal records. Disk event 51 and Filter Manager event 3
+during removal fail the round unless the device belongs to another disk
+whose identity stayed the same. These checks apply even when the listings
+matched.
+
 A failed round stops its runner and keeps its records (the converter's
 output, the listings' comparison) as the run's artifact. It is made again on
 any elevated Windows machine with:

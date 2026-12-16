@@ -130,6 +130,20 @@ fn storage_needed(working: u64, remaining: u64, shared: bool) -> Result<(u64, u6
     }
 }
 
+/// A fast check first knows only the container. Once the disposable
+/// child is attached, the selected partition can also rule out the
+/// fresh writer. Leave invalid geometry to the normal drive check.
+fn check_needs_image_space(full: bool, cloneable: bool, partition: Option<u64>) -> bool {
+    !cloneable
+        && (full
+            || partition.is_some_and(|bytes| {
+                matches!(
+                    boot::geometry_decision(bytes),
+                    Ok(boot::GeometryDecision::Shrink { .. })
+                )
+            }))
+}
+
 /// Even nearly empty ReFS volumes have large ranges reserved for
 /// metadata. On the 10 TiB fixture a 326 MiB container produced 58.7 GB
 /// of required guest ranges. Use the copy path only well below that
@@ -232,6 +246,20 @@ fn one_host_volume_must_fit_both_the_output_and_working_storage() {
     assert_eq!(storage_needed(11, 17, false).unwrap(), (11, 17));
     assert!(storage_needed(u64::MAX, 17, true).is_err());
     assert_eq!(storage_needed(11, 0, true).unwrap(), (11, 0));
+}
+
+#[test]
+fn fast_check_counts_a_private_copy_only_when_geometry_requires_it() {
+    let aligned = 2048 << 20;
+    let unaligned = aligned + (3 << 20);
+    assert!(!check_needs_image_space(false, false, None));
+    assert!(!check_needs_image_space(false, false, Some(aligned)));
+    assert!(check_needs_image_space(false, false, Some(unaligned)));
+    for partition in [None, Some(aligned), Some(unaligned)] {
+        assert!(check_needs_image_space(true, false, partition));
+        assert!(!check_needs_image_space(true, true, partition));
+        assert!(!check_needs_image_space(false, true, partition));
+    }
 }
 
 fn check_serial(args: &DriveArgs, selected: &PartitionSelection) -> Result<()> {
@@ -345,16 +373,16 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
     } else {
         None
     };
-    let checking_full_image = args.check
-        && (shape.fixed() || !args.verification_policy()?.is_fast() || args.recheck_everything);
-    let pending_output = destination.as_ref().and_then(|output| {
-        let dir = output.directory();
-        if checking_full_image && !input.can_clone_to(dir) || export.is_some() && shape.fixed() {
-            Some((dir, input.file_bytes()))
-        } else {
-            None
-        }
-    });
+    let checking = args.check;
+    let full_image =
+        shape.fixed() || !args.verification_policy()?.is_fast() || args.recheck_everything;
+    let pending_image = |partition| {
+        let dir = destination.as_ref()?.directory();
+        let copy =
+            checking && check_needs_image_space(full_image, input.can_clone_to(dir), partition);
+        (copy || export.is_some() && shape.fixed()).then_some((dir, input.file_bytes()))
+    };
+    let pending_output = pending_image(None);
     if let Some((dir, bytes)) = pending_output {
         // Also covers a Windows boot volume, which has no online data-volume estimate.
         let available = dir.available()?;
@@ -410,7 +438,9 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             attachment: &attached,
             layout: layout.as_ref(),
             scratch: &scratch,
-            pending_output,
+            // Charge a mandatory geometry copy against the named output
+            // once, including when it shares the working volume.
+            pending_output: pending_output.or_else(|| pending_image(selected.partition.size_bytes)),
             completed: Cell::new(false),
             export: export.as_ref(),
             listing: listing.as_ref(),

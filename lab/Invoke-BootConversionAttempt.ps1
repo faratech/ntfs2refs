@@ -402,6 +402,48 @@ function Save-Verdict {
     $script:verdict | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $case 'verdict.json') -Encoding UTF8
 }
 function Get-LabVm { Get-VM -Id $vmId }
+
+function Clear-LabInstallationMedia($Checkpoint) {
+    # The first live view after restore can still show the previous
+    # attempt's empty drive. Bind the slots to the requested checkpoint,
+    # issue the clear even for an apparently empty slot, then read back.
+    $slots = @(Get-VMDvdDrive -VMSnapshot $Checkpoint -ErrorAction Stop)
+    $requested = $false
+    $last = 'the virtual DVD slots did not settle'
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        if ($attempt) { Start-Sleep -Milliseconds 500 }
+        $live = Get-LabVm
+        if ($live.State -ne 'Off' -or $live.Id -ne $Checkpoint.VMId -or $live.ParentSnapshotId -ne $Checkpoint.Id) {
+            throw "Unexpected VM or checkpoint while clearing installation media for $($Checkpoint.Name)"
+        }
+        $drives = @(Get-VMDvdDrive -VM $live -ErrorAction Stop)
+        if ($drives.Count -ne $slots.Count) { continue }
+        $matching = @($slots | Where-Object {
+            $slot = $_
+            @($drives | Where-Object { $_.VMId -eq $live.Id -and $_.ControllerType -eq $slot.ControllerType -and
+                $_.ControllerNumber -eq $slot.ControllerNumber -and $_.ControllerLocation -eq $slot.ControllerLocation }).Count -eq 1
+        })
+        if ($matching.Count -ne $slots.Count) { continue }
+        $loaded = @($drives | Where-Object Path)
+        if ($requested -and !$loaded.Count) {
+            Say "confirmed $($drives.Count) empty virtual DVD drive(s) before startup"
+            return $live
+        }
+        try {
+            foreach ($drive in $drives) {
+                if (!$requested -or $drive.Path) {
+                    Set-VMDvdDrive -VMDvdDrive $drive -Path $null -ErrorAction Stop
+                }
+            }
+            $requested = $true
+            $last = if ($loaded.Count) { "media still attached at $(($loaded | ForEach-Object Path) -join ', ')" }
+                else { 'waiting to confirm the empty drive slots' }
+        } catch {
+            $last = $_.Exception.Message
+        }
+    }
+    throw "Could not confirm an empty virtual DVD on $($Checkpoint.VMName) after restoring $($Checkpoint.Name). $last"
+}
 function Get-HostFreeBytes { [long](Get-Volume -FilePath $case).SizeRemaining }
 function Remove-Scratch {
     # A dynamic scratch disk grows to several GB per run; left behind, they fill
@@ -782,12 +824,7 @@ try {
     # VM does not start ("Access is denied"). Attaching it again grants it.
     # For some five seconds after a drive is emptied the Hyper-V cmdlets still
     # hold its old state and refuse the new image ("object was not found").
-    foreach ($dvd in @(Get-VMDvdDrive -VM $vm | Where-Object Path)) {
-        if ($NoInstallMedia) {
-            Say 'leaving the virtual DVD empty for this attempt'
-            $dvd | Set-VMDvdDrive -Path $null
-            continue
-        }
+    foreach ($dvd in @(Get-VMDvdDrive -VM $vm | Where-Object { !$NoInstallMedia -and $_.Path })) {
         $image = $dvd.Path; $number = $dvd.ControllerNumber; $location = $dvd.ControllerLocation
         if ((& icacls $image 2>$null) -match [regex]::Escape($vmId)) { continue }
         Say "giving the VM back its access to $image"
@@ -821,6 +858,7 @@ try {
     Phase 'restore'
 
     # ---- control OS up, scratch disk ready --------------------------------------
+    if ($NoInstallMedia) { $vm = Clear-LabInstallationMedia $snapshots[0] }
     Start-VM -VM $vm
     $session = Wait-Guest 15 $null
     if (-not $session) { throw 'Control OS did not accept a PowerShell Direct session within 15 minutes' }

@@ -119,4 +119,50 @@ foreach ($mode in 'fast','thorough') {
 $InterruptAt = 'apply-handoff-durable'
 & $assignment
 if ($verdict.torn_marker.whole_marker -cne 'written by the run') { throw 'Wrong origin for a durable handoff marker' }
+
+# Simulate the restored DVD arriving late. Override all Hyper-V calls in
+# this scope only. The first empty view must not authorize startup.
+& {
+    $helper = @($boot.FindAll({param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Clear-LabInstallationMedia'
+    }, $true))
+    if ($helper.Count -ne 1) { throw 'Expected DVD verification in the boot harness' }
+    . ([scriptblock]::Create($helper[0].Extent.Text))
+    $checkpoint = @{Id=[guid]::NewGuid(); VMId=[guid]::NewGuid(); Name='baseline'; VMName='test'}
+    $guest = @{Id=$checkpoint.VMId; ParentSnapshotId=$checkpoint.Id; State='Off'}
+    $slot = [pscustomobject]@{VMId=$guest.Id; ControllerType='SCSI'; ControllerNumber=0; ControllerLocation=3; Path='install.iso'}
+    $test = @{reads=0; clears=0; stuck=$false}
+    function Get-LabVm { $guest }
+    function Say([string]$Text) {}
+    function Start-Sleep([int]$Milliseconds) {}
+    function Get-VMDvdDrive {
+        [CmdletBinding()]param($VMSnapshot, $VM)
+        if ($VMSnapshot) { return $slot }
+        if ($VM.Id -ne $guest.Id) { throw 'Wrong guest' }
+        $test.reads++
+        if ($test.reads -eq 1) { return }
+        $state = $slot.PSObject.Copy()
+        if (!$test.stuck -and ($test.reads -eq 2 -or $test.clears -ge 2)) { $state.Path = $null }
+        $state
+    }
+    function Set-VMDvdDrive {
+        [CmdletBinding()]param($VMDvdDrive, $Path)
+        if ($VMDvdDrive.VMId -ne $guest.Id -or $null -ne $Path) { throw 'Unexpected media change' }
+        $test.clears++
+    }
+    $actual = Clear-LabInstallationMedia $checkpoint
+    if ($actual.Id -ne $guest.Id -or $test.reads -ne 4 -or $test.clears -ne 2 -or $slot.Path -ne 'install.iso') {
+        throw 'A stale drive view skipped the clear or its readback'
+    }
+    $test.stuck = $true
+    $refused = $false
+    try { Clear-LabInstallationMedia $checkpoint } catch { $refused = $_.Exception.Message -like '*Could not confirm*' }
+    if (!$refused) { throw 'Allowed startup with media still attached' }
+    $guest.State = 'Running'
+    $count = $test.clears
+    $refused = $false
+    try { Clear-LabInstallationMedia $checkpoint } catch { $refused = $true }
+    if (!$refused -or $count -ne $test.clears) { throw 'Changed the DVD of a running guest' }
+}
+
 'Fixture observation checks passed.'

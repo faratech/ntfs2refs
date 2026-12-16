@@ -20,6 +20,35 @@ function Add-FixtureLogLine([string]$Path, [string]$Text, [int]$OpenTimeoutMs = 
     try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
 }
 
+# When verification fails before handoff the disk may still be offline.
+# Missing evidence cannot establish equality or a change. Report any
+# independently proven differences even if another partition was absent.
+function Get-FixtureSiblingComparison($Before, $After, [bool]$SameListing, $ComparisonExit) {
+    $differ = @(); $missing = @()
+    foreach ($key in 'efi', 'x', 'other') {
+        $old = $Before.raw_sha256.PSObject.Properties[$key]
+        $now = $After.raw_sha256.PSObject.Properties[$key]
+        if (!$old -or !$now -or $old.Value -notmatch '^[0-9a-f]{64}$' -or $now.Value -notmatch '^[0-9a-f]{64}$') {
+            $missing += $key
+        } elseif ($old.Value -ne $now.Value) {
+            $differ += $key
+        }
+    }
+    $rawIdentical = !$missing.Count -and !$differ.Count -and !$After.raw_errors.Count
+    $listing = if (!$After.a_listed) { 'unverified' }
+        elseif ($SameListing) { 'identical' }
+        elseif ($ComparisonExit -eq 2) { 'changed' }
+        else { 'unverified' }
+    $letters = $After.a -and $After.b
+    $properties = $After.a_filesystem -eq 'NTFS' -and $After.b_filesystem -eq 'NTFS' -and
+        $After.a_note -eq 'sibling W' -and $After.b_note -eq 'sibling X' -and
+        $After.b_write_protected -is [bool] -and $After.b_write_protected
+    $result = if ($letters -and $properties -and $rawIdentical -and $listing -eq 'identical') { 'kept' }
+        elseif ($differ.Count -or $listing -eq 'changed' -or ($letters -and !$properties)) { 'changed' }
+        else { 'unverified' }
+    [pscustomobject]@{ result=$result; listing=$listing; raw_identical=$rawIdentical; different=$differ; missing=$missing }
+}
+
 # A dispatch can succeed even if its caller loses the response. A timeout,
 # sampling error or worker-error.txt alone never proves the process stopped.
 function Confirm-FixtureWorkerExit([hashtable]$State, [string]$Root, $Observation) {

@@ -165,6 +165,125 @@ if ($verdict.torn_marker.whole_marker -cne 'written by the run') { throw 'Wrong 
     if (!$refused -or $count -ne $test.clears) { throw 'Changed the DVD of a running guest' }
 }
 
+# The same number of rows can hide a still-empty file, a replaced indexer
+# record or the wrong path. Capture both observations before trusting W:.
+$decide = [scriptblock]::Create((Get-Content -Raw -LiteralPath "$PSScriptRoot\guest\Get-FixtureListingState.ps1"))
+$expected = @('WPSettings.dat','IndexerVolumeGuid')
+$wp = '{"path":"\\System Volume Information\\WPSettings.dat","bytes":12,"directory":false}'
+$id = '{"path":"\\System Volume Information\\IndexerVolumeGuid","bytes":76,"directory":false}'
+$first = & $decide @($wp,$id) $expected '' $false -RequireFileData
+$same = & $decide @($id,$wp) $expected $first.current $true -RequireFileData
+$changed = & $decide @($wp,$id.Replace('76','77')) $expected $first.current $false -RequireFileData
+$missing = & $decide @($id,$wp.Replace('WPSettings.dat','WPSettings.dat.old')) $expected $first.current $true -RequireFileData
+if ($first.settled -or !$same.settled -or $changed.settled -or $missing.settled -or
+    $missing.missing.Count -ne 1 -or $missing.missing[0] -ne 'WPSettings.dat') {
+    throw 'Sibling readiness must require two identical captures of the expected files'
+}
+foreach ($invalid in $wp.Replace('12','0'), $wp.Replace('12','"12"'), $wp.Replace('false','true')) {
+    $one = & $decide @($invalid,$id) $expected '' $false -RequireFileData
+    $two = & $decide @($invalid,$id) $expected $one.current $true -RequireFileData
+    if ($two.settled -or $two.unpopulated.Count -ne 1 -or $two.unpopulated[0] -ne 'WPSettings.dat') {
+        throw 'An incomplete Windows settings file was accepted on W:'
+    }
+}
+$duplicates = & $decide @($wp,$id,$wp) $expected '' $false -RequireFileData
+if ($duplicates.unpopulated[0] -ne 'WPSettings.dat') { throw 'Ambiguous settings file' }
+$identityCheck = @($ast.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-SiblingIdentity'
+}, $true))
+if ($identityCheck.Count -ne 1) { throw 'Missing sibling identity check' }
+. ([scriptblock]::Create($identityCheck[0].Extent.Text))
+$binding = @{unique_id='fixture'; disk=7; w=[guid]::NewGuid(); x=[guid]::NewGuid(); image='fixture.vhdx'}
+$disk = @{UniqueId='fixture'; Number=7; IsBoot=$false; IsSystem=$false; IsOffline=$false; BusType='File Backed Virtual'; PartitionStyle='GPT'}
+$w = @{DiskNumber=7; Guid=$binding.w; IsSystem=$false; IsBoot=$false; IsReadOnly=$false}
+$x = @{DiskNumber=7; Guid=$binding.x; IsSystem=$false; IsBoot=$false; IsReadOnly=$true}
+Assert-SiblingIdentity $binding $disk $w $x
+foreach ($key in 'UniqueId','IsBoot','BusType','Guid','DiskNumber','IsReadOnly') {
+    $d = $disk.Clone(); $p = $w.Clone(); $q = $x.Clone()
+    switch ($key) {
+        'UniqueId' { $d.UniqueId='changed' }
+        'IsBoot' { $d.IsBoot=$true }
+        'BusType' { $d.BusType='SAS' }
+        'Guid' { $p.Guid=[guid]::NewGuid() }
+        'DiskNumber' { $q.DiskNumber=0 }
+        'IsReadOnly' { $q.IsReadOnly=$false }
+    }
+    $rejected = $false
+    try { Assert-SiblingIdentity $binding $d $p $q } catch { $rejected=$true }
+    if (!$rejected) { throw "Incorrect sibling binding accepted for $key" }
+}
+$digests = [pscustomobject]@{efi='a' * 64; x='b' * 64; other='c' * 64}
+$before = @{ raw_sha256=$digests }
+$after = @{ a=$true; b=$true; a_listed=$true; a_filesystem='NTFS'; b_filesystem='NTFS'
+    a_note='sibling W'; b_note='sibling X'; b_write_protected=$true; raw_errors=@(); raw_sha256=$digests }
+$ok = Get-FixtureSiblingComparison $before $after $true 0
+if ($ok.result -ne 'kept' -or !$ok.raw_identical -or $ok.listing -ne 'identical') { throw 'Lost complete sibling evidence' }
+$offline = $after.Clone()
+$offline.a = $false; $offline.b = $false; $offline.a_listed = $false
+$offline.raw_sha256 = [pscustomobject]@{}
+$offline.raw_errors = @('disk offline')
+$unknown = Get-FixtureSiblingComparison $before $offline $false $null
+if ($unknown.result -ne 'unverified' -or $unknown.raw_identical -or $unknown.different.Count -or
+    $unknown.missing.Count -ne 3 -or $unknown.listing -ne 'unverified') {
+    throw 'An offline disk was treated as proof that siblings changed or stayed identical'
+}
+$incomplete = $after.Clone()
+$incomplete.raw_sha256 = [pscustomobject]@{efi=$digests.efi; x=$digests.x}
+if ((Get-FixtureSiblingComparison $before $incomplete $true 0).result -ne 'unverified' -or
+    (Get-FixtureSiblingComparison $before $after $false 1).result -ne 'unverified' -or
+    (Get-FixtureSiblingComparison $before $after $false 2).result -ne 'changed') {
+    throw 'An incomplete observation must fail separately from a listing difference'
+}
+$incomplete.raw_sha256.x = 'd' * 64
+$mixed = Get-FixtureSiblingComparison $before $incomplete $true 0
+if ($mixed.result -ne 'changed' -or $mixed.raw_identical -or ($mixed.different -join ',') -ne 'x' -or
+    ($mixed.missing -join ',') -ne 'other') { throw 'A proven difference was lost alongside an absent digest' }
+# Exercise the real host-side comparison twice with synthetic guest results.
+& {
+    $checks = @($ast.FindAll({param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$holdSiblings'
+    }, $true))
+    if ($checks.Count -ne 1) { throw 'Missing sibling comparison' }
+    . ([scriptblock]::Create($checks[0].Extent.Text))
+    $session = 'mock'; $siblingRoot = 'test'; $fixturePeers = @{}; $listingState = 'test'; $sourceDisk = 5
+    $observeSiblings = {}; $records = 'test'; $SiblingState = ''
+    $guestResult = @{ snapshot=$after; comparison=0; fail_copy=$false; saved=@() }
+    function Invoke-Command {
+        [CmdletBinding()]param($Session, $ArgumentList, $ScriptBlock)
+        if ($ArgumentList.Count -eq 4) { return $guestResult.snapshot }
+        [pscustomobject]@{exit=$guestResult.comparison; summary='fixture comparison'}
+    }
+    function Copy-Item {
+        [CmdletBinding()]param($FromSession, $LiteralPath, $Destination)
+        if ($guestResult.fail_copy) { throw 'synthetic evidence copy failure' }
+        $guestResult.saved += $LiteralPath
+    }
+    function Say([string]$Text) {}
+    foreach ($scenario in 'ok','listing','missing','copy') {
+        $verdict = @{outcome='converted'; siblings=[ordered]@{before=$before}}
+        $guestResult.snapshot=$after; $guestResult.comparison=0; $guestResult.fail_copy=$false; $guestResult.saved=@()
+        & $holdSiblings 'source note'
+        if (!$verdict.siblings.kept -or $verdict.outcome -ne 'converted') { throw 'Missing immediate comparison' }
+        switch ($scenario) {
+            'listing' { $guestResult.comparison=2 }
+            'missing' { $guestResult.snapshot=$offline }
+            'copy' { $guestResult.fail_copy=$true }
+        }
+        try { & $holdSiblings $null -AfterUse }
+        catch { if ($scenario -ne 'copy' -or $_.Exception.Message -notlike '*synthetic evidence copy failure*') { throw } }
+        $expectedOutcome = switch ($scenario) {
+            'ok' { 'converted' }
+            'listing' { 'converted-but-siblings-changed' }
+            default { 'converted-but-siblings-unverified' }
+        }
+        if ($verdict.outcome -ne $expectedOutcome -or $verdict.siblings.kept -ne ($scenario -eq 'ok') -or
+            $verdict.siblings.said -ne 'source note' -or $verdict.siblings.result -ne 'kept') {
+            throw "Post-use $scenario lost earlier evidence or incorrectly passed"
+        }
+        if ($scenario -eq 'ok' -and ($verdict.siblings.after_use.result -ne 'kept' -or
+            @($guestResult.saved | Sort-Object -Unique).Count -ne 4)) { throw 'Post-use receipts overwrite the first comparison' }
+    }
+}
 # A successful online request can precede the partition's return or the
 # file system becoming readable. No host disk command runs in this scope.
 & {

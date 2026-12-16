@@ -283,7 +283,8 @@ param(
     # Windows knows. Before the run and after it W: is listed and compared
     # exactly, and the other three, which nothing writes to, are hashed
     # through the disk; W: and X: have to be back under their letters.
-    # Anything else adds "-but-siblings-changed" to the outcome.
+    # A mismatch adds "-but-siblings-changed". An observation that
+    # cannot be completed adds "-but-siblings-unverified". Both fail.
     [switch]$Siblings,
     # The source disk is MBR instead of GPT: the volume is a primary
     # partition of type 07. With -MbrBeside a second primary partition (W:,
@@ -1485,7 +1486,22 @@ public static class N2RLabNamedStreams {
     # (Their listings are kept in the attempt's first folder: a recovery works in one of its own.)
     $siblingRoot = $guestRoot
     $observeSiblings = {
-        param($root, $tag)
+        param($root, $tag, $binding, $listingState)
+        function Assert-SiblingIdentity($binding, $disk, $left, $right) {
+            if (!$binding.unique_id -or $disk.UniqueId -cne $binding.unique_id -or $disk.Number -ne $binding.disk -or
+                $disk.IsBoot -or $disk.IsSystem -or $disk.IsOffline -or $disk.BusType -ne 'File Backed Virtual' -or
+                $disk.PartitionStyle -ne 'GPT' -or $left.DiskNumber -ne $disk.Number -or $right.DiskNumber -ne $disk.Number -or
+                $left.IsSystem -or $left.IsBoot -or $right.IsSystem -or $right.IsBoot -or !$right.IsReadOnly -or
+                !$left.Guid -or !$right.Guid -or $left.Guid -eq $right.Guid -or
+                [guid]$left.Guid -ne [guid]$binding.w -or [guid]$right.Guid -ne [guid]$binding.x) {
+                throw "Unexpected W: or X: during sibling capture on disk $($binding.disk) of $($binding.image)"
+            }
+        }
+        function Confirm-SiblingDisk {
+            $disk = @(Get-DiskImage -ImagePath $binding.image -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+            if ($disk.Count -ne 1) { throw "Cannot identify the sibling disk of $($binding.image)" }
+            Assert-SiblingIdentity $binding $disk[0] (Get-Partition -DriveLetter W -ErrorAction Stop) (Get-Partition -DriveLetter X -ErrorAction Stop)
+        }
         if (-not ('SiblingRaw' -as [type])) {
             Add-Type -TypeDefinition @'
 using System; using System.IO; using System.Runtime.InteropServices; using System.Security.Cryptography; using Microsoft.Win32.SafeHandles;
@@ -1528,18 +1544,32 @@ public static class SiblingRaw {
         # when it arrives, as it does to the source: before the run it is
         # listed when they are there and two listings in a row agree.
         $indexer = [bool](Get-Service -Name WSearch -ErrorAction SilentlyContinue | Where-Object { "$($_.StartType)" -ne 'Disabled' })
-        $listed = 'no W:'; $listedOk = $false; $settled = $tag -ne 'before'; $previous = -1; $deadline = (Get-Date).AddSeconds(90)
+        $listed = 'no W:'; $listedOk = $false; $settled = $tag -ne 'before'; $previous = $null; $deadline = (Get-Date).AddSeconds(90)
+        $required = @('WPSettings.dat')
+        if ($indexer) { $required += 'IndexerVolumeGuid' }
+        $decide = [scriptblock]::Create($listingState)
+        $captures = 0; $missing = @(); $unpopulated = @()
+        if (!$w -or !$x) {
+            # Neither the protection probe nor raw I/O is safe on an
+            # incompletely identified fixture.
+            return [pscustomobject]@{ a=[bool]$w; b=[bool]$x; a_listed=$false; a_settled=$false
+                a_filesystem=$null; b_filesystem=$null; a_note=$null; b_note=$null; b_write_protected=$null
+                raw_sha256=[pscustomobject]@{}; raw_errors=@("could not bind both W: and X: on disk $($binding.disk)") }
+        }
+        Confirm-SiblingDisk
         if ($w) {
             do {
                 $listed = & "$root\lab-volume-manifest.exe" capture --root 'W:\' --output "$root\sibling-a-$tag.jsonl" 2>&1 | Out-String
                 $listedOk = $LASTEXITCODE -eq 0
+                $captures++
                 if (-not $listedOk -or $settled) { break }
-                $own = @(Select-String -LiteralPath "$root\sibling-a-$tag.jsonl" -Pattern 'System Volume Information' -SimpleMatch)
-                $has = { param($leaf) [bool]($own | Where-Object { $_.Line -like "*$leaf*" }) }
-                $settled = (& $has 'WPSettings.dat') -and (-not $indexer -or (& $has 'IndexerVolumeGuid')) -and $own.Count -eq $previous
-                $previous = $own.Count
-                if (-not $settled) { Start-Sleep -Seconds 2 }
-            } until ($settled -or (Get-Date) -gt $deadline)
+                $own = @(Select-String -LiteralPath "$root\sibling-a-$tag.jsonl" -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object Line)
+                $state = & $decide $own $required $previous ((Get-Date) -ge $deadline) -RequireFileData
+                $settled = $state.settled; $missing = $state.missing; $unpopulated = $state.unpopulated
+                if ($state.action -eq 'finish') { break }
+                $previous = $state.current
+                Start-Sleep -Seconds 2
+            } while ($true)
         }
         # X: is write-protected in the partition table, the EFI system
         # partition has no letter, and the partition of another system has
@@ -1548,9 +1578,21 @@ public static class SiblingRaw {
         # content of its own first: a run of zeros would not show a part
         # that was zeroed.)
         $protected = $null
-        if ($x) { try { [IO.File]::WriteAllText('X:\kept\written.txt', 'x'); $protected = $false; Remove-Item -LiteralPath 'X:\kept\written.txt' -Force } catch { $protected = $true } }
+        if ($x) {
+            Confirm-SiblingDisk
+            $probe = Join-Path 'X:\kept' ([guid]::NewGuid().ToString('N'))
+            try {
+                $stream = [IO.FileStream]::new($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+                    [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            }
+            catch {
+                if (($_.Exception.GetBaseException().HResult -band 65535) -notin 5, 19) { throw }
+                $protected = $true
+            }
+            if (!$protected) { $stream.Dispose(); $protected = $false }
+        }
         $raw = [ordered]@{}; $rawErrors = @()
-        $number = if ($w) { (Get-Partition -DriveLetter W).DiskNumber } elseif ($x) { (Get-Partition -DriveLetter X).DiskNumber } else { $null }
+        $number = if ($w -and $x) { $binding.disk } else { $null }
         if ($null -ne $number) {
             $device = "\\.\PhysicalDrive$number"
             $parts = @(Get-Partition -DiskNumber $number)
@@ -1569,6 +1611,7 @@ public static class SiblingRaw {
             }
         } else { $rawErrors += 'neither W: nor X: is there to find the disk by' }
         [pscustomobject]@{ a = [bool]$w; a_filesystem = "$($w.FileSystem)"; a_health = "$($w.HealthStatus)"; a_listed = [bool]$listedOk; a_settled = [bool]$settled; a_listing = "$listed".Trim()
+            a_captures = $captures; a_missing = @($missing); a_unpopulated = @($unpopulated)
             b = [bool]$x; b_filesystem = "$($x.FileSystem)"; b_write_protected = $protected
             raw_sha256 = [pscustomobject]$raw; raw_errors = @($rawErrors)
             b_note = $(if (Test-Path -LiteralPath 'X:\kept\note.txt') { (Get-Content -LiteralPath 'X:\kept\note.txt' -Raw).Trim() } else { $null })
@@ -1577,16 +1620,30 @@ public static class SiblingRaw {
     # Whatever the run did, the volumes beside the source are what they
     # were, and are back under their letters.
     $holdSiblings = {
-        param($saidOfThem)
-        $siblingsAfter = Invoke-Command -Session $session -ArgumentList $siblingRoot, 'after' -ScriptBlock $observeSiblings
-        $sameListing = $false; $listingSummary = ''
+        param($saidOfThem, [switch]$AfterUse)
+        # Preserve the result before the use workload separately. Losing a
+        # guest session or failing to copy a receipt cannot leave a pass.
+        $prior = $verdict.outcome
+        $verdict.outcome = "$prior-but-siblings-unverified"
+        if ($AfterUse -and !$verdict.siblings.kept) { throw 'Missing initial sibling comparison' }
+        $verdict.siblings.kept = $false
+        $stage = 'after'; $report = 'sibling-a-report.json'
+        $receipt = $verdict.siblings
+        if ($AfterUse) {
+            $stage = 'after-use'; $report = 'sibling-a-use-report.json'
+            $receipt = [ordered]@{}
+            $verdict.siblings.after_use = $receipt
+        }
+        $siblingsAfter = Invoke-Command -Session $session -ArgumentList $siblingRoot, $stage, $fixturePeers, $listingState -ScriptBlock $observeSiblings -ErrorAction Stop
+        $sameListing = $false; $listingSummary = ''; $comparisonExit = $null
         if ($siblingsAfter.a_listed) {
-            $compared = Invoke-Command -Session $session -ArgumentList $siblingRoot -ScriptBlock {
-                param($root)
-                $summary = & "$root\lab-volume-manifest.exe" compare --exact --before "$root\sibling-a-before.jsonl" --after "$root\sibling-a-after.jsonl" --report "$root\sibling-a-report.json" 2>&1
+            $compared = Invoke-Command -Session $session -ArgumentList $siblingRoot, $stage, $report -ErrorAction Stop -ScriptBlock {
+                param($root, $stage, $report)
+                $summary = & "$root\lab-volume-manifest.exe" compare --exact --before "$root\sibling-a-before.jsonl" --after "$root\sibling-a-$stage.jsonl" --report "$root\$report" 2>&1
                 [pscustomobject]@{ exit = $LASTEXITCODE; summary = ($summary -join ' ') }
             }
-            $sameListing = $compared.exit -eq 0; $listingSummary = $compared.summary
+            $comparisonExit = $compared.exit
+            $sameListing = $comparisonExit -eq 0; $listingSummary = $compared.summary
         }
         if ($SiblingState -eq 'snapshot') {
             # A shadow copy of W: keeps its storage in files on W: that
@@ -1597,24 +1654,36 @@ public static class SiblingRaw {
             $names = @(if ($kinds) { $kinds.PSObject.Properties.Name })
             $onlyStorage = $kinds -and $names.Count -eq 2 -and ($names -contains 'unreadable before') -and ($names -contains 'unreadable afterwards') -and $kinds.'unreadable before' -eq $kinds.'unreadable afterwards'
             $shadows = Invoke-Command -Session $session -ScriptBlock { $w = (Get-Volume -DriveLetter W -ErrorAction SilentlyContinue).Path; @(Get-CimInstance Win32_ShadowCopy | Where-Object { $w -and $_.VolumeName -eq $w }).Count }
-            $verdict.siblings.shadow_copies_after = $shadows
+            $receipt.shadow_copies_after = $shadows
             if ($onlyStorage -and $shadows -ge 1) { $sameListing = $true; $listingSummary = "identical apart from the shadow copy's storage, which cannot be read; the shadow copy is still there: $listingSummary" }
         }
-        foreach ($leaf in 'sibling-a-before.jsonl', 'sibling-a-after.jsonl', 'sibling-a-report.json') { try { Copy-Item -FromSession $session -LiteralPath "$siblingRoot\$leaf" -Destination $records } catch { } }
-        # (A partition that could not be read, on a disk that is still offline, has no hash.)
-        $shaOf = { param($state, $name) $entry = $state.raw_sha256.PSObject.Properties[$name]; if ($entry) { $entry.Value } }
-        $differing = @('efi', 'x', 'other' | Where-Object { $now = & $shaOf $siblingsAfter $_; -not $now -or $now -ne (& $shaOf $verdict.siblings.before $_) })
-        $verdict.siblings.after = $siblingsAfter
-        $verdict.siblings.a_listing_identical = $sameListing
-        $verdict.siblings.a_listing_summary = $listingSummary
-        $verdict.siblings.raw_bytes_identical = $differing.Count -eq 0
-        $verdict.siblings.raw_bytes_differ = $differing
-        $verdict.siblings.said = $saidOfThem
-        $siblingsKept = $sameListing -and $differing.Count -eq 0 -and $siblingsAfter.a_filesystem -eq 'NTFS' -and $siblingsAfter.b_filesystem -eq 'NTFS' -and $siblingsAfter.a_note -eq 'sibling W' -and $siblingsAfter.b_note -eq 'sibling X' -and $siblingsAfter.b_write_protected
-        $verdict.siblings.kept = [bool]$siblingsKept
-        Say "siblings after the run: W: $(if ($siblingsAfter.a) { "$($siblingsAfter.a_filesystem), listing $(if ($sameListing) { 'identical' } else { "DIFFERS: $listingSummary" })" } else { 'NOT BACK' }); X: $(if ($siblingsAfter.b) { "$($siblingsAfter.b_filesystem)" } else { 'NOT BACK' }); bytes of the EFI system partition, X: and the other system's partition: $(if ($differing.Count -eq 0) { 'identical' } else { "DIFFER in $($differing -join ', ') $($siblingsAfter.raw_errors -join '; ')" })"
+        if ($siblingsAfter.a_listed) {
+            foreach ($leaf in "sibling-a-$stage.jsonl", $report) {
+                Copy-Item -FromSession $session -LiteralPath "$siblingRoot\$leaf" -Destination $records -ErrorAction Stop
+            }
+        }
+        $observed = Get-FixtureSiblingComparison $verdict.siblings.before $siblingsAfter $sameListing $comparisonExit
+        $receipt.after = $siblingsAfter
+        $receipt.a_listing_identical = $observed.listing -eq 'identical'
+        $receipt.a_comparison = $observed.listing
+        $receipt.a_listing_summary = $listingSummary
+        $receipt.raw_bytes_identical = $observed.raw_identical
+        $receipt.raw_bytes_differ = $observed.different
+        $receipt.raw_bytes_unavailable = $observed.missing
+        $receipt.said = $saidOfThem
+        $receipt.result = $observed.result
+        $verdict.siblings.kept = $observed.result -eq 'kept'
+        $raw = @(
+            if ($observed.raw_identical) { 'identical' }
+            if ($observed.different.Count) { "differ in $($observed.different -join ', ')" }
+            if ($observed.missing.Count) { "unverified for $($observed.missing -join ', ')" }
+            $siblingsAfter.raw_errors
+        ) -join '; '
+        $when = if ($AfterUse) { 'after use' } else { 'after the run' }
+        Say "siblings $when on disk $sourceDisk, W: $(if ($siblingsAfter.a) { "$($siblingsAfter.a_filesystem), listing $($observed.listing)" } else { 'NOT BACK' }), X: $(if ($siblingsAfter.b) { "$($siblingsAfter.b_filesystem)" } else { 'NOT BACK' }). Raw partition checks $raw"
+        if ($listingSummary -and !$sameListing) { Say "W: comparison: $listingSummary" }
         if ($saidOfThem) { Say "the converter said: $saidOfThem" }
-        if (-not $siblingsKept) { $verdict.outcome = "$($verdict.outcome)-but-siblings-changed" }
+        $verdict.outcome = if ($verdict.siblings.kept) { $prior } else { "$prior-but-siblings-$($observed.result)" }
     }
     if ($Siblings) {
         if ($SiblingState) {
@@ -1646,11 +1715,18 @@ public static class SiblingRaw {
             $verdict.sibling_state = [ordered]@{ kind = $SiblingState; made = "$made" }
             Say "sibling state '$SiblingState': $made"
         }
-        $siblingsBefore = Invoke-Command -Session $session -ArgumentList $siblingRoot, 'before' -ScriptBlock $observeSiblings
+        $siblingsBefore = Invoke-Command -Session $session -ArgumentList $siblingRoot, 'before', $fixturePeers, $listingState -ScriptBlock $observeSiblings -ErrorAction Stop
+        $verdict.siblings = [ordered]@{ before = $siblingsBefore }
+        if ($siblingsBefore.a_listed) {
+            Copy-Item -FromSession $session -LiteralPath "$siblingRoot\sibling-a-before.jsonl" -Destination $records -ErrorAction Stop
+        }
+        if ($siblingsBefore.a_listed -and !$siblingsBefore.a_settled) {
+            $verdict.outcome = 'siblings-not-made'
+            throw "W: in $($fixturePeers.image) did not settle before conversion after $($siblingsBefore.a_captures) captures. Missing Windows files [$($siblingsBefore.a_missing -join ', ')]. Empty or invalid Windows files [$($siblingsBefore.a_unpopulated -join ', ')]. See sibling-a-before.jsonl."
+        }
         if (-not ($siblingsBefore.a_listed -and $siblingsBefore.a_settled -and $siblingsBefore.b_write_protected -and $siblingsBefore.a_note -eq 'sibling W' -and $siblingsBefore.b_note -eq 'sibling X' -and $siblingsBefore.raw_sha256.efi -and $siblingsBefore.raw_sha256.x -and $siblingsBefore.raw_sha256.other)) {
             $verdict.outcome = 'siblings-not-made'; throw "the volumes beside the source could not be recorded: $($siblingsBefore | ConvertTo-Json -Compress -Depth 4)"
         }
-        $verdict.siblings = [ordered]@{ before = $siblingsBefore }
         Say "siblings before the run: W: $($siblingsBefore.a_filesystem), listed; X: $($siblingsBefore.b_filesystem), write-protected; SHA-256 of the EFI system partition $($siblingsBefore.raw_sha256.efi.Substring(0, 12)), of X: $($siblingsBefore.raw_sha256.x.Substring(0, 12)), of the other system's partition $($siblingsBefore.raw_sha256.other.Substring(0, 12))"
     }
     if ($NativeRefsControl) {
@@ -3512,6 +3588,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $verdict.outcome = "$conversionOutcome-but-use-failed"
         $use = Invoke-UseTest $guestRoot
         if ($use.passed) { $verdict.outcome = $conversionOutcome }
+        if ($Siblings) { & $holdSiblings $null -AfterUse }
     }
     if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $verdict.outcome -in 'converted','resumed','rolled-back' -and
         (!$verdict.Contains('memory_taken') -or !$verdict.Contains('memory_returned_utc'))) {

@@ -453,8 +453,20 @@ an EFI system partition (FAT32, no letter), `W:` (NTFS), `X:` (NTFS,
 write-protected in the partition table) and a partition of another operating
 system (no file system Windows knows). Before the run and after it, or after
 its recovery, `W:` is listed and compared exactly, the other three are hashed
-through the disk, and `W:` and `X:` have to be back under their letters;
-anything else adds `-but-siblings-changed` to the outcome. `-SiblingState`
+through the disk, and `W:` and `X:` have to be back under their letters.
+Before the run the fixture verifies the disk and partition identities and
+requires two matching listings of the Windows files on `W:`, including a
+populated `WPSettings.dat` and, with Windows Search, `IndexerVolumeGuid`.
+A setup timeout retains `sibling-a-before.jsonl` and names missing or
+unpopulated files. A proven difference adds `-but-siblings-changed` to the
+outcome. Missing evidence, including a disk left offline after failed
+verification, adds `-but-siblings-unverified` when no change was established.
+Both outcomes fail. The verdict lists unavailable and differing raw
+partition hashes separately. A conversion or resume with `-Acceptance`
+checks the siblings again after use. The second comparison also uses the
+original baseline and keeps `sibling-a-after-use.jsonl` and
+`sibling-a-use-report.json` separate from the first comparison.
+`-SiblingState`
 arranges something about `W:` for which the disk has to be refused: `busy` (a
 process keeps a file on it open), `snapshot` (a shadow copy of it, which has
 to be there still afterwards) and `dump` (the running Windows' crash-dump file

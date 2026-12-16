@@ -23,11 +23,43 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             }
             $disk[0]
         }
+        function Wait-AcceptanceOffline($original, [string[]]$letters, [string[]]$volumeIds, [scriptblock]$drives) {
+            # Removing a drive letter does not remove the volume. The
+            # read-only sibling keeps its letter until the whole disk
+            # goes offline. Do not open any departing volume.
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            $observations = 0
+            while ($true) {
+                $observations++
+                $visible = @(Get-Volume -ErrorAction Stop)
+                if (!$visible.Count) { throw 'Windows reported no volumes while confirming removal' }
+                $paths = @(& $drives)
+                if (!$paths.Count) { throw 'Windows reported no drives while confirming removal' }
+                $pending = @(
+                    foreach ($letter in $letters) {
+                        if ("$($letter):\" -in $paths -or $letter -in $visible.DriveLetter) { "$($letter):" }
+                    }
+                    foreach ($id in $volumeIds) {
+                        if ($id -in $visible.UniqueId) { $id }
+                    }
+                )
+                $held = Get-AcceptanceDisk
+                if (!$held.IsOffline -or $held.UniqueId -cne $original.UniqueId) {
+                    throw "Expected disk $($original.Number) to stay offline with identity $($original.UniqueId)"
+                }
+                if (!$pending.Count) { return $observations }
+                if ($wait.Elapsed.TotalSeconds -ge 60) {
+                    throw "The offline disk still exposes $($pending -join ', ')"
+                }
+                Start-Sleep -Milliseconds 100
+            }
+        }
         $target = Get-AcceptanceDisk
         $part = Get-Partition -DriveLetter V
         $volume = $part | Get-Volume
         if ($part.DiskNumber -ne $diskNumber -or [guid]$part.Guid -ne $partitionGuid -or $target.IsOffline -or
-            $volume.FileSystem -ne $expected -or [string]::IsNullOrWhiteSpace($target.UniqueId)) {
+            $volume.FileSystem -ne $expected -or [string]::IsNullOrWhiteSpace($target.UniqueId) -or
+            [string]::IsNullOrWhiteSpace($volume.UniqueId)) {
             throw "V: does not match $($file.FullName) partition $partitionGuid with $expected"
         }
 
@@ -35,6 +67,8 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
         # flushing anything. Leave the read-only volume and the unlettered
         # partitions untouched. Windows closes them with their parent disk.
         $observed = $null
+        $letters = @('V')
+        $ids = @($volume.UniqueId)
         if ($peers) {
             $w = Get-Partition -DriveLetter W
             $x = Get-Partition -DriveLetter X
@@ -47,14 +81,19 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             $ordinary = $w | Get-Volume
             $protected = $x | Get-Volume
             if ($ordinary.FileSystemLabel -ne 'SIBLING-A' -or $protected.FileSystemLabel -ne 'SIBLING-B' -or
-                $ordinary.FileSystem -ne 'NTFS' -or $protected.FileSystem -ne 'NTFS' -or !$x.IsReadOnly) {
+                $ordinary.FileSystem -ne 'NTFS' -or $protected.FileSystem -ne 'NTFS' -or !$x.IsReadOnly -or
+                [string]::IsNullOrWhiteSpace($ordinary.UniqueId) -or [string]::IsNullOrWhiteSpace($protected.UniqueId) -or
+                $ordinary.UniqueId -eq $protected.UniqueId -or $volume.UniqueId -in $ordinary.UniqueId, $protected.UniqueId) {
                 throw "The two NTFS siblings or the protection on X: changed for $name"
             }
             $observed = @{ w=$w.Guid; x=$x.Guid; read_only=$true }
+            $letters += 'W','X'
+            $ids += $ordinary.UniqueId, $protected.UniqueId
         }
         $start = Get-Date
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $beforeDetach = $null
+        $offlineObservations = $null
         $failure = $null
         $absent = $false
         $phase = 'flushing writable volumes'
@@ -71,8 +110,8 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             $remaining = Get-AcceptanceDisk
             if ($remaining.UniqueId -cne $target.UniqueId) { throw "Disk changed before taking $name offline" }
             Set-Disk -InputObject $remaining -IsOffline $true
-            $held = Get-AcceptanceDisk
-            if (!$held.IsOffline -or $held.UniqueId -cne $target.UniqueId) { throw "Fixture $name did not go offline" }
+            $phase = 'waiting for the fixture volumes to disappear'
+            $offlineObservations = Wait-AcceptanceOffline $target $letters $ids { [IO.Directory]::GetLogicalDrives() }
             $phase = 'detaching'
             $beforeDetach = $timer.ElapsedMilliseconds
             Dismount-DiskImage -ImagePath $file.FullName | Out-Null
@@ -81,7 +120,6 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             if ((Get-DiskImage -ImagePath $file.FullName).Attached -or !(Test-Path -LiteralPath $file.FullName -PathType Leaf)) {
                 throw 'Image still attached or backing file missing'
             }
-            $letters = if ($observed) { 'V', 'W', 'X' } else { 'V' }
             if (Get-Partition -ErrorAction Stop | Where-Object { $_.DriveLetter -in $letters }) { throw 'A fixture drive letter remains' }
             if (Get-Disk -ErrorAction Stop | Where-Object { $_.Number -eq $diskNumber -or $_.UniqueId -ceq $target.UniqueId }) {
                 throw 'The device is still enumerated'
@@ -105,6 +143,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             $events = @()
         }
         @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString(); filesystem=$volume.FileSystem; siblings=$observed
+            offline_observations=$offlineObservations; offline_volumes=$ids
             started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
             unmount_ms=$beforeDetach; detach_ms=$(if ($null -ne $beforeDetach) { $timer.ElapsedMilliseconds - $beforeDetach })
             device_absent=$absent; failure=$failure; event_error=$eventError
@@ -134,6 +173,19 @@ function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]
     if ($Siblings -and (!$Record.siblings -or [guid]$Record.siblings.w -ne [guid]$Siblings.w -or
         [guid]$Record.siblings.x -ne [guid]$Siblings.x -or $Record.siblings.read_only -ne $true)) {
         throw "Incomplete sibling evidence for $Name"
+    }
+    $expectedCount = if ($Siblings) { 3 } else { 1 }
+    if (($Record.offline_observations -isnot [int] -and $Record.offline_observations -isnot [long]) -or
+        $Record.offline_observations -lt 1 -or $Record.offline_volumes -isnot [Collections.IList] -or
+        $Record.offline_volumes.Count -ne $expectedCount) {
+        throw "Missing volume departure evidence for $Name on disk $DiskNumber"
+    }
+    $seen = @()
+    foreach ($id in $Record.offline_volumes) {
+        if ($id -isnot [string] -or [string]::IsNullOrWhiteSpace($id) -or $id -in $seen) {
+            throw "Invalid offline volume identity for $Name on disk $DiskNumber"
+        }
+        $seen += $id
     }
     foreach ($event in $Record.events) {
         if (!$event.provider -or !$event.id -or !$event.xml -or $event.level -notin 0,1,2,3,4,5) {

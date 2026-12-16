@@ -2,6 +2,39 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot\AcceptanceDetach.ps1"
+# Run the guest departure check against simulated Windows mount views.
+& {
+    $checks = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
+        param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Wait-AcceptanceOffline'
+    }, $true))
+    if ($checks.Count -ne 1) { throw 'Expected one guest departure check' }
+    . ([scriptblock]::Create($checks[0].Extent.Text))
+    $original = @{Number=5; UniqueId='test-disk'}
+    $state = @{count=0; disk='test-disk'; offline=$true; visible=$true}
+    function Get-AcceptanceDisk { @{UniqueId=$state.disk; IsOffline=$state.offline} }
+    function Get-Volume {
+        [CmdletBinding()]param()
+        $state.count++
+        if (!$state.visible) { return }
+        [pscustomobject]@{DriveLetter='C'; UniqueId='control'}
+        if ($state.count -eq 2) { [pscustomobject]@{DriveLetter='W'; UniqueId='different'} }
+        if ($state.count -eq 3) { [pscustomobject]@{DriveLetter=$null; UniqueId='original'} }
+    }
+    $probes = Wait-AcceptanceOffline $original @('V','W','X') @('original','other','protected') {
+        'C:\'
+        if ($state.count -eq 1) { 'X:\' }
+    }
+    if ($probes -ne 4) { throw "Did not wait for all mount views to clear ($probes observations)" }
+    foreach ($change in 'empty','changed','online','no-drives') {
+        $state.disk = if ($change -eq 'changed') { 'different' } else { 'test-disk' }
+        $state.offline = $change -ne 'online'
+        $state.visible = $change -ne 'empty'
+        $rejected = $false
+        try { Wait-AcceptanceOffline $original @('V') @('original') { if ($change -ne 'no-drives') { 'C:\' } } }
+        catch { $rejected = $true }
+        if (!$rejected) { throw "Accepted $change before detach" }
+    }
+}
 # The host can be PowerShell 7 while the guest parses remote script
 # blocks with Windows PowerShell. Exercise this file with both shells.
 $tokens = $null
@@ -51,6 +84,7 @@ foreach ($bad in "unrelated $line", "$line\extra", 'Recovery completed. Records:
 $partition = [guid]::NewGuid()
 $now = [datetime]::UtcNow
 $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=5; verified_detached=$true; filesystem='ReFS'
+    offline_observations=1; offline_volumes=@('target')
     device_absent=$true; failure=$null; event_error=$null
     started_utc=$now.ToString('o'); finished_utc=$now.AddSeconds(1).ToString('o'); events=@() }
 Assert-AcceptanceDetach $ok example $partition 5
@@ -67,7 +101,15 @@ $peers = @{ w=[guid]::NewGuid(); x=[guid]::NewGuid() }
 $shared = $ok.Clone()
 $shared.siblings = $peers.Clone()
 $shared.siblings.read_only = $true
+$shared.offline_volumes = @('target','first','second')
 Assert-AcceptanceDetach $shared example $partition 5 ReFS $peers
+foreach ($volumes in @(@('target','first'), @('target','first','FIRST'), @('target','','second'))) {
+    $fault = $shared.Clone()
+    $fault.offline_volumes = $volumes
+    $failed = $false
+    try { Assert-AcceptanceDetach $fault example $partition 5 ReFS $peers } catch { $failed = $true }
+    if (!$failed) { throw 'Incomplete sibling departure accepted' }
+}
 foreach ($bad in @(@{x=[guid]::NewGuid()}, @{w=[guid]::NewGuid()}, @{read_only=$false})) {
     $fault = $shared.Clone()
     $fault.siblings = $shared.siblings.Clone()
@@ -86,6 +128,7 @@ foreach ($change in @(
     @{verified_detached=$false}, @{verified_detached='true'}, @{image='S:\other.vhdx'}, @{disk=4},
     @{partition=[guid]::NewGuid()}, @{filesystem='NTFS'}, @{events=$null}, @{started_utc=$now.AddMinutes(1).ToString('o')},
     @{device_absent=$false}, @{device_absent='false'}, @{failure='Still attached'}, @{event_error='Access denied'},
+    @{offline_observations=0}, @{offline_observations='1'}, @{offline_volumes=$null}, @{offline_volumes='target'},
     @{events=@(@{provider='disk'; id=51; level=4; xml='<Event/>'})},
     @{events=@(@{provider='Microsoft-Windows-ReFS'; id=131; level=4; xml='<Event/>'})},
     @{events=@(@{provider='Microsoft-Windows-ReFS'; id=134; level=4; xml='<Event/>'})},

@@ -871,9 +871,13 @@ A successful later mount cannot clear an earlier corruption error.
 After a successful conversion, use check, resume or rollback on a GPT
 VHD or VHDX in the guest, the harness verifies the original partition identity
 and the resulting filesystem (NTFS for rollback), flushes the volume,
-removes its test drive letter, takes the disk offline and confirms that
-both the image attachment and the device have disappeared. It saves the
-event window and any cleanup error in `acceptance-detach.json` before
+removes its test drive letter and takes the disk offline. Before requesting
+detach it checks that Windows no longer lists the fixture's volumes or
+drive letters and that the same disk remains offline. This includes the
+read-only sibling, whose letter stays assigned until the disk goes offline.
+It then confirms that both the attachment and the device have disappeared.
+It saves the volume identities, event window and any cleanup error in
+`acceptance-detach.json` before
 retiring the file. An incomplete observation or a storage warning or
 error during detach gives `acceptance-detach-failed` and keeps the
 backing file for investigation. This includes Filter Manager errors,

@@ -285,7 +285,9 @@ struct Group {
     held: u64,
     files: u64,
     sealed: bool,
-    poisoned: bool,
+    // Keep the first abandoned permit's path. Moving it here needs no
+    // allocation when a working file fails to close under RAM pressure.
+    poisoned_by: Option<PathBuf>,
     native_journal:
         Option<crate::general_reconstruct::selected_native_journal::NativeJournalAllocationOwner>,
 }
@@ -1037,7 +1039,7 @@ fn validate_prepared_state(
             .get(&tag)
             .context("prepared actual group is missing")?;
         ensure!(
-            !group.poisoned
+            group.poisoned_by.is_none()
                 && group.native_journal.is_none()
                 && group.held == seal.wire_bytes
                 && group.files == seal.pins.pins.len() as u64
@@ -1103,7 +1105,7 @@ fn validate_prepared_state(
         .as_ref()
         .context("prepared native witness missing")?;
     ensure!(
-        !journal.poisoned
+        journal.poisoned_by.is_none()
             && journal.sealed == closed
             && journal.held == 0
             && journal.files == 0
@@ -3063,7 +3065,7 @@ impl ArtifactArena {
                 held: 0,
                 files: 0,
                 sealed: false,
-                poisoned: false,
+                poisoned_by: None,
                 native_journal: None,
             },
         );
@@ -3093,7 +3095,7 @@ impl ArtifactArena {
             !state.prepared_closed
                 && !state.allocation_poisoned
                 && !state.ram_poisoned
-                && !actual.poisoned
+                && actual.poisoned_by.is_none()
                 && !actual.sealed
                 && (if actual.elastic {
                     actual.initial_maximum
@@ -3149,7 +3151,7 @@ impl ArtifactArena {
         ensure!(
             !state.prepared_closed
                 && !state.allocation_poisoned
-                && !group.poisoned
+                && group.poisoned_by.is_none()
                 && !group.sealed
                 && group.native_journal.is_none()
                 && owner.reservation_bytes() == group.maximum,
@@ -3369,7 +3371,7 @@ impl ArtifactGroupPermit {
             !state.prepared_closed
                 && !state.allocation_poisoned
                 && !group.sealed
-                && !group.poisoned,
+                && group.poisoned_by.is_none(),
             "merge probe needs a live metadata group"
         );
         let result = self
@@ -3487,7 +3489,7 @@ impl ArtifactGroupPermit {
                 && !state.allocation_poisoned
                 && !state.ram_poisoned
                 && !group.sealed
-                && !group.poisoned
+                && group.poisoned_by.is_none()
                 && group.native_journal.is_none()
                 && (self.group == ArtifactGroup::RecoveryCopy
                     || (self.group == ArtifactGroup::Map && group.files == 0 && group.held == 0))
@@ -3701,9 +3703,19 @@ impl ArtifactGroupPermit {
             .groups
             .get(&self.group)
             .context("artifact group missing")?;
+        if let Some(first) = &group.poisoned_by {
+            anyhow::bail!(
+                "reserving {} in {:?} failed because the earlier working file {} did not finish verification",
+                path.display(),
+                self.group,
+                first.display()
+            );
+        }
         ensure!(
-            !group.sealed && !group.poisoned,
-            "artifact group is sealed or poisoned"
+            !group.sealed,
+            "reserving {} after sealing {:?}",
+            path.display(),
+            self.group
         );
         let growth = self.metadata_growth(&state, maximum, &path)?;
         let all = state
@@ -3775,6 +3787,18 @@ impl ArtifactGroupPermit {
                 !state.prepared_closed,
                 "prepared arena disk ledger is closed"
             );
+            if let Some(first) = &state
+                .groups
+                .get(&self.group)
+                .context("artifact group missing")?
+                .poisoned_by
+            {
+                anyhow::bail!(
+                    "sealing {:?} failed because {} did not finish verification",
+                    self.group,
+                    first.display()
+                );
+            }
             let mut count = 0usize;
             let mut hash_bytes = 0u64;
             for entry in state.entries.values().filter(|e| e.group == self.group) {
@@ -3847,7 +3871,7 @@ impl ArtifactGroupPermit {
             .get_mut(&self.group)
             .context("artifact group missing")?;
         ensure!(
-            !group.poisoned
+            group.poisoned_by.is_none()
                 && group.native_journal.is_none()
                 && self.group != ArtifactGroup::NativeJournal,
             "artifact group is poisoned or reserved for a native journal"
@@ -3990,7 +4014,7 @@ impl ArtifactPathPermit {
             .get(&self.group.group)
             .context("artifact group missing")?;
         ensure!(
-            !state.prepared_closed && !group.sealed && !group.poisoned,
+            !state.prepared_closed && !group.sealed && group.poisoned_by.is_none(),
             "artifact reservation cannot grow after its group or preparation is closed or poisoned"
         );
         let growth = self.group.metadata_growth(&state, bytes, &self.path)?;
@@ -4157,7 +4181,7 @@ impl ArtifactPathPermit {
             .context("artifact slack underflow")?;
         let group = state.groups.get(&self.group.group).unwrap();
         ensure!(
-            !group.sealed && !group.poisoned,
+            !group.sealed && group.poisoned_by.is_none(),
             "artifact group sealed while writing"
         );
         let next_held = group
@@ -4212,12 +4236,12 @@ impl ArtifactPathPermit {
 }
 impl Drop for ArtifactPathPermit {
     fn drop(&mut self) {
-        if !self.complete {
-            if let Ok(mut state) = self.group.arena.0.state.lock() {
-                if let Some(group) = state.groups.get_mut(&self.group.group) {
-                    group.poisoned = true;
-                }
-            }
+        if !self.complete
+            && let Ok(mut state) = self.group.arena.0.state.lock()
+            && let Some(group) = state.groups.get_mut(&self.group.group)
+            && group.poisoned_by.is_none()
+        {
+            group.poisoned_by = Some(std::mem::take(&mut self.path));
         }
     }
 }
@@ -4916,6 +4940,37 @@ mod cache_tests {
     fn held(arena: &ArtifactArena) -> (u64, u64) {
         let state = arena.0.state.lock().unwrap();
         (state.leased_ram_bytes, state.optional_ram_bytes)
+    }
+
+    #[test]
+    fn a_failed_close_names_the_first_unfinished_path_on_reservation_and_seal() {
+        let (directory, arena) = ledger();
+        let group = arena
+            .reserve_group(ArtifactGroup::Capture, 16 << 20)
+            .unwrap();
+        let first = directory.path().join("first-store.pages");
+        let one = group.reserve_file(&first, 256).unwrap();
+        let two = group
+            .reserve_file(&directory.path().join("second-store.pages"), 256)
+            .unwrap();
+        std::fs::write(&first, b"wrong bytes").unwrap();
+        assert!(one.verify_closed(&"0".repeat(64)).is_err());
+        drop(two);
+        let error = group
+            .reserve_file(&directory.path().join("later.pages"), 256)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("first-store.pages") && error.contains("later.pages"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Capture") && !error.contains("sealed"),
+            "{error}"
+        );
+        let error = group.seal().err().unwrap().to_string();
+        assert!(error.contains("first-store.pages"), "{error}");
     }
 
     #[test]

@@ -407,8 +407,21 @@ impl Drop for RecordFile {
             .set_len(0)
             .and_then(|()| crate::metadata_pages::pinning_digest(&mut file, 0));
         drop(file);
-        if let (Ok(digest), Some(spill)) = (digest, self.spill.take()) {
-            let _ = spill.close(&hex::encode(digest));
+        if let Some(spill) = self.spill.take() {
+            let path = spill.path().to_owned();
+            let result = digest.and_then(|digest| spill.close(&hex::encode(digest)));
+            if let Err(error) = result {
+                // Dropping an unfinished permit blocks the entire group.
+                // Report the original error here, before the next caller
+                // encounters the unusable group. Never panic during Drop.
+                use std::io::Write;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "closing the temporary {} store at {} failed: {error:#}",
+                    self.what,
+                    path.display()
+                );
+            }
         }
     }
 }

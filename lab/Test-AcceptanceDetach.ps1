@@ -75,10 +75,91 @@ if ($parseErrors.Count) { throw "Invalid data fixture script on PowerShell $($PS
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'guest/Test-ConvertedVolumeUse.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "Invalid remount script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
-foreach ($name in 'Assert-UseDisk','Assert-UsePartition','Sync-UseVolumes','Test-PlannedReFSRemoval') {
+foreach ($name in 'Assert-UseDisk','Assert-UsePartition','Sync-UseVolumes','Test-PlannedReFSRemoval',
+                  'Assert-UseImage','Set-UseDiskOffline') {
     $checks = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true))
     if ($checks.Count -ne 1) { throw "Expected one guest check for $name" }
     . ([scriptblock]::Create($checks[0].Extent.Text))
+}
+# Compile the guest code on both supported shells. The only native helper
+# exercised here decodes a synthetic IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS reply.
+. "$PSScriptRoot\guest\UseVolumeLock.ps1"
+Initialize-UseVolumeLock
+$extent = New-Object byte[] 32
+[BitConverter]::GetBytes([int]1).CopyTo($extent,0)
+[BitConverter]::GetBytes([int]7).CopyTo($extent,8)
+[BitConverter]::GetBytes([long]1MB).CopyTo($extent,16)
+[BitConverter]::GetBytes([long]6GB).CopyTo($extent,24)
+if (![N2RUseVolumeLock]::SameExtent($extent,32,7,1MB,6GB) -or
+    [N2RUseVolumeLock]::SameExtent($extent,31,7,1MB,6GB) -or
+    [N2RUseVolumeLock]::SameExtent($extent,32,8,1MB,6GB) -or
+    [N2RUseVolumeLock]::SameExtent($extent,32,7,2MB,6GB) -or
+    [N2RUseVolumeLock]::SameExtent($extent,32,7,1MB,2GB)) { throw 'The lock must cover exactly the test volume' }
+$extent[0] = 2
+if ([N2RUseVolumeLock]::SameExtent($extent,32,7,1MB,6GB)) { throw 'Multi-extent volume accepted' }
+& {
+    function Get-Item {
+        [CmdletBinding()]param($LiteralPath)
+        [pscustomobject]@{ FullName=$LiteralPath; PSIsContainer=$false; Attributes=0; Extension='.vhdx'
+            Directory=@{FullName='S:\datalab'; Attributes=0} }
+    }
+    function Get-DiskImage {
+        [CmdletBinding()]param($ImagePath)
+        [pscustomobject]@{Attached=$true}
+    }
+    function Get-Disk {
+        [CmdletBinding()]param([Parameter(ValueFromPipeline)]$InputObject)
+        process { $mock.bound }
+    }
+    function Open-UseVolumeLock($disk,$part,$volume) {
+        $mock.order += 'lock'
+        if ($mock.problem -eq 'busy') { throw 'Sharing violation' }
+        $fake = [pscustomobject]@{IsClosed=$false; IsInvalid=$false}
+        $fake | Add-Member ScriptMethod Dispose { $mock.order += 'release'; $this.IsClosed = $true }
+        $fake
+    }
+    function Set-Disk {
+        [CmdletBinding()]param($InputObject,$IsOffline)
+        $mock.order += 'offline'
+        if (!$IsOffline -or $mock.problem -eq 'offline') { throw 'Offline request failed' }
+    }
+    if ((Get-Command Set-Disk).CommandType -ne 'Function' -or (Get-Command Get-DiskImage).CommandType -ne 'Function') {
+        throw 'Storage stand-ins unavailable'
+    }
+    $disk = @{ UniqueId='id'; Number=7; IsSystem=$false; IsBoot=$false; IsReadOnly=$false
+        IsOffline=$false; BusType='File Backed Virtual'; PartitionStyle='GPT' }
+    $part = @{ IsSystem=$false; IsBoot=$false; IsReadOnly=$false; Guid=[guid]::NewGuid()
+        DiskNumber=7; PartitionNumber=2; Offset=1MB; Size=6GB }
+    $volume = @{Path='test-volume'}
+    foreach ($problem in 'none','busy','offline','other-disk','physical','partition','offset','read-only','unbound') {
+        $mock = @{ problem=$problem; bound=$disk.Clone(); order=@() }
+        $fixture = @{image='S:\datalab\test.vhdx'; disk=7; id='id'; style='gpt'; partition=2; guid=$part.Guid; offset=1MB}
+        $transition = @{round=3; locked_and_dismounted=$false; started_utc=$null}
+        switch ($problem) {
+            'other-disk' { $mock.bound.UniqueId = 'another' }
+            'physical' { $mock.bound.BusType = 'SAS' }
+            'partition' { $fixture.guid = [guid]::NewGuid() }
+            'offset' { $fixture.offset = 4MB }
+            'read-only' { $mock.bound.IsReadOnly = $true }
+            'unbound' { $fixture = $null }
+        }
+        $errorText = $null
+        try { Set-UseDiskOffline $disk $part $volume $fixture $transition }
+        catch { $errorText = $_.Exception.Message }
+        $order = switch ($problem) {
+            'none' { 'lock,offline,release' }
+            'offline' { 'lock,offline,release' }
+            'busy' { 'lock' }
+            'unbound' { 'offline' }
+            default { '' }
+        }
+        if (($mock.order -join ',') -ne $order -or [bool]$errorText -ne ($problem -notin 'none','unbound') -or
+            ($errorText -and $errorText -notmatch 'remount 3 on disk 7 partition 2, test-volume') -or
+            $transition.locked_and_dismounted -ne ($problem -in 'none','offline') -or
+            [bool]$transition.started_utc -ne ($problem -in 'none','offline','unbound')) {
+            throw "Wrong handling of $problem during remount. $($mock.order) $errorText"
+        }
+    }
 }
 $identity = @{UniqueId='disk-id'; Number=7; IsSystem=$false; IsBoot=$false}
 Assert-UseDisk $identity $identity 1
@@ -220,6 +301,15 @@ $ok = @{ image='S:\datalab\example.vhdx'; partition=$partition.ToString(); disk=
     device_absent=$true; failure=$null; event_error=$null; event_reads=2
     started_utc=$now.ToString('o'); finished_utc=$now.AddSeconds(1).ToString('o'); events=@() }
 Assert-AcceptanceDetach $ok example $partition 5
+$postUse = $ok.Clone()
+foreach ($invalidLock in $false, 'true', $null) {
+    $postUse.locked_and_dismounted = $invalidLock
+    $accepted = $true
+    try { Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse } catch { $accepted = $false }
+    if ($accepted) { throw 'Missing final dismount accepted after a use test' }
+}
+$postUse.locked_and_dismounted = $true
+Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
 $small = $ok.Clone()
 $small.image = 'S:\datalab\example.vhd'
 Assert-AcceptanceDetach $small example $partition 5 -Container vhd

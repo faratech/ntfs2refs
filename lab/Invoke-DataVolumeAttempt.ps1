@@ -584,10 +584,13 @@ function Invoke-UseTest([string]$Root) {
     $clockBefore = if ($IntegrityRecords) { Measure-IntegrityGuestClock }
     $peerGuid = if ($Siblings) { [string]$fixturePeers.w } else { '' }
     if ($Siblings -and !$peerGuid) { throw 'Missing writable sibling identity for the use test' }
-    $useJson = Invoke-Command -Session $session -ArgumentList $Root, $peerGuid -ScriptBlock {
-        param($root, $peerGuid)
+    $image = if (!$hostDisk) { $captureBinding + @{ image="S:\datalab\$Name.$container" } }
+    $locks = if ($image) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
+    $useJson = Invoke-Command -Session $session -ArgumentList $Root, $peerGuid, $image, $locks -ScriptBlock {
+        param($root, $peerGuid, $image, $locks)
+        if ($image) { . ([scriptblock]::Create($locks)) }
         $block = [scriptblock]::Create((Get-Content -LiteralPath "$root\use.ps1" -Raw))
-        & $block -Root 'V:\' -WorkDirectory "$root\use" -ProgressFile "$root\use-progress.log" -WritableSiblingGuid $peerGuid
+        & $block -Root 'V:\' -WorkDirectory "$root\use" -ProgressFile "$root\use-progress.log" -WritableSiblingGuid $peerGuid -FixtureImage $image
     }
     $use = ($useJson | Select-Object -Last 1) | ConvertFrom-Json
     if ($IntegrityRecords) {
@@ -595,6 +598,11 @@ function Invoke-UseTest([string]$Root) {
     }
     Set-Content -LiteralPath (Join-Path $records 'acceptance.json') -Value ($useJson | Select-Object -Last 1) -Encoding UTF8
     $verdict.acceptance = $use
+    if ($image -and $use.passed -and ($use.mounts.Count -ne 5 -or @($use.mounts | Where-Object {
+        $_.locked_and_dismounted -isnot [bool] -or !$_.locked_and_dismounted
+    }).Count)) {
+        throw "Use test of $($image.image) did not verify five locked dismounts on disk $($image.disk)"
+    }
     # Keep the actual mount sequence and failure codes alongside the
     # step verdicts before a reboot or cleanup can remove the evidence.
     # Only guest timestamps define the use window.
@@ -3651,9 +3659,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                         throw 'The mounted fixture partition differs from the original'
                     }
                     . "$PSScriptRoot\AcceptanceDetach.ps1"
-                    $detach = Invoke-AcceptanceDetach -Session $session -Name $Name -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber
+                    $detach = Invoke-AcceptanceDetach -Session $session -Name $Name -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber -AfterUse
                     $integrityDetached = $detach.verified_detached -eq $true
-                    if (!$integrityDetached -or $detach.failure -or $detach.event_error -or $detach.event_reads -ne 2) {
+                    if (!$integrityDetached -or $detach.failure -or $detach.event_error -or $detach.event_reads -ne 2 -or
+                        $detach.locked_and_dismounted -isnot [bool] -or !$detach.locked_and_dismounted) {
                         throw "Unverified fixture removal for $Name on disk $($mounted.partition.DiskNumber). $($detach.failure) $($detach.event_error)"
                     }
                 } catch {
@@ -3769,9 +3778,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
                 $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
                 if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
                 $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
-                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container
+                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }

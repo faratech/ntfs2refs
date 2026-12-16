@@ -31,7 +31,9 @@ param(
     # it is done, through to the disk: if Windows goes down, this says where.
     [string]$ProgressFile,
     # Only the shared data fixture has a second writable test volume.
-    [string]$WritableSiblingGuid = ''
+    [string]$WritableSiblingGuid = '',
+    # Present only for a lab VHD or VHDX created inside the guest.
+    [Collections.IDictionary]$FixtureImage
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $drive = $Root.TrimEnd('\')
@@ -66,8 +68,43 @@ function Step([string]$name, [scriptblock]$body) {
         started_utc = $begin.ToString('o'); finished_utc = [datetime]::UtcNow.ToString('o')
     })
 }
+function Assert-UseDisk($expected, $current, $round) {
+    if ([string]::IsNullOrWhiteSpace($expected.UniqueId) -or $expected.Number -ne $current.Number -or
+        $expected.UniqueId -cne $current.UniqueId -or $current.IsBoot -or $current.IsSystem) {
+        throw "remount $round cannot identify the test disk $($expected.Number)"
+    }
+}
+
+# Only the disposable image named by the data harness can use this lock.
+# Offlining a mounted ReFS volume repeatedly left the provider unable to
+# remove the device cleanly even after Windows stopped listing the volume.
+function Assert-UseImage($fixture, $disk, $part, $round) {
+    $image = Get-Item -LiteralPath $fixture.image -ErrorAction Stop
+    if ($image.PSIsContainer -or $image.Directory.FullName -ine 'S:\datalab' -or $image.Extension -notin '.vhd','.vhdx' -or
+        $image.FullName -ine $fixture.image -or (($image.Attributes -bor $image.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "remount $round requires the original lab image $($fixture.image)"
+    }
+    $attachment = Get-DiskImage -ImagePath $image.FullName -ErrorAction Stop
+    if (!$attachment.Attached) { throw "remount $round lost the attachment of $($fixture.image)" }
+    $bound = @($attachment | Get-Disk -ErrorAction Stop)
+    if ($bound.Count -ne 1 -or $bound[0].BusType -ne 'File Backed Virtual' -or $bound[0].IsReadOnly -or
+        $fixture.style -notin 'gpt','mbr' -or $disk.Number -ne $fixture.disk -or
+        $bound[0].IsOffline -or $bound[0].UniqueId -cne $fixture.id -or $part.DiskNumber -ne $disk.Number -or
+        $part.PartitionNumber -ne $fixture.partition -or $part.Offset -ne $fixture.offset -or
+        $part.IsReadOnly -or $part.IsBoot -or $part.IsSystem -or $bound[0].PartitionStyle -ine $fixture.style -or
+        ($fixture.style -eq 'gpt' -and ([guid]$fixture.guid -eq [guid]::Empty -or [guid]$part.Guid -ne [guid]$fixture.guid)) -or
+        ($fixture.style -eq 'mbr' -and (!$fixture.signature -or $bound[0].Signature -ne $fixture.signature))) {
+        throw "remount $round cannot bind disk $($disk.Number) partition $($part.PartitionNumber) to $($fixture.image)"
+    }
+    Assert-UseDisk $disk $bound[0] $round
+}
+
 $volume = Get-Volume -DriveLetter $letter
 if ($volume.FileSystem -ne 'ReFS') { throw "$drive is $($volume.FileSystem), not ReFS" }
+if ($FixtureImage) {
+    $testPart = Get-Partition -DriveLetter $letter -ErrorAction Stop
+    Assert-UseImage $FixtureImage (Get-Disk -Number $testPart.DiskNumber -ErrorAction Stop) $testPart 'before use'
+}
 $null = New-Item -ItemType Directory -Path $WorkDirectory -Force
 
 # What was on the volume before this script touched it: a sample of files
@@ -205,12 +242,6 @@ Step 'consistency scan' {
     if (-not $ran) { throw 'skipped: this Windows offers no consistency scan for the volume' }
     $ran -join '; '
 }
-function Assert-UseDisk($expected, $current, $round) {
-    if ([string]::IsNullOrWhiteSpace($expected.UniqueId) -or $expected.Number -ne $current.Number -or
-        $expected.UniqueId -cne $current.UniqueId -or $current.IsBoot -or $current.IsSystem) {
-        throw "remount $round cannot identify the test disk $($expected.Number)"
-    }
-}
 function Assert-UsePartition($expected, $current, $round) {
     if ($expected.DiskNumber -ne $current.DiskNumber -or $expected.PartitionNumber -ne $current.PartitionNumber -or
         $expected.Guid -ne $current.Guid -or $expected.Offset -ne $current.Offset -or $expected.Size -ne $current.Size) {
@@ -236,6 +267,20 @@ function Sync-UseVolumes($part, $expected, [string]$peerGuid, $round) {
     }
     Write-VolumeCache -InputObject $primary -ErrorAction Stop
 }
+function Set-UseDiskOffline($disk, $part, $volume, $fixture, $transition) {
+    try {
+        if ($fixture) {
+            Assert-UseImage $fixture $disk $part $transition.round
+            Set-LockedFixtureOffline $disk $part $volume $transition
+        } else {
+            $transition.started_utc = [datetime]::UtcNow.ToString('o')
+            Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop
+        }
+    } catch {
+        throw "remount $($transition.round) on disk $($disk.Number) partition $($part.PartitionNumber), $($volume.Path): $($_.Exception.GetBaseException().Message)"
+    }
+}
+
 function Test-PlannedReFSRemoval($record, [string]$drive, $mounts) {
     # The System log includes all volumes. A missing device is expected
     # only while this test takes its own partition offline and back.
@@ -275,9 +320,9 @@ Step 'mount again' {
         Sync-UseVolumes $currentPart $volume $WritableSiblingGuid $round
         $transition = [ordered]@{ round=$round; disk=$number; partition=$part.PartitionNumber; guid=$part.Guid
             flushed_utc=[datetime]::UtcNow.ToString('o'); flushed_sibling=$WritableSiblingGuid
-            started_utc=[datetime]::UtcNow.ToString('o'); offline_utc=$null; online_utc=$null }
+            locked_and_dismounted=$false; started_utc=$null; offline_utc=$null; online_utc=$null }
         $mounts.Add($transition)
-        Set-Disk -InputObject $disk -IsOffline $true
+        Set-UseDiskOffline $disk $currentPart $volume $FixtureImage $transition
         try {
             # A returned Set-Disk alone cannot show that the drive disappeared.
             # Check the mount namespace without opening the volume mid-transition.

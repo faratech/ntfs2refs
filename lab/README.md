@@ -881,9 +881,22 @@ preserves the guest's System storage events and the ReFS Operational
 events when enabled. Match their UTC times to the steps and `mounts` in
 `acceptance.json`. Each cycle flushes the identified ReFS volume and any
 designated writable NTFS sibling before starting the offline interval.
+
+For a VHD or VHDX created in the guest, the harness checks the attachment,
+disk identity and partition again. It opens the ReFS volume by GUID and
+checks that the handle spans exactly the expected disk, offset and length.
+It [locks the volume](https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_lock_volume)
+before dismounting it and holds the lock through the request to take the
+disk offline. If the lock fails, the test stops that step. Each of the
+five cycles must report `locked_and_dismounted`. When the harness removes
+the used GPT image it also locks and dismounts the checked ReFS volume
+for the final offline request. A failed lock leaves the image for
+investigation. This step applies only to the guest's own images. A 4Kn
+image attached by Hyper-V follows the host-backed path.
+
 The test waits for the disk to be offline and the letter to disappear,
-then verifies that the same disk, partition and
-healthy ReFS volume returned before reading the sample again.
+then verifies that the same disk, partition and healthy ReFS volume
+returned before reading the sample again.
 
 Even on a successful single-volume test, `acceptance.json` keeps each
 System event evaluated by the use test in `storage_events`. The record

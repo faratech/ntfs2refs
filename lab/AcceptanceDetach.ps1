@@ -2,9 +2,11 @@
 # reattached disks after reboot. The full integrity window is checked separately.
 function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber,
     [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
-    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx') {
-    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings, $Container -ErrorAction Stop -ScriptBlock {
-        param($name, $partitionGuid, $diskNumber, $expected, $peers, $container)
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
+    $locks = if ($AfterUse) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
+    if ($AfterUse -and (!$locks -or $ExpectedFileSystem -ne 'ReFS')) { throw "Cannot lock the used ReFS fixture $Name" }
+    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings, $Container, $locks -ErrorAction Stop -ScriptBlock {
+        param($name, $partitionGuid, $diskNumber, $expected, $peers, $container, $locks)
         $ErrorActionPreference = 'Stop'
         $base = Get-Item -LiteralPath 'S:\datalab'
         $file = Get-Item -LiteralPath "S:\datalab\$name.$container"
@@ -125,6 +127,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
         $start = Get-Date
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $beforeDetach = $null
+        $last = @{ locked_and_dismounted = $false; started_utc = $null }
         $offlineObservations = $null
         $failure = $null
         $absent = $false
@@ -141,7 +144,12 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             $phase = 'taking the disk offline'
             $remaining = Get-AcceptanceDisk
             if ($remaining.UniqueId -cne $target.UniqueId) { throw "Disk changed before taking $name offline" }
-            Set-Disk -InputObject $remaining -IsOffline $true
+            if ($locks) {
+                . ([scriptblock]::Create($locks))
+                Set-LockedFixtureOffline $remaining $part $volume $last
+            } else {
+                Set-Disk -InputObject $remaining -IsOffline $true
+            }
             $phase = 'waiting for the fixture volumes to disappear'
             $offlineObservations = Wait-AcceptanceOffline $target $letters $ids { [IO.Directory]::GetLogicalDrives() }
             $phase = 'detaching'
@@ -172,6 +180,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
         $log = Read-AcceptanceEvents $start
         @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString(); filesystem=$volume.FileSystem; siblings=$observed
             schema=1; disk_number=$diskNumber; other_disk_numbers=$otherNumbers
+            locked_and_dismounted=$last.locked_and_dismounted
             offline_observations=$offlineObservations; offline_volumes=$ids
             started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$log.ended.ToUniversalTime().ToString('o')
             unmount_ms=$beforeDetach; detach_ms=$(if ($null -ne $beforeDetach) { $timer.ElapsedMilliseconds - $beforeDetach })
@@ -184,7 +193,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
 # this isolated test a warning of uncertain origin needs investigation too.
 function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
     [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
-    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx') {
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
     $from = [datetimeoffset]::MinValue
     $to = [datetimeoffset]::MinValue
     if ($Record.failure -or $Record.event_error) {
@@ -197,7 +206,8 @@ function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]
         ![datetimeoffset]::TryParse($Record.started_utc, [ref]$from) -or
         ![datetimeoffset]::TryParse($Record.finished_utc, [ref]$to) -or $from -gt $to -or
         ($Record.event_reads -isnot [int] -and $Record.event_reads -isnot [long]) -or
-        $Record.event_reads -ne 2 -or $Record.events -isnot [Collections.IList]) {
+        $Record.event_reads -ne 2 -or $Record.events -isnot [Collections.IList] -or
+        ($AfterUse -and ($ExpectedFileSystem -ne 'ReFS' -or $Record.locked_and_dismounted -isnot [bool] -or !$Record.locked_and_dismounted))) {
         throw "Incomplete detach observation for $Name"
     }
     if ($Siblings -and (!$Record.siblings -or [guid]$Record.siblings.w -ne [guid]$Siblings.w -or

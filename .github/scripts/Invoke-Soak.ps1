@@ -26,9 +26,9 @@ Both modes verify the converted volume before handoff, and a rollback round
 draws its hold from the points before handoff.
 
 It lists the volume again and compares the two listings: with a conversion's
-allowances when the volume is ReFS, exactly when it is NTFS again. A round
-that fails stops the soak and keeps its records; the disk is deleted either
-way.
+allowances when the volume is ReFS, exactly when it is NTFS again. A failure
+stops the soak and keeps its records. If the worker's exit or the disk's
+detachment is uncertain, cleanup leaves the image and working files in place.
 
 Every draw comes from the round's seed, which the round prints first, so a
 failed round is made again with:
@@ -106,6 +106,7 @@ if ($automountWasOff) { $null = & mountvol.exe /E; "automatic mounting of new vo
 
 . "$PSScriptRoot/SeededSoakPlan.ps1"
 . "$PSScriptRoot/HostedRoundResult.ps1"
+. "$PSScriptRoot/SoakFixture.ps1"
 $recoverLine = '^To recover: ntfs2refs --recover "(.+)" --recovery-sha256 ([0-9a-f]{64})'
 $cancelLine = 'To get it back as NTFS: ntfs2refs --recover "(.+)" --recovery-sha256 ([0-9a-f]{64}) --rollback'
 
@@ -120,7 +121,10 @@ function Read-Shared([string]$path) {
 # Runs the converter with its output in files of $dir. It answers the one
 # confirmation prompt. With $holdAt it ends the process once the run reports
 # that hold; with $endAfterSeconds it ends it then, wherever it is.
-function Invoke-Converter([string[]]$arguments, [string]$dir, [string]$holdAt = '', [double]$endAfterSeconds = 0, [int]$timeoutMinutes = 90) {
+function Invoke-Converter([Collections.IDictionary]$Worker, [string[]]$arguments, [string]$dir,
+    [string]$holdAt = '', [double]$endAfterSeconds = 0, [int]$timeoutMinutes = 90) {
+    Assert-SoakWorkerStopped $Worker
+    $Worker.directory = $dir
     $null = New-Item -ItemType Directory -Force -Path $dir
     $info = [Diagnostics.ProcessStartInfo]::new($converter)
     foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
@@ -129,26 +133,37 @@ function Invoke-Converter([string[]]$arguments, [string]$dir, [string]$holdAt = 
     $out = [IO.FileStream]::new((Join-Path $dir 'stdout.log'), 'Create', 'Write', 'Read', 1)
     $err = [IO.FileStream]::new((Join-Path $dir 'stderr.log'), 'Create', 'Write', 'Read', 1)
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = [Diagnostics.Process]::Start($info)
+    $process = $outTask = $errTask = $null
     $ended = $false; $held = $false
     try {
+        $Worker.process = [Diagnostics.Process]::Start($info)
+        $process = $Worker.process
         $outTask = $process.StandardOutput.BaseStream.CopyToAsync($out)
         $errTask = $process.StandardError.BaseStream.CopyToAsync($err)
         try { $process.StandardInput.WriteLine('y'); $process.StandardInput.Close() } catch [IO.IOException] { }
         while (-not $process.WaitForExit(250)) {
             if ($holdAt) {
                 $holdLine = Read-Shared (Join-Path $dir 'stdout.log') | Select-String -Pattern '"kind":"lab-hold-v1"' -Raw
-                if ($holdLine -match ('"point"\s*:\s*"' + [regex]::Escape($holdAt) + '"')) { $held = $true; $process.Kill($true); $ended = $true; break }
+                if ($holdLine -match ('"point"\s*:\s*"' + [regex]::Escape($holdAt) + '"')) { $held = $true; $ended = $true; break }
             }
-            if ($endAfterSeconds -gt 0 -and $watch.Elapsed.TotalSeconds -ge $endAfterSeconds) { $process.Kill($true); $ended = $true; break }
-            if ($watch.Elapsed.TotalMinutes -ge $timeoutMinutes) { $process.Kill($true); throw "ntfs2refs $($arguments -join ' ') did not end within $timeoutMinutes minutes" }
+            if ($endAfterSeconds -gt 0 -and $watch.Elapsed.TotalSeconds -ge $endAfterSeconds) { $ended = $true; break }
+            if ($watch.Elapsed.TotalMinutes -ge $timeoutMinutes) { throw "ntfs2refs $($arguments -join ' ') did not end within $timeoutMinutes minutes" }
         }
-        $process.WaitForExit()
-        $null = $outTask.GetAwaiter().GetResult(); $null = $errTask.GetAwaiter().GetResult()
-    } finally { $out.Dispose(); $err.Dispose() }
-    [pscustomobject]@{ exit = $process.ExitCode; ended = $ended; held = $held; seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
-        stdout = Read-Shared (Join-Path $dir 'stdout.log'); stderr = Read-Shared (Join-Path $dir 'stderr.log')
-        said = "$(Read-Shared (Join-Path $dir 'stdout.log'))`n$(Read-Shared (Join-Path $dir 'stderr.log'))" }
+    } finally {
+        try {
+            $exitCode = Complete-SoakWorker $Worker
+            if ($outTask) { $null = $outTask.GetAwaiter().GetResult() }
+            if ($errTask) { $null = $errTask.GetAwaiter().GetResult() }
+        } finally {
+            if ($process -and !$Worker.process) { $process.Dispose() }
+            $out.Dispose(); $err.Dispose()
+        }
+    }
+    $watch.Stop()
+    $stdout = Read-Shared (Join-Path $dir 'stdout.log')
+    $stderr = Read-Shared (Join-Path $dir 'stderr.log')
+    [pscustomobject]@{ exit = $exitCode; ended = $ended; held = $held; seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+        stdout = $stdout; stderr = $stderr; said = "$stdout`n$stderr" }
 }
 
 function New-SoakDisk([string]$path, [int]$gib, [int]$cluster) {
@@ -547,6 +562,7 @@ for ($round = 1; ; $round++) {
     if ((Test-Path -LiteralPath $vhd) -or (Test-Path -LiteralPath $work)) { throw "Round storage already exists for $name" }
     $roundStarted = Get-Date
     $phases = [Collections.Generic.List[object]]::new()
+    $worker = @{ process = $null; directory = $dir }
     $phases.Add(@{ name = 'preparation'; at = $roundStarted })
     $result = [ordered]@{ round = $round; profile = $kind; scenario = $Scenario; seed = $roundSeed; verify = $verify; ntfs_cluster = $ntfsCluster; refs_cluster = $refsCluster; disk_gib = $gib
         hold_at = $hold; reached_hold = $false; terminated = $false; end_after_seconds = $endAfter; content = ''; convert_seconds = $null
@@ -587,7 +603,7 @@ for ($round = 1; ; $round++) {
         if ($WriteTailsSingly) { $arguments += '--lab-write-tails-singly' }
         if ($Scenario -eq 'handled-preparation') { $arguments += '--lab-fail-preparation-after-shadow' }
         $phases.Add(@{ name = 'conversion'; at = Get-Date })
-        $run = Invoke-Converter $arguments (Join-Path $dir 'convert') $hold $endAfter
+        $run = Invoke-Converter $worker $arguments (Join-Path $dir 'convert') $hold $endAfter
         $result.convert_seconds = $run.seconds
         if ($null -ne $sparseLayout) {
             $estimate = ($run.stdout -split '\r?\n') | Where-Object { $_ -match '^\s*To \d+ KiB ReFS clusters:' } | Select-Object -First 1
@@ -620,7 +636,7 @@ for ($round = 1; ; $round++) {
                 $phases.Add(@{ name = 'recovery'; at = Get-Date })
                 $result.recovery_mode = if ($recovery -contains '--rollback') { 'rollback' } else { 'resume' }
                 $result.recovery = $recovery -join ' '
-                $again = Invoke-Converter $recovery (Join-Path $dir 'recover')
+                $again = Invoke-Converter $worker $recovery (Join-Path $dir 'recover')
                 Say "  ntfs2refs $($result.recovery): exit $($again.exit) after $($again.seconds) s"
                 # A run ended between publishing its recovery records and
                 # printing its "To recover:" line has only the cancellation
@@ -633,7 +649,7 @@ for ($round = 1; ; $round++) {
                         $recovery = @('--recover', $published.Groups[1].Value, '--recovery-sha256', $published.Groups[2].Value, '--rollback')
                         $result.recovery = $recovery -join ' '
                         $result.recovery_mode = 'rollback'
-                        $again = Invoke-Converter $recovery (Join-Path $dir 'recover-published')
+                        $again = Invoke-Converter $worker $recovery (Join-Path $dir 'recover-published')
                         Say "  ntfs2refs $($result.recovery): exit $($again.exit) after $($again.seconds) s"
                     }
                 }
@@ -701,6 +717,7 @@ for ($round = 1; ; $round++) {
         }
         $canClean = $true
         try {
+            Assert-SoakWorkerStopped $worker
             $before = @(& $attached)
             $result.attached_before_cleanup = @($before | ForEach-Object ImagePath)
             if ($Scenario -eq 'handled-preparation' -and ($before -or $result.findings)) {
@@ -744,7 +761,8 @@ for ($round = 1; ; $round++) {
                     $result.failures += "Retention: $($_.Exception.Message)"
                 }
             }
-        } elseif ($result.failures) { $result.retention = 'compact' }
+        } elseif (!$canClean) { $result.retention = 'in place' }
+        elseif ($result.failures) { $result.retention = 'compact' }
         if ($canClean) {
             try {
                 if (Test-Path -LiteralPath $vhd) { Remove-Item -LiteralPath $vhd -Force -ErrorAction Stop }

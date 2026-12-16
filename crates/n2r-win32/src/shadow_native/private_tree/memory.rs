@@ -11,6 +11,9 @@ use std::{
 /// The lease small amounts that objects keep are taken from
 /// ([`Owner::retain`]).
 const POOL_BYTES: u64 = 1024 * 1024;
+/// The first allocation for the lease registry. Later growth is funded
+/// from the actual number of live guards, including guards on prior growth.
+const GUARD_STEP: usize = 64;
 // The global disk-state replies and their event copies. Use the same
 // allowance on an individual write that may also perform a source fence.
 const GLOBAL_QUERY_BYTES: u64 = 4 * 1024 * 1024;
@@ -124,24 +127,19 @@ impl Owner {
         streams: usize,
         row_bytes: u64,
     ) -> io::Result<Self> {
-        // What an object keeps is taken from a pool ([`Self::retain`]), so
-        // the registry holds a lease for every pool and for every object
-        // that keeps more than a pool's sixteenth: it starts at a sixty-
-        // fourth of the objects and streams and grows, paid, as it fills.
-        // (It was a lease for every object and two for every stream, made
-        // and paid before the first: some 430 MB for two million files.)
+        // Small retained records share a pool. A large count of objects
+        // can need only a few guard slots. Pay for further slots when
+        // the pool actually fills, before growing the vector.
         let count = objects
             .checked_add(
                 streams
                     .checked_mul(2)
                     .ok_or_else(|| invalid("private guard count overflow"))?,
             )
-            .map(|n| n / 64)
-            .and_then(|n| n.checked_add(64))
-            .ok_or_else(|| invalid("private guard count overflow"))?;
+            .ok_or_else(|| invalid("private guard count overflow"))?
+            .min(GUARD_STEP);
         let registry = Self::registry_bytes(&*payer, count)?;
         // (No slots for receipts: this owner's route counts them.)
-        let _ = objects;
         let registry = payer.reserve(add(registry, 4096)?)?;
         let base_bytes = add(mul(row_bytes, 8)?, 64 * 1024 * 1024)?;
         let base = payer.reserve(base_bytes)?;
@@ -221,7 +219,7 @@ impl Owner {
         if guards.len() < guards.capacity() {
             return Ok(());
         }
-        let more = guards.capacity().max(64);
+        let more = guards.capacity().max(GUARD_STEP);
         let lease = self
             .payer
             .reserve(Self::registry_bytes(&*self.payer, more)?)?;
@@ -911,6 +909,36 @@ mod workspace_tests {
         assert!(reserved >= held, "{reserved} < {held}");
         // And not many times it.
         assert!(reserved < 3 * held, "{reserved} against {held}");
+    }
+
+    #[test]
+    fn the_constructor_registry_grows_only_for_guards_it_can_fund() {
+        let limit = 128 * MIB;
+        let payer = Arc::new(Counted::with_limit(limit));
+        let owner = Owner::new(payer.clone(), 2_002_026, 2_000_000, MIB).unwrap();
+        assert!(payer.held() < 73 * MIB);
+        let slots = owner.guards.borrow().capacity();
+        assert_eq!(slots, GUARD_STEP);
+        let individual = POOL_BYTES / 8;
+        for _ in 0..slots {
+            owner
+                .retain(owner.working(individual).unwrap(), individual)
+                .unwrap();
+        }
+        let full = payer.held();
+        let pressure = payer.reserve(limit - full - individual).unwrap();
+        let next = owner.working(individual).unwrap();
+        assert!(owner.retain(next, individual).is_err());
+        assert_eq!(owner.guards.borrow().len(), slots);
+        assert_eq!(owner.guards.borrow().capacity(), slots);
+        drop(pressure);
+        assert_eq!(payer.held(), full);
+        owner
+            .retain(owner.working(individual).unwrap(), individual)
+            .unwrap();
+        assert!(payer.held() > full + individual);
+        drop(owner);
+        assert_eq!(payer.held(), 0);
     }
 
     #[test]

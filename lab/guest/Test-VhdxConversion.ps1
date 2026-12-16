@@ -189,6 +189,25 @@ if ($RecheckEverything) { $policy += '--recheck-everything' }
 if ($Check) {
     Invoke-TestProgram $converter ($policy + '--check') 'check'
     Confirm-Input
+    # Shrinking rules out the fresh writer. On a non-clone destination
+    # the check must include the entire input file once, even in fast mode.
+    if ($PartitionMiB % 64) {
+        $inputHost = Get-Volume -DriveLetter $ImageDirectory[0]
+        $outputHost = Get-Volume -DriveLetter $OutputDirectory[0]
+        if ($outputHost.FileSystem -ne 'ReFS' -or $inputHost.UniqueId -ne $outputHost.UniqueId) {
+            $size = (Get-Item -LiteralPath $source).Length
+            $workHost = Get-Volume -DriveLetter $Records[0]
+            $expected = if ($workHost.UniqueId -eq $outputHost.UniqueId) {
+                "including $size for the pending image"
+            } else {
+                "needs $size bytes in addition to the working volume"
+            }
+            $proof = @(Select-String -LiteralPath "$Records\check.out" -SimpleMatch $expected)
+            if ($proof.Count -ne 1) {
+                throw "Expected one $size-byte copy allowance for $source partition $number on $OutputDirectory"
+            }
+        }
+    }
 }
 $confirmed = $policy + @('--yes','--volume-serial',$serial)
 if ($Diagnose) {

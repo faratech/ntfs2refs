@@ -131,6 +131,9 @@ destination. Keep both input and output detached during the job.
   and the independent output. A fixed image needs the whole virtual capacity
   plus VHDX overhead. Dynamic images allocate blocks as they grow. Cloning
   on ReFS initially shares extents, then needs space for changed blocks.
+  If the selected partition must shrink and the destination cannot clone
+  the input, `--check` with `--output` includes the entire input file in
+  the storage estimate. It adds this to scratch when both share a volume.
 - **Verify.** Fast mode is the default. `--verify thorough` reads the
   complete contents. `--compare-listing` lists the original input read-only
   before staging and the sealed output read-only before publication.

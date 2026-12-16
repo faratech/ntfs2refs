@@ -1164,6 +1164,11 @@ the newly created detached input and checks that the contents stay identical.
 The converter should skip block cloning even if the file is cluster-aligned
 and the output is on that same ReFS volume.
 
+Use `-PartitionMiB 2051 -Check` on an NTFS host to exercise the private
+copy required for a partition shrink. The check must include one copy of
+the input file. Put `-OutputDirectory` on a different volume from
+`-Records` to check separate output and scratch estimates.
+
 The script hashes the detached input, converts a specific guest partition,
 requires an independent listing comparison and verifies geometry, detachment,
 the NTFS input hash and the job timing record. `-Refusals` adds a live

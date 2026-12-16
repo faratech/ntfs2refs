@@ -915,7 +915,13 @@ enum Hold<'a> {
 /// `expected` is a SHA-256, and every complete re-read after that is
 /// compared with the BLAKE3: it says the same about the same bytes, at the
 /// speed they can be read.
-fn inspect(file: &mut File, maximum: u64, expected: &str, hold: Hold<'_>) -> Result<Verified> {
+fn inspect(
+    file: &mut File,
+    maximum: u64,
+    expected: &str,
+    hold: Hold<'_>,
+    arena: &ArtifactArena,
+) -> Result<Verified> {
     use n2r_win32::bulk_digest::{self, Algorithm};
     ensure!(
         expected.len() == 64
@@ -949,6 +955,22 @@ fn inspect(file: &mut File, maximum: u64, expected: &str, hold: Hold<'_>) -> Res
         );
         (expected.to_owned(), written)
     } else {
+        // A construction store may have been emptied after its last use.
+        // Hash precisely the length observed on this handle. The original
+        // maximum still bounds both snapshots, and a change fails below.
+        // Revalidation already pays by pinned length, including parallel
+        // lanes that cannot ask the arena for RAM while holding its lock.
+        let _hash_ram = if !matches!(hold, Hold::Reread(_)) && snapshot.file_bytes != 0 {
+            let bytes = snapshot.file_bytes.min(HASH_WORKSPACE);
+            Some(arena.reserve_ram(bytes).with_context(|| {
+                format!(
+                    "reserving {bytes} bytes to hash {} at initial verification",
+                    snapshot.final_path
+                )
+            })?)
+        } else {
+            None
+        };
         let position = file.stream_position()?;
         let hashed = (|| -> std::io::Result<(String, [u8; 32])> {
             let algorithm = match hold {
@@ -4085,10 +4107,14 @@ impl ArtifactPathPermit {
                 .context("artifact entry absent")?
                 .maximum
         };
-        // The handle is read-only here; reserve the maximum hash buffer before
-        // inspecting its current length, so a changing file cannot outgrow it.
-        let _hash_ram = self.group.arena.reserve_ram(maximum.min(HASH_WORKSPACE))?;
-        let verified = inspect(&mut file, maximum, expected_sha256, hold)?;
+        let verified = inspect(&mut file, maximum, expected_sha256, hold, &self.group.arena)
+            .with_context(|| {
+                format!(
+                    "verifying the closed {:?} file {}",
+                    self.group.group,
+                    self.path.display()
+                )
+            })?;
         let parent_guid = n2r_win32::file_storage::final_path_guid(
             self._parents
                 .first()
@@ -4143,6 +4169,13 @@ impl ArtifactPathPermit {
         ensure!(
             !state.prepared_closed,
             "prepared arena disk ledger is closed"
+        );
+        // Even a zero-length file or a known writer digest must never
+        // publish into a damaged ledger.
+        ensure!(
+            !state.ram_poisoned,
+            "artifact registry is poisoned for {}",
+            self.path.display()
         );
         let entry = state
             .entries
@@ -4302,6 +4335,7 @@ impl FilePin {
             self.snapshot.file_bytes,
             &self.sha256,
             Hold::Reread(&self.reread),
+            &self.arena,
         )?;
         ensure!(
             current.snapshot == self.snapshot && current.modified == self.modified,
@@ -4406,6 +4440,7 @@ impl ArtifactLease {
                 pin.snapshot.file_bytes,
                 &pin.sha256,
                 Hold::Reread(&pin.reread),
+                &group.arena,
             )?
         };
         if verified.snapshot != pin.snapshot || verified.modified != pin.modified {
@@ -4971,6 +5006,68 @@ mod cache_tests {
         );
         let error = group.seal().err().unwrap().to_string();
         assert!(error.contains("first-store.pages"), "{error}");
+    }
+
+    #[test]
+    fn closed_spills_only_require_ram_for_the_bytes_left_to_hash() {
+        use sha2::{Digest, Sha256};
+        for content in [b"".as_slice(), b"abc".as_slice()] {
+            let (directory, arena) = ledger();
+            let group = arena
+                .reserve_group(ArtifactGroup::Capture, 16 << 20)
+                .unwrap();
+            let path = directory.path().join("construction.pages");
+            let permit = group.reserve_file(&path, 8 << 20).unwrap();
+            let file = File::create(&path).unwrap();
+            file.set_len(8 << 20).unwrap();
+            drop(file);
+            fs::write(&path, content).unwrap();
+            let remaining = {
+                let state = arena.0.state.lock().unwrap();
+                LIMIT - state.index_bytes - state.leased_ram_bytes
+            };
+            let pressure = arena.reserve_ram(remaining - content.len() as u64).unwrap();
+            let before = held(&arena);
+            let lease = permit
+                .verify_closed(&hex::encode(Sha256::digest(content)))
+                .unwrap();
+            assert_eq!(lease.snapshot().file_bytes, content.len() as u64);
+            assert_eq!(before, held(&arena));
+            drop(pressure);
+            lease.revalidate().unwrap();
+            let seal = group.seal().unwrap();
+            seal.revalidate().unwrap();
+            assert!(
+                group
+                    .reserve_file(&directory.path().join("late.pages"), 256)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("after sealing")
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_length_close_cannot_bypass_poison_or_grow_beyond_its_permit() {
+        use sha2::{Digest, Sha256};
+        for poison in [false, true] {
+            let (directory, arena) = ledger();
+            let group = arena
+                .reserve_group(ArtifactGroup::Capture, 16 << 20)
+                .unwrap();
+            let path = directory.path().join("length.pages");
+            let permit = group.reserve_file(&path, 256).unwrap();
+            let contents = vec![0; if poison { 0 } else { 257 }];
+            fs::write(&path, &contents).unwrap();
+            arena.0.state.lock().unwrap().ram_poisoned = poison;
+            assert!(
+                permit
+                    .verify_closed(&hex::encode(Sha256::digest(&contents)))
+                    .is_err()
+            );
+            assert!(group.seal().is_err());
+        }
     }
 
     #[test]

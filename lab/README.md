@@ -924,6 +924,16 @@ Both a Windows-formatted control and a converted volume have taken about
 three minutes to detach after the use workload without rebooting (#452).
 This cleanup is outside the converter's job clock.
 
+To exercise cleanup of a shadow after an unpublished preparation, build
+the test with `cargo test --locked -p n2r-win32 --test unpublished_shadow --no-run`.
+Copy the test executable to the disposable control VM. In an elevated guest
+session, set `N2R_SHADOW_TEST_DIRECTORY` to an existing scratch directory
+and run that executable with `--ignored --nocapture`. It creates two fresh
+dynamic VHDX files. One is online when cleanup begins and one is already
+offline and read-only. The test verifies the identities, provider detach
+and file removal. The test directory keeps both retirement receipts and
+the formatting and volume policy records for inspection.
+
 Each data attempt has its own working directory, recorded in the verdict.
 If the harness loses contact with a worker or cannot prove it exited, it
 sets `cleanup_ok` to false, records `cleanup_deferred_for_worker` and leaves

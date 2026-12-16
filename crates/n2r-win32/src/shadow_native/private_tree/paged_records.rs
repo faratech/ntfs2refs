@@ -287,15 +287,8 @@ impl RecordFile {
             return Ok(&cache.pages[at].bytes);
         }
         let want = ((end - first) as usize) * self.record;
-        let slot = if cache.pages.len() < CACHED_PAGES {
-            let mut bytes = vec![0u8; want];
-            read_at(file, first * self.record as u64, &mut bytes)?;
-            cache.pages.push(CachedPage {
-                number,
-                used: clock,
-                bytes,
-            });
-            cache.pages.len() - 1
+        let mut bytes = if cache.pages.len() < CACHED_PAGES {
+            Vec::new()
         } else {
             let oldest = cache
                 .pages
@@ -304,20 +297,18 @@ impl RecordFile {
                 .min_by_key(|(_, page)| page.used)
                 .map(|(at, _)| at)
                 .unwrap_or(0);
-            let mut bytes = std::mem::take(&mut cache.pages[oldest].bytes);
-            bytes.resize(want, 0);
-            if let Err(err) = read_at(file, first * self.record as u64, &mut bytes) {
-                cache.pages[oldest].bytes = bytes;
-                return Err(err);
-            }
-            cache.pages[oldest] = CachedPage {
-                number,
-                used: clock,
-                bytes,
-            };
-            oldest
+            // A short read can overwrite part of this buffer before
+            // returning an error. Retire the old key before reusing it.
+            cache.pages.swap_remove(oldest).bytes
         };
-        Ok(&cache.pages[slot].bytes)
+        bytes.resize(want, 0);
+        read_at(file, first * self.record as u64, &mut bytes)?;
+        cache.pages.push(CachedPage {
+            number,
+            used: clock,
+            bytes,
+        });
+        Ok(&cache.pages.last().unwrap().bytes)
     }
 }
 
@@ -531,6 +522,31 @@ pub(super) mod test_storage {
         assert_eq!(value(&out, 0), count - 1);
         drop(store);
         assert_eq!(directory.closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_short_replacement_read_cannot_overwrite_the_previous_cached_page() {
+        let directory = Directory::new("replacement");
+        let mut store = RecordFile::create(&directory, PAGE_BYTES, "test rows", None).unwrap();
+        for page in 0..=CACHED_PAGES {
+            store.push(&vec![page as u8; PAGE_BYTES]).unwrap();
+        }
+        for page in 0..CACHED_PAGES {
+            store
+                .with_page(page as u64, |bytes, _, _| assert_eq!(bytes[0], page as u8))
+                .unwrap();
+        }
+        // Read half a replacement page, then hit EOF. The former page
+        // must be reloaded, with none of the replacement bytes in it.
+        let end = CACHED_PAGES * PAGE_BYTES + PAGE_BYTES / 2;
+        store.file.as_ref().unwrap().set_len(end as u64).unwrap();
+        let error = store
+            .with_page(CACHED_PAGES as u64, |_, _, _| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        store
+            .with_page(0, |bytes, _, _| assert!(bytes.iter().all(|b| *b == 0)))
+            .unwrap();
     }
 
     #[test]

@@ -33,9 +33,11 @@ full Windows volume, converted and booted, with the host to itself; then the
 Windows Server cases; then the Windows each of the other Windows 11 VMs runs
 from, converted through its own recovery environment (below), again with the
 host to itself. `-Sets` picks among `fixtures`, `data`, `full`, `server` and
-`running`; all five are the default. It starts with the lab VMs off and
-leaves them off with its scratch disks deleted (and the boot-partition disks
-of the running set), prints one row a case (what it was to end as, what it
+`running`. All five are the default. The round starts with the VMs off.
+Normally it shuts them down and removes its temporary disks. A data VM
+whose cleanup is unconfirmed stays intact for inspection. The matrix
+stops assigning cases to it, and the round stops before restoring another
+checkpoint on it. A complete round prints one row a case (what it was to end as, what it
 ended as, whether the listing is identical, the converter's seconds) and
 exits 1 if a case ended otherwise. Its own output is in
 `<Build>\gate-<Prefix>`; each case keeps its records under
@@ -908,6 +910,22 @@ ReFS and the same use test runs without conversion (`control-passed`,
 `-Content minimal` or `mixed` with features ReFS can hold. The mixed
 control creates the same files with their expanded bytes and skips the
 NTFS compression commands.
+
+After ordinary acceptance the harness checks the guest System log again
+for ReFS 131 and 134 from the start of use, including errors delivered
+during disk removal. The `use_integrity_window` in `verdict.json` keeps
+the guest times and original event XML. A late event gives
+`use-integrity-event`. A failed observation gives `use-observation-incomplete`.
+Neither changes the independent listing result.
+
+A failed or incomplete use test keeps the image, working files and guest
+records identified by `retained_fixture`. Preserve them before restoring a
+checkpoint. The matrix requires a positive cleanup receipt for that VM
+and attempt before reuse. The private `-IntegrityRecords` suite has its
+own preconversion snapshot, failure capture and post-reboot checks.
+The cause of the original [event 131](https://github.com/faratech/ntfs2refs/issues/253)
+is still unknown. Run `lab\Test-FixtureRetention.ps1` to exercise the
+retention and assignment checks without a VM.
 
 For a shared GPT disk, run both the conversion and the native control
 with `-Siblings -Content mixed -Acceptance`. Each records the neighboring

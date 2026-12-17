@@ -15,8 +15,9 @@ The control OS must already be up: run
 `Invoke-BootConversionAttempt.ps1 -Name <n> -NoConvert -KeepScratch [-VmId ...]`
 first. The volume is a VHDX on that attempt's scratch disk (S:), or, for
 -SectorBytes 4096, a VHDX the host makes in this attempt's folder and attaches
-to the VM for the length of the attempt. It is removed when the attempt ends
-unless -KeepVolume is given.
+to the VM for the length of the attempt. A clean attempt removes it unless
+-KeepVolume is given. An ordinary use failure keeps the disk and working
+files for inspection. See retained_fixture and cleanup_ok in the verdict.
 
 Outcomes: converted (ReFS, listing identical), converted-but-listing-differs,
 converted-but-target-differs (with -ExpectTarget: Windows reports another
@@ -580,6 +581,7 @@ function Measure-IntegrityGuestClock {
 
 # Runs guest\Test-ConvertedVolumeUse.ps1 on V:, records every step and answers its result.
 function Invoke-UseTest([string]$Root) {
+    $verdict.use_started = $true
     Copy-Item -ToSession $session -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedVolumeUse.ps1') -Destination "$Root\use.ps1" -Force
     $clockBefore = if ($IntegrityRecords) { Measure-IntegrityGuestClock }
     $peerGuid = if ($Siblings) { [string]$fixturePeers.w } else { '' }
@@ -598,6 +600,7 @@ function Invoke-UseTest([string]$Root) {
     }
     Set-Content -LiteralPath (Join-Path $records 'acceptance.json') -Value ($useJson | Select-Object -Last 1) -Encoding UTF8
     $verdict.acceptance = $use
+    if ($use.passed -isnot [bool]) { throw "Missing use verdict for $Name" }
     if ($image -and $use.passed -and ($use.mounts.Count -ne 5 -or @($use.mounts | Where-Object {
         $_.locked_and_dismounted -isnot [bool] -or !$_.locked_and_dismounted
     }).Count)) {
@@ -607,7 +610,7 @@ function Invoke-UseTest([string]$Root) {
     # step verdicts before a reboot or cleanup can remove the evidence.
     # Only guest timestamps define the use window.
     if ($Siblings -or !$use.passed) {
-        $window = Invoke-Command -Session $session -ArgumentList $use.steps[0].started_utc -ScriptBlock {
+        $window = Invoke-Command -Session $session -ArgumentList $use.started_utc -ScriptBlock {
             param($since)
             $start = ([datetimeoffset]$since).LocalDateTime
             $end = Get-Date
@@ -3773,6 +3776,17 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
             Say "projfs provider: $($stopped -join '; ')"
         }
+        # An ordinary use failure used to fall through to unconditional
+        # image deletion. Keep the failed volume and its working directory
+        # even if the guest disappeared before it could return a verdict.
+        $ordinaryUse = !$IntegrityRecords -and $verdict['use_started']
+        if ($ordinaryUse -and !(Test-CompletedFixtureUse $verdict)) {
+            $KeepVolume = $true
+            if ($verdict.outcome -in 'converted','resumed','control-passed') {
+                $verdict.result = $verdict.outcome
+                $verdict.outcome = 'use-observation-incomplete'
+            }
+        }
         # A successful conversion or recovery ends with the disk attached.
         # On a guest GPT disk close the tested partition and keep the
         # detach evidence before allowing deletion. The integrity gate
@@ -3803,6 +3817,32 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 $KeepVolume = $true
                 Say "fixture detach failed, keeping the backing file: $_"
             }
+        }
+        if ($ordinaryUse -and $verdict.outcome -in 'converted','resumed','control-passed') {
+            try {
+                $window = Read-FixtureIntegrityWindow $session $verdict.acceptance.started_utc
+                $verdict.use_integrity_window = $window
+                if ($window.events.Count) {
+                    $verdict.result = $verdict.outcome
+                    $verdict.outcome = 'use-integrity-event'
+                    $KeepVolume = $true
+                    Say "ReFS event $($window.events[0].id) after use of V: in $Name. See use_integrity_window in verdict.json."
+                }
+            } catch {
+                $KeepVolume = $true
+                $verdict.result = $verdict.outcome
+                $verdict.outcome = 'use-observation-incomplete'
+                $verdict.use_integrity_error = "Checking ReFS integrity events after use of V: in $Name failed. $($_.Exception.Message)"
+                Say $verdict.use_integrity_error
+            }
+        }
+        if ($KeepVolume) {
+            $verdict.retained_fixture = [ordered]@{
+                image = $(if ($hostDisk) { $hostDisk } elseif ($container) { "S:\datalab\$Name.$container" })
+                working_files = $privateScratch
+                guest_records = $attemptGuestRoot
+            }
+            Say "Leaving the fixture and working files for $Name on VM $VmId. See retained_fixture in verdict.json."
         }
         if (-not $KeepVolume) {
             $guestContainer = if (!$hostDisk) { $container }

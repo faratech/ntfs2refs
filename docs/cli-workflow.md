@@ -1216,10 +1216,12 @@ partition shrink, file relocation and downloaded or recalled data can persist.
 The working volume it was building may still be attached. A run that
 stops with an error then detaches it itself. One that is cut off cannot: the
 next conversion run, or `ntfs2refs --list` from an elevated terminal,
-detaches it and names the run's folder, which can then be deleted. A run that
-is still going is never touched (each run marks itself as running for as long
-as its process lives); a folder made by an earlier version is only named,
-with the diskpart commands that detach its volume.
+detaches it and names the run's folder, which can then be deleted.
+`--check` and `--diagnose` report these attachments and leave them in
+place, even when elevated. A diagnosis still cleans up the working image
+it created for its own inspection. A run that is still going is never
+touched. An earlier version's folder without a liveness token is only
+named, with the diskpart commands that detach its volume.
 
 The lab ends the converter in two phases of preparation and runs exactly that
 command; the [recovery matrix](recovery-matrix.md#stopped-during-preparation)

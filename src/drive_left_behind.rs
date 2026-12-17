@@ -64,8 +64,33 @@ pub(super) enum Settle {
     /// Detach the images of runs that have ended: an elevated run that may
     /// change disks.
     Detach,
-    /// Only say where they are: not elevated, or `--check`.
+    /// Only say where they are for diagnostics, checks and unelevated users.
     Name,
+}
+
+impl Settle {
+    pub(super) fn for_command(
+        mode: crate::execution_mode::ExecutionMode,
+        check: bool,
+        elevated: bool,
+    ) -> Self {
+        if elevated && !check && mode == crate::execution_mode::ExecutionMode::Convert {
+            Self::Detach
+        } else {
+            Self::Name
+        }
+    }
+}
+
+#[test]
+fn inspection_never_detaches_another_runs_image() {
+    use crate::execution_mode::ExecutionMode::{Convert, Diagnose};
+    for elevated in [false, true] {
+        assert_eq!(Settle::for_command(Diagnose, false, elevated), Settle::Name);
+        assert_eq!(Settle::for_command(Convert, true, elevated), Settle::Name);
+    }
+    assert_eq!(Settle::for_command(Convert, false, false), Settle::Name);
+    assert_eq!(Settle::for_command(Convert, false, true), Settle::Detach);
 }
 
 /// What the folder of an attached `shadow.vhdx` says of it.

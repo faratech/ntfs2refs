@@ -154,14 +154,14 @@ jobs:
           @{ schema = 1; tag = $env:TAG; commit = $env:COMMIT; request = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"; hashes = $hashes } |
             ConvertTo-Json | Set-Content -LiteralPath "$env:RUNNER_TEMP/dist/candidate.json" -Encoding utf8
       - name: Keep the signed candidate
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 30
       - name: Keep executable inputs for hosted qualification
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dist/bin/*.exe
@@ -201,7 +201,7 @@ jobs:
           "commit=$((git rev-parse HEAD).Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Keep the unsigned build for signing
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/arm64/bin/*.exe
@@ -229,7 +229,7 @@ jobs:
         run: if ($env:BUILT -cne $env:COMMIT) { throw "The ARM64 build is of $env:BUILT, the release of $env:COMMIT" }
 
       - name: Fetch the unsigned build
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dist/bin
@@ -296,14 +296,14 @@ jobs:
           @{ schema = 1; tag = $env:TAG; commit = $env:COMMIT; request = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"; architecture = 'arm64'; hashes = $hashes } |
             ConvertTo-Json | Set-Content -LiteralPath "$env:RUNNER_TEMP/dist/candidate.json" -Encoding utf8
       - name: Keep the signed candidate
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-candidate-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 30
       - name: Keep executable inputs for hosted qualification
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-binaries-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dist/bin/*.exe
@@ -369,11 +369,11 @@ jobs:
           ref: ${{ github.sha }}
           path: gate
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build.outputs.candidate }}
           path: ${{ runner.temp }}/dist
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '{native-*,soak-records-*}'
           path: ${{ runner.temp }}/evidence
@@ -397,7 +397,7 @@ jobs:
             ${{ runner.temp }}/dist/bin/*.exe
 
       - name: Keep the release
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ needs.build.outputs.tag }}
           path: ${{ runner.temp }}/dist/release
@@ -423,11 +423,11 @@ jobs:
           ref: ${{ github.sha }}
           path: gate
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.sign-arm64.outputs.candidate }}
           path: ${{ runner.temp }}/dist
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '{arm64-native-*,arm64-soak-records-*}'
           path: ${{ runner.temp }}/evidence
@@ -455,7 +455,7 @@ jobs:
             ${{ runner.temp }}/dist/bin/*.exe
 
       - name: Keep the release
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-arm64-${{ needs.build.outputs.tag }}
           path: ${{ runner.temp }}/dist/release
@@ -471,13 +471,13 @@ jobs:
       attestations: read
     steps:
       - name: Fetch the release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ needs.build.outputs.tag }}
           path: release/x64
 
       - name: Fetch the ARM64 release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-arm64-${{ needs.build.outputs.tag }}
           path: release/arm64
@@ -520,13 +520,13 @@ jobs:
       contents: write
     steps:
       - name: Fetch the release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ needs.build.outputs.tag }}
           path: release
 
       - name: Fetch the ARM64 release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-arm64-${{ needs.build.outputs.tag }}
           path: release-arm64

@@ -130,6 +130,12 @@ partition and the two boot files' hashes and signatures. The harness starts
 disk0 alone and saves the console each minute without signing in.
 `boot-unverified` never passes a boot gate.
 
+With `-NoManifest`, the Windows harness still records any requested boot
+and use observations. Conversion ends as `converted-not-compared` or
+`booted-not-compared`, and diagnosis as `diagnose-source-not-compared`
+when the source otherwise returns intact. None qualifies a conversion
+or establishes that diagnosis left every source object unchanged.
+
 `-SampleStacks` requires the matching PDB beside the executable and writes
 `stacks.txt`: phase, step and stack per line, a hundred samples a second, helper
 and digest threads included. Use it to find where unnamed time goes before

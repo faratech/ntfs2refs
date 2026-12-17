@@ -74,3 +74,18 @@ function Confirm-Disk0Boot([Collections.IDictionary]$Verdict, $Started, $Source,
     }
     $true
 }
+
+# The operator can skip comparison. In that case the boot and use records
+# still describe the guest, but there is no independent conversion verdict.
+function Get-WindowsConversionOutcome([string]$Listing, [bool]$Resumed, [switch]$Booted) {
+    $prefix = if ($Booted) { 'booted' } else { 'converted' }
+    if ($Listing -in 'not-run','not-compared') { return "$prefix-not-compared" }
+    if ($Listing -eq 'differs') { return "$prefix-but-listing-differs" }
+    if ($Listing -ne 'identical') { return "$prefix-listing-tool-failed" }
+    if ($Booted) {
+        if ($Resumed) { return 'RESUMED-BOOTED-ON-REFS' }
+        return 'BOOTED-ON-REFS'
+    }
+    if ($Resumed) { return 'RESUMED-NOT-BOOTED' }
+    'converted-not-booted'
+}

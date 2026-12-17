@@ -1,6 +1,7 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/Test-SoakFixture.ps1"
+& "$PSScriptRoot/../../lab/Test-WindowsAcceptance.ps1"
 . "$PSScriptRoot\NativeRegressionCases.ps1"
 . "$PSScriptRoot/../../lab/QualificationInterruption.ps1"
 . "$PSScriptRoot/SeededSoakPlan.ps1"

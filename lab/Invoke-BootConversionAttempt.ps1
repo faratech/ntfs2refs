@@ -1319,7 +1319,7 @@ try {
         }
         $verdict.outcome = if (-not $sourceIntact) { 'diagnose-changed-source' }
             elseif ($listing -eq 'differs') { 'diagnose-source-listing-differs' }
-            elseif ($listing -in 'not-compared', 'tool-failed') { 'diagnose-source-not-compared' }
+            elseif ($listing -ne 'identical') { 'diagnose-source-not-compared' }
             elseif (-not $diagnosis) { 'diagnose-result-missing' }
             elseif ($exit -eq 0 -and $diagnosis.failures -eq 0 -and $diagnosis.examined_all_objects) { 'diagnose-clean' }
             elseif ($exit -eq 3 -and ($diagnosis.failures -gt 0 -or -not $diagnosis.examined_all_objects)) { 'diagnose-found-failures' }
@@ -1360,18 +1360,14 @@ try {
             $spoken = @((Join-Path $case 'stdout.log'), $(if ($RecoverFrom) { Join-Path $workspace ".lab\hyperv\attempts\$RecoverFrom\stdout.log" })) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
             $marksLeft = [bool]($spoken | Where-Object { Select-String -LiteralPath $_ -SimpleMatch -Pattern 'The converter does not set the mark on the new volume' -Quiet } | Select-Object -First 1)
             $listing = Compare-Listing $manifestExe $mounted.letter $guestRoot -CaseMarksNotCarried:$marksLeft
-            # A listing that differs is a failed conversion, but whether the result
-            # boots is separate evidence worth having from the same run.
-            if ($listing -ne 'identical' -and ($NoBoot -or $Diagnose)) {
-                $verdict.outcome = switch ($listing) {
-                    'not-compared' { 'converted-not-compared' } 'differs' { 'converted-but-listing-differs' } default { 'converted-listing-tool-failed' } }
-                Remove-PSSession $session; return
-            }
         }
     }
     # A conversion finished by a recovery, in this attempt or from an earlier one, is named as one.
     $resumed = [bool]$InterruptAt -or $Recover
-    if ($NoBoot) { $verdict.outcome = if ($resumed) { 'RESUMED-NOT-BOOTED' } else { 'converted-not-booted' }; Remove-PSSession $session; return }
+    if ($NoBoot) {
+        $verdict.outcome = Get-WindowsConversionOutcome $listing $resumed
+        Remove-PSSession $session; return
+    }
 
     # ---- boot disk0 alone ------------------------------------------------------
     $started = Start-Disk0Alone | Select-Object -Last 1
@@ -1384,13 +1380,10 @@ try {
     $route = if ($resumed) { 'resume' } else { 'conversion' }
     if (!(Confirm-Disk0Boot $verdict $started $guest $route)) { Phase 'boot'; return }
     $observed = $started.observed; $desktop = $started.desktop
-    $verdict.outcome = if ($listing -eq 'differs') { 'booted-but-listing-differs' }
-        elseif ($listing -eq 'not-compared') { 'booted-not-compared' }
-        elseif ($listing -ne 'identical') { 'booted-listing-tool-failed' }
-        elseif ($resumed) { 'RESUMED-BOOTED-ON-REFS' } else { 'BOOTED-ON-REFS' }
+    $verdict.outcome = Get-WindowsConversionOutcome $listing $resumed -Booted
     Say "disk0 booted: $($observed.filesystem) $($observed.refs_version), cluster $($observed.cluster_bytes), partition $($observed.partition), health $($observed.health); desktop reached as $($desktop.user) in $($desktop.seconds) s => $($verdict.outcome)"
     Phase 'boot'
-    if ($Acceptance -and $verdict.outcome -in 'BOOTED-ON-REFS', 'RESUMED-BOOTED-ON-REFS') {
+    if ($Acceptance -and ($listing -eq 'identical' -or ($NoManifest -and $listing -eq 'not-run'))) {
         # Reaching the desktop is not the same as going on being used and serviced.
         $use = Invoke-WindowsAcceptance 'ReFS' $acceptanceMedia
         $verdict.acceptance = $use

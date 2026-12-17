@@ -221,4 +221,41 @@ foreach ($scriptTree in $boot, $running) {
     }
 }
 
-'Windows acceptance media and boot observation checks passed.'
+& {
+    $diagnostic = @($boot.FindAll({ param($n)
+        $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$verdict.outcome' -and
+            $n.Right.Extent.Text.Contains('diagnose-clean')
+    }, $true))
+    if ($diagnostic.Count -ne 1) { throw 'Expected the Windows diagnosis decision' }
+    $decide = [scriptblock]::Create($diagnostic[0].Extent.Text)
+    $verdict = @{}; $exit = 0; $sourceIntact = $true
+    $diagnosis = @{ failures=0; examined_all_objects=$true }
+    foreach ($listing in 'not-run','not-compared','tool-failed','unknown','differs','identical') {
+        . $decide
+        $wanted = switch ($listing) {
+            'identical' { 'diagnose-clean' }
+            'differs' { 'diagnose-source-listing-differs' }
+            default { 'diagnose-source-not-compared' }
+        }
+        if ($verdict.outcome -ne $wanted) { throw "Unexpected diagnosis for $listing" }
+        foreach ($resumed in $true,$false) {
+            $offline = Get-WindowsConversionOutcome $listing $resumed
+            $online = Get-WindowsConversionOutcome $listing $resumed -Booted
+            $want = switch ($listing) {
+                'identical' {
+                    if ($resumed) { 'RESUMED-NOT-BOOTED RESUMED-BOOTED-ON-REFS' }
+                    else { 'converted-not-booted BOOTED-ON-REFS' }
+                }
+                'differs' { 'converted-but-listing-differs booted-but-listing-differs' }
+                { $_ -in 'not-run','not-compared' } { 'converted-not-compared booted-not-compared' }
+                default { 'converted-listing-tool-failed booted-listing-tool-failed' }
+            }
+            if ("$offline $online" -cne $want) { throw "Unexpected conversion outcomes for $listing, resumed=$resumed" }
+        }
+    }
+    $sourceIntact = $false; $listing = 'not-run'
+    . $decide
+    if ($verdict.outcome -ne 'diagnose-changed-source') { throw 'Skipped listing hid a changed source' }
+}
+
+'Windows acceptance media, boot and listing checks passed.'

@@ -397,7 +397,7 @@ pub fn run(request: &Request) -> io::Result<serde_json::Value> {
         if info(c, 18, 24)? != carrier_identity || layout::u32_at(&info(c, 1, 24)?, 16)? != 1 {
             return Err(invalid("owned carrier identity changed before retirement"));
         }
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
             SetFileInformationByHandle(
                 c.as_raw_handle(),

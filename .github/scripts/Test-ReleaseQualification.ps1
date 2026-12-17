@@ -246,6 +246,31 @@ try {
         if ($spec.Verify) { $row.verify = $spec.Verify }
         $row.outcome = $spec.Outcome
         $row.terminated = [bool]$spec.Hold
+        if ($case -eq 'rollback') {
+            $receipt = @{
+                kind = 'resource-allocation-recovery-v1'; direction = 'rollback'; initial_lifecycle = 'apply_intent'
+                ntfs_mounted = $true; journal_aborted = $true
+                source = @{ disk_number = 5; identity = @{ partition_guid = '{33333333-3333-3333-3333-333333333333}' } }
+                source_fingerprint_verified = $true; restore_required_selected_bytes_verified = $true
+                verified_source_free_bytes = 4096; selected_replay = @{ selected_bytes = 12288; old_restoration_bytes = 8192 }
+            }
+            $row.rollback_proof = Get-SoakRollbackProof $receipt
+            $proof = $row.rollback_proof.Clone()
+            $proof.verified_source_free_bytes = 0
+            $proof.old_restoration_bytes = $null
+            if (!(Test-SoakRollbackProof $proof $row.event_observation.target)) { throw 'Refused a rollback with no omissions' }
+            foreach ($bad in @(
+                @('verified_source_free_bytes', -4096), @('verified_source_free_bytes', 16384),
+                @('verified_source_free_bytes', 0), @('old_restoration_bytes', $null), @('old_restoration_bytes', 4096),
+                @('verified_source_free_bytes', 1), @('verified_source_free_bytes', '4096'),
+                @('source_fingerprint_verified', 'true'), @('restore_required_selected_bytes_verified', $false),
+                @('disk_number', 4), @('partition_guid', '11111111-1111-1111-1111-111111111111')
+            )) {
+                $proof = $row.rollback_proof.Clone()
+                $proof[$bad[0]] = $bad[1]
+                if (Test-SoakRollbackProof $proof $row.event_observation.target) { throw "Accepted invalid rollback evidence for $($bad[0])" }
+            }
+        }
         if ($case -eq 'abandoned-shadow') {
             $image = 'C:/test/0123456789abcdef0123456789abcdef/shadow.vhdx'
             $row.attached_before_cleanup = @($image)
@@ -293,6 +318,11 @@ try {
             reboot_use = $true; cleanup_ok = $true; integrity_events = @(); guest_bugchecks = 0
             integrity_event_scope = @{ completed = $true; started_utc = '2026-11-24T12:00:00Z'; ended_utc = '2026-11-24T12:01:00Z'
                 partition = '87480000-1234-1234-1234-000000000001'; aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000002}\')
+                snapshot = if ($name -like 'integrity-*' -and $name -notlike 'integrity-native-*') {
+                    @{ schema=1; partition='87480000-1234-1234-1234-000000000001'; verified_detached=$true; locked_and_dismounted=$true
+                        started_utc='2026-11-24T12:00:02Z'; detached_utc='2026-11-24T12:00:04Z'; finished_utc='2026-11-24T12:00:06Z'
+                        disk_number=7; other_disk_numbers=@(0,1); file_id='b'*32; disk_id='source'; sha256='c'*64; bytes=1MB }
+                }
                 other_aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000003}\')
                 detach = @{ schema = 1; verified_detached = $true; partition = '87480000-1234-1234-1234-000000000001'
                     disk_number = 5; other_disk_numbers = @(0, 1)
@@ -654,6 +684,7 @@ try {
         @('resume', 'recovery_mode', 'none', 'Invalid recovery action or outcome'),
         @('rollback', 'recovery_mode', 'resume', 'Invalid recovery action or outcome'),
         @('rollback', 'outcome', 'converted', 'Invalid recovery action or outcome'),
+        @('rollback', 'rollback_proof', $null, 'Invalid hosted qualification verdict'),
         @('cancel', 'end_after_seconds', 0, 'Invalid interruption evidence'),
         @('cancel', 'terminated', $null, 'Invalid interruption evidence'),
         @('cancel', 'outcome', 'converted', 'Invalid recovery action or outcome'),
@@ -804,6 +835,20 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'native-idle-event-observation-incomplete' 'Incomplete integrity evidence for Hyper-V case integrity-native-idle'
     $idleControl.integrity_event_scope.completed = $true
+    $withSnapshot = $cases | Where-Object case_id -ceq 'integrity-converted-idle'
+    $sourceCopy = $withSnapshot.integrity_event_scope.snapshot
+    $withSnapshot.integrity_event_scope.snapshot = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-source-snapshot' 'missing source snapshot observation'
+    $withSnapshot.integrity_event_scope.snapshot = $sourceCopy
+    $sourceCopy.locked_and_dismounted = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'unlocked-source-snapshot' 'source snapshot observation is incomplete'
+    $sourceCopy.locked_and_dismounted = $true
+    $withSnapshot.integrity_events = @(@{ provider='disk'; id=51; time_utc='2026-11-24T12:00:03Z'; storage_device='\Device\Harddisk7\DR6' })
+    Save-Json $lab $labPath
+    Invoke-Gate 'source-snapshot-disk-warning' ([regex]::Escape('Disk event 51 on \Device\Harddisk7\DR6 during source snapshot'))
+    $withSnapshot.integrity_events = @()
     $otherVolume = $idleControl.integrity_event_scope.other_aliases[0]
     $idleControl.integrity_events = @(@{ provider = 'ReFS'; id = 131; attribution = 'other'; volume = $otherVolume; phase = 'test-window' })
     Save-Json $lab $labPath
@@ -1083,6 +1128,7 @@ try {
         @('many-16k-to-64k', 'verify', 'fast', 'Wrong source geometry or verification mode'),
         @('many-16k-to-64k', 'seed', 315782001, 'Wrong profile, seed, scenario or target'),
         @('rollback', 'outcome', 'converted', 'Unexpected verdict'),
+        @('rollback', 'rollback_proof', $null, 'missing or inconsistent rollback fingerprint evidence'),
         @('resume', 'hold_at', '', 'missed its interruption'),
         @('resume', 'recovery_mode', 'none', 'missed its recovery action'),
         @('thorough-resume', 'hold_at', 'finalize-source-readonly', 'missed its interruption'),

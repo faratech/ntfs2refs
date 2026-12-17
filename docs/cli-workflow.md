@@ -1549,12 +1549,23 @@ To put NTFS back:           ntfs2refs --recover "<dir>" --recovery-sha256 <sum> 
 The volume is left sealed meanwhile, its disk offline and the converted
 volume not mounted. Verifying again makes the same checks; it helps where
 what stopped the first attempt was the machine (memory, a device that went
-away), not the volume. A rollback of a run that wrote to the volume checks
-the restored NTFS volume against the fingerprint of the volume taken before
-the conversion before it puts it online (not with `--minimize-scratch`, whose
-rollback does not restore what unused space held). The run records the seal
-in `verification-seal.json` beside the recovery envelope; keep it with the
-other records.
+away), not the volume. The run records the seal in `verification-seal.json`
+beside the recovery envelope. Keep it with the other records.
+
+For a whole-disk run that verifies before handoff, rollback checks the
+restored NTFS fingerprint while the disk is still offline. This applies
+after the run recorded its intent to write, including in fast mode and
+with `--minimize-scratch`. Before replay it checks that every range whose
+original bytes were omitted as unused lies outside the frozen NTFS
+allocation, including file data skipped by fast hashing. Missing or
+conflicting evidence stops replay. The journal still verifies each
+required restored range separately.
+
+The recovery result reports `source_fingerprint_verified` and the number
+of omitted bytes checked in `verified_source_free_bytes`. The fingerprint
+covers the scope recorded by the conversion. Fast mode can omit the
+contents of ordinary file interiors whose extents were verified.
+Unused space may still contain different bytes after rollback.
 
 ### Look before you commit: `--review`
 

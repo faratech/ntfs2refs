@@ -1,5 +1,17 @@
 #Requires -Version 7.2
 
+# Keep the regex collection separate from the runner's [string]$Records.
+# The confirmation prompt can share a line with either progress or completion.
+function Get-SoakRollbackResultPath([string]$Transcript, [string]$WorkingDirectory) {
+    $pattern = '(?im)^(?:Proceed with this resource-profile recovery\? \[y/N\] )?Recovery completed\. Records: ([a-z]:\\ntfs2refs-recovery-[0-9a-f]{32})\s*$'
+    $notices = [regex]::Matches($Transcript, $pattern)
+    if ($notices.Count -ne 1 -or $WorkingDirectory -notmatch '^[a-z]:\\' -or
+        $notices[0].Groups[1].Value.Substring(0,3) -ine $WorkingDirectory.Substring(0,3)) {
+        throw 'The rollback did not identify one recovery record directory on the journal volume'
+    }
+    "$($notices[0].Groups[1].Value)\result.json"
+}
+
 # The converter and all recovery attempts share one guard per round.
 # Keep the actual Process object until exit is certain. A PID alone can
 # be reused by another process between a stop request and cleanup.

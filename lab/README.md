@@ -329,6 +329,17 @@ hold instead, before it stops, and recovers it as any interrupted run;
 `review-sealed` and `review-recorded` are holds of a review run alone. A
 review run that is refused is judged as any refusal.
 
+The harness also requires `source_fingerprint_verified` for an ordinary
+rollback from an `apply-*` or `verify-*` hold. The verdict copies
+`verified_source_free_bytes` from the recovery record. This counts journal
+omissions checked against NTFS allocation. It does not count restored data.
+For an interrupted data conversion, `-RejectDamagedRecoveryFacts` first
+tries the requested recovery with a damaged record. Resume tests the
+transformation facts. Rollback tests the frozen source record and requires
+the entire journal to keep its original SHA-256 through the refusal. The
+harness restores the test record in place and verifies its hash before
+running recovery with the original evidence.
+
 `-Tamper`, with `-Review`, writes to the volume after the stop: the disk's
 read-only attribute is cleared (`Set-Disk -IsReadOnly $false`), a file is
 written to `V:` (the disk is taken offline and brought back first where the
@@ -747,6 +758,10 @@ the feature step then attaches PrjFlt to V: (`fltmc attach PrjFlt V:`) and
 creates the root, naming the provider call that fails and its HRESULT. If
 ProjFS still cannot run, the outcome is `projfs-not-available` (what was
 found is in the verdict's `projfs`), never `feature-not-made`.
+`enable_attempted` and `enable_exit` record the DISM request separately.
+`enabled_now` is true only when this attempt enabled the feature and
+Windows subsequently reported it enabled. A failed request retains its
+exit code even if querying the feature again also fails.
 
 `temporary`, `offline` and `wof` (four `compact /exe` files, one per WOF
 algorithm, listed before the run in `wof-listed-before.jsonl`) convert with
@@ -923,6 +938,36 @@ records identified by `retained_fixture`. Preserve them before restoring a
 checkpoint. The matrix requires a positive cleanup receipt for that VM
 and attempt before reuse. The private `-IntegrityRecords` suite has its
 own preconversion snapshot, failure capture and post-reboot checks.
+Before copying an NTFS source the harness verifies the file-backed disk
+and original GPT partition, flushes and locks the volume, dismounts it and
+takes the disk offline. It saves the two removal log reads and disk and
+file IDs in `source-detach.json`. It compares SHA-256 on both sides of
+the copy and checks the original file, disk, partition and volume identity
+on reattachment. The last event check includes the snapshot interval so
+a delayed Disk 51 warning there cannot be lost at the final detach.
+
+On failure, `outcome_before_integrity` keeps the original verdict. A capture
+error leaves the VM held and also records `outcome_before_capture_failure`.
+The private `working-evidence.json` inventory records each working file's
+size, SHA-256 and copy status. An attached VHDX is identified by its file
+ID, scratch volume and disk ID where available. The harness leaves it in
+place and continues copying and checking the other files.
+
+Keep a partial capture separate from any later copy. If an authorized
+orderly shutdown of an idle, isolated control guest releases the image,
+check the same scratch volume, file ID and all prior digests before using
+the later copy. Windows can change the VHDX while closing it. Never treat
+the later copy as a snapshot of the attachment at failure.
+
+For an acceptance reboot, `integrity_restart` records the connection
+attempts, observed boot time and any last failing operation and Windows
+error. An open session still reporting the old boot cannot pass this
+check. A separate `retention_connection` records a later attempt to save
+evidence. That connection cannot qualify the reboot. The harness saves
+the failure and `retained_fixture` even if no session is available to
+close. Private qualification leaves the guest and working disk in place
+when it cannot confirm cleanup.
+
 The cause of the original [event 131](https://github.com/faratech/ntfs2refs/issues/253)
 is still unknown. Run `lab\Test-FixtureRetention.ps1` to exercise the
 retention and assignment checks without a VM.

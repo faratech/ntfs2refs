@@ -51,7 +51,10 @@ Five profiles, each on a runner of its own:
 - `resume`: held at one of the laboratory hold points its run reaches, the
   process ended there, then the recovery command the run printed.
 - `rollback`: held at a point before the handoff marker is durable, ended,
-  then the recovery command with `--rollback`.
+  then the recovery command with `--rollback`. The runner checks the
+  recovery record for the fixture's disk and partition. It requires the
+  selected-byte and frozen-source checks to have passed, and the bytes
+  omitted as free plus the restored bytes to account for the selection.
 - `cancel`: ended at a random moment within 40 seconds, without a hold, then
   whatever the run had printed.
 
@@ -159,8 +162,9 @@ observation. A skipped scan leaves the proof incomplete.
   idle and host CPU load, including a guest reboot and subsequent mutation.
   The event window runs through verified fixture detach. The lab binds the
   detach to the tested partition and backing file and retains the raw XML
-  before removing the image. A Disk event 51 on the fixture during detach,
-  or one in that phase with unresolved device identity, fails qualification.
+  before removing the image. Converted cases also require a verified
+  preconversion NTFS snapshot. A Disk event 51 on the fixture during either
+  removal, or one in that phase with unresolved device identity, fails qualification.
   Failed images, journals and full event XML stay on the private host.
   Hosted soak failures keep compact evidence. Many-file rounds with larger
   ReFS clusters also keep the NTFS extents of `sparse.bin` and the preflight

@@ -3,6 +3,27 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/SoakFixture.ps1"
 
+# The runner's output directory is a typed, case-insensitive parameter.
+& {
+    param([string]$Records)
+    $where = 'C:\ntfs2refs-recovery-' + ('a' * 32)
+    $line = "Recovery completed. Records: $where"
+    $prompt = 'Proceed with this resource-profile recovery? [y/N] '
+    $work = 'c:\n2r-soak\runs\example'
+    foreach ($text in $line, ($prompt + $line), ($prompt + 'progress' + [Environment]::NewLine + $line)) {
+        $proof = Get-SoakRollbackResultPath $text $work
+        if ($proof -cne "$where\result.json" -or $Records -cne 'D:\native-records') {
+            throw 'Rollback changed the campaign directory or lost the recovery result path'
+        }
+    }
+    foreach ($invalid in '', ($line + [Environment]::NewLine + $line), $line.Replace('C:\','D:\'), ($line + '\..')) {
+        $refused = $false
+        try { $null = Get-SoakRollbackResultPath $invalid $work }
+        catch { $refused = $_.Exception.Message -like '*one recovery record directory*' }
+        if (!$refused) { throw 'Accepted an absent, ambiguous or foreign rollback directory' }
+    }
+} 'D:\native-records'
+
 # No real worker is launched or stopped in these tests.
 foreach ($state in 'exited', 'hold', 'timeout', 'read-error', 'exit-race', 'denied', 'still-running') {
     $process = [pscustomobject]@{

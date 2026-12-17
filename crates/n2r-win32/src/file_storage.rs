@@ -608,7 +608,7 @@ pub fn mark_delete_on_close(file: &std::fs::File) -> io::Result<()> {
             "registered ordinary non-reparse scratch file required",
         ));
     }
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: caller retains the live handle; the initialized SDK structure
     // has its exact size and this synchronous API only changes that file.
     if unsafe {

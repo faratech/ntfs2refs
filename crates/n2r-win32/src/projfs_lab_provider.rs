@@ -94,7 +94,7 @@ fn provider() -> &'static Provider {
 
 fn basic_info(metadata: &std::fs::Metadata) -> PRJ_FILE_BASIC_INFO {
     PRJ_FILE_BASIC_INFO {
-        IsDirectory: metadata.is_dir(),
+        IsDirectory: u8::from(metadata.is_dir()),
         FileSize: if metadata.is_dir() {
             0
         } else {
@@ -193,7 +193,7 @@ unsafe extern "system" fn get_enumeration(
         // SAFETY: terminated strings; `search` may be null.
         let wanted = search.is_null()
             || unsafe { *search } == 0
-            || unsafe { PrjFileNameMatch(entry.name.as_ptr(), search) };
+            || unsafe { PrjFileNameMatch(entry.name.as_ptr(), search) } != 0;
         if wanted {
             // SAFETY: a terminated name, a complete structure.
             let result = unsafe { PrjFillDirEntryBuffer(entry.name.as_ptr(), &entry.info, buffer) };

@@ -1,5 +1,48 @@
 #Requires -Version 7.2
 
+# The deterministic and seeded rollback holds are all after the apply
+# intent, including the ones before the first write. A cancelled preparation
+# has no such obligation. Retain just the evidence for the tested partition.
+function Get-SoakRollbackProof([Collections.IDictionary]$Receipt) {
+    if ($Receipt.kind -cne 'resource-allocation-recovery-v1' -or $Receipt.direction -cne 'rollback' -or
+        $Receipt.initial_lifecycle -cne 'apply_intent' -or $Receipt.journal_aborted -isnot [bool] -or
+        !$Receipt.journal_aborted -or $Receipt.ntfs_mounted -isnot [bool] -or !$Receipt.ntfs_mounted) {
+        throw 'Expected a closed rollback from the apply intent with NTFS mounted'
+    }
+    @{
+        disk_number = $Receipt.source.disk_number
+        partition_guid = $Receipt.source.identity.partition_guid
+        source_fingerprint_verified = $Receipt.source_fingerprint_verified
+        restore_required_selected_bytes_verified = $Receipt.restore_required_selected_bytes_verified
+        verified_source_free_bytes = $Receipt.verified_source_free_bytes
+        selected_bytes = $Receipt.selected_replay.selected_bytes
+        old_restoration_bytes = $Receipt.selected_replay['old_restoration_bytes']
+    }
+}
+
+function Test-SoakRollbackProof($Proof, $Target) {
+    if ($Proof -isnot [Collections.IDictionary] -or $Target -isnot [Collections.IDictionary]) { return $false }
+    foreach ($key in 'source_fingerprint_verified','restore_required_selected_bytes_verified') {
+        if ($Proof[$key] -isnot [bool] -or !$Proof[$key]) { return $false }
+    }
+    foreach ($key in 'disk_number','verified_source_free_bytes','selected_bytes') {
+        if (($Proof[$key] -isnot [int] -and $Proof[$key] -isnot [long]) -or $Proof[$key] -lt 0) { return $false }
+    }
+    # The replay reports a smaller restoration length exactly when the
+    # journal omits original bytes. Do not accept a spurious zero on that path.
+    $restored = $Proof['old_restoration_bytes']
+    if ($null -eq $restored) {
+        if ($Proof.verified_source_free_bytes -ne 0) { return $false }
+    } elseif (($restored -isnot [int] -and $restored -isnot [long]) -or
+        $restored -ne $Proof.selected_bytes - $Proof.verified_source_free_bytes) { return $false }
+    $partition = [guid]::Empty
+    $actual = [guid]::Empty
+    $Proof.selected_bytes -gt 0 -and $Proof.verified_source_free_bytes -le $Proof.selected_bytes -and
+        $Proof.verified_source_free_bytes % 4096 -eq 0 -and $Proof.disk_number -eq $Target['disk_number'] -and
+        [guid]::TryParse([string]$Proof['partition_guid'], [ref]$actual) -and $actual -ne [guid]::Empty -and
+        [guid]::TryParse([string]$Target['partition_guid'], [ref]$partition) -and $partition -eq $actual
+}
+
 function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeCleanup) {
     if ($Row.outcome -cnotin 'converted', 'ntfs-as-before') { 'conversion or recovery did not complete' }
     if ($Row.manifest_matches -isnot [bool] -or -not $Row.manifest_matches) { 'manifest comparison did not pass' }
@@ -7,6 +50,10 @@ function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeC
     if ($Row.hold_at -and ($Row.reached_hold -isnot [bool] -or -not $Row.reached_hold)) { 'requested hold was not reached' }
 
     $observation = $Row.event_observation
+    if ($Row['profile'] -ceq 'rollback' -and ($observation -isnot [Collections.IDictionary] -or
+        !(Test-SoakRollbackProof $Row['rollback_proof'] $observation['target']))) {
+        'missing or inconsistent rollback fingerprint evidence'
+    }
     $start = [datetimeoffset]::MinValue
     $end = [datetimeoffset]::MinValue
     $partition = [guid]::Empty
@@ -123,7 +170,7 @@ function ConvertTo-StorageEventTime($Value) {
     if ($Value -is [string] -and [datetimeoffset]::TryParse($Value, [ref]$time)) { return $time }
 }
 
-function Get-IntegrityDetachFailures($Scope, $Events) {
+function Get-IntegrityDetachFailures($Scope, $Events, [switch]$RequireSnapshot) {
     if ($Scope -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
     $detach = $Scope.detach
     if ($detach -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
@@ -148,6 +195,34 @@ function Get-IntegrityDetachFailures($Scope, $Events) {
         }
     }
     Get-RemovalEventFailures $Events $windowStart $windowEnd $detach $detachStart 'fixture detach'
+    $source = $Scope['snapshot']
+    if (!$RequireSnapshot -and $null -eq $source) { return }
+    if ($source -isnot [Collections.IDictionary]) { 'missing source snapshot observation'; return }
+    $begin = ConvertTo-StorageEventTime $source['started_utc']
+    $removed = ConvertTo-StorageEventTime $source['detached_utc']
+    $returned = ConvertTo-StorageEventTime $source['finished_utc']
+    if ($source['schema'] -ne 1 -or !$source['disk_id'] -or $source['partition'] -ne $Scope.partition -or
+        $source['verified_detached'] -isnot [bool] -or !$source.verified_detached -or
+        $source['locked_and_dismounted'] -isnot [bool] -or !$source.locked_and_dismounted -or
+        $source['file_id'] -notmatch '^[a-f0-9]{32}$' -or $source.file_id -eq ('0' * 32) -or
+        $source['sha256'] -notmatch '^[a-f0-9]{64}$' -or
+        ($source['bytes'] -isnot [int] -and $source['bytes'] -isnot [long]) -or $source.bytes -le 0 -or
+        ($source['disk_number'] -isnot [int] -and $source['disk_number'] -isnot [long]) -or $source.disk_number -lt 0 -or
+        $source['other_disk_numbers'] -isnot [Collections.IList] -or $source.disk_number -in $source.other_disk_numbers -or
+        !$begin -or !$removed -or !$returned -or $begin -lt $windowStart -or $removed -lt $begin -or
+        $returned -lt $removed -or $returned -gt $detachStart) {
+        'source snapshot observation is incomplete'
+        return
+    }
+    foreach ($number in $source.other_disk_numbers) {
+        if (($number -isnot [int] -and $number -isnot [long]) -or $number -lt 0) {
+            'source snapshot contains an invalid other disk number'
+            return
+        }
+    }
+    # Each attachment has its own disk number and observation window.
+    # Include records delivered after the file was copied and reattached.
+    Get-RemovalEventFailures $Events $windowStart $windowEnd $source $begin 'source snapshot' ($returned.AddTicks(1))
 }
 
 function Get-RemovalEventFailures($Events, $windowStart, $windowEnd, $detach, $detachStart, [string]$phase, $nextStart = $null) {

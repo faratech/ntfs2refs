@@ -160,6 +160,23 @@ function Test-ReleaseArchive([string]$Qualification) {
     }
 
     Check-Archive
+    # A link may work in the checkout yet lead nowhere in the published ZIP.
+    # Resolve local Markdown targets relative to the document in the package.
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        foreach ($entry in $zip.Entries | Where-Object FullName -like '*.md') {
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $directory = Split-Path -Parent (Join-Path $stage $entry.FullName)
+            foreach ($link in [regex]::Matches($text, '\]\(([^#\s)]+)')) {
+                $target = $link.Groups[1].Value
+                if ($target -match '://|^mailto:') { continue }
+                $path = [IO.Path]::GetFullPath($target, $directory)
+                $name = [IO.Path]::GetRelativePath($stage, $path).Replace('\','/')
+                if (!$zip.GetEntry($name)) { throw "Missing ZIP link target $name in $($entry.FullName)" }
+            }
+        }
+    } finally { $zip.Dispose() }
     "$archiveHash  other.zip" | Set-Content -LiteralPath "$archive.sha256"
     Check-Archive 'Published archive checksum differs from the verified ZIP'
     "$archiveHash  candidate.zip" | Set-Content -LiteralPath "$archive.sha256"

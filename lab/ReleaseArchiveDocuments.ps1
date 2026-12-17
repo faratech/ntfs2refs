@@ -1,8 +1,11 @@
 function Get-ReleaseArchiveSourceDocuments([string]$Source) {
     'README.md'
     'DISCLAIMER.md'
+    'CHANGELOG.md'
+    'SECURITY.md'
     'docs/cli-workflow.md'
     'docs/feature-matrix.md'
+    'docs/performance.md'
     'docs/recovery-matrix.md'
     # The trial on a virtual disk, beside the converter it runs.
     'Try-Ntfs2Refs.ps1'

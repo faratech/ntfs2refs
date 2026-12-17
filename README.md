@@ -128,7 +128,11 @@ security flaw goes privately: see [SECURITY.md](SECURITY.md).
 cargo build --locked --release --bin ntfs2refs --bin ntfs2refs-recovery
 ```
 
-Rust 1.100.1, Windows x64 or ARM64 (MSVC; `--target aarch64-pc-windows-msvc` for ARM64). Contributors: [AGENTS.md](AGENTS.md) and the [lab guide](lab/README.md).
+Build with Rust 1.100.1 and MSVC for Windows x64 or ARM64. Use
+`--target aarch64-pc-windows-msvc` for ARM64. Contributors can find the
+[project instructions](https://github.com/faratech/ntfs2refs/blob/main/AGENTS.md)
+and [lab guide](https://github.com/faratech/ntfs2refs/blob/main/lab/README.md)
+in the repository.
 
 ## Licence
 

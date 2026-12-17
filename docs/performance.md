@@ -717,7 +717,7 @@ Recovery reported 85 MiB of required reservations, 94 MiB including caches
 and a Windows peak working set of 54.3 MiB. These figures cover rollback
 after the interruption. The initial conversion used the automatic budget.
 
-The [earlier interrupted conversion](completion-plan.md#payload-and-resource-evidence)
+The [earlier interrupted conversion](https://github.com/faratech/ntfs2refs/blob/main/docs/completion-plan.md#payload-and-resource-evidence)
 on a 22 GiB guest reached the apply seal, then resumed in a new process.
 The independent comparison covered all 2,002,026 objects and 4,724,987,376
 logical bytes. There were no differences or unreadable entries. The
@@ -915,7 +915,7 @@ an unmatched reference, a failed conversion or a differing independent
 listing cannot qualify a route. A sparse 10 TiB image exercises address
 and bitmap scaling. It does not measure ten terabytes of populated data.
 
-[The lab guide](../lab/README.md#comparing-complete-jobs) describes how to
+[The lab guide on GitHub](https://github.com/faratech/ntfs2refs/blob/main/lab/README.md#comparing-complete-jobs) describes how to
 score saved trials. The calculator keeps virtual data disks in a separate
 lab series. Always report recovery qualification, memory-limit failures and
 restart overhead separately from the paired times.

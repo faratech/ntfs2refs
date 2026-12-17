@@ -1262,8 +1262,8 @@ The lab compares a listing of the volume taken before the conversion with one
 taken after, reading every file and stream in full: names, sizes, contents,
 streams, hard links, timestamps, attributes, security, reparse points and
 extended attributes. `lab-volume-manifest.exe`, shipped beside the converter,
-is that tool; [the lab guide](../lab/README.md) says how it is used and which
-differences it accepts.
+performs the comparison. The [lab guide on GitHub](https://github.com/faratech/ntfs2refs/blob/main/lab/README.md)
+describes how to run it and which differences it accepts.
 
 ## Update
 
@@ -1669,4 +1669,5 @@ were removed with 0.0.1: `--whole-image-verification`, the thin temporary
 storage of `--experimental-thin-shadow`, and the subcommands that worked from
 request files and raw images (`convert`, `resume`, `rollback`, `finalize`,
 `plan` and others). The tag `archive/hidden-routes` keeps them, and
-[docs/history](history/README.md) holds their documents.
+[docs/history on GitHub](https://github.com/faratech/ntfs2refs/blob/main/docs/history/README.md)
+holds their documents.

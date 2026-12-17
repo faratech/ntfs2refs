@@ -152,6 +152,10 @@ fn has_token_record(run: &Path, run_id: &str) -> Result<bool, String> {
 }
 
 fn classify(run: &Path) -> Folder {
+    classify_with(run, run_liveness::is_held)
+}
+
+fn classify_with(run: &Path, held: impl FnOnce(&str) -> io::Result<bool>) -> Folder {
     if !RUN_RECORDS.iter().all(|name| run.join(name).is_file()) {
         return Folder::NotARun;
     }
@@ -170,11 +174,44 @@ fn classify(run: &Path) -> Folder {
         }
         Err(why) => return Folder::Unknown(why),
     }
-    match run_liveness::is_held(run_id) {
+    match held(run_id) {
         Ok(true) => Folder::Running,
-        Ok(false) => Folder::Ended,
+        // The writer could have published its intent and exited between
+        // the first directory check and our observation of its token.
+        Ok(false) if super::staging::recorded_nothing(run) => Folder::Ended,
+        Ok(false) => Folder::Recorded,
         Err(error) => Folder::Unknown(error.to_string()),
     }
+}
+
+#[test]
+fn publication_before_the_liveness_probe_finishes_prevents_cleanup() {
+    let parent = tempfile::tempdir().unwrap();
+    let name = "0123456789abcdef0123456789abcdef";
+    let run = parent.path().join(name);
+    let conversion = run.join("conversion");
+    fs::create_dir_all(&conversion).unwrap();
+    for record in RUN_RECORDS {
+        fs::write(run.join(record), b"{}").unwrap();
+    }
+    let token = TokenRecord::of_this_process(run_liveness::token_name(name).unwrap());
+    fs::write(run.join(TOKEN_RECORD), serde_json::to_vec(&token).unwrap()).unwrap();
+    assert_eq!(classify_with(&run, |_| Ok(true)), Folder::Running);
+    assert_eq!(classify_with(&run, |_| Ok(false)), Folder::Ended);
+    assert!(matches!(
+        classify_with(&run, |_| Err(io::Error::from_raw_os_error(5))),
+        Folder::Unknown(_)
+    ));
+    let status = classify_with(&run, |id| {
+        assert_eq!(id, name);
+        fs::write(conversion.join("preparation-intent.json"), b"{}")?;
+        Ok(false)
+    });
+    assert_eq!(status, Folder::Recorded);
+    assert_eq!(
+        classify_with(&run, |_| panic!("published run")),
+        Folder::Recorded
+    );
 }
 
 /// The diskpart commands that detach an image by hand.
@@ -215,7 +252,7 @@ pub(super) fn settle(how: Settle) -> bool {
         let shadow = run.join("shadow.vhdx");
         match (classify(&run), how) {
             (Folder::NotARun | Folder::Recorded | Folder::Running, _) => {}
-            (Folder::Ended, Settle::Detach) => match managed_shadow::detach_left_behind(&shadow) {
+            (Folder::Ended, Settle::Detach) => match managed_shadow::detach_abandoned(&shadow) {
                 Ok(true) => {
                     detached = true;
                     eprintln!(
@@ -226,16 +263,14 @@ pub(super) fn settle(how: Settle) -> bool {
                 }
                 Ok(false) => {}
                 Err(error) => eprintln!(
-                    "Note: a run that ended before it recorded anything to recover from left its working volume {} attached, and it could not be detached ({error}). Detach it by hand, {}; then {} can be deleted.",
+                    "Could not verify safe removal of the abandoned working image {}. {error}. Keep {} and inspect the attachment before retrying `ntfs2refs --list`.",
                     shadow.display(),
-                    by_hand(&shadow),
                     run.display()
                 ),
             },
             (Folder::Ended, Settle::Name) => eprintln!(
-                "Note: a run that ended before it recorded anything to recover from left its working volume {} attached. `ntfs2refs --list` from an elevated terminal detaches it; or detach it by hand, {}. Then {} can be deleted.",
+                "An ended run left its working volume {} attached. Run `ntfs2refs --list` from an elevated terminal to check and detach it. Keep {} until removal is confirmed.",
                 shadow.display(),
-                by_hand(&shadow),
                 run.display()
             ),
             (Folder::Unknown(why), _) => eprintln!(

@@ -3332,6 +3332,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     n2r_win32::target_refs_version::DEFAULT.1
                 );
             }
+            n2r_win32::lab_hold::reached("preparation-shadow-formatted");
             // Only now, with a working volume that Windows did format, is the
             // partition shrunk to the length that volume has.
             let before = if let super::boot::GeometryDecision::Shrink { .. } = geometry {

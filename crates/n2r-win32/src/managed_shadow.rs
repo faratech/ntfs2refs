@@ -53,7 +53,9 @@ const STAGE_PUBLICATION_SECONDS: u64 = 15;
 /// Independent, file-owned VHDX conversion. Never adopts a disk by number.
 pub mod image;
 mod recovery;
-pub use recovery::{ReattachedShadow, attached_image_paths, detach_left_behind, reattach_existing};
+pub use recovery::{
+    ReattachedShadow, attached_image_paths, detach_abandoned, detach_left_behind, reattach_existing,
+};
 mod backing_resources;
 mod retirement;
 pub use backing_resources::{BackingResourceGuard, BackingResourceObservation};

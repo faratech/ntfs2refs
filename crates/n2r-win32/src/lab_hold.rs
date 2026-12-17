@@ -12,6 +12,9 @@ use std::{
 
 /// Every place a hold can be put, in the order a conversion reaches them.
 pub const POINTS: &[&str] = &[
+    // The working ReFS is mounted. No source shrink or preparation
+    // intent yet. Terminating the process leaves the test image for --list.
+    "preparation-shadow-formatted",
     // The shadow is built and the preparation guard is live; no publication.
     "preparation-shadow-built",
     // A run on the source's own disk has given its shadow up after the

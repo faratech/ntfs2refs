@@ -376,6 +376,21 @@ pub fn reattach_existing(
 /// access, which Windows documents for a handle to a permanently attached
 /// virtual disk. A failure names each step tried.
 pub fn detach_left_behind(path: &Path) -> io::Result<bool> {
+    detach_existing(path, false)
+}
+
+/// Only for an ended run with no recovery record. Its shadow may still
+/// have a mounted writable filesystem. Never run this on recovery media.
+pub fn detach_abandoned(path: &Path) -> io::Result<bool> {
+    detach_existing(path, true).map_err(|error| {
+        operation_error(
+            &format!("retiring abandoned working image {}", path.display()),
+            error,
+        )
+    })
+}
+
+fn detach_existing(path: &Path, abandoned: bool) -> io::Result<bool> {
     let name = left_behind_name(path)?;
     let mut privileges = Privileges::enable_for(&["SeManageVolumePrivilege"])
         .map_err(|e| operation_error("enable SeManageVolumePrivilege to detach", e))?;
@@ -384,8 +399,13 @@ pub fn detach_left_behind(path: &Path) -> io::Result<bool> {
         privileges.restore()?;
         return Ok(false);
     }
-    detach_through(&name, LeftBehindOpen::ReadOnly).or_else(|first| {
-        detach_through(&name, LeftBehindOpen::Detach)
+    // Deny replacement through both provider opens. A failed cleanup
+    // never falls back to detaching an unverified or busy volume.
+    let backing = abandoned
+        .then(|| abandoned::WorkingImage::prepare(path, &name))
+        .transpose()?;
+    detach_through(&name, LeftBehindOpen::ReadOnly, backing.as_ref()).or_else(|first| {
+        detach_through(&name, LeftBehindOpen::Detach, backing.as_ref())
             .map_err(|second| io::Error::new(second.kind(), format!("{first}; then {second}")))
     })?;
     if left_behind_attached(path, &name)? {
@@ -581,8 +601,15 @@ impl LeftBehindOpen {
 
 /// Detaches through one kind of handle, closed before this returns; the
 /// error names the handle and the step.
-fn detach_through(name: &[u16], how: LeftBehindOpen) -> io::Result<()> {
+fn detach_through(
+    name: &[u16],
+    how: LeftBehindOpen,
+    backing: Option<&abandoned::WorkingImage>,
+) -> io::Result<()> {
     let handle = open_left_behind(name, how)?;
+    if let Some(backing) = backing {
+        backing.verify_detach_handle(&handle)?;
+    }
     // SAFETY: the live handle opened above for this exact file.
     win(unsafe { DetachVirtualDisk(handle.0.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) }).map_err(|e| {
         operation_error(
@@ -594,6 +621,8 @@ fn detach_through(name: &[u16], how: LeftBehindOpen) -> io::Result<()> {
         )
     })
 }
+
+mod abandoned;
 
 /// Open-existing only, never with write access.
 fn open_left_behind(name: &[u16], how: LeftBehindOpen) -> io::Result<RecoveryHandle> {

@@ -1047,6 +1047,18 @@ is the original test source on its recorded partition. The verdict retains
 the query error and the independent check in `cancelled_shadow_detach`.
 An uncertain result leaves the files for inspection.
 
+The hosted `abandoned-shadow` regression interrupts an earlier step,
+`preparation-shadow-formatted`. The working ReFS volume is still mounted
+and there is no recovery command. The test requires `--diagnose` to name
+that image and leave it attached. It compares the original NTFS listing
+exactly and runs `--list` to release the working image. In `rounds.jsonl`,
+compare `working_image_probe` with `event_observation.working_detach` for
+that image. The source disk has its own identity and removal interval in
+`event_observation.detach`. Both intervals use the same two System log
+reads. A driver warning can therefore fail cleanup even when the two
+source listings match. Inspect `list-after-run.txt` and
+`storage-events.xml.txt` in the round's records.
+
 `-Diagnose` builds the shadow, lists every per-object failure and stops before
 publication, writing nothing to the source. It ends `diagnose-clean` (exit 0) or
 `diagnose-found-failures` (exit 3) only once the source is the same online NTFS

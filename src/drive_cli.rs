@@ -1853,17 +1853,15 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
         // Working volumes that runs ended before they recorded anything to
         // recover from left attached (#201): detached where this process may
-        // (elevated, and not a check, which changes no disk's state), named
+        // (an elevated listing or actual conversion), named
         // otherwise. Before the inventory, which then lists what is left. An
         // unelevated run is refused below, and looks for none.
         let elevated = n2r_win32::run_environment::is_elevated().unwrap_or(false);
         let detached = work.is_none()
             && (args.list || (args.drive.is_some() && elevated))
-            && super::left_behind::settle(if elevated && !args.check {
-                super::left_behind::Settle::Detach
-            } else {
-                super::left_behind::Settle::Name
-            });
+            && super::left_behind::settle(super::left_behind::Settle::for_command(
+                mode, args.check, elevated,
+            ));
         let mut inventory = drive_inventory::inventory_drives_readonly()?;
         // A disk this run has just detached leaves Windows' list of disks a
         // moment after the detach; an inventory taken in between cannot open
@@ -3334,6 +3332,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     n2r_win32::target_refs_version::DEFAULT.1
                 );
             }
+            n2r_win32::lab_hold::reached("preparation-shadow-formatted");
             // Only now, with a working volume that Windows did format, is the
             // partition shrunk to the length that volume has.
             let before = if let super::boot::GeometryDecision::Shrink { .. } = geometry {

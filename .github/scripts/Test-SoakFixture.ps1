@@ -88,6 +88,45 @@ foreach ($state in 'exited', 'hold', 'timeout', 'read-error', 'exit-race', 'deni
     }
 }
 
+# The interrupted job's working image leaves before the source. A
+# cancellation can restore NTFS perfectly and still fail this check.
+& {
+    . "$PSScriptRoot/HostedRoundResult.ps1"
+    $image = 'S:\runs\0123456789abcdef0123456789abcdef\shadow.vhdx'
+    $expected = @{ schema=1; image=$image; disk_number=3; disk_id='working'; verified_detached=$true
+        other_disk_numbers=@(0,1); started_utc='2026-12-17T10:09:03Z'; finished_utc='2026-12-17T10:09:04Z' }
+    $scope = @{ started_utc='2026-12-17T10:08:00Z'; ended_utc='2026-12-17T10:09:09Z'
+        target=@{disk_number=2;disk_id='ntfs'}
+        detach=@{started_utc='2026-12-17T10:09:04.7035459Z'; other_disk_numbers=@(0,1)} }
+    $row = @{ attached_before_cleanup=@($image); event_observation=$scope; scenario='seeded'; events=@() }
+    $scope.working_detach = $expected
+    if (Get-WorkingImageDetachFailures $row) { throw 'Rejected a complete removal observation' }
+    foreach ($change in @(
+        @{image='different'}, @{disk_number=2}, @{disk_id='ntfs'}, @{verified_detached='true'},
+        @{other_disk_numbers=@(0,2)}, @{other_disk_numbers=@(1,4)}, @{started_utc=$null},
+        @{finished_utc='2026-12-17T10:09:05Z'}
+    )) {
+        $scope.working_detach=$expected.Clone()
+        foreach ($key in $change.Keys) { $scope.working_detach[$key]=$change[$key] }
+        if (!(Get-WorkingImageDetachFailures $row)) { throw "Accepted invalid working disk evidence. $($change.Keys)" }
+    }
+    $scope.working_detach = $expected
+    $event = @{provider='disk';id=51;storage_device='\Device\Harddisk3\DR3'; time_utc='2026-12-17T10:09:03.9034483Z'}
+    $row.events = @($event)
+    foreach ($device in '\Device\Harddisk3\DR3','\Device\Harddisk8\DR6',$null) {
+        $event.storage_device=$device
+        if ((Get-WorkingImageDetachFailures $row) -notmatch 'Disk event 51') { throw "Missed warning for $device" }
+    }
+    $event.storage_device='\Device\Harddisk1\DR2'
+    if (Get-WorkingImageDetachFailures $row) { throw 'Attributed a warning on a stable unrelated disk to the working image' }
+    $event.storage_device='\Device\Harddisk3\DR3'
+    $event.provider='Microsoft-Windows-FilterManager'; $event.id=3
+    $event.time_utc='2026-12-17T10:09:04.200Z'
+    if ((Get-WorkingImageDetachFailures $row) -notmatch 'FilterManager event 3') { throw 'Missed a delayed filter error' }
+    $event.time_utc=$scope.detach.started_utc
+    if (Get-WorkingImageDetachFailures $row) { throw 'Included the source removal interval twice' }
+}
+
 # Fixture-only stand-ins. A changed volume or disk must prevent writes,
 # and the image must stay attached until the original volume disappears.
 & {

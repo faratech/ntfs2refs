@@ -246,6 +246,15 @@ try {
         if ($spec.Verify) { $row.verify = $spec.Verify }
         $row.outcome = $spec.Outcome
         $row.terminated = [bool]$spec.Hold
+        if ($case -eq 'abandoned-shadow') {
+            $image = 'C:/test/0123456789abcdef0123456789abcdef/shadow.vhdx'
+            $row.attached_before_cleanup = @($image)
+            $row.working_image_probe = @{ image=$image; disk_number=6; disk_id='working-six'; exit=0; remained_attached=$true }
+            $row.event_observation = $hosted.event_observation + @{
+                working_detach=@{ schema=1; image=$image; disk_number=6; disk_id='working-six'; other_disk_numbers=@(0,1)
+                    started_utc='2026-11-26T00:00:53.000Z'; finished_utc='2026-11-26T00:00:55.200Z'; verified_detached=$true }
+            }
+        }
         $nativeRows[$case] = $row
         Save-Json $row (Join-Path $evidence "native-$case/regression.json")
     }
@@ -1080,6 +1089,9 @@ try {
         @('cancel', 'terminated', $false, 'missed its interruption'),
         @('cancel', 'end_after_seconds', 24.8, 'missed its interruption'),
         @('handled-preparation', 'attached_before_cleanup', @('shadow.vhdx'), 'shadow detached before cleanup'),
+        @('abandoned-shadow', 'attached_before_cleanup', @(), 'working image detach is missing'),
+        @('abandoned-shadow', 'working_image_probe', $null, 'diagnosis did not preserve'),
+        @('abandoned-shadow', 'events', @(@{provider='disk'; id=51; time_utc='2026-11-26T00:00:54Z'; storage_device='\Device\Harddisk6\DR1'}), 'during working image detach'),
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 131; attribution = 'target'; volume = $targetVolume; phase = 'conversion'}), 'ReFS event 131'),
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 134; attribution = 'unresolved'}), 'Unattributed ReFS event 134'),
         @('many', 'event_observation', $invalidObservation, 'storage event observation is incomplete'),

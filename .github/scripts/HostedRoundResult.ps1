@@ -39,10 +39,64 @@ function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeC
             $scope = @{ partition = $target.partition_guid; detach = $detach
                 started_utc = $observation.started_utc; ended_utc = $observation.ended_utc }
             Get-IntegrityDetachFailures $scope $Row.events
+            Get-WorkingImageDetachFailures $Row
         }
     }
     if (-not $BeforeCleanup -and ($Row.cleanup_ok -isnot [bool] -or -not $Row.cleanup_ok)) { 'cleanup did not pass' }
     if ($Row.retention -eq 'failed') { 'failure evidence retention failed' }
+}
+
+# Windows can log a disk warning when --list removes an abandoned working
+# image before the source fixture's own removal interval begins.
+function Get-WorkingImageDetachFailures([Collections.IDictionary]$Row) {
+    $observation = $Row.event_observation
+    $images = $Row['attached_before_cleanup']
+    $working = $observation['working_detach']
+    if ($Row['scenario'] -eq 'handled-preparation' -and ($images -isnot [Collections.IList] -or $images.Count)) {
+        'Handled preparation lacks proof that the shadow detached before cleanup'
+        return
+    }
+    $expected = $Row['scenario'] -eq 'abandoned-shadow'
+    if (!$expected -and !$working -and !$images -and
+        (!$Row.Contains('attached_before_cleanup') -or $images -is [Collections.IList])) { return }
+    $start = ConvertTo-StorageEventTime $observation['started_utc']
+    $end = ConvertTo-StorageEventTime $observation['ended_utc']
+    $sourceStart = ConvertTo-StorageEventTime $observation.detach['started_utc']
+    if ($working -isnot [Collections.IDictionary] -or $working['schema'] -ne 1 -or
+        $images -isnot [Collections.IList] -or $images.Count -ne 1 -or
+        $images[0] -isnot [string] -or $images[0] -notmatch '[\\/][0-9a-f]{32}[\\/]shadow\.vhdx$' -or
+        $working['image'] -ine $images[0] -or $working['disk_id'] -isnot [string] -or !$working.disk_id -or
+        $working.disk_id -eq $observation.target.disk_id -or
+        ($working['disk_number'] -isnot [int] -and $working['disk_number'] -isnot [long]) -or
+        $working.disk_number -lt 0 -or $working.disk_number -eq $observation.target.disk_number -or
+        $working['verified_detached'] -isnot [bool] -or !$working.verified_detached -or
+        $working['other_disk_numbers'] -isnot [Collections.IList] -or
+        $working.disk_number -in $working.other_disk_numbers -or $observation.target.disk_number -in $working.other_disk_numbers) {
+        'working image detach is missing or inconsistent'
+        return
+    }
+    $from = ConvertTo-StorageEventTime $working['started_utc']
+    $until = ConvertTo-StorageEventTime $working['finished_utc']
+    if (!$start -or !$end -or !$sourceStart -or !$from -or !$until -or
+        $from -lt $start -or $until -lt $from -or $until -gt $sourceStart -or $sourceStart -gt $end -or
+        ($working.other_disk_numbers | Where-Object {
+            ($_ -isnot [int] -and $_ -isnot [long]) -or $_ -lt 0 -or $_ -notin $observation.detach.other_disk_numbers
+        } | Measure-Object).Count) {
+        'working image detach interval or device evidence is incomplete'
+        return
+    }
+    if ($expected) {
+        $probe = $Row['working_image_probe']
+        if ($probe -isnot [Collections.IDictionary] -or $probe['image'] -ine $working.image -or
+            $probe['disk_number'] -ne $working.disk_number -or $probe['disk_id'] -cne $working.disk_id -or
+            ($probe['exit'] -isnot [int] -and $probe['exit'] -isnot [long]) -or $probe.exit -ne 0 -or
+            $probe['remained_attached'] -isnot [bool] -or !$probe.remained_attached) {
+            'diagnosis did not preserve the abandoned working image'
+        }
+    }
+    # The fixture's own check takes over at its recorded start. Late
+    # publication is covered by the two reads of the complete System log.
+    Get-RemovalEventFailures $Row.events $start $end $working $from 'working image detach' $sourceStart
 }
 
 function Get-RefsIntegrityFailures($Events, [string[]]$Aliases, [string[]]$OtherAliases) {
@@ -93,6 +147,10 @@ function Get-IntegrityDetachFailures($Scope, $Events) {
             return
         }
     }
+    Get-RemovalEventFailures $Events $windowStart $windowEnd $detach $detachStart 'fixture detach'
+}
+
+function Get-RemovalEventFailures($Events, $windowStart, $windowEnd, $detach, $detachStart, [string]$phase, $nextStart = $null) {
     foreach ($event in $Events) {
         if ($event -isnot [Collections.IDictionary]) { continue }
         if ($event.provider -ieq 'disk' -and $event.id -eq 51) { $label = 'Disk event 51' }
@@ -103,15 +161,15 @@ function Get-IntegrityDetachFailures($Scope, $Events) {
             "$label has no valid time in the observation window"
             continue
         }
-        if ($time -lt $detachStart) { continue }
+        if ($time -lt $detachStart -or ($nextStart -and $time -ge $nextStart)) { continue }
         $number = 0L
         if ($event['storage_device'] -isnot [string] -or $event.storage_device -notmatch '^\\Device\\Harddisk(\d+)\\DR\d+$' -or
             -not [long]::TryParse($Matches[1], [ref]$number)) {
-            "$label during fixture detach has no attributable device"
+            "$label during $phase has no attributable device"
         } elseif ($number -eq $detach.disk_number) {
-            "$label on $($event.storage_device) during fixture detach"
+            "$label on $($event.storage_device) during $phase"
         } elseif ($number -notin $detach.other_disk_numbers) {
-            "$label on unverified device $($event.storage_device) during fixture detach"
+            "$label on unverified device $($event.storage_device) during $phase"
         }
     }
 }

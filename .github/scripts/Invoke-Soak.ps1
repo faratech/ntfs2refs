@@ -54,7 +54,7 @@ param(
     [string]$Scratch,
     # Where each round's records go.
     [string]$Records = (Join-Path ([IO.Path]::GetTempPath()) 'n2r-soak-records'),
-    [ValidateSet('seeded', 'handled-preparation', 'cancel-preparation', 'tail-boundaries')][string]$Scenario = 'seeded',
+    [ValidateSet('seeded', 'handled-preparation', 'cancel-preparation', 'abandoned-shadow', 'tail-boundaries')][string]$Scenario = 'seeded',
     [ValidateSet(4096, 65536)][int]$TargetClusterBytes,
     [int]$MemoryLimitMiB,
     [switch]$WriteTailsSingly,
@@ -533,6 +533,7 @@ for ($round = 1; ; $round++) {
     $hold = $plan.hold_at
     $endAfter = $plan.end_after_seconds
     if ($Scenario -ne 'seeded') { $verify = 'fast'; $endAfter = 0; $hold = if ($Scenario -eq 'cancel-preparation') { 'preparation-shadow-built' } else { '' } }
+    if ($Scenario -eq 'abandoned-shadow') { $hold = 'preparation-shadow-formatted' }
     if ($CancelAtPreparation) { $hold = 'preparation-shadow-built'; $endAfter = 0 }
     $name = 'r{0:d3}-{1}-{2}' -f $round, $kind, $roundSeed
     $dir = Join-Path $Records $name
@@ -599,6 +600,26 @@ for ($round = 1; ; $round++) {
         if ($Scenario -eq 'handled-preparation') {
             if ($run.exit -eq 0 -or $run.stderr -notmatch 'laboratory failure after shadow construction, before publication' -or $run.stderr -notmatch 'unchanged original NTFS restored') { throw 'the handled preparation failure did not restore NTFS' }
             $expect = 'NTFS'
+        } elseif ($Scenario -eq 'abandoned-shadow') {
+            if (!$run.ended -or !$run.held -or $run.said -match $cancelLine -or $run.said -match $recoverLine) {
+                throw 'Expected interruption before the first recovery record'
+            }
+            $expect = 'NTFS'
+            $images = @(Get-ChildItem -LiteralPath $work -Recurse -File -Force -Filter 'shadow.vhdx')
+            if ($images.Count -ne 1) { throw 'Expected a single abandoned working VHDX' }
+            $image = $images[0].FullName
+            $prior = Get-SoakWorkingDisk $image $work $result.event_observation.target
+            if ($prior.IsOffline -or $prior.IsReadOnly) { throw 'Expected the newly formatted online working image' }
+            $phases.Add(@{ name = 'diagnosis before cleanup'; at = Get-Date })
+            $probe = Invoke-Converter $worker @('--drive', $letter, '--diagnose', '--scratch-directory', $work,
+                '--target-cluster-bytes', "$refsCluster") (Join-Path $dir 'diagnose')
+            $same = Get-SoakWorkingDisk $image $work $result.event_observation.target
+            if ($probe.exit -ne 0 -or $same.IsOffline -or $same.IsReadOnly -or $same.Number -ne $prior.Number -or
+                $same.UniqueId -cne $prior.UniqueId -or !$probe.said.Contains($image)) {
+                throw "Diagnosis failed to report and preserve $image on disk $($prior.Number)"
+            }
+            $result.working_image_probe = @{ image=$image; disk_number=[int]$prior.Number
+                disk_id=$prior.UniqueId; exit=$probe.exit; remained_attached=$true }
         } elseif ($run.ended) {
             $recover = [regex]::Match($run.said, $recoverLine, 'Multiline')
             $cancel = [regex]::Match($run.said, $cancelLine)
@@ -705,14 +726,9 @@ for ($round = 1; ; $round++) {
             if ($Scenario -eq 'handled-preparation' -and ($before -or $result.findings)) {
                 throw 'handled preparation required harness assistance'
             }
-            if ($before -and $result.manifest_matches) {
-                & $converter --list 2>&1 | Out-File -LiteralPath (Join-Path $dir 'list-after-run.txt') -Encoding utf8
-                if ($LASTEXITCODE -ne 0) { throw "working-volume cleanup probe exited $LASTEXITCODE" }
-            }
-            $left = @(& $attached)
-            foreach ($image in $left) {
-                $result.findings += "the run left $($image.ImagePath) attached; detached for harness cleanup"
-                Dismount-DiskImage -ImagePath $image.ImagePath -ErrorAction Stop | Out-Null
+            if ($before.Count) {
+                Close-SoakWorkingDisk $result $work $dir $converter
+                if (@(& $attached).Count) { throw 'A working image remains attached after the listing command' }
             }
             Dismount-SoakFixture $result.event_observation $letter
             if (@(& $attached).Count) { throw "Working image still attached under $work" }

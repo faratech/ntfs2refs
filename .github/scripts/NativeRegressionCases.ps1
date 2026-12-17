@@ -16,6 +16,7 @@ $NativeRegressionCases = [ordered]@{
     cancel = @{ Soak = @{ Profile = 'cancel'; Seed = 315785001; CancelAtPreparation = $true }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-built'; Recovery = 'rollback' }
     'handled-preparation' = @{ Soak = @{ Scenario = 'handled-preparation' }; Outcome = 'ntfs-as-before' }
     'cancel-preparation' = @{ Soak = @{ Scenario = 'cancel-preparation' }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-built'; Recovery = 'rollback' }
+    'abandoned-shadow' = @{ Soak = @{ Scenario = 'abandoned-shadow'; Profile = 'cancel'; Seed = 113125001 }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-formatted' }
     'tails-4k' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 4096 }; Outcome = 'converted' }
     'tails-64k' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 65536 }; Outcome = 'converted' }
     'tails-4k-limited' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 4096; MemoryLimitMiB = 4096; WriteTailsSingly = $true }; Outcome = 'converted' }
@@ -40,7 +41,4 @@ function Assert-NativeRegressionVerdict([string]$Case, $Row) {
         throw "$Case missed its interruption"
     }
     if ($Row.recovery_mode -cne ($spec.Recovery ?? 'none')) { throw "$Case missed its recovery action" }
-    if ($Case -eq 'handled-preparation' -and ($null -eq $Row.attached_before_cleanup -or @($Row.attached_before_cleanup).Count -ne 0)) {
-        throw 'Handled preparation lacks proof that the shadow detached before cleanup'
-    }
 }

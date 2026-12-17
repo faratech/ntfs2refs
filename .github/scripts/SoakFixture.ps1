@@ -29,6 +29,64 @@ function Complete-SoakWorker([Collections.IDictionary]$Worker) {
     $exitCode
 }
 
+# Read the provider's route before --list can remove the image. Do not
+# trust a disk number inferred from arrival order or a warning message.
+function Get-SoakWorkingDisk([string]$Image, [string]$Work, $Target) {
+    $file = Get-Item -LiteralPath $Image -ErrorAction Stop
+    $root = Get-Item -LiteralPath $Work -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.Name -ine 'shadow.vhdx' -or $file.FullName -ine $Image -or
+        $file.Directory.Name -notmatch '^[a-f0-9]{32}$' -or $file.Directory.Parent.FullName -ine $root.FullName -or
+        (($file.Attributes -bor $file.Directory.Attributes -bor $root.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected working image $Image under $Work"
+    }
+    $bound = @(Get-DiskImage -ImagePath $Image -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+    if ($bound.Count -ne 1 -or $bound[0].IsBoot -or $bound[0].IsSystem -or
+        $bound[0].BusType -ne 'File Backed Virtual' -or !$bound[0].UniqueId -or
+        $bound[0].Number -eq $Target.disk_number -or $bound[0].UniqueId -eq $Target.disk_id) {
+        throw "Cannot identify a distinct file-backed working disk for $Image"
+    }
+    $bound[0]
+}
+
+function Close-SoakWorkingDisk($Row, [string]$Work, [string]$Directory, [string]$Converter) {
+    $scope = $Row.event_observation
+    if ($Row.attached_before_cleanup.Count -ne 1 -or !$Row.manifest_matches) {
+        throw 'Expected one attached working image of a completed listing comparison'
+    }
+    $image = $Row.attached_before_cleanup[0]
+    $disk = Get-SoakWorkingDisk $image $Work $scope.target
+    $others = @{}
+    foreach ($item in Get-Disk -ErrorAction Stop) {
+        if ($item.UniqueId -and $item.Number -notin $disk.Number, $scope.target.disk_number) {
+            $others[[int]$item.Number] = $item.UniqueId
+        }
+    }
+    $receipt = @{ schema=1; image=$image; disk_number=[int]$disk.Number; disk_id=$disk.UniqueId
+        other_disk_numbers=@(); verified_detached=$false; started_utc=[datetime]::UtcNow.ToString('o'); finished_utc=$null }
+    $scope.working_detach = $receipt
+    try {
+        $log = Join-Path $Directory 'list-after-run.txt'
+        & $Converter --list 2>&1 | Out-File -LiteralPath $log -Encoding utf8
+        if ($LASTEXITCODE -ne 0) { throw "Working volume cleanup probe exited $LASTEXITCODE for $image" }
+        if (!(Select-String -LiteralPath $log -SimpleMatch "Detached $image," -Quiet)) {
+            throw "No detach confirmation from the listing command for $image"
+        }
+        $after = @(Get-Disk -ErrorAction Stop)
+        $backing = Get-DiskImage -ImagePath $image -ErrorAction Stop
+        if (!$after.Count -or $backing.Attached -isnot [bool] -or $backing.Attached -or
+            !(Test-Path -LiteralPath $image -PathType Leaf) -or
+            ($after | Where-Object { $_.Number -eq $disk.Number -or $_.UniqueId -ceq $disk.UniqueId })) {
+            throw "Working disk $($disk.Number) or its attachment remains, or backing file $image was lost"
+        }
+        $receipt.other_disk_numbers = @(foreach ($item in $after) {
+            if ($item.UniqueId -and $others[[int]$item.Number] -ceq $item.UniqueId) { [int]$item.Number }
+        })
+        $receipt.verified_detached = $true
+    } finally {
+        $receipt.finished_utc = [datetime]::UtcNow.ToString('o')
+    }
+}
+
 # Only the new VHDX mounted by this round can be taken offline.
 function Get-SoakFixtureDisk([Collections.IDictionary]$Target) {
     $file = Get-Item -LiteralPath $Target.image -ErrorAction Stop

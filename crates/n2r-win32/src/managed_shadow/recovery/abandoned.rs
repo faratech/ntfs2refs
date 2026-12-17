@@ -1,0 +1,288 @@
+//! Quiesce only the live, unlettered ReFS working volume of an ended run.
+//! No recovery record or arbitrary disk number authorizes this operation.
+use super::*;
+use crate::drive_inventory::{self, DiskInventory, PartitionInventory};
+
+const MSR: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+const DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+
+fn working_partition(disk: &DiskInventory) -> io::Result<Option<&PartitionInventory>> {
+    if disk.contains_running_windows != Some(false) || disk.is_system == Some(true) {
+        return Err(invalid("cannot exclude the Windows disk"));
+    }
+    // There can be a short interval after attach but before the partition
+    // has been created. There is no filesystem to close in that case.
+    if disk.offline == Some(true) {
+        return Ok(None);
+    }
+    if disk.offline != Some(false) || disk.read_only != Some(false) || !disk.errors.is_empty() {
+        return Err(invalid("unknown or protected working disk state"));
+    }
+    if disk.partition_style.as_deref() == Some("RAW") && disk.partitions.is_empty() {
+        return Ok(None);
+    }
+    if disk.partition_style.as_deref() != Some("GPT") {
+        return Err(invalid("expected a GPT working disk"));
+    }
+    let mut target = None;
+    for part in &disk.partitions {
+        if part.disk_number != disk.disk_number
+            || !part.mount_paths.is_empty()
+            || part.is_system == Some(true)
+            || part.contains_running_windows == Some(true)
+        {
+            return Err(invalid(
+                "working partition has a mount point or unexpected owner",
+            ));
+        }
+        if part.partition_type_guid.as_deref() == Some(MSR) && part.volume_guid_paths.is_empty() {
+            continue;
+        }
+        if target.is_some()
+            || part.partition_type_guid.as_deref() != Some(DATA)
+            || part.gpt_name.as_deref() != Some("n2r-shadow")
+            || part.offset_bytes != Some(OFFSET)
+            || part.size_bytes.is_none()
+            || part.size_bytes.and_then(|n| n.checked_add(MARGIN)) != disk.size_bytes
+            || part.volume_guid_paths.len() != 1
+            || part.filesystem.as_deref() != Some("ReFS")
+            || part.label.as_deref() != Some("n2r-retained-shadow")
+        {
+            return Err(invalid(&format!(
+                "unexpected working partition {} on disk {} (name {:?}, filesystem {:?}, label {:?}, {} volume paths)",
+                part.partition_number,
+                disk.disk_number,
+                part.gpt_name,
+                part.filesystem,
+                part.label,
+                part.volume_guid_paths.len()
+            )));
+        }
+        target = Some(part);
+    }
+    Ok(target)
+}
+
+pub(super) struct WorkingImage {
+    backing: retirement::OwnedBacking,
+    number: u32,
+    id: [u8; 16],
+    frozen: Option<GeneralDiskBinding>,
+}
+
+fn identifier(handle: &RecoveryHandle) -> io::Result<[u8; 16]> {
+    let id = query(handle, GET_VIRTUAL_DISK_INFO_VIRTUAL_DISK_ID)?;
+    id.get(8..24)
+        .and_then(|bytes| bytes.try_into().ok())
+        .filter(|id| *id != [0; 16])
+        .ok_or_else(|| invalid("working image provider ID is missing"))
+}
+
+impl WorkingImage {
+    pub(super) fn prepare(path: &Path, name: &[u16]) -> io::Result<Self> {
+        let backing = retirement::OwnedBacking::enroll(path)?;
+        let handle = open_left_behind(name, LeftBehindOpen::Query)?;
+        let number = handle.physical_number()?;
+        let id = identifier(&handle)?;
+        let frozen = dismount(&handle, &backing, number, &id).map_err(|error| {
+            operation_error(&format!("preparing disk {number} for detach"), error)
+        })?;
+        Ok(Self {
+            backing,
+            number,
+            id,
+            frozen,
+        })
+    }
+
+    pub(super) fn verify_detach_handle(&self, handle: &RecoveryHandle) -> io::Result<()> {
+        self.backing.observe()?;
+        if handle.physical_number()? != self.number || identifier(handle)? != self.id {
+            return Err(invalid("working image changed before provider detach"));
+        }
+        if let Some(binding) = &self.frozen {
+            verify(handle, &self.id, binding)?;
+            require_frozen(binding)?;
+        }
+        Ok(())
+    }
+}
+
+fn require_frozen(binding: &GeneralDiskBinding) -> io::Result<()> {
+    let state = native::observe_general_disk_state_readonly(binding.clone(), &mut Vec::new())?;
+    if state.disk_attributes != 3 {
+        return Err(invalid("working image lost its offline, read-only binding"));
+    }
+    Ok(())
+}
+
+fn dismount(
+    provider: &RecoveryHandle,
+    backing: &retirement::OwnedBacking,
+    number: u32,
+    id: &[u8; 16],
+) -> io::Result<Option<GeneralDiskBinding>> {
+    backing.observe()?;
+    let inventory = drive_inventory::inventory_drives_readonly()?;
+    let mut matches = inventory.disks.iter().filter(|d| d.disk_number == number);
+    let disk = matches
+        .next()
+        .ok_or_else(|| invalid("working disk disappeared"))?;
+    if matches.next().is_some() || native::current_windows_disk(&mut Vec::new())? == number {
+        return Err(invalid("ambiguous or system disk for working image"));
+    }
+    let Some(part) = working_partition(disk)? else {
+        if provider.physical_number()? != number
+            || inventory.volumes.is_empty()
+            || inventory
+                .volumes
+                .iter()
+                .any(|v| v.extents.iter().any(|e| e.disk_number == number))
+        {
+            return Err(invalid("working disk changed or still exposes a volume"));
+        }
+        return Ok(None);
+    };
+    let root = &part.volume_guid_paths[0];
+    let observed = discovery::discover(root, discovery::Role::Shadow)
+        .map_err(|e| operation_error(&format!("rediscover {root}"), e))?;
+    let binding = &observed.binding;
+    if binding.disk_number != number
+        || binding.identity.partition_number != part.partition_number
+        || Some(&binding.identity.disk_guid) != disk.disk_guid.as_ref()
+        || Some(&binding.identity.partition_guid) != part.partition_guid.as_ref()
+        || binding.identity.partition_offset != OFFSET
+        || Some(binding.identity.partition_bytes) != part.size_bytes
+        || binding.layout_profile != crate::general_layout::GeneralDiskLayoutProfile::DedicatedData
+        || observed.filesystem != "ReFS"
+        || observed.label != "n2r-retained-shadow"
+    {
+        return Err(invalid("working volume identity changed before lock"));
+    }
+    verify(provider, id, binding)?;
+    backing.observe()?;
+    if provider.physical_number()? != number {
+        return Err(invalid("working image changed disks before lock"));
+    }
+    // A locked dismount alone lets Windows mount the filesystem again
+    // before provider detach. Use the same guarded freeze as retirement
+    // of a newly created shadow. No provider retry can skip this step.
+    let frozen = native::GeneralFrozenPartition::isolate(binding.clone(), &mut Vec::new())
+        .map_err(|e| operation_error(&format!("freeze abandoned ReFS volume {root}"), e))?;
+    drop(frozen);
+    let mut wait = native::PublicationWait::begin_for(STAGE_PUBLICATION_SECONDS);
+    loop {
+        require_frozen(binding)?;
+        if provider.physical_number()? != number {
+            return Err(invalid("working image changed disks after freeze"));
+        }
+        let after = drive_inventory::inventory_drives_readonly()?;
+        if !after.volumes.is_empty()
+            && !after.volumes.iter().any(|volume| {
+                volume.volume_guid_path.eq_ignore_ascii_case(root)
+                    || volume
+                        .extents
+                        .iter()
+                        .any(|extent| extent.disk_number == number)
+            })
+        {
+            return Ok(Some(observed.binding));
+        }
+        if !wait.pause() {
+            return Err(invalid(&format!(
+                "volume {root} still present after the working disk went offline"
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn working_disk() -> DiskInventory {
+        let part = PartitionInventory {
+            disk_number: 4,
+            partition_number: 2,
+            partition_style: "GPT".into(),
+            offset_bytes: Some(OFFSET),
+            size_bytes: Some(2 << 30),
+            partition_guid: None,
+            partition_type_guid: Some(DATA.into()),
+            gpt_name: Some("n2r-shadow".into()),
+            mbr_type: None,
+            mbr_active: None,
+            service_partition: None,
+            volume_guid_paths: vec!["test-volume".into()],
+            mount_paths: vec![],
+            filesystem: Some("ReFS".into()),
+            label: Some("n2r-retained-shadow".into()),
+            volume_serial: None,
+            bitlocker: None,
+            read_only: Some(false),
+            offline: Some(false),
+            contains_running_windows: Some(false),
+            is_system: None,
+            unsupported_reason: None,
+        };
+        DiskInventory {
+            disk_number: 4,
+            device_path: "test".into(),
+            size_bytes: Some((2 << 30) + MARGIN),
+            partition_style: Some("GPT".into()),
+            disk_guid: None,
+            mbr_signature: None,
+            read_only: Some(false),
+            offline: Some(false),
+            contains_running_windows: Some(false),
+            is_system: None,
+            partitions: vec![part],
+            errors: vec![],
+        }
+    }
+
+    #[test]
+    fn only_a_single_unlettered_working_volume_can_be_locked() {
+        let mut disk = working_disk();
+        assert_eq!(
+            working_partition(&disk).unwrap().unwrap().partition_number,
+            2
+        );
+        disk.partitions.push(disk.partitions[0].clone());
+        assert!(working_partition(&disk).is_err());
+        disk.partitions[1].partition_type_guid = Some(MSR.into());
+        assert!(working_partition(&disk).is_err());
+        disk.partitions[1].volume_guid_paths.clear();
+        assert!(working_partition(&disk).unwrap().is_some());
+        disk.partitions.remove(0);
+        assert!(working_partition(&disk).unwrap().is_none());
+        disk.partitions.clear();
+        disk.partition_style = Some("RAW".into());
+        assert!(working_partition(&disk).unwrap().is_none());
+    }
+
+    #[test]
+    fn unknown_and_reassigned_working_devices_are_left_alone() {
+        let changes: &[fn(&mut DiskInventory)] = &[
+            |d| d.contains_running_windows = None,
+            |d| d.contains_running_windows = Some(true),
+            |d| d.is_system = Some(true),
+            |d| d.disk_number = 6,
+            |d| d.size_bytes = Some(3 << 30),
+            |d| d.offline = None,
+            |d| d.read_only = Some(true),
+            |d| d.partition_style = Some("MBR".into()),
+            |d| d.partitions[0].mount_paths.push("D:\\".into()),
+            |d| d.partitions[0].filesystem = Some("NTFS".into()),
+            |d| d.partitions[0].gpt_name = None,
+            |d| d.partitions[0].label = Some("user".into()),
+            |d| d.partitions[0].offset_bytes = Some(1 << 20),
+            |d| d.partitions[0].volume_guid_paths.clear(),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut disk = working_disk();
+            change(&mut disk);
+            assert!(working_partition(&disk).is_err(), "accepted change {i}");
+        }
+    }
+}

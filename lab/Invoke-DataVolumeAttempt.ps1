@@ -148,9 +148,8 @@ param(
     [switch]$GuestRecordsOnScratch,
     # Further converter arguments, for example '--diagnose'.
     [string[]]$ConverterArgs = @(),
-    # The converter's --verify: fast (its default), whose handoff follows the
-    # verification of the converted volume, or thorough, whose apply step
-    # writes it. Recorded in the verdict as `verify`.
+    # Both --verify modes (fast by default, or thorough) hand off after
+    # verifying the converted volume. Recorded in the verdict as `verify`.
     [ValidateSet('fast', 'thorough')][string]$Verify,
     # A pattern the converter's error must match for a refusal to count as expected.
     [string]$ExpectRefusal,
@@ -168,8 +167,9 @@ param(
     # Use a different converter for the recovery process to check that it
     # can read a publication made by the original worker.
     [string]$RecoveryTestBinary,
-    # Prove resume rejects a damaged publication-pinned transformation file,
-    # then restore the file and perform normal recovery of the same run.
+    # Prove resume rejects damaged transformation facts, or rollback rejects
+    # a damaged frozen fingerprint before changing any journal bytes. Restore
+    # the file and perform the requested recovery of the same fixture.
     [switch]$RejectDamagedRecoveryFacts,
     # Test EFS with an inheritable Everyone grant on the scratch parent, and
     # inspect the retained plaintext and shadow before a fresh worker runs.
@@ -386,8 +386,8 @@ if ($CorruptPlainReportOnRecovery -and (-not $InterruptAt -or $Review -or $Diagn
 if ($RecoveryTestBinary -and (-not $InterruptAt -or $Review -or $Diagnose -or -not (Test-Path -LiteralPath $RecoveryTestBinary -PathType Leaf))) {
     throw '-RecoveryTestBinary requires an existing binary and an interrupted conversion'
 }
-if ($RejectDamagedRecoveryFacts -and (-not $InterruptAt -or $RecoverMode -ne 'resume' -or $Review -or $Diagnose)) {
-    throw '-RejectDamagedRecoveryFacts requires an interrupted forward recovery'
+if ($RejectDamagedRecoveryFacts -and (-not $InterruptAt -or $Review -or $Diagnose)) {
+    throw '-RejectDamagedRecoveryFacts requires an interrupted conversion'
 }
 if ($Tamper -and -not $Review) { throw '-Tamper writes to a volume that stopped for review: with -Review' }
 if ($Tamper -and ($InterruptAt -or $StopDuringPreparation)) { throw '-Tamper needs the run to reach its review stop: not with -InterruptAt or -StopDuringPreparation' }
@@ -2901,22 +2901,43 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         }
         if ($RejectDamagedRecoveryFacts) {
             $faultRoot = "$guestRoot\fact-fault"
-            $facts = Invoke-Command -Session $session -ArgumentList $recover[1], $guestRoot, $faultRoot -ScriptBlock {
-                param($conversion, $root, $faultRoot)
+            $rollbackProbe = $RecoverMode -eq 'rollback'
+            $facts = Invoke-Command -Session $session -ArgumentList $recover[1], $guestRoot, $faultRoot, $rollbackProbe, $privateScratch -ScriptBlock {
+                param($conversion, $root, $faultRoot, $rollback, $work)
                 $ErrorActionPreference = 'Stop'
-                $path = Join-Path $conversion 'recovery-transformations.json'
-                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Expected publication-pinned transformation facts' }
+                $journal = $journalHash = $null
+                if ($rollback) {
+                    $dir = Get-Item -LiteralPath $conversion
+                    if (!$work -or $dir.Name -ne 'conversion' -or $dir.Parent.Name -notmatch '^[0-9a-f]{32}$' -or
+                        $dir.Parent.Parent.FullName -ine $work -or ($dir.Attributes -bor $dir.Parent.Attributes) -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Unexpected rollback probe directory $conversion under $work"
+                    }
+                    $pins = @(foreach ($leaf in 'source\source-frozen.json','source\source\source-frozen.json') {
+                        $pin = Join-Path $conversion $leaf
+                        if (Test-Path -LiteralPath $pin -PathType Leaf) { Get-Item -LiteralPath $pin }
+                    })
+                    if ($pins.Count -ne 1 -or ($pins[0].Attributes -bor $pins[0].Directory.Attributes -bor
+                        $pins[0].Directory.Parent.Attributes) -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Expected one ordinary frozen source record in $conversion"
+                    }
+                    $path = $pins[0].FullName
+                    $journal = Join-Path $conversion 'selected.journal'
+                    $journalHash = (Get-FileHash -LiteralPath $journal).Hash
+                } else {
+                    $path = Join-Path $conversion 'recovery-transformations.json'
+                    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Expected publication-pinned transformation facts' }
+                }
                 $null = New-Item -ItemType Directory -Path $faultRoot
                 foreach ($file in 'ntfs2refs.exe', 'worker.ps1') { Copy-Item -LiteralPath (Join-Path $root $file) -Destination $faultRoot }
                 $workerSha = (Get-FileHash -LiteralPath (Join-Path $faultRoot 'ntfs2refs.exe')).Hash.ToLowerInvariant()
                 $backup = Join-Path $faultRoot 'original-facts.json'
                 Copy-Item -LiteralPath $path -Destination $backup
                 $original = (Get-FileHash -LiteralPath $path).Hash
-                if ((Get-FileHash -LiteralPath $backup).Hash -cne $original) { throw 'Transformation facts backup differs from the original' }
+                if ((Get-FileHash -LiteralPath $backup).Hash -cne $original) { throw "Recovery facts backup differs from $path" }
                 try {
                     [IO.File]::WriteAllText($path, '{')
                     [pscustomobject]@{ path = $path; backup = $backup; original_sha256 = $original; damaged_sha256 = (Get-FileHash -LiteralPath $path).Hash
-                        worker_sha256 = $workerSha }
+                        worker_sha256 = $workerSha; journal = $journal; journal_sha256 = $journalHash }
                 } catch {
                     [IO.File]::WriteAllBytes($path, [IO.File]::ReadAllBytes($backup))
                     throw
@@ -2929,8 +2950,11 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     Copy-Item -FromSession $session -LiteralPath "$faultRoot\$leaf" -Destination (Join-Path $records "fact-fault-$leaf")
                 }
                 $terminal = Get-Content -LiteralPath (Join-Path $records 'fact-fault-native-terminal.json') -Raw | ConvertFrom-Json
-                if ($terminal.native_exit -eq 0 -or -not (Select-String -LiteralPath (Join-Path $records 'fact-fault-stderr.log') -SimpleMatch 'reopening authenticated recovery transformation facts' -Quiet)) {
-                    throw 'Forward recovery did not refuse the damaged transformation artifact as expected'
+                $reason = if ($rollbackProbe) { 'rollback before replay: could not verify the frozen NTFS fingerprint' }
+                    else { 'reopening authenticated recovery transformation facts' }
+                if ($null -eq $terminal.native_exit -or $terminal.native_exit -eq 0 -or
+                    !(Select-String -LiteralPath (Join-Path $records 'fact-fault-stderr.log') -SimpleMatch $reason -Quiet)) {
+                    throw "Recovery did not refuse the damaged artifact $($facts.path) as expected"
                 }
             } finally {
                 $restored = Invoke-Command -Session $session -ArgumentList $facts -ScriptBlock {
@@ -2938,12 +2962,19 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     # Truncate the existing file in place to keep its pinned identity.
                     [IO.File]::WriteAllBytes($facts.path, [IO.File]::ReadAllBytes($facts.backup))
                     $actual = (Get-FileHash -LiteralPath $facts.path).Hash
-                    if ($actual -cne $facts.original_sha256) { throw 'Restored transformation facts differ' }
+                    if ($actual -cne $facts.original_sha256) { throw "Restored recovery facts differ at $($facts.path)" }
+                    if ($facts.journal -and (Get-FileHash -LiteralPath $facts.journal -ErrorAction Stop).Hash -cne $facts.journal_sha256) {
+                        throw "The damaged-fingerprint refusal changed $($facts.journal)"
+                    }
                     $actual
                 }
             }
-            $verdict.transformation_facts_fault = @{ original_sha256 = $facts.original_sha256; damaged_sha256 = $facts.damaged_sha256
+            $fault = @{ original_sha256 = $facts.original_sha256; damaged_sha256 = $facts.damaged_sha256
                 restored_sha256 = $restored; worker_sha256 = $facts.worker_sha256; native_exit = $terminal.native_exit; refused = $true }
+            if ($rollbackProbe) {
+                $fault.journal_unchanged_sha256 = $facts.journal_sha256
+                $verdict.frozen_fingerprint_fault = $fault
+            } else { $verdict.transformation_facts_fault = $fault }
         }
         $damagedReport = $null
         if ($CorruptPlainReportOnRecovery) {
@@ -3468,7 +3499,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     $reviewRecovery = $Review -and ($InterruptAt -or $reviewStopped)
     if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -in 'rolled-back', 'resumed')) {
         # Keep the recovery's own result as well as the independent listing.
-        # A review rollback must report the frozen-source fingerprint check.
+        # A rollback after apply intent must report the frozen-source check.
         # Redirected input does not echo the answer or its newline. Require
         # the exact optional prompt and the output shape drive_resource uses.
         $recordsLine = & $said '^(?:Proceed with this resource-profile recovery\? \[y/N\] )?Recovery completed\. Records: ([a-z]:\\ntfs2refs-recovery-[0-9a-f]{32})\s*$'
@@ -3484,6 +3515,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified'] -and
             $parsed.source_fingerprint_verified -is [bool]) { $parsed.source_fingerprint_verified } else { $null }
         $verdict.recovery_result = [ordered]@{ records = "$recordsLine"; direction = $(if ($parsed -and $parsed.PSObject.Properties['direction']) { "$($parsed.direction)" } else { $null }); source_fingerprint_verified = $verified }
+        if ($parsed -and $parsed.PSObject.Properties['verified_source_free_bytes']) {
+            $verdict.recovery_result.verified_source_free_bytes = $parsed.verified_source_free_bytes
+        }
         $direction = $verdict.recovery_result.direction
         if ($direction) {
             Say "the recovery's own record gives direction $direction"
@@ -3495,7 +3529,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         } else {
             Say "no recovery direction was available from the recovery record"
         }
-        if ($reviewRecovery -and $verdict.outcome -eq 'rolled-back' -and $verified -ne $true) {
+        if (($reviewRecovery -or $InterruptAt -match '^(apply-|verify-)') -and
+            $verdict.outcome -eq 'rolled-back' -and $verified -ne $true) {
             $verdict.outcome = 'rolled-back-without-the-fingerprint-check'
         }
     }

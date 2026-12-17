@@ -18,6 +18,7 @@ use crate::{
     ntfs_inspect::paged_storage::{SourceRamLease, SourceScratch},
     selected_journal::resource_domain::durable_anchor::DurableRecoveryLocator,
     shadow_tree::{ExpectedBindingFacts, ExpectedBindingPin},
+    source_fingerprint::resource::PagedSourceFingerprint,
     verification_policy::VerificationPolicy,
 };
 use anyhow::{Context, Result, ensure};
@@ -1074,6 +1075,40 @@ impl ObservedTarget {
     }
     fn exclusive(&self) -> bool {
         matches!(self, Self::Activated(_))
+    }
+}
+
+/// Retain the actual stores checked before replay through the final hash.
+pub(crate) struct RollbackFingerprint {
+    pub(crate) source: PagedSourceFingerprint,
+    pub(crate) verified_free_bytes: u64,
+}
+
+impl RollbackFingerprint {
+    fn reopen(
+        path: &Path,
+        publication: &Publication,
+        scratch: &SourceScratch,
+        observation: &BoundJournalObservation<'_>,
+    ) -> Result<Self> {
+        let source = crate::review::reopen_source_fingerprint(
+            path.parent()
+                .context("the recovery publication has no directory")?,
+            &publication.source_sha256,
+            &publication.source_inspection_sha256,
+            publication.resource_admission.budget.page_bytes,
+            scratch,
+        )?;
+        ensure!(
+            source.pins().policy == publication.verification_policy
+                && source.kind() == publication.source_fingerprint_kind,
+            "rollback fingerprint policy differs from the publication"
+        );
+        let verified_free_bytes = observation.check_rollback_coverage(&source)?;
+        Ok(Self {
+            source,
+            verified_free_bytes,
+        })
     }
 }
 
@@ -2535,6 +2570,7 @@ impl ReopenedResourceRecovery {
             false,
             false,
         )
+        .map(|(recovery, _)| recovery)
     }
 
     /// Also admit a terminal HND/ABT that is already online. This observes
@@ -2551,7 +2587,7 @@ impl ReopenedResourceRecovery {
         maximum_index_bytes: u64,
         events: &mut Vec<NativeEvent>,
         rollback: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<RollbackFingerprint>)> {
         Self::open_observed_impl(
             path,
             independently_supplied_sha256,
@@ -2581,7 +2617,7 @@ impl ReopenedResourceRecovery {
         events: &mut Vec<NativeEvent>,
         allow_online_terminal: bool,
         rollback: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<RollbackFingerprint>)> {
         // What a recovery of this process parked for this reopening
         // (`park_recovery_files`) and it does not claim is closed when it
         // returns, whichever way: nothing stays parked past it.
@@ -2935,52 +2971,91 @@ impl ReopenedResourceRecovery {
                 locator.journal_path().display()
             )
         })?;
-        // A marker that is neither clear nor exact is refused here; say which
-        // journal holds it.
-        let initial_lifecycle = observation.lifecycle().with_context(|| {
-            format!(
-                "reading the lifecycle markers of the recovery journal {}",
-                locator.journal_path().display()
-            )
-        })?;
-        n2r_win32::perf::step("retire journal index");
-        observation.retire()?;
-        n2r_win32::perf::step("reopen converted source");
-        let online = if allow_online_terminal
-            && matches!(
-                initial_lifecycle,
-                SelectedLifecycle::Handoff | SelectedLifecycle::Aborted
-            ) {
-            let state =
-                n2r_win32::observe_general_disk_state_readonly(publication.source.clone(), events)?;
-            if state.disk_attributes == 0 {
-                let mounted =
-                    n2r_win32::rediscover_general_volume_wait(publication.source.clone(), events)?;
-                n2r_win32::volume_label::validate_original_partition(
-                    &publication.source,
-                    &mounted,
+        // Always release the temporary index, including on a refusal.
+        let observed = (|| -> Result<_> {
+            // A marker that is neither clear nor exact is refused here; say which
+            // journal holds it.
+            let initial_lifecycle = observation.lifecycle().with_context(|| {
+                format!(
+                    "reading the lifecycle markers of the recovery journal {}",
+                    locator.journal_path().display()
+                )
+            })?;
+            n2r_win32::perf::step("reopen converted source");
+            let online = if allow_online_terminal
+                && matches!(
+                    initial_lifecycle,
+                    SelectedLifecycle::Handoff | SelectedLifecycle::Aborted
+                ) {
+                let state = n2r_win32::observe_general_disk_state_readonly(
+                    publication.source.clone(),
+                    events,
                 )?;
-                let expected_fs = if initial_lifecycle == SelectedLifecycle::Handoff {
-                    "ReFS"
+                if state.disk_attributes == 0 {
+                    let mounted = n2r_win32::rediscover_general_volume_wait(
+                        publication.source.clone(),
+                        events,
+                    )?;
+                    n2r_win32::volume_label::validate_original_partition(
+                        &publication.source,
+                        &mounted,
+                    )?;
+                    let expected_fs = if initial_lifecycle == SelectedLifecycle::Handoff {
+                        "ReFS"
+                    } else {
+                        "NTFS"
+                    };
+                    ensure!(
+                        n2r_win32::mounted_filesystem_general(mounted.clone(), events)?
+                            == expected_fs,
+                        "online terminal source filesystem differs from durable lifecycle"
+                    );
+                    ensure!(
+                        n2r_win32::observe_general_disk_state_readonly(mounted.clone(), events)?
+                            == state,
+                        "online terminal source identity changed during rediscovery"
+                    );
+                    Some((mounted, state))
                 } else {
-                    "NTFS"
-                };
-                ensure!(
-                    n2r_win32::mounted_filesystem_general(mounted.clone(), events)? == expected_fs,
-                    "online terminal source filesystem differs from durable lifecycle"
-                );
-                ensure!(
-                    n2r_win32::observe_general_disk_state_readonly(mounted.clone(), events)?
-                        == state,
-                    "online terminal source identity changed during rediscovery"
-                );
-                Some((mounted, state))
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
+            // Use the already authenticated index before retiring it. A rollback
+            // must prove the omitted OLD payloads are disjoint from every frozen
+            // allocation before changing the seal, activating writes or replaying.
+            // An already online terminal only needs reconciliation.
+            let check_restored = rollback
+                && online.is_none()
+                && (crate::review::check_restored_source(
+                    publication.review_before_handoff == Some(true),
+                    initial_lifecycle,
+                ) || crate::verify_first::check_restored_source(
+                    publication.verify_before_handoff == Some(true),
+                    initial_lifecycle,
+                ));
+            let fingerprint = if check_restored {
+                let proof = RollbackFingerprint::reopen(path, &publication, scratch, &observation)
+                    .with_context(|| {
+                        format!(
+                            "rollback before replay: could not verify the frozen NTFS fingerprint \
+                             or journal omissions for disk {} partition {} in {}. \
+                             No ranges were replayed",
+                            publication.source.disk_number,
+                            publication.source.identity.partition_number,
+                            path.display()
+                        )
+                    })?;
+                Some(proof)
+            } else {
+                None
+            };
+            Ok((initial_lifecycle, online, fingerprint))
+        })();
+        n2r_win32::perf::step("retire journal index");
+        observation.retire()?;
+        let (initial_lifecycle, online, fingerprint) = observed?;
         let (target, initial_state, mounted) = match online {
             Some((mounted, state)) => (None, state, Some(mounted)),
             None => {
@@ -3109,7 +3184,7 @@ impl ReopenedResourceRecovery {
         } else {
             recovered.revalidate(events)?;
         }
-        Ok(recovered)
+        Ok((recovered, fingerprint))
     }
 
     /// Releases the journal, the source and everything else this recovery

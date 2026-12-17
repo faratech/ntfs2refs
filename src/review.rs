@@ -378,11 +378,31 @@ pub(crate) fn reopen_source_fingerprint(
         inspection_sha256: String,
         fingerprint: crate::source_fingerprint::resource::ReopenedFingerprintPins,
     }
-    let frozen: Frozen = serde_json::from_slice(
-        &std::fs::read(path)
-            .with_context(|| format!("rollback check: reading {}", path.display()))?,
-    )
-    .with_context(|| format!("rollback check: parsing {}", path.display()))?;
+    // This record is on working storage and might be damaged. Account for
+    // its actual size before reading it, and never follow a growing file
+    // past the bytes admitted to the recovery arena.
+    let frozen: Frozen = (|| -> Result<_> {
+        let mut record = File::open(path)?;
+        let bytes = record.metadata()?.len();
+        let _decode = scratch.lease_ram(
+            bytes
+                .checked_mul(4)
+                .context("rollback fingerprint record size overflow")?,
+        )?;
+        let size = usize::try_from(bytes)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size)?;
+        buf.resize(size, 0);
+        record.read_exact(&mut buf)?;
+        ensure!(record.read(&mut [0])? == 0, "frozen source record grew");
+        Ok(serde_json::from_slice(&buf)?)
+    })()
+    .with_context(|| {
+        format!(
+            "rollback check: reading the frozen source record {}",
+            path.display()
+        )
+    })?;
     ensure!(
         frozen.source_sha256 == publication_source_sha256
             && frozen.inspection_sha256 == publication_inspection_sha256
@@ -788,6 +808,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rollback_admits_the_frozen_record_before_decoding_it() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let path = source.join("source-frozen.json");
+        File::create(&path).unwrap().set_len(1 << 20).unwrap();
+        let scratch = scratch();
+        let read = || {
+            reopen_source_fingerprint(
+                root.path(),
+                &"ab".repeat(32),
+                &"cd".repeat(32),
+                scratch.budget().page_bytes,
+                &scratch,
+            )
+            .err()
+            .unwrap()
+        };
+        let held = scratch
+            .lease_ram(scratch.budget().ram_bytes - 1024)
+            .unwrap();
+        let denied = read();
+        assert!(denied.to_string().contains("source-frozen.json"));
+        assert!(
+            format!("{denied:#}").contains("RAM exhausted"),
+            "{denied:#}"
+        );
+        drop(held);
+        assert!(read().downcast_ref::<serde_json::Error>().is_some());
     }
 
     #[test]

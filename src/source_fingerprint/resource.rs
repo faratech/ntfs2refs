@@ -159,6 +159,58 @@ fn span(start: u64, length: u64, limit: u64) -> Result<Range> {
         length,
     })
 }
+
+/// The allocation store has already been checked for ordering, overlap,
+/// and equality to the union of covered and omitted ranges. Walk it once
+/// alongside the ordered journal omissions, retaining one interval. A
+/// partial NTFS cluster in a journal granule still precludes an omission.
+fn verify_free_gaps(
+    partition_bytes: u64,
+    expected_free: u64,
+    mut allocated: impl Iterator<Item = Result<Range>>,
+    free: impl Iterator<Item = Result<(u64, u64)>>,
+) -> Result<()> {
+    let tail = partition_bytes
+        .checked_sub(GRANULE)
+        .context("missing final NTFS bootstrap block")?;
+    let mut next = allocated.next().transpose()?;
+    let mut total = 0u64;
+    let mut previous_end = GRANULE;
+    for item in free {
+        let (offset, length) = item?;
+        let end = span(offset, length, partition_bytes)?.end()?;
+        ensure!(
+            offset >= previous_end
+                && end <= tail
+                && offset.is_multiple_of(GRANULE)
+                && length.is_multiple_of(GRANULE),
+            "rollback omission at byte {offset} for {length} bytes is unordered, unaligned or crosses a bootstrap block"
+        );
+        loop {
+            let row = next.context("frozen NTFS allocation is missing its trailing boundary")?;
+            if row.end()? > offset {
+                ensure!(
+                    end <= row.offset,
+                    "rollback journal omits bytes {offset}..{end} as unused, overlapping frozen NTFS allocation at byte {} for {} bytes",
+                    row.offset,
+                    row.length
+                );
+                break;
+            }
+            next = allocated.next().transpose()?;
+        }
+        total = total
+            .checked_add(length)
+            .context("rollback omission length overflow")?;
+        previous_end = end;
+    }
+    ensure!(
+        total == expected_free,
+        "rollback journal declares {expected_free} unused bytes but its ranges account for {total}"
+    );
+    Ok(())
+}
+
 fn union_push(
     current: &mut Option<Range>,
     writer: &mut SortedRecordWriter,
@@ -1180,6 +1232,34 @@ impl PagedSourceFingerprint {
     pub fn covered_range_count(&self) -> u64 {
         self.covered.len()
     }
+    /// Source-free journal rows carry no rollback payload. Check against
+    /// *all* NTFS ownership, including initialized file interiors skipped
+    /// by fast fingerprint hashing, and the reserved end of the partition.
+    pub(crate) fn verify_rollback_omissions(
+        &self,
+        expected_bytes: u64,
+        free: impl Iterator<Item = Result<(u64, u64)>>,
+    ) -> Result<()> {
+        self.revalidate()?;
+        // A cold reader must also see the two bookends that the writer
+        // required. The covered store is ordered, disjoint and nonempty.
+        let first: Range = self.covered.get(0)?;
+        let last: Range = self.covered.get(self.covered.len() - 1)?;
+        ensure!(
+            first.offset == 0
+                && first.length >= GRANULE
+                && last.end()? == self.pins.partition_bytes
+                && last.length >= GRANULE,
+            "rollback fingerprint does not cover both NTFS bootstrap blocks"
+        );
+        verify_free_gaps(
+            self.pins.partition_bytes,
+            expected_bytes,
+            (0..self.allocated.len()).map(|i| self.allocated.get(i)),
+            free,
+        )?;
+        self.revalidate()
+    }
     pub fn covered_range(&self, ordinal: u64) -> Result<(u64, u64)> {
         let row: Range = self.covered.get(ordinal)?;
         Ok((row.offset, row.length))
@@ -1615,5 +1695,167 @@ impl PagedSourceFingerprint {
         envelope.update(inner);
         self.revalidate()?;
         Ok(hex::encode(envelope.finalize()))
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    const G: u64 = GRANULE;
+
+    fn check(expected: u64, omitted: &[(u64, u64)]) -> Result<()> {
+        // A 512-byte NTFS cluster shares a granule with free bytes. The
+        // two full payload blocks are omitted from fast content hashing
+        // but are allocated. The cluster domain ends before the last block.
+        let allocation = [
+            (0, G),
+            (2 * G + 512, 512),
+            (4 * G, 2 * G),
+            (8 * G + 512, 2 * G - 512),
+        ];
+        verify_free_gaps(
+            10 * G,
+            expected,
+            allocation
+                .into_iter()
+                .map(|(offset, length)| Ok(Range { offset, length })),
+            omitted.iter().copied().map(Ok),
+        )
+    }
+
+    #[test]
+    fn omissions_may_touch_an_allocation_boundary_but_not_cross_it() {
+        check(4 * G, &[(G, G), (3 * G, G), (6 * G, 2 * G)]).unwrap();
+        check(2 * G, &[(6 * G, G), (7 * G, G)]).unwrap();
+        for start in [0, 2 * G, 4 * G, 5 * G, 8 * G, 9 * G] {
+            assert!(
+                check(G, &[(start, G)]).is_err(),
+                "accepted omission at {start}"
+            );
+        }
+        let error = check(3 * G, &[(G, 3 * G)]).unwrap_err().to_string();
+        assert!(
+            error.contains("overlapping frozen NTFS allocation"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn omissions_need_a_complete_ordered_accounting() {
+        assert!(check(G, &[]).is_err());
+        assert!(check(2 * G, &[(G, G)]).is_err());
+        assert!(check(G, &[(G, 0)]).is_err());
+        assert!(check(G, &[(G + 512, G)]).is_err());
+        assert!(check(512, &[(G, 512)]).is_err());
+        assert!(check(2 * G, &[(G, G), (G, G)]).is_err());
+        assert!(check(2 * G, &[(3 * G, G), (G, G)]).is_err());
+        assert!(check(G, &[(u64::MAX - G + 1, G)]).is_err());
+        assert!(
+            verify_free_gaps(
+                4 * G,
+                G,
+                [Ok(Range {
+                    offset: 0,
+                    length: G
+                })]
+                .into_iter(),
+                [Ok((G, G))].into_iter()
+            )
+            .is_err()
+        );
+        let failed = verify_free_gaps(
+            4 * G,
+            G,
+            [Err(anyhow::anyhow!("damaged allocation page"))].into_iter(),
+            [Ok((G, G))].into_iter(),
+        );
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("damaged allocation page")
+        );
+        let failed = verify_free_gaps(
+            4 * G,
+            G,
+            std::iter::empty(),
+            [Err(anyhow::anyhow!("damaged journal index"))].into_iter(),
+        );
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("damaged journal index")
+        );
+    }
+
+    #[test]
+    fn unused_space_changes_do_not_hide_a_restored_metadata_change() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 256 << 20,
+            scratch_bytes: 64 << 20,
+            page_bytes: 4096,
+            record_bytes: 64 << 10,
+            merge_fan_in: 8,
+        })
+        .unwrap();
+        let store = |name: &str, rows: &[(u64, u64)]| {
+            let mut writer =
+                SortedRecordWriter::new(&root.path().join(name), *b"N2RFRNG1", &scratch).unwrap();
+            for &(offset, length) in rows {
+                writer.reserve_next_record(256).unwrap();
+                writer
+                    .push(key(offset, 0), &Range { offset, length })
+                    .unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        // A real paged fast fingerprint. Only block 1 is free. Block 3
+        // belongs to a file even though its contents do not enter this hash.
+        let pins = ReopenedFingerprintPins {
+            schema_version: 1,
+            kind: EXTENT_KIND.into(),
+            partition_bytes: 5 * G,
+            source_inspection_sha256: "cd".repeat(32),
+            policy: VerificationPolicy::ExtentIdentityV1,
+            allocated: store("allocation", &[(0, G), (2 * G, 3 * G)]),
+            covered: store("covered", &[(0, G), (2 * G, G), (4 * G, G)]),
+            omitted: store("omitted", &[(3 * G, G)]),
+            allocated_bytes: 4 * G,
+            covered_bytes: 3 * G,
+            omitted_bytes: G,
+            raw_extent_identity_streams: 1,
+        };
+        // A disjoint, internally consistent range list is insufficient
+        // when it leaves the end of the partition out of the fingerprint.
+        let mut truncated = pins.clone();
+        truncated.partition_bytes += G;
+        let incomplete = truncated.open(&scratch).unwrap();
+        let error = incomplete
+            .verify_rollback_omissions(G, std::iter::once(Ok((G, G))))
+            .unwrap_err();
+        assert!(error.to_string().contains("bootstrap"), "{error}");
+        drop(incomplete);
+        let fp = pins.open(&scratch).unwrap();
+        fp.verify_rollback_omissions(G, std::iter::once(Ok((G, G))))
+            .unwrap();
+        for offset in [2 * G, 3 * G] {
+            assert!(
+                fp.verify_rollback_omissions(G, std::iter::once(Ok((offset, G))))
+                    .is_err()
+            );
+        }
+        let mut bytes = vec![0x5au8; (5 * G) as usize];
+        let hash = |bytes: &[u8]| {
+            fp.hash_partition_reader(&mut io::Cursor::new(bytes), 5 * G)
+                .unwrap()
+        };
+        let initial = hash(&bytes);
+        bytes[G as usize..(2 * G) as usize].fill(0);
+        assert_eq!(initial, hash(&bytes));
+        bytes[(2 * G) as usize] ^= 1;
+        assert_ne!(initial, hash(&bytes));
     }
 }

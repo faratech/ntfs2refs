@@ -657,6 +657,16 @@ for ($round = 1; ; $round++) {
                     }
                 }
                 if ($again.exit -ne 0) { throw "the recovery ended with exit $($again.exit): $(($again.stderr -split "`n" | Where-Object { $_ -match '^error' } | Select-Object -Last 1))" }
+                if ($kind -eq 'rollback') {
+                    $pattern = '(?im)^(?:Proceed with this resource-profile recovery\? \[y/N\] )?Recovery completed\. Records: ([a-z]:\\ntfs2refs-recovery-[0-9a-f]{32})\s*$'
+                    $records = [regex]::Matches($again.said, $pattern)
+                    if ($records.Count -ne 1 -or
+                        [IO.Path]::GetPathRoot($records[0].Groups[1].Value) -ine [IO.Path]::GetPathRoot($work)) {
+                        throw 'The rollback did not identify one recovery record directory on the journal volume'
+                    }
+                    $receipt = Join-Path $records[0].Groups[1].Value 'result.json'
+                    $result.rollback_proof = Get-SoakRollbackProof (Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable)
+                }
                 # A run cut off before it wrote anything has nothing to resume:
                 # the recovery gives NTFS back, and says so (#177).
                 if ($again.said -match 'there is nothing\s+to resume, so the NTFS volume is given back') { $expect = 'NTFS'; Say '  (nothing had been written: the recovery gave NTFS back)' }

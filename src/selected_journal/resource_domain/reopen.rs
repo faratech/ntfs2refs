@@ -421,6 +421,34 @@ impl<'a> BoundJournalObservation<'a> {
         self.observation.lifecycle()
     }
 
+    /// This index was built from the authenticated journal descriptors.
+    /// Its low two flag bits encode the OLD kind (2 omits unused space).
+    /// Read only the held index and the ordered NTFS ownership runs.
+    fn check_rollback_coverage(
+        &self,
+        fingerprint: &crate::source_fingerprint::resource::PagedSourceFingerprint,
+    ) -> Result<u64> {
+        let journal = &self.observation;
+        let facts = journal.index.facts()?;
+        ensure!(
+            fingerprint.pins().partition_bytes == facts.image_length,
+            "rollback fingerprint and journal partition lengths differ"
+        );
+        if facts.source_free_bytes != 0 {
+            let free = (0..u64::from(facts.range_count)).filter_map(|ordinal| {
+                journal
+                    .index_entry(ordinal)
+                    .with_context(|| format!("reading rollback journal index row {ordinal}"))
+                    .map(|(offset, length, _, flags)| {
+                        ((flags & 3) == 2).then_some((offset, length))
+                    })
+                    .transpose()
+            });
+            fingerprint.verify_rollback_omissions(facts.source_free_bytes, free)?;
+        }
+        Ok(facts.source_free_bytes)
+    }
+
     pub(crate) fn retire(self) -> Result<()> {
         self.observation.retire()
     }

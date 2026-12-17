@@ -228,18 +228,11 @@ pub(crate) fn interrupted_verification_left_source_online(
 
 /// Whether a rollback holds the restored NTFS volume to the fingerprint of
 /// the run's frozen source before it is put online, as a review's rollback
-/// does: every rollback of such a run that had written to its source. A run
-/// whose journal does not restore what the source had free (`source_free`,
-/// `--minimize-scratch`) is not held to it: that those sectors lie outside
-/// the fingerprint has not been shown, and a false alarm would leave a
-/// restored volume offline.
-pub(crate) fn check_restored_source(
-    verify_before_handoff: bool,
-    found: SelectedLifecycle,
-    source_free: bool,
-) -> bool {
+/// does: every rollback of such a run that had written to its source.
+/// Recovery proves that any omitted free ranges lie outside the frozen
+/// allocation before replay. Omitting them does not waive the check.
+pub(crate) fn check_restored_source(verify_before_handoff: bool, found: SelectedLifecycle) -> bool {
     verify_before_handoff
-        && !source_free
         && matches!(
             found,
             SelectedLifecycle::ApplyIntent
@@ -298,16 +291,19 @@ mod tests {
             2,
             true
         ));
-        assert!(check_restored_source(
-            true,
+        for phase in [
             SelectedLifecycle::ApplyIntent,
-            false
-        ));
+            SelectedLifecycle::RollbackIntent,
+            SelectedLifecycle::Aborted,
+        ] {
+            assert!(check_restored_source(true, phase));
+            assert!(!check_restored_source(false, phase));
+        }
         assert!(!check_restored_source(
             true,
-            SelectedLifecycle::ApplyIntent,
-            true
+            SelectedLifecycle::PreparedClear
         ));
+        assert!(!check_restored_source(true, SelectedLifecycle::Handoff));
 
         // Legacy journals (verify_before_handoff = false) never stay sealed or
         // adopt the verify-before-handoff online-readonly rule.
@@ -321,11 +317,6 @@ mod tests {
             SelectedLifecycle::ApplyIntent,
             2,
             true
-        ));
-        assert!(!check_restored_source(
-            false,
-            SelectedLifecycle::ApplyIntent,
-            false
         ));
     }
 }

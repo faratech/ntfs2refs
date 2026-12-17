@@ -57,19 +57,20 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
     let scratch = SourceScratch::new_auxiliary_in_arena(budget, group.clone())?;
     let mut events = EventLog::new(observer);
     events.phase("resource-recovery-reopen");
-    let mut recovery = ReopenedResourceRecovery::open_observed_or_online_terminal(
-        publication,
-        publication_sha256,
-        budget.record_bytes,
-        &pair,
-        &journal,
-        &group,
-        &scratch,
-        &output.join("reopened-journal.index"),
-        budget.scratch_bytes,
-        &mut events,
-        rollback,
-    )?;
+    let (mut recovery, restored_source_check) =
+        ReopenedResourceRecovery::open_observed_or_online_terminal(
+            publication,
+            publication_sha256,
+            budget.record_bytes,
+            &pair,
+            &journal,
+            &group,
+            &scratch,
+            &output.join("reopened-journal.index"),
+            budget.scratch_bytes,
+            &mut events,
+            rollback,
+        )?;
     // What a conversion published with `--verify fast` left out of its own
     // run, its recovery may leave out as well; this is read from the
     // publication that was just authenticated. The recovery of a run
@@ -126,10 +127,6 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
             events.checkpoint()?;
         }
     }
-    // A run whose handoff follows its verification (#148): its rollback is
-    // open until the finalizer has verified the converted volume and
-    // written the handoff, and a resume verifies before it hands off.
-    let verify_first = recovery.verify_before_handoff();
     let mut replayed = None;
     // A run cut off after it printed its "To recover:" line but before its
     // apply intent was durable wrote nothing to the source: the only way it
@@ -143,35 +140,6 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
         true
     } else {
         rollback
-    };
-    // A rollback of a review run that wrote to its source is held to the
-    // fingerprint of its frozen source before NTFS is put online. The
-    // fingerprint is reopened here, before anything is written, so that a
-    // run whose records cannot be checked is refused with nothing changed.
-    let restored_source_check = if rollback
-        && (crate::review::check_restored_source(review, initial)
-            || crate::verify_first::check_restored_source(
-                verify_first,
-                initial,
-                recovery.ticket().old_restored_selected_sha256.is_some(),
-            )) {
-        Some(
-            crate::review::reopen_source_fingerprint(
-                publication
-                    .parent()
-                    .context("the recovery publication has no directory")?,
-                recovery.source_sha256(),
-                recovery.source_inspection_sha256(),
-                recovery.resource_admission().budget.page_bytes,
-                recovery.runtime_scratch(),
-            )
-            .context(
-                "rollback: the fingerprint of the source as it was frozen, which the restored \
-                 volume is checked against, could not be reopened; nothing was written",
-            )?,
-        )
-    } else {
-        None
     };
     match (rollback, initial) {
         (true, SelectedLifecycle::PreparedClear) => {
@@ -240,7 +208,7 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
                 "rollback: the journal does not record the rollback as done"
             );
             ensure!(
-                recovery.source_matches_frozen_fingerprint(fingerprint, &mut events)?,
+                recovery.source_matches_frozen_fingerprint(&fingerprint.source, &mut events)?,
                 "rollback: the restored NTFS volume differs from the fingerprint of \
                  its source as it was frozen before the conversion. It is left offline; the \
                  journal records the rollback. Nothing more is done: restore the volume from a \
@@ -302,6 +270,7 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
             "restore_required_selected_bytes_verified":true,
             "free_space_restored_byte_for_byte":false,
             "source_fingerprint_verified":restored_source_check.is_some(),
+            "verified_source_free_bytes":restored_source_check.as_ref().map(|check| check.verified_free_bytes),
             "mount_paths_preserved": expected == actual,
             "expected_mount_paths": expected, "actual_mount_paths": actual,
             "restored_drive_letters": restored_letters,

@@ -329,6 +329,17 @@ hold instead, before it stops, and recovers it as any interrupted run;
 `review-sealed` and `review-recorded` are holds of a review run alone. A
 review run that is refused is judged as any refusal.
 
+The harness also requires `source_fingerprint_verified` for an ordinary
+rollback from an `apply-*` or `verify-*` hold. The verdict copies
+`verified_source_free_bytes` from the recovery record. This counts journal
+omissions checked against NTFS allocation. It does not count restored data.
+For an interrupted data conversion, `-RejectDamagedRecoveryFacts` first
+tries the requested recovery with a damaged record. Resume tests the
+transformation facts. Rollback tests the frozen source record and requires
+the entire journal to keep its original SHA-256 through the refusal. The
+harness restores the test record in place and verifies its hash before
+running recovery with the original evidence.
+
 `-Tamper`, with `-Review`, writes to the volume after the stop: the disk's
 read-only attribute is cleared (`Set-Disk -IsReadOnly $false`), a file is
 written to `V:` (the disk is taken offline and brought back first where the

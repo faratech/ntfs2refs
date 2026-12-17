@@ -11,6 +11,62 @@ function Read-FixtureScript([string]$Leaf) {
     $tree
 }
 
+# Run only the provider setup decision. Never invoke DISM on the host.
+& {
+    $ast = Read-FixtureScript 'Invoke-DataVolumeAttempt.ps1'
+    $setup = @($ast.FindAll({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -eq '$projfsFeatures' -and $node.Extent.Text.Contains('/Enable-Feature')
+    }, $true))
+    if ($setup.Count -ne 1) { throw 'Expected one projected file system setup' }
+    $runSetup = [scriptblock]::Create($setup[0].Extent.Text)
+    $session = 'test'; $projfsFeatures = @('projfs')
+    function Say($text) {}
+    function Restart-ControlOs($reason) { $probe.restarts++ }
+    function Invoke-Command {
+        [CmdletBinding()]param($Session, [scriptblock]$ScriptBlock)
+        if ($Session -ne 'test') { throw 'Unexpected guest session' }
+        if ($ScriptBlock -match '/Enable-Feature') {
+            $probe.requests++
+            return @{exit=$probe.exit; text='DISM feature result'}
+        }
+        if ($ScriptBlock -match 'Get-Disk') { return 5 }
+        if ($ScriptBlock -notmatch '/Get-FeatureInfo') { throw 'Unexpected provider action' }
+        $probe.queries++
+        if ($mode -eq 'lost' -and $probe.queries -gt 1) { throw 'Lost state query' }
+        $observed = if ($probe.queries -eq 1) { $probe.before }
+            elseif ($mode -eq 'pending' -and !$probe.restarts) { 'Enable Pending' } else { $probe.after }
+        @{state=$observed;filter_loaded=($observed -eq 'Enabled')}
+    }
+    foreach ($mode in 'refused','lost','unchanged','success','pending','preexisting','already-pending','unknown') {
+        $probe = @{queries=0;requests=0;restarts=0;before='Disabled';after='Enabled';exit=0}
+        switch ($mode) {
+            { $_ -in 'refused','lost' } { $probe.exit=775; $probe.after='Disabled' }
+            'unchanged' { $probe.after='Disabled' }
+            'pending' { $probe.exit=3010 }
+            'preexisting' { $probe.before='Enabled' }
+            'already-pending' { $probe.before='Enable Pending' }
+            'unknown' { $probe.before='unknown (dism exit 1)' }
+        }
+        $verdict = @{outcome='harness-error'}
+        $failure = $null
+        try { . $runSetup } catch { $failure=$_.Exception.Message }
+        $p = $verdict.projfs
+        $attempt = $probe.before -eq 'Disabled'
+        $reject = $mode -in 'refused','lost','unchanged','unknown'
+        if ([bool]$failure -ne $reject -or ($reject -and $verdict.outcome -ne 'projfs-not-available') -or
+            $p.enable_attempted -ne $attempt -or $probe.requests -ne [int]$attempt -or
+            ($attempt -and $p.enable_exit -ne $probe.exit) -or (!$attempt -and $null -ne $p.enable_exit) -or
+            $p.enabled_now -ne ($mode -in 'success','pending') -or
+            $probe.restarts -ne [int]($mode -in 'pending','already-pending') -or
+            ($mode -in 'refused','lost' -and $failure -notlike '*dism exit 775*DISM feature result*') -or
+            ($mode -eq 'refused' -and ($p.state -ne 'Disabled' -or $p.filter_loaded)) -or
+            ($mode -eq 'lost' -and $p.state_check_error -notlike '*Lost state query*')) {
+            throw "Incorrect ProjFS evidence for $mode. $failure"
+        }
+    }
+}
+
 # Run the actual decision before removal and the final event check. Omit
 # the intervening dismount and all cleanup operations.
 & {

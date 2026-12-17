@@ -758,6 +758,10 @@ the feature step then attaches PrjFlt to V: (`fltmc attach PrjFlt V:`) and
 creates the root, naming the provider call that fails and its HRESULT. If
 ProjFS still cannot run, the outcome is `projfs-not-available` (what was
 found is in the verdict's `projfs`), never `feature-not-made`.
+`enable_attempted` and `enable_exit` record the DISM request separately.
+`enabled_now` is true only when this attempt enabled the feature and
+Windows subsequently reported it enabled. A failed request retains its
+exit code even if querying the feature again also fails.
 
 `temporary`, `offline` and `wof` (four `compact /exe` files, one per WOF
 algorithm, listed before the run in `wof-listed-before.jsonl`) convert with

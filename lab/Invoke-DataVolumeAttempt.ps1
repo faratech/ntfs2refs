@@ -806,43 +806,55 @@ try {
         # outcome is projfs-not-available, never a feature quietly skipped.
         $projfsState = {
             $text = (& dism.exe /English /Online /Get-FeatureInfo /FeatureName:Client-ProjFS 2>&1) -join "`n"
-            $state = if ($text -match '(?m)^State : (.+)$') { $Matches[1].Trim() } else { "unknown (dism exit $LASTEXITCODE): $(($text -replace '\s+', ' ').Trim())" }
+            $state = if ($LASTEXITCODE -eq 0 -and $text -match '(?m)^State : (.+)$') { $Matches[1].Trim() } else { "unknown (dism exit $LASTEXITCODE): $(($text -replace '\s+', ' ').Trim())" }
             $filter = [bool]((& fltmc.exe filters 2>&1) -match '^\s*PrjFlt\s')
             [pscustomobject]@{ state = $state; filter_loaded = $filter }
         }
         $before = Invoke-Command -Session $session -ScriptBlock $projfsState
-        $verdict.projfs = [ordered]@{ state_before = $before.state; filter_loaded_before = $before.filter_loaded; enabled_now = $false; restarted_for_it = $false }
+        $verdict.projfs = [ordered]@{ state_before = $before.state; filter_loaded_before = $before.filter_loaded
+            enable_attempted = $false; enable_exit = $null; enabled_now = $false; restarted_for_it = $false }
         Say "projfs: Client-ProjFS is $($before.state); PrjFlt $(if ($before.filter_loaded) { 'loaded' } else { 'not loaded' })"
         $state = $before.state
+        if ($state -like 'unknown*') {
+            $verdict.outcome = 'projfs-not-available'
+            throw "Client-ProjFS state could not be read in the control OS before creating the fixture. $state"
+        }
         if ($state -ne 'Enabled') {
             if ($state -ne 'Enable Pending') {
+                $verdict.projfs.enable_attempted = $true
                 $enabled = Invoke-Command -Session $session -ScriptBlock {
                     $text = (& dism.exe /English /Online /Enable-Feature /FeatureName:Client-ProjFS /All /NoRestart 2>&1) -join ' '
                     [pscustomobject]@{ exit = $LASTEXITCODE; text = ($text -replace '\s+', ' ').Trim() } }
-                $verdict.projfs.enabled_now = $true
+                $verdict.projfs.enable_exit = $enabled.exit
                 Say "projfs: dism /Enable-Feature exit $($enabled.exit)"
                 # 3010: enabled, and Windows asks for a restart.
                 if ($enabled.exit -notin 0, 3010) {
                     $verdict.outcome = 'projfs-not-available'
+                    # A second query must not hide the original servicing error.
+                    try {
+                        $observed = Invoke-Command -Session $session -ScriptBlock $projfsState -ErrorAction Stop
+                        $verdict.projfs.state = $observed.state
+                        $verdict.projfs.filter_loaded = $observed.filter_loaded
+                    } catch { $verdict.projfs.state_check_error = "$_" }
                     throw "ProjFS cannot run in the control OS: enabling Client-ProjFS failed (dism exit $($enabled.exit)): $($enabled.text)"
                 }
                 $state = (Invoke-Command -Session $session -ScriptBlock $projfsState).state
             }
-            if ($state -ne 'Enabled') {
-                $verdict.projfs.restarted_for_it = $true
+            if ($state -eq 'Enable Pending' -or $verdict.projfs.enable_exit -eq 3010) {
                 Restart-ControlOs "for Client-ProjFS ($state) to take effect"
+                $verdict.projfs.restarted_for_it = $true
                 $ready = Invoke-Command -Session $session -ScriptBlock { (Get-Disk).Number }
-                $state = (Invoke-Command -Session $session -ScriptBlock $projfsState).state
             }
         }
         $after = Invoke-Command -Session $session -ScriptBlock $projfsState
-        if (-not $after.filter_loaded) {
+        if ($after.state -eq 'Enabled' -and -not $after.filter_loaded) {
             # Loaded once by hand where Windows has not loaded it yet.
             $loaded = Invoke-Command -Session $session -ScriptBlock { ((& fltmc.exe load PrjFlt 2>&1) -join ' ').Trim() }
             Say "projfs: fltmc load PrjFlt: $loaded"
             $after = Invoke-Command -Session $session -ScriptBlock $projfsState
         }
         $verdict.projfs.state = $after.state; $verdict.projfs.filter_loaded = $after.filter_loaded
+        $verdict.projfs.enabled_now = $verdict.projfs.enable_attempted -and $verdict.projfs.enable_exit -in 0,3010 -and $after.state -eq 'Enabled'
         if ($after.state -ne 'Enabled' -or -not $after.filter_loaded) {
             $verdict.outcome = 'projfs-not-available'
             throw "ProjFS cannot run in the control OS: Client-ProjFS is $($after.state) and PrjFlt is $(if ($after.filter_loaded) { 'loaded' } else { 'not loaded' })$(if ($verdict.projfs.restarted_for_it) { ', after a restart for it' })"

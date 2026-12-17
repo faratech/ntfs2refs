@@ -170,7 +170,7 @@ function ConvertTo-StorageEventTime($Value) {
     if ($Value -is [string] -and [datetimeoffset]::TryParse($Value, [ref]$time)) { return $time }
 }
 
-function Get-IntegrityDetachFailures($Scope, $Events) {
+function Get-IntegrityDetachFailures($Scope, $Events, [switch]$RequireSnapshot) {
     if ($Scope -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
     $detach = $Scope.detach
     if ($detach -isnot [Collections.IDictionary]) { 'missing fixture detach observation'; return }
@@ -195,6 +195,34 @@ function Get-IntegrityDetachFailures($Scope, $Events) {
         }
     }
     Get-RemovalEventFailures $Events $windowStart $windowEnd $detach $detachStart 'fixture detach'
+    $source = $Scope['snapshot']
+    if (!$RequireSnapshot -and $null -eq $source) { return }
+    if ($source -isnot [Collections.IDictionary]) { 'missing source snapshot observation'; return }
+    $begin = ConvertTo-StorageEventTime $source['started_utc']
+    $removed = ConvertTo-StorageEventTime $source['detached_utc']
+    $returned = ConvertTo-StorageEventTime $source['finished_utc']
+    if ($source['schema'] -ne 1 -or !$source['disk_id'] -or $source['partition'] -ne $Scope.partition -or
+        $source['verified_detached'] -isnot [bool] -or !$source.verified_detached -or
+        $source['locked_and_dismounted'] -isnot [bool] -or !$source.locked_and_dismounted -or
+        $source['file_id'] -notmatch '^[a-f0-9]{32}$' -or $source.file_id -eq ('0' * 32) -or
+        $source['sha256'] -notmatch '^[a-f0-9]{64}$' -or
+        ($source['bytes'] -isnot [int] -and $source['bytes'] -isnot [long]) -or $source.bytes -le 0 -or
+        ($source['disk_number'] -isnot [int] -and $source['disk_number'] -isnot [long]) -or $source.disk_number -lt 0 -or
+        $source['other_disk_numbers'] -isnot [Collections.IList] -or $source.disk_number -in $source.other_disk_numbers -or
+        !$begin -or !$removed -or !$returned -or $begin -lt $windowStart -or $removed -lt $begin -or
+        $returned -lt $removed -or $returned -gt $detachStart) {
+        'source snapshot observation is incomplete'
+        return
+    }
+    foreach ($number in $source.other_disk_numbers) {
+        if (($number -isnot [int] -and $number -isnot [long]) -or $number -lt 0) {
+            'source snapshot contains an invalid other disk number'
+            return
+        }
+    }
+    # Each attachment has its own disk number and observation window.
+    # Include records delivered after the file was copied and reattached.
+    Get-RemovalEventFailures $Events $windowStart $windowEnd $source $begin 'source snapshot' ($returned.AddTicks(1))
 }
 
 function Get-RemovalEventFailures($Events, $windowStart, $windowEnd, $detach, $detachStart, [string]$phase, $nextStart = $null) {

@@ -1,27 +1,6 @@
 . "$PSScriptRoot/../.github/scripts/HostedRoundResult.ps1"
 . "$PSScriptRoot/IntegrityWorkEvidence.ps1"
-
-function Save-IntegritySource($Session, [string]$Name, [string]$Output) {
-    $image = "S:\datalab\$Name.vhdx"
-    $bytes = Invoke-Command -Session $Session -ArgumentList $image -ScriptBlock { param($path) (Get-Item -LiteralPath $path).Length }
-    if ((Get-Volume -FilePath $Output).SizeRemaining -lt $bytes) { throw 'Insufficient private storage for the source snapshot' }
-    Invoke-Command -Session $Session -ArgumentList $image -ScriptBlock {
-        param($path)
-        Dismount-DiskImage -ImagePath $path | Out-Null
-    }
-    try {
-        Copy-Item -FromSession $Session -LiteralPath $image -Destination (Join-Path $Output 'before.vhdx')
-    } finally {
-        Invoke-Command -Session $Session -ArgumentList $image -ScriptBlock {
-            param($path)
-            $disk = Mount-DiskImage -ImagePath $path -PassThru | Get-Disk
-            if (-not (Get-Partition -DriveLetter V -ErrorAction SilentlyContinue)) {
-                Get-Partition -DiskNumber $disk.Number | Where-Object Type -eq 'Basic' | Set-Partition -NewDriveLetter V
-            }
-            if ((Get-Partition -DriveLetter V).DiskNumber -ne $disk.Number) { throw 'V: is not the integrity source' }
-        }
-    }
-}
+. "$PSScriptRoot/IntegritySourceSnapshot.ps1"
 
 function Wait-IntegrityGuestSession([guid]$VmId, [pscredential]$Credential, [int]$Minutes, [datetime]$PreviousBoot = [datetime]::MinValue) {
     $deadline = (Get-Date).AddMinutes($Minutes)
@@ -133,17 +112,24 @@ function Get-IntegrityMountedVolume($Session) {
     Invoke-Command -Session $Session -ScriptBlock {
         $volume = Get-Volume -DriveLetter V -ErrorAction SilentlyContinue
         $partition = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
-        $refs = if ($volume -and $volume.FileSystem -eq 'ReFS') { (& fsutil.exe fsinfo refsinfo V: 2>&1 | Out-String).Trim() }
-        @{
-            volume = $volume | Select-Object Path, UniqueId, FileSystem, AllocationUnitSize, HealthStatus
-            partition = $partition | Select-Object Guid, DiskNumber, PartitionNumber
+        # Empty pipelines can cross PowerShell Direct as truthy objects
+        # without properties. Preserve explicit nulls on a failed mount.
+        $observation = @{
+            volume = $null; partition = $null; refs = $null
             other_volumes = @(Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter -ne 'V' -and $_.Path } | ForEach-Object Path)
-            refs = $refs
         }
+        if ($volume) {
+            $observation.volume = $volume | Select-Object Path, UniqueId, FileSystem, AllocationUnitSize, HealthStatus
+            if ($volume.FileSystem -eq 'ReFS') {
+                $observation.refs = (& fsutil.exe fsinfo refsinfo V: 2>&1 | Out-String).Trim()
+            }
+        }
+        if ($partition) { $observation.partition = $partition | Select-Object Guid, DiskNumber, PartitionNumber }
+        $observation
     }
 }
 
-function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, [string]$Output, $Acceptance, $BeforeVolumes, $Mounted, $Detach) {
+function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, [string]$Output, $Acceptance, $BeforeVolumes, $Mounted, $Detach, $Snapshot = $null) {
     $data = Invoke-Command -Session $Session -ArgumentList $Started, $GuestRoot -ScriptBlock {
         param($start, $root)
         # Get-WinEvent interprets StartTime as local wall-clock time.
@@ -177,7 +163,7 @@ function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, 
     $otherAliases = @($Mounted.other_volumes | Where-Object { $_ -in $initialOthers -and $_ -notin $aliases })
     $scope = @{ completed = [bool]($initialTarget -and $finalTarget -and $initialPartition -and $finalPartition -eq $initialPartition)
         started_utc = $Started.ToUniversalTime().ToString('o'); ended_utc = $data.ended_utc
-        aliases = $aliases; other_aliases = $otherAliases; partition = $finalPartition
+        aliases = $aliases; other_aliases = $otherAliases; partition = $finalPartition; snapshot = $Snapshot
         detach = if ($Detach) { @{ schema = $Detach.schema; verified_detached = $Detach.verified_detached; partition = $Detach.partition
                 disk_number = $Detach.disk_number; other_disk_numbers = $Detach.other_disk_numbers
                 started_utc = $Detach.started_utc; finished_utc = $Detach.finished_utc } } }
@@ -199,6 +185,8 @@ function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, 
             $step = $steps | Where-Object { $_.started_utc -and $_.finished_utc -and
                 $time -ge [datetimeoffset]$_.started_utc -and $time -le [datetimeoffset]$_.finished_utc } | Select-Object -First 1
             if ($step) { $phase = $step.step }
+            if ($Snapshot -and $time -ge [datetimeoffset]$Snapshot.started_utc -and
+                $time -le [datetimeoffset]$Snapshot.finished_utc) { $phase = 'source-snapshot' }
             if ($Detach -and $time -ge [datetimeoffset]$Detach.started_utc) { $phase = 'fixture-detach' }
         }
         @{ provider = $event.provider; id = $event.id; time = $event.time; time_utc = $event.time_utc; record = $event.record
@@ -269,7 +257,8 @@ function Save-IntegrityGuestDumps($Session, [datetime]$Started, [string]$Output)
     $receipts.Count
 }
 
-function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output, [string]$WorkingDirectory) {
+function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output, [string]$WorkingDirectory,
+    $Binding, $Mounted, [switch]$SkipDetach) {
     $image = "S:\datalab\$Name.vhdx"
     if (!$WorkingDirectory) { throw "No owned working directory for $Name" }
     $bytes = Invoke-Command -Session $Session -ArgumentList $image, $GuestRoot, $WorkingDirectory -ScriptBlock {
@@ -279,12 +268,45 @@ function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [str
         ($files | Measure-Object Length -Sum).Sum
     }
     if ((Get-Volume -FilePath $Output).SizeRemaining -lt $bytes) { throw 'Insufficient private storage for the failed image and recovery records' }
-    Invoke-Command -Session $Session -ArgumentList $image -ScriptBlock {
-        param($path)
-        $info = Get-DiskImage -ImagePath $path
-        if ($info.Attached) { Dismount-DiskImage -ImagePath $path | Out-Null }
+    $failures = @()
+    try {
+        $active = Invoke-Command -Session $Session -ArgumentList $image -ErrorAction Stop -ScriptBlock {
+            param($path)
+            if (Get-CimInstance Win32_Process -Filter "Name='ntfs2refs.exe' OR Name='ntfs2refs-recovery.exe' OR Name='lab-volume-manifest.exe'" -ErrorAction Stop) {
+                throw "A worker is still running for $path"
+            }
+            (Get-DiskImage -ImagePath $path -ErrorAction Stop).Attached
+        }
+        if ($active -isnot [bool]) { throw "Unknown attachment state for $image" }
+        $fileId = $null
+        if ($active) {
+            if ($SkipDetach -or !$Binding -or !$Mounted.partition -or !$Mounted.volume -or
+                [guid]$Mounted.partition.Guid -ne [guid]$Binding.guid) {
+                throw "Preserving the attached fixture $image after an incomplete observation"
+            }
+            $params = @{Name=$Name; Partition=$Binding.guid; DiskNumber=$Mounted.partition.DiskNumber
+                ExpectedFileSystem=$Mounted.volume.FileSystem}
+            if ($params.ExpectedFileSystem -eq 'NTFS') {
+                $record = Invoke-AcceptanceDetach -Session $Session @params -NtfsSnapshot $Binding
+                $fileId = $record.snapshot_file_id
+            } else {
+                $params.AfterUse = $true
+                $record = Invoke-AcceptanceDetach -Session $Session @params
+            }
+            $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $Output 'failure-detach.json') -Encoding utf8
+            Assert-AcceptanceDetach $record @params
+            if (!$record.locked_and_dismounted) { throw "Could not verify the lock for $image" }
+        }
+        $copy = Copy-IntegrityImage $Session $image (Join-Path $Output 'after.vhdx') $fileId
+        $copy | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Output 'after-image.json') -Encoding utf8
+    } catch { $failures += "Saving the failed fixture $image. $_" }
+    try {
+        Copy-Item -FromSession $Session -LiteralPath $GuestRoot -Destination (Join-Path $Output 'guest') -Recurse -ErrorAction Stop
+    } catch { $failures += "Saving guest records from $GuestRoot. $_" }
+    try {
+        Save-IntegrityWorkEvidence $Session $WorkingDirectory $Output
+    } catch { $failures += "$_" }
+    if ($failures.Count) {
+        throw ($failures -join [Environment]::NewLine)
     }
-    Copy-Item -FromSession $Session -LiteralPath $image -Destination (Join-Path $Output 'after.vhdx')
-    Copy-Item -FromSession $Session -LiteralPath $GuestRoot -Destination (Join-Path $Output 'guest') -Recurse
-    Save-IntegrityWorkEvidence $Session $WorkingDirectory $Output
 }

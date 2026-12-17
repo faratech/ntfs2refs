@@ -318,6 +318,11 @@ try {
             reboot_use = $true; cleanup_ok = $true; integrity_events = @(); guest_bugchecks = 0
             integrity_event_scope = @{ completed = $true; started_utc = '2026-11-24T12:00:00Z'; ended_utc = '2026-11-24T12:01:00Z'
                 partition = '87480000-1234-1234-1234-000000000001'; aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000002}\')
+                snapshot = if ($name -like 'integrity-*' -and $name -notlike 'integrity-native-*') {
+                    @{ schema=1; partition='87480000-1234-1234-1234-000000000001'; verified_detached=$true; locked_and_dismounted=$true
+                        started_utc='2026-11-24T12:00:02Z'; detached_utc='2026-11-24T12:00:04Z'; finished_utc='2026-11-24T12:00:06Z'
+                        disk_number=7; other_disk_numbers=@(0,1); file_id='b'*32; disk_id='source'; sha256='c'*64; bytes=1MB }
+                }
                 other_aliases = @('\\?\Volume{87480000-1234-1234-1234-000000000003}\')
                 detach = @{ schema = 1; verified_detached = $true; partition = '87480000-1234-1234-1234-000000000001'
                     disk_number = 5; other_disk_numbers = @(0, 1)
@@ -830,6 +835,20 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'native-idle-event-observation-incomplete' 'Incomplete integrity evidence for Hyper-V case integrity-native-idle'
     $idleControl.integrity_event_scope.completed = $true
+    $withSnapshot = $cases | Where-Object case_id -ceq 'integrity-converted-idle'
+    $sourceCopy = $withSnapshot.integrity_event_scope.snapshot
+    $withSnapshot.integrity_event_scope.snapshot = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-source-snapshot' 'missing source snapshot observation'
+    $withSnapshot.integrity_event_scope.snapshot = $sourceCopy
+    $sourceCopy.locked_and_dismounted = $false
+    Save-Json $lab $labPath
+    Invoke-Gate 'unlocked-source-snapshot' 'source snapshot observation is incomplete'
+    $sourceCopy.locked_and_dismounted = $true
+    $withSnapshot.integrity_events = @(@{ provider='disk'; id=51; time_utc='2026-11-24T12:00:03Z'; storage_device='\Device\Harddisk7\DR6' })
+    Save-Json $lab $labPath
+    Invoke-Gate 'source-snapshot-disk-warning' ([regex]::Escape('Disk event 51 on \Device\Harddisk7\DR6 during source snapshot'))
+    $withSnapshot.integrity_events = @()
     $otherVolume = $idleControl.integrity_event_scope.other_aliases[0]
     $idleControl.integrity_events = @(@{ provider = 'ReFS'; id = 131; attribution = 'other'; volume = $otherVolume; phase = 'test-window' })
     Save-Json $lab $labPath

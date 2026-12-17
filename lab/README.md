@@ -934,6 +934,14 @@ records identified by `retained_fixture`. Preserve them before restoring a
 checkpoint. The matrix requires a positive cleanup receipt for that VM
 and attempt before reuse. The private `-IntegrityRecords` suite has its
 own preconversion snapshot, failure capture and post-reboot checks.
+Before copying an NTFS source the harness verifies the file-backed disk
+and original GPT partition, flushes and locks the volume, dismounts it and
+takes the disk offline. It saves the two removal log reads and disk and
+file IDs in `source-detach.json`. It compares SHA-256 on both sides of
+the copy and checks the original file, disk, partition and volume identity
+on reattachment. The last event check includes the snapshot interval so
+a delayed Disk 51 warning there cannot be lost at the final detach.
+
 On failure, `outcome_before_integrity` keeps the original verdict. A capture
 error leaves the VM held and also records `outcome_before_capture_failure`.
 The private `working-evidence.json` inventory records each working file's

@@ -56,20 +56,22 @@ public static class N2RUseVolumeLock {
 '@
 }
 
-function Open-UseVolumeLock($disk, $part, $volume, [switch]$NewSibling) {
-    $expected = if ($NewSibling) { 'NTFS' } else { 'ReFS' }
+function Open-UseVolumeLock($disk, $part, $volume, [switch]$NewSibling, [switch]$NtfsSnapshot) {
+    $expected = if ($NewSibling -or $NtfsSnapshot) { 'NTFS' } else { 'ReFS' }
     if ($disk.BusType -ne 'File Backed Virtual' -or $disk.IsSystem -or $disk.IsBoot -or $disk.IsOffline -or
         $disk.IsReadOnly -or $disk.Number -ne $part.DiskNumber -or $part.IsReadOnly -or
         $part.IsBoot -or $part.IsSystem -or $volume.FileSystem -ne $expected -or
-        ($NewSibling -and ($part.DriveLetter -ne 'X' -or $volume.FileSystemLabel -ne 'SIBLING-B'))) {
+        ($NewSibling -and ($part.DriveLetter -ne 'X' -or $volume.FileSystemLabel -ne 'SIBLING-B')) -or
+        ($NtfsSnapshot -and ($NewSibling -or $part.DriveLetter -ne 'V' -or $disk.PartitionStyle -ne 'GPT'))) {
         throw "Expected the writable $expected test partition of the disposable image"
     }
     Initialize-UseVolumeLock
     [N2RUseVolumeLock]::Hold($volume.Path, $disk.Number, $part.Offset, $part.Size)
 }
 
-function Set-LockedFixtureOffline($disk, $part, $volume, $transition) {
-    $held = Open-UseVolumeLock $disk $part $volume
+function Set-LockedFixtureOffline($disk, $part, $volume, $transition, [switch]$NtfsSnapshot) {
+    $held = if ($NtfsSnapshot) { Open-UseVolumeLock $disk $part $volume -NtfsSnapshot }
+        else { Open-UseVolumeLock $disk $part $volume }
     try {
         if (!$held -or $held.IsInvalid -or $held.IsClosed) { throw 'The fixture volume lock was not acquired' }
         $transition.locked_and_dismounted = $true

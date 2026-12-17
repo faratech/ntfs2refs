@@ -275,7 +275,7 @@ try {
                 disk_write_bytes_per_second_peak = ($measurements | Measure-Object disk_write_bytes_per_second -Maximum).Maximum
                 disk_queue_peak = ($measurements | Measure-Object disk_queue -Maximum).Maximum }
             $ok = $v.outcome -eq $want -and $v.reboot_use -and $v.cleanup_ok -and $v.integrity.volume.AllocationUnitSize -eq 4096 -and
-                $v.integrity.serious_count -eq 0 -and @(Get-IntegrityDetachFailures $v.integrity.event_scope $v.integrity.events).Count -eq 0 -and
+                $v.integrity.serious_count -eq 0 -and @(Get-IntegrityDetachFailures $v.integrity.event_scope $v.integrity.events -RequireSnapshot:(!$native)).Count -eq 0 -and
                 $measurements.Count -gt 0 -and ($native -or $v.manifest.result -eq 'identical')
             if ($heartbeat -and (Test-Path -LiteralPath $heartbeat)) {
                 $batches = @(Get-Content -LiteralPath $heartbeat | ConvertFrom-Json -AsHashtable)

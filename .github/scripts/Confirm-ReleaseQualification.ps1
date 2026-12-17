@@ -185,7 +185,7 @@ foreach ($case in $requiredLab.Keys) {
             @(Get-RefsIntegrityFailures $row.integrity_events @($scope.aliases) @($scope.other_aliases)).Count) {
             throw "Incomplete integrity evidence for Hyper-V case $case"
         }
-        $detachFailures = @(Get-IntegrityDetachFailures $scope $row.integrity_events)
+        $detachFailures = @(Get-IntegrityDetachFailures $scope $row.integrity_events -RequireSnapshot:($case -notlike 'integrity-native-*'))
         if ($detachFailures.Count) {
             throw "Invalid detach evidence for Hyper-V case ${case}: $($detachFailures -join ', ')"
         }

@@ -656,6 +656,8 @@ $saved = Import-Clixml -LiteralPath $CredentialPath
 $credential = [pscredential]::new('LabAdmin', $saved.Password)
 $integrityBeforeVolumes = $null
 $integrityDetached = $false
+$sourceSnapshot = $null
+$captureBinding = $null
 if ($IntegrityRecords) {
     if ((-not $Acceptance -and -not $NativeRefsControl) -or $SectorBytes -ne 512 -or $ClusterBytes -ne 4096 -or $TargetClusterBytes -ne 4096 -or $Siblings -or $WorkingMbr) {
         throw 'Integrity qualification needs an isolated 4 KiB acceptance volume in a guest VHDX'
@@ -1482,7 +1484,14 @@ public static class N2RLabNamedStreams {
     # write-protected. Capture V: before the use test on the same layout.
     if (!$NativeRefsControl -or $Siblings) {
         if ($IntegrityRecords) {
-            Save-IntegritySource -Session $session -Name $Name -Output $integrityStorage
+            try {
+                $sourceSnapshot = Save-IntegritySource -Session $session -Name $Name -Output $integrityStorage -Binding $captureBinding
+            } catch {
+                $verdict.snapshot_error = "$_"
+                $verdict.outcome = 'integrity-source-snapshot-failed'
+                $KeepVolume = $true
+                throw
+            }
         }
 
         # A volume the bitlocker feature encrypted locks whenever it is mounted
@@ -3736,19 +3745,19 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     $KeepVolume = $true
                 }
             }
-            $evidence = Save-IntegrityEvents -Session $session -Started $integrityStarted -GuestRoot $guestRoot -Output $integrityStorage -Acceptance $verdict['acceptance'] -BeforeVolumes $integrityBeforeVolumes -Mounted $mounted -Detach $detach
+            $evidence = Save-IntegrityEvents -Session $session -Started $integrityStarted -GuestRoot $guestRoot -Output $integrityStorage -Acceptance $verdict['acceptance'] -BeforeVolumes $integrityBeforeVolumes -Mounted $mounted -Detach $detach -Snapshot $sourceSnapshot
             $verdict.integrity = $evidence
             if ($evidence.serious_count -and !$crashes.Count) { $verdict.outcome = 'integrity-event' }
             if (!$evidence.event_scope.completed -and $verdict.outcome -in 'converted', 'control-passed') { $verdict.outcome = 'integrity-observation-incomplete' }
             if ($verdict.outcome -in 'converted', 'control-passed' -and !$KeepVolume) {
-                $detachFailures = @(Get-IntegrityDetachFailures $evidence.event_scope $evidence.events)
+                $detachFailures = @(Get-IntegrityDetachFailures $evidence.event_scope $evidence.events -RequireSnapshot:(!$NativeRefsControl))
                 if ($detachFailures.Count) {
                     $verdict.integrity_detach_failures = $detachFailures
                     $verdict.outcome = 'integrity-detach-event'
                 }
             }
             if ($verdict.outcome -notin 'converted', 'control-passed') {
-                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage -WorkingDirectory $privateScratch
+                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage -WorkingDirectory $privateScratch -Binding $captureBinding -Mounted $mounted -SkipDetach:($KeepVolume -or $null -ne $detach)
             }
         } catch {
             $verdict.integrity_error = "$_"

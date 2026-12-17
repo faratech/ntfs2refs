@@ -140,6 +140,7 @@ function Read-FixtureScript([string]$Leaf) {
     function Save-IntegrityFailure { Save-IntegrityWorkEvidence $session $work $integrityStorage }
     $Name = 'synthetic'; $VmId = [guid]::NewGuid(); $integrityStarted = [datetime]::UtcNow
     $session = @{ State='Opened' }; $IntegrityRecords = $true
+    $sourceSnapshot = $captureBinding = $null; $NativeRefsControl = $false
     $guestRoot = $attemptGuestRoot = 'records'; $privateScratch = $work; $integrityBeforeVolumes = $null
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
     $path = Join-Path $parent ('n2r-evidence-' + [guid]::NewGuid().ToString('N'))
@@ -168,6 +169,113 @@ function Read-FixtureScript([string]$Leaf) {
         if ($actual.FullName -cne $path -or $actual.Parent.FullName -ine $parent -or $actual.LinkType -or
             $actual.Name -notmatch '^n2r-evidence-[a-f0-9]{32}$') { throw 'Unexpected temporary evidence directory' }
         Remove-Item -LiteralPath $actual.FullName -Recurse -Force
+    }
+}
+
+# A failed detach or copy must never be followed by an attempted remount.
+# Use the real receipt checks with a synthetic disk and no guest access.
+& {
+    . "$PSScriptRoot/IntegritySourceSnapshot.ps1"
+    $binding = @{ disk=5; guid=[guid]::NewGuid(); id='original' }
+    $state = @{ mode=''; steps=@() }
+    function Invoke-AcceptanceDetach($Session, $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $NtfsSnapshot) {
+        if ($NtfsSnapshot -ne $binding -or $ExpectedFileSystem -ne 'NTFS') { throw 'Missing snapshot binding' }
+        $state.steps += 'detach'
+        @{ disk=$DiskNumber; partition=$Partition; image="S:\datalab\$Name.vhdx"; disk_id=$binding.id
+            filesystem='NTFS'; failure=$null; event_error=$null; event_reads=2; events=@()
+            offline_observations=1; offline_volumes=@('volume'); started_utc='2026-12-17T01:00:00Z'
+            finished_utc='2026-12-17T01:00:02Z'; verified_detached=$true; device_absent=($state.mode -ne 'present')
+            snapshot_file_id=('a'*32); locked_and_dismounted=($state.mode -ne 'unlocked')
+            disk_number=5; other_disk_numbers=@(0,1) }
+    }
+    function Set-Content { [CmdletBinding()]param($LiteralPath, $Encoding, [Parameter(ValueFromPipeline)]$Value)
+        if (!(Split-Path -Leaf $LiteralPath).Equals('source-detach.json')) { throw 'Unexpected evidence file' }
+        $state.steps += 'receipt'
+    }
+    function Copy-IntegrityImage($Session,$Image,$Destination,$ExpectedFileId) {
+        $state.steps += 'copy'
+        if ($state.mode -eq 'corrupt' -or $ExpectedFileId -ne ('a'*32)) { throw 'Snapshot differs' }
+        @{ file_id=$ExpectedFileId; sha256=('c'*64); bytes=2MB }
+    }
+    function Invoke-Command {
+        [CmdletBinding()]param($Session,$ArgumentList,$ScriptBlock)
+        $state.steps += 'reattach'
+        if ($ArgumentList[2].file_id -ne $ArgumentList[0].snapshot_file_id) { throw 'Lost the image identity' }
+        $mounts = @($ScriptBlock.Ast.FindAll({param($n)
+            $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Mount-DiskImage'
+        }, $true))
+        if ($mounts.Count -ne 1 -or ($mounts[0].CommandElements | Where-Object {
+            $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'NoDriveLetter'
+        })) { throw 'The source attachment must support a second mount with its drive letter' }
+        '2026-12-17T01:00:04Z'
+    }
+    foreach ($mode in 'present','unlocked','corrupt','success') {
+        $state.mode=$mode; $state.steps=@()
+        $rejected=$false
+        try { $proof = Save-IntegritySource 'test' 'fixture' $PSScriptRoot $binding }
+        catch { $rejected=$true; if ($mode -eq 'success') { throw } }
+        $sequence = if ($mode -eq 'success') { 'detach,receipt,copy,reattach' }
+            elseif ($mode -eq 'corrupt') { 'detach,receipt,copy' } else { 'detach,receipt' }
+        if (($state.steps -join ',') -ne $sequence -or $rejected -ne ($mode -ne 'success')) {
+            throw "Unexpected snapshot outcome for $mode. Steps $($state.steps -join ',')"
+        }
+        if (!$rejected -and ($proof.sha256 -ne ('c'*64) -or $proof.disk_id -ne $binding.id)) { throw 'Incomplete snapshot proof' }
+    }
+}
+
+# A missing V: must cross remoting as an absence. Empty pipeline objects
+# have no Path or Guid, and used to prevent the event log from being saved.
+& {
+    . "$PSScriptRoot/IntegrityEvidence.ps1"
+    function Get-Volume {
+        [CmdletBinding()]param($DriveLetter)
+        if (!$DriveLetter) { [pscustomobject]@{DriveLetter='S'; Path='scratch'} }
+    }
+    function Get-Partition { [CmdletBinding()]param($DriveLetter) }
+    function Invoke-Command($Session,$ArgumentList,$ScriptBlock) {
+        if ($ArgumentList) {
+            return [pscustomobject]@{windows='26300'; ended_utc=[datetime]::UtcNow.ToString('o'); events=@()}
+        }
+        $observed = & $ScriptBlock
+        [Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($observed, 5))
+    }
+    function Set-Content { [CmdletBinding()]param($LiteralPath,$Encoding,[Parameter(ValueFromPipeline)]$Value)
+        if ((Split-Path -Leaf $LiteralPath) -ne 'storage-events.json') { throw 'Unexpected event log path' }
+        $saved.raw = $Value
+    }
+    $saved = @{}
+    $mounted = Get-IntegrityMountedVolume 'test'
+    $before = @{target='fixture';partition=[guid]::NewGuid();other=@('scratch')}
+    $event = Save-IntegrityEvents 'test' ([datetime]::UtcNow.AddMinutes(-1)) 'records' $PSScriptRoot $null $before $mounted $null
+    if ($null -ne $mounted.volume -or $null -ne $mounted.partition -or $null -ne $mounted.refs -or
+        !$saved.raw -or $event.event_scope.completed -or $event.event_scope.partition -or
+        $event.event_scope.aliases[0] -ne 'fixture') { throw 'Missing volume broke capture or yielded a passing observation' }
+}
+
+# PowerShell Direct runs later commands in the same scope. Simulate a
+# failure at the first query and verify that Stop is local to that step.
+& {
+    . "$PSScriptRoot/IntegrityEvidence.ps1"
+    function Stop-TestQuery {
+        if ($ErrorActionPreference -ne 'Stop') { throw 'Storage errors are not terminating' }
+        throw 'Mock storage failure'
+    }
+    function Get-Item { Stop-TestQuery }
+    function fsutil.exe { Stop-TestQuery }
+    foreach ($step in 'Invoke-AcceptanceDetach','Copy-IntegrityImage','Save-IntegritySource','Save-IntegrityWorkEvidence') {
+        $commands = @((Get-Command $step).ScriptBlock.Ast.FindAll({param($n)
+            $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Command'
+        }, $true))
+        if ($commands.Count -ne 1) { throw "Missing guest operation in $step" }
+        $operation = $commands[0].CommandElements[-1].ScriptBlock.GetScriptBlock()
+        $first = if ($step -eq 'Save-IntegritySource') { @{image='test'} } else { 'S:\datalab\runs\job-' + ('b'*32) }
+        $caught = $null
+        $ErrorActionPreference = 'Continue'
+        try { . $operation $first }
+        catch { $caught = $_.Exception.Message }
+        if ($caught -ne 'Mock storage failure' -or $ErrorActionPreference -ne 'Continue') {
+            throw "$step leaked the guest error preference or ignored a storage error. $caught"
+        }
     }
 }
 

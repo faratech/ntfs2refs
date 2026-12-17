@@ -22,7 +22,8 @@ conversion changed from what this build does anyway.
 param(
     # A feature whose payload Windows keeps on the disk, enabled and then disabled.
     [string]$Feature = 'TelnetClient',
-    [int]$NewFiles = 800
+    [int]$NewFiles = 800,
+    [switch]$RequireInstallationMedia
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $started = Get-Date
@@ -112,12 +113,25 @@ Step 'recovery environment (reagentc /info), observed' {
     $location = if ($text -match 'Windows RE location:\s*(\S*)') { $Matches[1] } else { '' }
     "reagentc exit $LASTEXITCODE; Windows RE status: $status; location: $(if ($location) { $location } else { 'none' })"
 }
+$scan = @{ exit_code=$null }
 Step 'Setup compatibility scan from installation media, observed' {
-    $media = Get-Volume | Where-Object { $_.DriveType -eq 'CD-ROM' -and $_.DriveLetter -and (Test-Path -LiteralPath "$($_.DriveLetter):\setup.exe") } | Select-Object -First 1
-    if (-not $media) { throw 'skipped: no installation media in a DVD drive' }
+    # The DVD may still be arriving in the guest after Hyper-V confirmed it.
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        if ($attempt) { Start-Sleep -Milliseconds 500 }
+        $drives = @(Get-Volume | Where-Object { $_.DriveType -eq 'CD-ROM' -and $_.DriveLetter -and (Test-Path -LiteralPath "$($_.DriveLetter):\setup.exe") })
+        if ($drives.Count) { break }
+    }
+    if (!$drives.Count) {
+        if ($RequireInstallationMedia) { throw 'No DVD with setup.exe arrived for the Windows acceptance scan' }
+        throw 'skipped: no installation media in a DVD drive'
+    }
+    if ($drives.Count -ne 1) { throw 'More than one DVD contains Windows Setup' }
+    $media = $drives[0]
     # Scans and changes nothing: what an in-place repair upgrade would stop at.
-    $setup = Start-Process -FilePath "$($media.DriveLetter):\setup.exe" -ArgumentList '/Auto', 'Upgrade', '/Quiet', '/NoReboot', '/DynamicUpdate', 'Disable', '/Compat', 'ScanOnly', '/Eula', 'Accept' -PassThru -Wait
+    $setup = Start-Process -FilePath "$($media.DriveLetter):\setup.exe" -ArgumentList '/Auto', 'Upgrade', '/Quiet', '/NoReboot', '/DynamicUpdate', 'Disable', '/Compat', 'ScanOnly', '/Eula', 'Accept' -WindowStyle Hidden -PassThru -Wait
+    if ($null -eq $setup.ExitCode) { throw 'Windows Setup did not return an exit code' }
     $code = '0x{0:X8}' -f ([uint32]([int64]$setup.ExitCode -band 0xFFFFFFFFL))
+    $scan.exit_code = $code
     $meaning = switch ($code) {
         '0xC1900210' { 'no compatibility issue found' }
         '0xC1900208' { 'a compatibility issue blocks the upgrade' }
@@ -136,4 +150,4 @@ Step 'ReFS events' {
     if ($events) { throw "ReFS logged $($events.Count) error(s) since the boot: $($events[0].Id) $((($events[0].Message -split "`n")[0]).Trim())" }
     'no ReFS error since the boot'
 }
-[pscustomobject]@{ system_drive = $system; file_system = $volume.FileSystem; health = "$($volume.HealthStatus)"; passed = -not ($steps | Where-Object { $_.ok -eq $false }); steps = $steps } | ConvertTo-Json -Depth 4 -Compress
+[pscustomobject]@{ system_drive = $system; file_system = $volume.FileSystem; health = "$($volume.HealthStatus)"; passed = -not ($steps | Where-Object { $_.ok -eq $false }); steps = $steps; setup_exit=$scan.exit_code } | ConvertTo-Json -Depth 4 -Compress

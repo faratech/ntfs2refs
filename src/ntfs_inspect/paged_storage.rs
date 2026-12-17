@@ -1681,6 +1681,7 @@ impl PagedMetadataRange {
         reader.revalidate()?;
         let created = scratch.reader_lease(pin)?;
         let second_chunk_cache = (pin.purpose == *b"N2RFILE1"
+            || pin.purpose == *b"WINAIDX1"
             || pin.purpose == *b"N2RNSD01"
             || pin.purpose == *b"N2RNSE01"
             || pin.purpose == *b"N2RSCEN1"
@@ -1688,9 +1689,9 @@ impl PagedMetadataRange {
             || pin.purpose == *b"N2RSBND1")
             && Self::use_both_slots(pin, scratch);
         // Both decoded slots were prepaid above, including the old/new overlap
-        // on a miss. Namespace binary searches and cross-directory hard links
-        // also alternate metadata chunks; retain their already-paid second
-        // slot rather than repeatedly decoding megabytes for each name.
+        // on a miss. Namespace searches, hard links and the canonical FILE
+        // and parent of a Windows short-name link can alternate between
+        // chunks. Keep both under that same reservation.
         let actual_path = (pin.path.as_os_str().as_encoded_bytes().len() as u64)
             .checked_add(reader.final_path().len() as u64)
             .and_then(|n| n.checked_mul(12))

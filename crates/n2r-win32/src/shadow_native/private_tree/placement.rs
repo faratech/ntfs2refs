@@ -3369,33 +3369,48 @@ fn run_domain_inner(
         );
     }
 
+    // The planning pass needs the path, logical length and zero-VDL state
+    // in the placeholder's own record. The tracking loop below opens
+    // *every* slot by ID and checks the actual path, identity and length
+    // before any native move. Nothing mutates a placeholder in between.
+    let plan_from_state =
+        limits.resource && recovered.is_none() && crate::verify_policy::verifies_once();
     for (index, key) in tree.slot_keys() {
         let key = &key;
-        let file = tree
-            .files
-            .get(key)?
-            .ok_or_else(|| invalid("stream placement placeholder absent"))?;
         let owner = input.object(key.object_index)?;
         let object = owner.input();
         let item = tree.placement_view_object(&object, key)?;
         let path = placement_path(tree, key, &item)?;
-        if item.directory
-            || file.path != path
-            || file.logical_length() != item.logical_length()
-            || file.valid_prefix() != 0
-        {
-            return Err(invalid(&format!(
-                "private placement input or zero-VDL state differs for slot {index}, {path}: \
+        let validate = |file: &unwritten::PlaceholderState| {
+            if item.directory
+                || file.path != path
+                || file.logical_length() != item.logical_length()
+                || file.valid_prefix() != 0
+            {
+                return Err(invalid(&format!(
+                    "private placement input or zero-VDL state differs for slot {index}, {path}: \
                  directory={}, placeholder at {}, placeholder length {} against {}, valid prefix {}",
-                item.directory,
-                file.path,
-                file.logical_length(),
-                item.logical_length(),
-                file.valid_prefix()
-            )));
+                    item.directory,
+                    file.path,
+                    file.logical_length(),
+                    item.logical_length(),
+                    file.valid_prefix()
+                )));
+            }
+            Ok(())
+        };
+        if plan_from_state {
+            tree.files
+                .with_state(key, validate)?
+                .ok_or_else(|| invalid("stream placement placeholder absent"))?;
+        } else {
+            let file = tree
+                .files
+                .get(key)?
+                .ok_or_else(|| invalid("stream placement placeholder absent"))?;
+            validate(&file)?;
         }
         let runs = source_runs(&item, partition)?;
-        drop(file);
         builder.push(index, runs)?;
         if !paged && builder.run_count() > limits.desired {
             break;
@@ -4805,10 +4820,25 @@ fn run_domain_inner(
         let (round, rest) = remaining.split_at(count);
         remaining = rest;
         for &index in round {
-            let file = tree.file_by_slot(index).map_err(|error| io::Error::new(
+            let file = if plan_from_state {
+                let key=tree.slot_key(index).ok_or_else(||invalid("stream comparison slot missing"))?;
+                tree.files.for_prefix_comparison(&key)
+            } else {
+                tree.file_by_slot(index).map(Some)
+            }.map_err(|error| io::Error::new(
                 error.kind(),
                 format!("extent placement, opening stream slot {index} for final comparison: {error}"),
             ))?;
+            let Some(file) = file else {
+                // No retrieval query would be issued for this empty map.
+                // Keep the desired-row read and check the absence of ranges.
+                if !desired.get(index)?.is_empty() {
+                    return Err(invalid(&format!(
+                        "extent placement, sub-cluster stream slot {index} has a desired run"
+                    )));
+                }
+                continue;
+            };
             files.push((index, file));
         }
         let mut compared = match helper_payer.filter(|_| files.len() >= 32) {

@@ -21,6 +21,10 @@ converter prints.
 | Named data streams on directories, as the same directory's named streams on ReFS: one of 31 bytes, and one of 1,115,200 bytes that ends inside a cluster. Converted with identical listings and passed acceptance alone (`ds3-dirstream-minimal`) and with a lived-in volume (`ds3-dirstream-lived-in`), each with `-Check -Acceptance`. One on the root directory, on a reparse-point directory, or one that is encrypted, compressed or sparse is still refused, by name | `dirstream` |
 | Hard links, in one directory and across two | `mixed` |
 | Sparse files, up to 70,000 separately allocated islands | `mixed`, `many` |
+| A fully allocated 60 GiB file and a 60 GiB sparse file with two allocated ranges on the same 100 GiB virtual volume. Both the initial conversion and a separate recovery after interruption during source writes matched all 80 objects and passed the use test. | `wrbench6dense`, `dv27largeresume` ([allocation and memory](performance.md#data-volume-size-and-allocation)) |
+| Two million generated files in 2,000 directories on a 2 GiB Windows guest. Ordinary conversion and separate-process resume after the apply seal returned healthy ReFS 3.14 with 4 KiB clusters. Both passed exact comparisons of all 2,002,026 objects. | `dvq25two`, `dv27twocut` ([memory measurements](performance.md#memory-use-with-millions-of-files)) |
+| 500,000 files in one directory on a 2 GiB Windows guest. Rollback after interruption during source writes verified the frozen NTFS fingerprint and matched all 500,006 objects exactly. This also passed with a 320 MiB limit on recovery. | `dv29widerollback`, `dv29widecapped` ([memory measurements](performance.md#memory-use-with-millions-of-files)) |
+| Two million generated files on a 22 GiB Windows guest. Recovery after the apply seal returned healthy ReFS 3.14 with 4 KiB clusters. All 2,002,026 objects compared identically. | `scale-compact-constructor-1128-1836-2m-resume` ([memory measurements](performance.md#memory-use-with-millions-of-files)) |
 | Fragmented files | `mixed` |
 | Read-only, hidden and system attributes; creation and write times of any age | `mixed` |
 | Explicit and deny access entries, a protected directory, another owner, an audit entry | `security` |
@@ -64,7 +68,8 @@ converter prints.
 | 8.3 short names on a Windows boot volume | Each becomes a link beside its long name | the boot profile line | the Windows fixtures |
 | The 8.3 short names of a data volume (the default, or `--short-names drop`) | Not carried over: `--check` and the lines before the question say how many and where they are listed, every object is created under its long name, and each short name is kept in the run's records. On nested directories, a hard-linked file, a file with a named stream and names outside ASCII; the listing is compared with the comparison made for such a run, which counts a short name that is gone and lets nothing else through | "N file(s) and directories have an 8.3 short name ... not carried over" | `shortnames` (the default), `shortnames-drop`, `wide-drop` and its variants (`-DropShortNames`) |
 | The case-sensitive mark of a directory in which no two names differ only by case (WSL and Git set it), on Windows 11 | Not set on the new volume. Every name stays reachable, and the directories are kept in the run's records. Windows' own ReFS takes the mark on both lab systems (`casemark-control`); on Windows 11 build 26300 that control stopped Windows with a bugcheck both times it was run, when the volume was taken offline (#120), so the converter sets the mark only where the control passed | "N directories are marked case-sensitive ... The converter does not set the mark on the new volume", with the Windows this is and where the mark is set, before the prompt | `casemark` |
-| The same mark, for a data volume converted on Windows Server 2025 (build 26100) | None intended: every directory is made with the mark its source directory has (set, or cleared where it is an ordinary directory inside a marked one), the mark is read back, and the listing compares it. A volume whose root directory is itself marked converts without any mark, as on Windows 11, and says so. Not yet shown: the cases are in the gate round and have not been run (#103) | "N directories are marked case-sensitive ... The converter sets the mark on the same directories of the new volume as it makes them, and reads it back", before the prompt | `std-casemark`, `devdrive-casemark`, `std-casemark-apply-mid-resume`, `std-casemark-apply-mid-rollback` (to be run) |
+| Case-sensitive directories below an unmarked root on Windows Server 2025 (build 26100) | On standard ReFS and Dev Drive data volumes, the converter sets or clears each mark and reads it back. An ordinary directory inside a marked one stays ordinary. Resume preserves the marks and rollback restores the exact NTFS listing. | Before the prompt, the run reports that it will set the marks and read them back. | `std-casemark`, `devdrive-casemark`, `std-casemark-apply-mid-resume`, `std-casemark-apply-mid-rollback` |
+| A case-sensitive NTFS root on Windows 11 or Windows Server 2025 | No directory on the converted volume keeps its mark. The listing must account for every lost mark, including any inherited by directories Windows created. Every name must remain reachable. | `--check` and the conversion both warn that the marks will be lost. | `casemark-root`, `std-casemark-root` |
 | On the machine: a shadow-copy provider of backup software that answers Windows and holds no shadow copy | The volume converts. Software that keeps track of what changed on it since its last backup will not recognise it afterwards | "A shadow-copy (VSS) provider that the converter does not know is installed ... make a full backup afterwards" | `vss-answering` (Windows Server's iSCSI target storage provider, on Windows Server) |
 
 ## Refused before anything is written
@@ -111,11 +116,9 @@ These take the same paths as rows above, or are checked by tests only.
 
 ## Not shown at all
 
-- A physical disk, and a volume holding more than 23 GB of data: every lab
-  disk is virtual.
-- Data volumes beyond the recorded 500,511-object experiment (#129). Constructor
-  handles and some validation indexes still grow with the object count. See
-  [recorded resource measurements](performance.md).
+- A physical disk or several hundred GiB of fully allocated user data
+  (#86). The capacity of a virtual disk and the logical length of a sparse
+  file can each be much larger than the data stored.
 - Native conversion of NTFS file-record sizes besides 1 KiB and 4 KiB. The
   converter admits every size the boot sector can state (512 bytes to
   64 KiB); 2 KiB records, which NTFS formats on a disk of 2048-byte sectors,

@@ -1,0 +1,241 @@
+# For a GPT data fixture created inside the disposable guest, including
+# reattached disks after reboot. The full integrity window is checked separately.
+function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber,
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
+    $locks = if ($AfterUse) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
+    if ($AfterUse -and (!$locks -or $ExpectedFileSystem -ne 'ReFS')) { throw "Cannot lock the used ReFS fixture $Name" }
+    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings, $Container, $locks -ErrorAction Stop -ScriptBlock {
+        param($name, $partitionGuid, $diskNumber, $expected, $peers, $container, $locks)
+        $ErrorActionPreference = 'Stop'
+        $base = Get-Item -LiteralPath 'S:\datalab'
+        $file = Get-Item -LiteralPath "S:\datalab\$name.$container"
+        if ($file.PSIsContainer -or $file.Directory.FullName -ine $base.FullName -or $file.Name -ine "$name.$container" -or
+            (($file.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint) -or
+            [guid]$partitionGuid -eq [guid]::Empty -or $diskNumber -lt 0) {
+            throw "Invalid guest fixture or partition for $name"
+        }
+        function Get-AcceptanceDisk {
+            $image = Get-DiskImage -ImagePath $file.FullName
+            if (!$image.Attached) { throw "Fixture $name is no longer attached" }
+            $disk = @($image | Get-Disk)
+            if ($disk.Count -ne 1 -or $disk[0].Number -ne $diskNumber -or $disk[0].IsBoot -or $disk[0].IsSystem -or
+                $disk[0].BusType -ne 'File Backed Virtual' -or $disk[0].PartitionStyle -ne 'GPT') {
+                throw "Unexpected device for $($file.FullName) on disk $diskNumber"
+            }
+            $disk[0]
+        }
+        function Wait-AcceptanceOffline($original, [string[]]$letters, [string[]]$volumeIds, [scriptblock]$drives) {
+            # Removing a drive letter does not remove the volume. The
+            # read-only sibling keeps its letter until the whole disk
+            # goes offline. Do not open any departing volume.
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            $observations = 0
+            while ($true) {
+                $observations++
+                $visible = @(Get-Volume -ErrorAction Stop)
+                if (!$visible.Count) { throw 'Windows reported no volumes while confirming removal' }
+                $paths = @(& $drives)
+                if (!$paths.Count) { throw 'Windows reported no drives while confirming removal' }
+                $pending = @(
+                    foreach ($letter in $letters) {
+                        if ("$($letter):\" -in $paths -or $letter -in $visible.DriveLetter) { "$($letter):" }
+                    }
+                    foreach ($id in $volumeIds) {
+                        if ($id -in $visible.UniqueId) { $id }
+                    }
+                )
+                $held = Get-AcceptanceDisk
+                if (!$held.IsOffline -or $held.UniqueId -cne $original.UniqueId) {
+                    throw "Expected disk $($original.Number) to stay offline with identity $($original.UniqueId)"
+                }
+                if (!$pending.Count) { return $observations }
+                if ($wait.Elapsed.TotalSeconds -ge 60) {
+                    throw "The offline disk still exposes $($pending -join ', ')"
+                }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        function Read-AcceptanceEvents([datetime]$from) {
+            # Events timestamped during detach can be queued when the
+            # provider returns. Keep the first read even if the next fails.
+            $seen = [ordered]@{}
+            $reads = 0
+            $reason = $null
+            foreach ($pass in 1, 2) {
+                if ($pass -eq 2) { Start-Sleep -Seconds 2 }
+                $end = Get-Date
+                try {
+                    Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$from; EndTime=$end} -ErrorAction Stop |
+                        Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' -and
+                            ($_.Level -le 3 -or $_.Id -in 51, 131, 134, 135) } |
+                        ForEach-Object {
+                            $seen[[string]$_.RecordId] = @{ provider=$_.ProviderName; id=$_.Id; level=$_.Level; time=$_.TimeCreated
+                                time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); record=$_.RecordId; xml=$_.ToXml() }
+                        }
+                } catch {
+                    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+                        $reason = "System event query $pass failed. $($_.Exception.Message)"
+                        break
+                    }
+                }
+                $reads++
+            }
+            @{ events=@($seen.Values); reads=$reads; ended=$end; error=$reason }
+        }
+        $target = Get-AcceptanceDisk
+        $part = Get-Partition -DriveLetter V
+        $volume = $part | Get-Volume
+        if ($part.DiskNumber -ne $diskNumber -or [guid]$part.Guid -ne $partitionGuid -or $target.IsOffline -or
+            $volume.FileSystem -ne $expected -or [string]::IsNullOrWhiteSpace($target.UniqueId) -or
+            [string]::IsNullOrWhiteSpace($volume.UniqueId)) {
+            throw "V: does not match $($file.FullName) partition $partitionGuid with $expected"
+        }
+
+        # Bind the two lettered siblings to the original test image before
+        # flushing anything. Leave the read-only volume and the unlettered
+        # partitions untouched. Windows closes them with their parent disk.
+        $observed = $null
+        $letters = @('V')
+        $ids = @($volume.UniqueId)
+        if ($peers) {
+            $w = Get-Partition -DriveLetter W
+            $x = Get-Partition -DriveLetter X
+            if ($w.DiskNumber -ne $diskNumber -or $x.DiskNumber -ne $diskNumber -or
+                [guid]$w.Guid -ne [guid]$peers.w -or [guid]$x.Guid -ne [guid]$peers.x -or
+                [guid]$w.Guid -eq [guid]::Empty -or [guid]$x.Guid -eq [guid]::Empty -or
+                $w.Guid -eq $x.Guid -or $w.Guid -eq $part.Guid -or $x.Guid -eq $part.Guid) {
+                throw "The sibling identities changed for $($file.FullName)"
+            }
+            $ordinary = $w | Get-Volume
+            $protected = $x | Get-Volume
+            if ($ordinary.FileSystemLabel -ne 'SIBLING-A' -or $protected.FileSystemLabel -ne 'SIBLING-B' -or
+                $ordinary.FileSystem -ne 'NTFS' -or $protected.FileSystem -ne 'NTFS' -or !$x.IsReadOnly -or
+                [string]::IsNullOrWhiteSpace($ordinary.UniqueId) -or [string]::IsNullOrWhiteSpace($protected.UniqueId) -or
+                $ordinary.UniqueId -eq $protected.UniqueId -or $volume.UniqueId -in $ordinary.UniqueId, $protected.UniqueId) {
+                throw "The two NTFS siblings or the protection on X: changed for $name"
+            }
+            $observed = @{ w=$w.Guid; x=$x.Guid; read_only=$true }
+            $letters += 'W','X'
+            $ids += $ordinary.UniqueId, $protected.UniqueId
+        }
+        $otherBefore = @{}
+        foreach ($disk in Get-Disk -ErrorAction Stop) {
+            if ($disk.Number -ne $diskNumber -and $disk.UniqueId) { $otherBefore[[int]$disk.Number] = $disk.UniqueId }
+        }
+        $otherNumbers = @()
+        $start = Get-Date
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $beforeDetach = $null
+        $last = @{ locked_and_dismounted = $false; started_utc = $null }
+        $offlineObservations = $null
+        $failure = $null
+        $absent = $false
+        $phase = 'flushing writable volumes'
+        try {
+            Write-VolumeCache -InputObject $volume
+            if ($observed) { Write-VolumeCache -InputObject $ordinary }
+            $phase = 'unmounting'
+            $current = Get-AcceptanceDisk
+            if ($current.UniqueId -cne $target.UniqueId) { throw "Disk changed before unmounting $name" }
+            Remove-PartitionAccessPath -InputObject $part -AccessPath 'V:\'
+            if ($observed) { Remove-PartitionAccessPath -InputObject $w -AccessPath 'W:\' }
+            if (Get-Partition -DriveLetter V -ErrorAction SilentlyContinue) { throw "V: remains assigned after unmounting $name" }
+            $phase = 'taking the disk offline'
+            $remaining = Get-AcceptanceDisk
+            if ($remaining.UniqueId -cne $target.UniqueId) { throw "Disk changed before taking $name offline" }
+            if ($locks) {
+                . ([scriptblock]::Create($locks))
+                Set-LockedFixtureOffline $remaining $part $volume $last
+            } else {
+                Set-Disk -InputObject $remaining -IsOffline $true
+            }
+            $phase = 'waiting for the fixture volumes to disappear'
+            $offlineObservations = Wait-AcceptanceOffline $target $letters $ids { [IO.Directory]::GetLogicalDrives() }
+            $phase = 'detaching'
+            $beforeDetach = $timer.ElapsedMilliseconds
+            Dismount-DiskImage -ImagePath $file.FullName | Out-Null
+            $timer.Stop()
+            $phase = 'verifying detach'
+            if ((Get-DiskImage -ImagePath $file.FullName).Attached -or !(Test-Path -LiteralPath $file.FullName -PathType Leaf)) {
+                throw 'Image still attached or backing file missing'
+            }
+            if (Get-Partition -ErrorAction Stop | Where-Object { $_.DriveLetter -in $letters }) { throw 'A fixture drive letter remains' }
+            $after = @(Get-Disk -ErrorAction Stop)
+            if (!$after.Count) { throw 'Windows reported no disks while verifying detach' }
+            if ($after | Where-Object { $_.Number -eq $diskNumber -or $_.UniqueId -ceq $target.UniqueId }) {
+                throw 'The device is still enumerated'
+            }
+            # A different disk number excludes the fixture only when its
+            # identity remained stable on both sides of removal.
+            $otherNumbers = @(foreach ($disk in $after) {
+                if ($disk.UniqueId -and $otherBefore[[int]$disk.Number] -ceq $disk.UniqueId) { [int]$disk.Number }
+            })
+            $absent = $true
+        } catch {
+            $failure = "$phase failed for $($file.FullName) on disk $diskNumber. $($_.Exception.Message)"
+        } finally {
+            $timer.Stop()
+        }
+        $log = Read-AcceptanceEvents $start
+        @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString(); filesystem=$volume.FileSystem; siblings=$observed
+            schema=1; disk_number=$diskNumber; other_disk_numbers=$otherNumbers
+            locked_and_dismounted=$last.locked_and_dismounted
+            offline_observations=$offlineObservations; offline_volumes=$ids
+            started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$log.ended.ToUniversalTime().ToString('o')
+            unmount_ms=$beforeDetach; detach_ms=$(if ($null -ne $beforeDetach) { $timer.ElapsedMilliseconds - $beforeDetach })
+            device_absent=$absent; failure=$failure; event_error=$log.error; event_reads=$log.reads
+            verified_detached=($absent -and !$failure); events=$log.events}
+    }
+}
+
+# Save the guest XML before judging the result or retiring the image. In
+# this isolated test a warning of uncertain origin needs investigation too.
+function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
+    $from = [datetimeoffset]::MinValue
+    $to = [datetimeoffset]::MinValue
+    if ($Record.failure -or $Record.event_error) {
+        throw "Detach observation failed for $Name on disk $DiskNumber. $($Record.failure) $($Record.event_error) See acceptance-detach.json."
+    }
+    if ($Record.verified_detached -isnot [bool] -or !$Record.verified_detached -or $Record.image -ine "S:\datalab\$Name.$Container" -or
+        $Record.device_absent -isnot [bool] -or !$Record.device_absent -or
+        [guid]$Record.partition -ne $Partition -or $Partition -eq [guid]::Empty -or $Record.disk -ne $DiskNumber -or
+        $Record.filesystem -ine $ExpectedFileSystem -or
+        ![datetimeoffset]::TryParse($Record.started_utc, [ref]$from) -or
+        ![datetimeoffset]::TryParse($Record.finished_utc, [ref]$to) -or $from -gt $to -or
+        ($Record.event_reads -isnot [int] -and $Record.event_reads -isnot [long]) -or
+        $Record.event_reads -ne 2 -or $Record.events -isnot [Collections.IList] -or
+        ($AfterUse -and ($ExpectedFileSystem -ne 'ReFS' -or $Record.locked_and_dismounted -isnot [bool] -or !$Record.locked_and_dismounted))) {
+        throw "Incomplete detach observation for $Name"
+    }
+    if ($Siblings -and (!$Record.siblings -or [guid]$Record.siblings.w -ne [guid]$Siblings.w -or
+        [guid]$Record.siblings.x -ne [guid]$Siblings.x -or $Record.siblings.read_only -ne $true)) {
+        throw "Incomplete sibling evidence for $Name"
+    }
+    $expectedCount = if ($Siblings) { 3 } else { 1 }
+    if (($Record.offline_observations -isnot [int] -and $Record.offline_observations -isnot [long]) -or
+        $Record.offline_observations -lt 1 -or $Record.offline_volumes -isnot [Collections.IList] -or
+        $Record.offline_volumes.Count -ne $expectedCount) {
+        throw "Missing volume departure evidence for $Name on disk $DiskNumber"
+    }
+    $seen = @()
+    foreach ($id in $Record.offline_volumes) {
+        if ($id -isnot [string] -or [string]::IsNullOrWhiteSpace($id) -or $id -in $seen) {
+            throw "Invalid offline volume identity for $Name on disk $DiskNumber"
+        }
+        $seen += $id
+    }
+    foreach ($event in $Record.events) {
+        if (!$event.provider -or !$event.id -or !$event.xml -or $event.level -notin 0,1,2,3,4,5) {
+            throw "Incomplete storage event during detach of $Name"
+        }
+        # Include filter errors even when the image disappeared and no Disk
+        # 51 followed. Keep the full XML and the independent listing verdict.
+        if ($event.level -le 3 -or ($event.provider -ieq 'disk' -and $event.id -eq 51) -or
+            ($event.provider -match 'ReFS' -and $event.id -in 131, 134, 135)) {
+            throw "$($event.provider) event $($event.id) (level $($event.level)) during detach of $($Record.image) on disk $DiskNumber. See acceptance-detach.json."
+        }
+    }
+}

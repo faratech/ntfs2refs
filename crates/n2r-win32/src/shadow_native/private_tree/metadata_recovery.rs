@@ -74,7 +74,7 @@ impl PendingMetadataRecovery {
             Some(file) => identity(file)?.to_vec(),
             None => self
                 .files
-                .identity(index)
+                .identity(index)?
                 .ok_or_else(|| invalid("metadata recovery canonical handle absent"))?,
         };
         id.try_into()

@@ -2175,15 +2175,86 @@ impl PublicationWait {
     /// Sleeps before the next look; false when the time allowed has been
     /// spent and the look just made was the last.
     pub(crate) fn pause(&mut self) -> bool {
+        let Some(delay) = self.next_delay(std::time::Duration::from_millis(250)) else {
+            return false;
+        };
+        std::thread::sleep(delay);
+        true
+    }
+
+    fn next_delay(&mut self, maximum: std::time::Duration) -> Option<std::time::Duration> {
         let left = self.allowed.saturating_sub(self.paused);
         if left.is_zero() {
-            return false;
+            return None;
         }
         let pause = self.pause.min(left);
-        std::thread::sleep(pause);
         self.paused += pause;
-        self.pause = (self.pause * 2).min(std::time::Duration::from_millis(250));
-        true
+        self.pause = (self.pause * 2).min(maximum);
+        Some(pause)
+    }
+}
+
+/// A protected disk can be online before Windows publishes its ReFS
+/// volume. Retry only a missing or not-yet-ready interface at the original
+/// path. Keep the early cadence, then space out probes so even the longest
+/// wait fits the original number of disk-attribute events.
+fn wait_for_protected_refs<T>(
+    disk: u32,
+    path: impl Fn() -> io::Result<String>,
+    mut state: impl FnMut() -> io::Result<u64>,
+    mut open: impl FnMut(&str) -> io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<T> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let mut wait = PublicationWait::begin_for(60);
+    let mut attempts = 0;
+    loop {
+        let volume = path()?;
+        let attributes = state().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "checking read-only protection for ReFS volume {volume} on disk {disk}: {error}"
+                ),
+            )
+        })?;
+        if attributes != READ_ONLY {
+            return Err(invalid(&format!(
+                "protected ReFS volume {volume} on disk {disk} lost its read-only state during publication (attributes {attributes:#x})"
+            )));
+        }
+        attempts += 1;
+        let error = match open(&volume) {
+            Ok(file) => return Ok(file),
+            Err(error) if matches!(error.raw_os_error(), Some(2 | 3 | 21 | 1167)) => error,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "opening protected read-only ReFS volume {volume} on disk {disk}: {error}"
+                    ),
+                ));
+            }
+        };
+        let maximum = if wait.paused < Duration::from_secs(5) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        let Some(pause) = wait.next_delay(maximum) else {
+            // A driver call itself can block. Report actual elapsed time
+            // separately from the bounded sum of scheduled pauses.
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "waiting for protected read-only ReFS volume {volume} on disk {disk}: {attempts} opens in {:.1} s ({} s of scheduled pauses), last Windows error: {error}",
+                    started.elapsed().as_secs_f64(),
+                    wait.paused.as_secs()
+                ),
+            ));
+        };
+        sleep(pause);
     }
 }
 
@@ -4321,28 +4392,13 @@ impl GeneralFrozenPartition {
                 0,
                 lease.events,
             )?;
-            let mut volume = None;
-            let mut wait = PublicationWait::begin();
-            loop {
-                if attributes(lease.file, lease.events)? != READ_ONLY {
-                    return Err(invalid("protected ReFS disk lost its read-only state"));
-                }
-                match device_file(&self.binding.volume_path()?, false, false) {
-                    Ok(file) => {
-                        volume = Some(file);
-                        break;
-                    }
-                    Err(error) if matches!(error.raw_os_error(), Some(2 | 3 | 21 | 1167)) => {
-                        if !wait.pause() {
-                            break;
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let volume = volume.ok_or_else(|| {
-                invalid("protected read-only ReFS volume was not published within 15 seconds")
-            })?;
+            let volume = wait_for_protected_refs(
+                self.binding.disk_number,
+                || self.binding.volume_path(),
+                || attributes(lease.file, lease.events),
+                |path| device_file(path, false, false),
+                std::thread::sleep,
+            )?;
             if general_disk_state(lease.file, &self.binding, lease.events)? != expected_readonly {
                 return Err(invalid("protected ReFS identity changed while publishing"));
             }
@@ -5986,6 +6042,119 @@ impl Seek for OfflinePartition {
 mod tests {
     use super::*;
     use crate::layout::PartitionIdentity;
+
+    #[test]
+    fn protected_publication_rechecks_readonly_until_the_original_path_arrives() {
+        use std::{cell::Cell, time::Duration};
+        let elapsed = Cell::new(Duration::ZERO);
+        let checked = Cell::new(0);
+        let mut attempts = 0;
+        let opened = wait_for_protected_refs(
+            5,
+            || Ok("original volume".into()),
+            || {
+                checked.set(checked.get() + 1);
+                Ok(READ_ONLY)
+            },
+            |path| {
+                assert_eq!(path, "original volume");
+                attempts += 1;
+                assert_eq!(checked.get(), attempts);
+                if elapsed.get() > Duration::from_secs(VOLUME_PUBLICATION_SECONDS) {
+                    Ok(73)
+                } else {
+                    Err(io::Error::from_raw_os_error([2, 3, 21, 1167][attempts % 4]))
+                }
+            },
+            |pause| elapsed.set(elapsed.get() + pause),
+        )
+        .unwrap();
+        assert_eq!(opened, 73);
+        assert!(elapsed.get() > Duration::from_secs(VOLUME_PUBLICATION_SECONDS));
+    }
+
+    #[test]
+    fn protected_publication_bounds_attribute_events_and_names_the_last_failure() {
+        use std::time::Duration;
+        let mut ordinary = PublicationWait::begin();
+        let mut previous = Vec::new();
+        while let Some(delay) = ordinary.next_delay(Duration::from_millis(250)) {
+            previous.push(delay);
+        }
+        assert_eq!(
+            previous.iter().sum::<Duration>(),
+            Duration::from_secs(VOLUME_PUBLICATION_SECONDS)
+        );
+        let mut delays = Vec::new();
+        let mut attempts = 0;
+        let failure = wait_for_protected_refs(
+            5,
+            || Ok("original volume".into()),
+            || Ok(READ_ONLY),
+            |_| {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(if attempts == 1 {
+                    2
+                } else {
+                    21
+                }))
+            },
+            |pause| delays.push(pause),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(delays.iter().sum::<Duration>(), Duration::from_secs(60));
+        assert_eq!(&delays[..10], &previous[..10]);
+        assert!(delays.len() <= previous.len());
+        assert_eq!(attempts, delays.len() + 1);
+        let msg = failure.to_string();
+        assert!(msg.contains("original volume") && msg.contains("disk 5"));
+        assert!(msg.contains(&format!("{attempts} opens")) && msg.contains("os error 21"));
+    }
+
+    #[test]
+    fn publication_never_retries_protection_failures_or_unexpected_open_errors() {
+        for bad in [0, OFFLINE, OFFLINE | READ_ONLY] {
+            let mut checks = 0;
+            let mut opened = 0;
+            let err = wait_for_protected_refs(
+                5,
+                || Ok("fixture".into()),
+                || {
+                    checks += 1;
+                    Ok(if checks == 1 { READ_ONLY } else { bad })
+                },
+                |_| {
+                    opened += 1;
+                    Err::<(), _>(io::Error::from_raw_os_error(21))
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!((checks, opened), (2, 1));
+        }
+        let err = wait_for_protected_refs(
+            5,
+            || Ok("fixture".into()),
+            || Err(io::Error::from_raw_os_error(21)),
+            |_| -> io::Result<()> { panic!("opened despite failed attribute query") },
+            |_| panic!("retried a state query failure"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("os error 21"));
+        for code in [5, 23, 32, 1392] {
+            let err = wait_for_protected_refs(
+                5,
+                || Ok("fixture".into()),
+                || Ok(READ_ONLY),
+                |_| Err::<(), _>(io::Error::from_raw_os_error(code)),
+                |_| panic!("retried unrelated failure"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(&format!("os error {code}")));
+        }
+    }
 
     #[test]
     fn a_lease_whose_restoration_failed_tries_once_more_when_dropped() {

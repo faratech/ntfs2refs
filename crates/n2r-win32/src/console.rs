@@ -1381,11 +1381,15 @@ fn describe(now: &crate::progress::Snapshot) -> String {
 
 /// The seconds left of a counted step, once its rate says something: the
 /// first seconds' rate (a cold cache, a slow start) says little of the rest,
-/// so none until 1% is done or half a minute has gone.
+/// so none until 1% is done or half a minute has gone. Mixed object
+/// walks still need the full first percent, even after half a minute.
 fn settled_left(now: &crate::progress::Snapshot) -> Option<f64> {
     let settled =
         now.seconds >= 5.0 && (now.seconds >= 30.0 || now.fraction().is_some_and(|f| f >= 0.01));
-    now.seconds_left().filter(|_| settled)
+    // span() rounds a positive estimate up to at least ten seconds.
+    // A completed activity can stay visible until the next one begins.
+    now.seconds_left()
+        .filter(|seconds| settled && *seconds > 0.0)
 }
 
 /// What the bar shows of a counted step: its words and how far it is.
@@ -1753,6 +1757,54 @@ mod tests {
         assert_eq!(left(3000.0, 7380.0), "50 min to 2 h 3 min left");
         assert_eq!(clock(187.0), "3:07");
         assert_eq!(clock(3727.0), "1:02:07");
+    }
+
+    #[test]
+    fn an_object_walk_keeps_the_rate_without_projecting_from_the_first_directories() {
+        let start = crate::progress::Snapshot {
+            label: "Walking the new ReFS volume".into(),
+            unit: crate::progress::Unit::Objects,
+            completed: 1_539,
+            total: Some(2_002_026),
+            seconds: 101.0,
+            estimated: false,
+        };
+        let text = describe(&start);
+        assert!(
+            text.contains("1,539 of 2,002,026 objects (0%), 15/s"),
+            "{text}"
+        );
+        assert!(!text.contains("left"), "{text}");
+        assert_eq!(settled_left(&start), None);
+        let later = crate::progress::Snapshot {
+            completed: 106_266,
+            seconds: 241.0,
+            ..start
+        };
+        assert!(describe(&later).contains("left"));
+        assert!(settled_left(&later).is_some());
+    }
+
+    #[test]
+    fn a_finished_activity_keeps_its_counts_without_rounding_zero_up_to_ten_seconds() {
+        let mut step = crate::progress::Snapshot {
+            label: "Restoring ReFS metadata".into(),
+            unit: crate::progress::Unit::Objects,
+            completed: 8_018,
+            total: Some(8_019),
+            seconds: 20.0,
+            estimated: false,
+        };
+        assert!(describe(&step).contains("left"));
+        step.completed = 8_019;
+        assert_eq!(step.seconds_left(), Some(0.0));
+        assert_eq!(settled_left(&step), None);
+        let line = describe(&step);
+        assert!(
+            line.contains("8,019 of 8,019 objects (100%), 400/s"),
+            "{line}"
+        );
+        assert!(!line.contains("left"), "{line}");
     }
 
     #[test]

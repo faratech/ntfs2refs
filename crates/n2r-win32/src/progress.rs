@@ -55,6 +55,19 @@ pub enum Unit {
     Ranges,
 }
 impl Unit {
+    /// Directory checks can dominate the start of an object walk. Until
+    /// one percent is complete, that rate can project days of work from
+    /// a few directory records. Counts and the observed rate stay visible.
+    pub fn seconds_left_at_rate(self, completed: u64, total: u64, rate: f64) -> Option<f64> {
+        if !rate.is_finite()
+            || rate <= 0.0
+            || (self == Self::Objects && completed < total.div_ceil(100))
+        {
+            return None;
+        }
+        Some(total.saturating_sub(completed) as f64 / rate)
+    }
+
     /// What a count of this unit is called in a live line.
     pub const fn noun(self) -> &'static str {
         match self {
@@ -302,11 +315,10 @@ impl Snapshot {
     pub fn rate(&self) -> Option<f64> {
         (self.seconds >= 1.0 && self.completed > 0).then(|| self.completed as f64 / self.seconds)
     }
-    /// Seconds left at the rate so far, where there is a total.
+    /// Seconds left where there is a total and a sufficient sample.
     pub fn seconds_left(&self) -> Option<f64> {
-        let total = self.total?;
-        let rate = self.rate()?;
-        Some(total.saturating_sub(self.completed) as f64 / rate)
+        self.unit
+            .seconds_left_at_rate(self.completed, self.total?, self.rate()?)
     }
 }
 
@@ -479,6 +491,31 @@ mod activity_tests {
         assert!(ours());
         forget_reported();
         assert!(!ours());
+    }
+
+    #[test]
+    fn projections_round_the_first_percent_up_and_reject_invalid_rates() {
+        let total = 2_002_026;
+        assert_eq!(
+            Unit::Objects.seconds_left_at_rate(20_020, total, 15.0),
+            None
+        );
+        assert_eq!(
+            Unit::Objects.seconds_left_at_rate(20_021, total, 1.0),
+            Some(1_982_005.0)
+        );
+        assert_eq!(Unit::Objects.seconds_left_at_rate(1, 2, 2.0), Some(0.5));
+        assert_eq!(
+            Unit::Objects.seconds_left_at_rate(u64::MAX, u64::MAX, 1.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            Unit::Records.seconds_left_at_rate(1, 1001, 2.0),
+            Some(500.0)
+        );
+        for rate in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(Unit::Bytes.seconds_left_at_rate(100, 200, rate), None);
+        }
     }
 
     #[test]

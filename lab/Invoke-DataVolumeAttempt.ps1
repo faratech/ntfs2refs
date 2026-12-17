@@ -234,10 +234,9 @@ param(
     [switch]$Acceptance,
     # The control for -Acceptance: nothing is converted. Windows formats the
     # volume as ReFS itself, the content is put on it, and the same use test
-    # runs. What fails here too is how ReFS or this Windows behaves; what
-    # fails only on a converted volume is the conversion's. Use it with
-    # -Content minimal and features that ReFS can hold (copy, security, ea,
-    # links, longpath, deep, bigdir).
+    # runs. Use -Content minimal or mixed with features that ReFS can
+    # hold (copy, security, ea, links, longpath, deep, bigdir). -Siblings
+    # gives both cases the same GPT layout and independent comparisons.
     [switch]$NativeRefsControl,
     # Run the converter as a script would: `--yes --volume-serial <the volume's
     # serial number>`, with nothing typed at its prompt. A recovery gets --yes.
@@ -284,7 +283,8 @@ param(
     # Windows knows. Before the run and after it W: is listed and compared
     # exactly, and the other three, which nothing writes to, are hashed
     # through the disk; W: and X: have to be back under their letters.
-    # Anything else adds "-but-siblings-changed" to the outcome.
+    # A mismatch adds "-but-siblings-changed". An observation that
+    # cannot be completed adds "-but-siblings-unverified". Both fail.
     [switch]$Siblings,
     # The source disk is MBR instead of GPT: the volume is a primary
     # partition of type 07. With -MbrBeside a second primary partition (W:,
@@ -394,6 +394,8 @@ if ($PowerOffDuringPreparation) {
 # The features made on the disk itself rather than through Windows.
 $rawFeatures = @('lfs2', 'ntfs30', 'ntfs30-headers', 'ntfs12', 'ntfs12-version')
 $requestedFeatures = @($Features | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$markRoot = $requestedFeatures -contains 'casemark-root'
+if ($markRoot -and $NativeRefsControl) { throw '-Features casemark-root needs a freshly formatted NTFS source' }
 $lfs2 = $requestedFeatures -contains 'lfs2'
 # ntfs30-headers is ntfs30 and more: what is said of ntfs30 holds for it.
 $ntfs30Headers = $requestedFeatures -contains 'ntfs30-headers'
@@ -426,7 +428,8 @@ if ($RecordsDirectory -and (Split-Path -Parent ([IO.Path]::GetFullPath($records)
 if (Test-Path -LiteralPath $records) { throw "Attempt '$Name' already has records at $records; choose another -Name" }
 $null = New-Item -ItemType Directory -Path $records
 $progress = Join-Path $records 'progress.log'
-function Say([string]$Text) { $line = '{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text; Add-Content -LiteralPath $progress -Value $line -Encoding UTF8; Write-Host $line }
+. "$PSScriptRoot\FixtureObservation.ps1"
+function Say([string]$Text) { $line = '{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text; Add-FixtureLogLine $progress $line; Write-Host $line }
 $verdict = [ordered]@{
     name = $Name; outcome = 'harness-error'; vm_id = $VmId; run_as = $RunAs
     source = [ordered]@{ cluster_bytes = $ClusterBytes; sector_bytes = $SectorBytes; large_records = [bool]$LargeRecords; partition_mb = $PartitionMB; content = $Content }
@@ -441,6 +444,7 @@ if ($ExpectProtectedPlainScratch -and (-not $InterruptAt -or 'efs' -notin $Featu
 }
 $originalScratchDacl = $null
 $privateScratch = $null
+$workerState = @{ pending = $null }
 function Save-Verdict { [IO.File]::WriteAllText((Join-Path $records 'verdict.json'), ($verdict | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false)) }
 
 function Get-MemoryLimitArguments([string[]]$Arguments) {
@@ -578,10 +582,15 @@ function Measure-IntegrityGuestClock {
 function Invoke-UseTest([string]$Root) {
     Copy-Item -ToSession $session -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedVolumeUse.ps1') -Destination "$Root\use.ps1" -Force
     $clockBefore = if ($IntegrityRecords) { Measure-IntegrityGuestClock }
-    $useJson = Invoke-Command -Session $session -ArgumentList $Root -ScriptBlock {
-        param($root)
+    $peerGuid = if ($Siblings) { [string]$fixturePeers.w } else { '' }
+    if ($Siblings -and !$peerGuid) { throw 'Missing writable sibling identity for the use test' }
+    $image = if (!$hostDisk) { $captureBinding + @{ image="S:\datalab\$Name.$container" } }
+    $locks = if ($image) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
+    $useJson = Invoke-Command -Session $session -ArgumentList $Root, $peerGuid, $image, $locks -ScriptBlock {
+        param($root, $peerGuid, $image, $locks)
+        if ($image) { . ([scriptblock]::Create($locks)) }
         $block = [scriptblock]::Create((Get-Content -LiteralPath "$root\use.ps1" -Raw))
-        & $block -Root 'V:\' -WorkDirectory "$root\use" -ProgressFile "$root\use-progress.log"
+        & $block -Root 'V:\' -WorkDirectory "$root\use" -ProgressFile "$root\use-progress.log" -WritableSiblingGuid $peerGuid -FixtureImage $image
     }
     $use = ($useJson | Select-Object -Last 1) | ConvertFrom-Json
     if ($IntegrityRecords) {
@@ -589,6 +598,37 @@ function Invoke-UseTest([string]$Root) {
     }
     Set-Content -LiteralPath (Join-Path $records 'acceptance.json') -Value ($useJson | Select-Object -Last 1) -Encoding UTF8
     $verdict.acceptance = $use
+    if ($image -and $use.passed -and ($use.mounts.Count -ne 5 -or @($use.mounts | Where-Object {
+        $_.locked_and_dismounted -isnot [bool] -or !$_.locked_and_dismounted
+    }).Count)) {
+        throw "Use test of $($image.image) did not verify five locked dismounts on disk $($image.disk)"
+    }
+    # Keep the actual mount sequence and failure codes alongside the
+    # step verdicts before a reboot or cleanup can remove the evidence.
+    # Only guest timestamps define the use window.
+    if ($Siblings -or !$use.passed) {
+        $window = Invoke-Command -Session $session -ArgumentList $use.steps[0].started_utc -ScriptBlock {
+            param($since)
+            $start = ([datetimeoffset]$since).LocalDateTime
+            $end = Get-Date
+            $logs = @('System')
+            if (Get-WinEvent -ListLog 'Microsoft-Windows-ReFS/Operational' -ErrorAction SilentlyContinue |
+                Where-Object IsEnabled) { $logs += 'Microsoft-Windows-ReFS/Operational' }
+            $events = @(foreach ($log in $logs) {
+                try {
+                    Get-WinEvent -FilterHashtable @{LogName=$log; StartTime=$start; EndTime=$end} -ErrorAction Stop |
+                        Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' } |
+                        ForEach-Object { @{log=$log; provider=$_.ProviderName; id=$_.Id; level=$_.Level
+                            record=$_.RecordId; time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml()} }
+                } catch {
+                    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+                }
+            })
+            @{started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
+                events=$events; logs=$logs} | ConvertTo-Json -Depth 5 -Compress
+        } -ErrorAction Stop
+        Set-Content -LiteralPath (Join-Path $records 'acceptance-events.json') -Value $window -Encoding utf8
+    }
     foreach ($step in $use.steps) { Say ("use: {0}: {1} ({2} s): {3}" -f $step.step, $(if ($null -eq $step.ok) { 'skipped' } elseif ($step.ok) { 'ok' } else { 'FAILED' }), $step.seconds, $step.detail) }
     if ($IntegrityRecords -and $use.passed) {
         $script:session = Invoke-IntegrityReboot -Session $session -VmId $VmId -Credential $credential -Name $Name
@@ -637,7 +677,7 @@ $verdict.drive_optimization = if ($WithDriveOptimization) { 'left on' } else {
     } catch { "not switched off: $($_.Exception.Message)" }
 }
 Say "the control OS's scheduled drive optimisation: $($verdict.drive_optimization)"
-$hostDisk = $null; $worker = $null
+$hostDisk = $null; $worker = $null; $container = $null
 # Restarts the control OS from inside and waits until it answers again, has
 # started since, and has its scratch volume S: back.
 function Restart-ControlOs([string]$Why) {
@@ -669,7 +709,9 @@ $verdict.guest_records_directory = $attemptGuestRoot
 # format.com spells an allocation unit as bytes up to 8192 and as K or M above.
 $unit = if ($ClusterBytes -ge 1048576) { '{0}M' -f ($ClusterBytes / 1048576) } elseif ($ClusterBytes -ge 16384) { '{0}K' -f ($ClusterBytes / 1024) } else { "$ClusterBytes" }
 try {
-    Say "attempt ${Name}: NTFS $ClusterBytes-byte clusters on $SectorBytes-byte sectors$(if ($LargeRecords) { ', 4096-byte file records' }), $PartitionMB MiB, content '$Content', as $RunAs"
+    $sourceDescription = if ($NativeRefsControl) { 'native ReFS control' }
+        else { "NTFS $ClusterBytes-byte clusters$(if ($LargeRecords) { ', 4096-byte file records' })" }
+    Say "attempt ${Name}: $sourceDescription on $SectorBytes-byte sectors, $PartitionMB MiB, content '$Content', as $RunAs"
     $ready = Invoke-Command -Session $session -ArgumentList $guestRoot, ([bool]$GuestRecordsOnScratch) -ScriptBlock {
         param($root, $recordsOnScratch)
         if (-not (Test-Path -LiteralPath 'S:\')) { throw 'The control OS has no scratch volume S:. Prepare it with Invoke-BootConversionAttempt.ps1 -NoConvert -KeepScratch.' }
@@ -684,15 +726,14 @@ try {
                 throw "Expected a fresh guest records directory directly under $recordsParent"
             }
         }
-        $null = New-Item -ItemType Directory -Path $root, 'S:\datalab\runs' -Force
-        # A volume an earlier attempt left at V: is detached, never reused.
-        $old = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue
-        if ($old) {
-            $location = (Get-Disk -Number $old.DiskNumber).Location
-            if ($location -like '*.vhd*') {
-                Set-Content -LiteralPath "$root\detach-old.txt" -Value ("select vdisk file=`"$location`"`r`ndetach vdisk") -Encoding ASCII
-                $null = & diskpart.exe /s "$root\detach-old.txt" 2>&1
-            } else { Remove-PartitionAccessPath -DiskNumber $old.DiskNumber -PartitionNumber $old.PartitionNumber -AccessPath 'V:\' }
+        $base = New-Item -ItemType Directory -Path 'S:\datalab' -Force -ErrorAction Stop
+        if ($base.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected data fixture root' }
+        if (Test-Path -LiteralPath $root) { throw "Existing guest records at $root" }
+        $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
+        $null = New-Item -ItemType Directory -Path 'S:\datalab\runs' -Force -ErrorAction Stop
+        if ((Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) -or
+            (Get-Partition -ErrorAction Stop | Where-Object DriveLetter -eq 'V')) {
+            throw 'The control OS has a running converter or an existing V: fixture. Preserve it and use a fresh control checkpoint.'
         }
         (Get-Disk).Number
     }
@@ -791,7 +832,7 @@ try {
     }
 
     # The source disk: a VHDX in the guest, or for 4Kn one the host attaches.
-    if ($Siblings -and ($SectorBytes -eq 4096 -or $NativeRefsControl)) { throw '-Siblings is for a converted volume on a 512-byte-sector disk' }
+    if ($Siblings -and $SectorBytes -eq 4096) { throw '-Siblings needs a 512-byte-sector fixture in the guest' }
     if ($SourceMbr -and $Siblings) { throw '-Siblings makes a GPT disk; a partition beside an MBR source is -MbrBeside' }
     if ($MbrBeside -and -not $SourceMbr) { throw '-MbrBeside is something about the disk -SourceMbr makes' }
     if ($SiblingState -and -not $Siblings) { throw '-SiblingState is something about the volume W: that -Siblings makes' }
@@ -827,7 +868,7 @@ try {
     # cluster smaller than the physical sector; a VHD reports 512.
     $container = if ($ClusterBytes -lt 4096) { 'vhd' } else { 'vhdx' }
     if ($NativeRefsControl -and $TargetFormat -eq 'default') { throw '-NativeRefsControl formats the volume itself: name -TargetFormat dev-drive or standard' }
-    if ($NativeRefsControl -and $Content -ne 'minimal') { throw '-NativeRefsControl takes -Content minimal: the mixed content uses what only NTFS has' }
+    if ($NativeRefsControl -and $Content -notin 'minimal','mixed') { throw '-NativeRefsControl takes -Content minimal or mixed' }
     if ($WorkingMbr) {
         # Working storage on an MBR disk: a virtual disk of its own, so that
         # the disk a run keeps its shadow and its records on has a signature
@@ -835,6 +876,7 @@ try {
         $work = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, ($PartitionMB * 2 + 16384) -ScriptBlock {
             param($root, $name, $sizeMB)
             $file = "S:\datalab\$name-work.vhdx"
+            if (Test-Path -LiteralPath $file) { throw "Existing working disk $file" }
             $script = "create vdisk file=`"$file`" maximum=$sizeMB type=expandable`r`nattach vdisk`r`nconvert mbr`r`ncreate partition primary`r`nformat fs=ntfs quick label=N2RWORK`r`nassign letter=M"
             Set-Content -LiteralPath "$root\make-work.txt" -Value $script -Encoding ASCII
             $diskpart = & diskpart.exe /s "$root\make-work.txt" 2>&1 | Out-String
@@ -847,8 +889,24 @@ try {
         Say "working storage: M:\runs on MBR disk $($work.number), signature $($work.signature)"
         $verdict.working_disk = $work
     }
-    $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes -ScriptBlock {
-        param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters)
+    if (!$privateScratch) {
+        # The disk may hold retained evidence from another case. Give this
+        # run an empty parent of its own, including cancellation and recovery.
+        $fresh = [IO.Path]::Combine($working, ('job-' + [guid]::NewGuid().ToString('N')))
+        Invoke-Command -Session $session -ArgumentList $working, $fresh -ErrorAction Stop -ScriptBlock {
+            param($base, $dir)
+            if ((Get-Item -LiteralPath $base -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Redirected test scratch directory $base"
+            }
+            $null = New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+        }
+        $privateScratch = $fresh
+        $working = $fresh
+    }
+    $verdict.working_directory = $working
+    $siblingLocks = if ($Siblings) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
+    $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes, $markRoot, $siblingLocks -ScriptBlock {
+        param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters, $markRoot, $siblingLocks)
         if ($sectorBytes -eq 4096) {
             $deadline = (Get-Date).AddSeconds(60)
             do { Start-Sleep -Milliseconds 500; $new = @(Get-Disk | Where-Object { $_.Number -notin $known -and $_.LogicalSectorSize -eq 4096 }) } until ($new.Count -eq 1 -or (Get-Date) -gt $deadline)
@@ -859,6 +917,9 @@ try {
             $script = "select disk $number`r`nclean`r`nconvert $style`r`ncreate partition primary size=$partitionMB`r`nassign letter=V"
         } else {
             $file = "S:\datalab\$name.$container"
+            if ($name -notmatch '^[a-z0-9_.-]+$' -or (Test-Path -LiteralPath $file)) {
+                throw "Expected a new test image in S:\datalab ($name)"
+            }
             $script = "create vdisk file=`"$file`" maximum=$sizeMB type=expandable`r`nattach vdisk`r`nconvert $style`r`ncreate partition primary size=$partitionMB`r`nassign letter=V"
             # A second primary partition beside an MBR source.
             if ($mbrBeside) { $script += "`r`ncreate partition primary size=1024`r`nformat fs=ntfs quick label=BESIDE`r`nassign letter=W" }
@@ -877,23 +938,86 @@ try {
         $arguments = @('V:', '/FS:NTFS', "/A:$unit", '/Q', '/Y', '/V:DATALAB'); if ($largeRecords) { $arguments += '/L' }
         if ($native) {
             $arguments = @('V:', '/FS:ReFS', '/Q', '/Y', '/V:DATALAB')
-            if ($targetClusters) { $arguments += "/A:$targetClusters" }
+            if ($targetClusters) { $arguments += $(if ($targetClusters -eq 65536) { '/A:64K' } else { "/A:$targetClusters" }) }
             if ($targetFormat -eq 'dev-drive') { $arguments += '/DevDrv' }
         }
+        if ($markRoot) {
+            $fresh = Get-Partition -DriveLetter V -ErrorAction Stop
+            $imageDisk = if ($sectorBytes -eq 4096) { $new[0] } else { Get-DiskImage -ImagePath $file -ErrorAction Stop | Get-Disk -ErrorAction Stop }
+            if ($imageDisk.IsBoot -or $imageDisk.IsSystem -or $imageDisk.Number -in $known -or
+                $imageDisk.Number -ne $fresh.DiskNumber -or $fresh.Size -ne $partitionMB * 1MB) {
+                throw "The new test disk does not own V: before formatting $name for the case-root test"
+            }
+        }
         $format = & "$env:SystemRoot\System32\format.com" $arguments 2>&1 | Out-String
+        if ($markRoot) {
+            # This is the only point before either the fixture or the
+            # storage service normally adds the first directory entry.
+            if ($LASTEXITCODE) { throw "NTFS format failed for V: before setting the root case mark. $format" }
+            $set = & fsutil.exe file setCaseSensitiveInfo 'V:\' enable 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $query = & fsutil.exe file queryCaseSensitiveInfo 'V:\' 2>&1 | Out-String
+            $format += $set + $query
+            if ($set -match '0x00000091\b' -and $LASTEXITCODE -eq 0 -and $query -match 'is disabled' -and
+                $sectorBytes -eq 512 -and $container -eq 'vhdx' -and $style -eq 'gpt' -and !$siblings -and !$largeRecords) {
+                # Windows may create System Volume Information before
+                # format returns. Only shape our own brand new test image.
+                $vol = Get-Volume -DriveLetter V -ErrorAction Stop
+                $part = Get-Partition -DriveLetter V -ErrorAction Stop
+                $extra = @(Get-ChildItem -LiteralPath 'V:\' -Force -ErrorAction Stop | Where-Object Name -ne 'System Volume Information')
+                if ($extra.Count -or $vol.FileSystemLabel -ne 'DATALAB' -or $vol.FileSystem -ne 'NTFS' -or
+                    $vol.AllocationUnitSize -ne 4096 -or $imageDisk.BusType -ne 'File Backed Virtual' -or
+                    !$imageDisk.UniqueId -or !$part.Guid -or $part.Guid -ne $fresh.Guid -or $part.Offset -ne $fresh.Offset -or
+                    $part.DiskNumber -ne $imageDisk.Number -or (Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Unexpected new NTFS volume V: in $file before setting the case-root mark. $set $query"
+                }
+                $tool = [scriptblock]::Create((Get-Content -LiteralPath "$root\rawntfs.ps1" -Raw -ErrorAction Stop))
+                Write-VolumeCache -DriveLetter V -ErrorAction Stop
+                Set-Disk -InputObject $imageDisk -IsOffline $true -ErrorAction Stop
+                try {
+                    $format += (& $tool -Action case-root -Image $file -DiskNumber $part.DiskNumber -FixtureDiskId $imageDisk.UniqueId -PartitionOffset $part.Offset -PartitionBytes $part.Size)
+                } finally {
+                    Set-Disk -InputObject $imageDisk -IsOffline $false -ErrorAction Stop
+                }
+                $back = Get-Partition -DiskNumber $part.DiskNumber -PartitionNumber $part.PartitionNumber -ErrorAction Stop
+                if ($back.Guid -ne $part.Guid -or $back.Offset -ne $part.Offset) { throw "Lost the case-root partition of $file on remount" }
+                if (!$back.DriveLetter -or $back.DriveLetter -eq [char]0) { Set-Partition -InputObject $back -NewDriveLetter V -ErrorAction Stop }
+                if ((Get-Partition -DriveLetter V).Guid -ne $part.Guid -or (Get-Volume -DriveLetter V).HealthStatus -ne 'Healthy') {
+                    throw "Missing or unhealthy V: after setting the case-root mark in $file"
+                }
+                $dirty = & fsutil.exe dirty query V: 2>&1 | Out-String
+                if ($LASTEXITCODE -or $dirty -notmatch 'is NOT Dirty') { throw "Case-root volume V: in $file did not remount cleanly. $dirty" }
+                $query = & fsutil.exe file queryCaseSensitiveInfo 'V:\' 2>&1 | Out-String
+                $code = $LASTEXITCODE
+                $format += $dirty + $query
+            }
+            if ($code -ne 0 -or $LASTEXITCODE -ne 0 -or $query -notmatch 'is enabled') {
+                throw "Initial root mark on V:\ failed before filling $name (fsutil exit $code). $set $query"
+            }
+        }
         if ($siblings) {
+            $created = @(Get-DiskImage -ImagePath $file -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+            if ($created.Count -ne 1 -or $created[0].IsBoot -or $created[0].IsSystem -or
+                $created[0].BusType -ne 'File Backed Virtual' -or $created[0].PartitionStyle -ne 'GPT' -or
+                !$created[0].UniqueId -or (Get-Partition -DriveLetter V).DiskNumber -ne $created[0].Number) {
+                throw "Cannot identify the new sibling fixture $file before writing its test files"
+            }
             $content = New-Object byte[] 300000; (New-Object Random 7).NextBytes($content)
             foreach ($letter in 'W', 'X') {
+                $peer = Get-Partition -DriveLetter $letter -ErrorAction Stop
+                $expected = if ($letter -eq 'W') { 'SIBLING-A' } else { 'SIBLING-B' }
+                if ($peer.DiskNumber -ne $created[0].Number -or $peer.IsBoot -or $peer.IsSystem -or $peer.IsReadOnly -or
+                    !$peer.Guid -or ($peer | Get-Volume).FileSystemLabel -ne $expected) {
+                    throw "Unexpected partition $letter before populating $file"
+                }
+                if ($letter -eq 'X') { $newSibling = $peer }
                 $null = New-Item -ItemType Directory -Path "${letter}:\kept\inner" -Force
                 [IO.File]::WriteAllBytes("${letter}:\kept\a.bin", $content); [IO.File]::WriteAllBytes("${letter}:\kept\inner\b.bin", $content[0..99999])
                 Set-Content -LiteralPath "${letter}:\kept\note.txt" -Value "sibling $letter" -Encoding ASCII
             }
-            # (Written out first: what is still in the cache when the
-            # partition becomes write-protected never reaches it.)
-            Write-VolumeCache -DriveLetter W; Write-VolumeCache -DriveLetter X
-            Set-Content -LiteralPath "$root\protect.txt" -Value "select volume X`r`ngpt attributes=0x1000000000000000" -Encoding ASCII
-            $protect = & diskpart.exe /s "$root\protect.txt" 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "diskpart could not write-protect X:`n$protect" }
+            Write-VolumeCache -DriveLetter W -ErrorAction Stop
+            . ([scriptblock]::Create($siblingLocks))
+            $protection = Protect-NewFixtureSibling $file $created[0] $newSibling
         }
         $volume = Get-Volume -DriveLetter V
         $wanted = if ($native) { 'ReFS' } else { 'NTFS' }
@@ -901,8 +1025,37 @@ try {
         $ntfs = (& fsutil.exe fsinfo $(if ($native) { 'refsinfo' } else { 'ntfsinfo' }) V: 2>&1 | Out-String)
         $partition = Get-Partition -DriveLetter V
         $os = Get-CimInstance Win32_OperatingSystem
+        # A missing pipeline result can cross PowerShell Direct as a
+        # non-null empty object. Only capture siblings the fixture made.
+        $peers = $null
+        if ($siblings) {
+            $peers = @{ w=(Get-Partition -DriveLetter W).Guid; x=$protection.partition; protection=$protection
+                image=$file; disk=$created[0].Number; unique_id=$created[0].UniqueId }
+        }
+        $source = Get-Disk -Number $partition.DiskNumber -ErrorAction Stop
+        if ($source.PartitionStyle -ne $style -or $source.IsBoot -or $source.IsSystem -or !$source.UniqueId) {
+            throw "Unexpected $style fixture disk $($partition.DiskNumber) before capturing V:\ partition $($partition.PartitionNumber)"
+        }
+        # An empty conditional pipeline becomes a truthy object across
+        # PowerShell Direct. Send explicit nulls for the unused identity.
+        $partitionGuid = $null
+        $signature = $null
+        if ($style -eq 'gpt') {
+            $parsed = [guid]::Empty
+            if (![guid]::TryParse([string]$partition.Guid, [ref]$parsed) -or $parsed -eq [guid]::Empty) {
+                throw "Missing GPT identity for V:\ disk $($source.Number) partition $($partition.PartitionNumber) before listing"
+            }
+            $partitionGuid = $partition.Guid
+        } elseif ($style -eq 'mbr' -and $source.Signature) {
+            $signature = $source.Signature
+        } else {
+            throw "Missing MBR signature for V:\ disk $($source.Number) partition $($partition.PartitionNumber) before listing"
+        }
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
-            bytes = $partition.Size; offset = $partition.Offset; logical_sector = (Get-Disk -Number $partition.DiskNumber).LogicalSectorSize
+            disk_id = $source.UniqueId; disk_signature = $signature
+            sibling_ids = $peers
+            partition_guid = $partitionGuid
+            bytes = $partition.Size; offset = $partition.Offset; logical_sector = $source.LogicalSectorSize
             windows_build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
             windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR }
     }
@@ -912,12 +1065,26 @@ try {
     $verdict.windows_revision = $made.windows_revision
     # Where the source is, for the steps that look at its disk while it has no letter.
     $sourceDisk = $made.disk; $sourceOffset = $made.offset
+    $fixturePartition = $made.partition_guid
+    $captureBinding = @{ disk=$made.disk; id=$made.disk_id; partition=$made.partition; style=$style; signature=$made.disk_signature
+        guid=$made.partition_guid; offset=$made.offset; bytes=$made.bytes
+        sibling=$(if ($Siblings) { [string]$made.sibling_ids.w } else { '' }) }
+    $fixturePeers = $null
+    if ($Siblings) {
+        $fixturePeers = $made.sibling_ids
+        $verdict.source.sibling_protection = $fixturePeers.protection
+    }
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
     $verdict.source.observed = [ordered]@{ bytes_per_sector = & $field 'Bytes Per Sector'; bytes_per_cluster = & $field 'Bytes Per Cluster'
-        ntfs_version = if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] }
+        ntfs_version = $(if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] })
         bytes_per_physical_sector = & $field 'Bytes Per Physical Sector'
         bytes_per_file_record = & $field 'Bytes Per FileRecord Segment'; partition_bytes = $made.bytes; partition_offset = $made.offset; disk_logical_sector = $made.logical_sector }
-    Say "source V: disk $($made.disk) partition $($made.partition), $($made.bytes) bytes; NTFS reports $($verdict.source.observed.bytes_per_sector)-byte sectors, $($verdict.source.observed.bytes_per_cluster)-byte clusters, $($verdict.source.observed.bytes_per_file_record)-byte file records"
+    $fileSystem = if ($NativeRefsControl) { 'ReFS' } else { 'NTFS' }
+    $verdict.source.observed.file_system = $fileSystem
+    Say "source V: disk $($made.disk) partition $($made.partition), $($made.bytes) bytes; $fileSystem reports $($verdict.source.observed.bytes_per_sector)-byte sectors, $($verdict.source.observed.bytes_per_cluster)-byte clusters$(if (!$NativeRefsControl) { ", $($verdict.source.observed.bytes_per_file_record)-byte file records" })"
+    if ($NativeRefsControl -and $TargetClusterBytes -and $verdict.source.observed.bytes_per_cluster -ne $TargetClusterBytes) {
+        throw "ReFS control V: on disk $($made.disk) partition $($made.partition) has $($verdict.source.observed.bytes_per_cluster)-byte clusters, expected $TargetClusterBytes. See volume.log."
+    }
     if (-not $NativeRefsControl -and $verdict.source.observed.bytes_per_cluster -ne $ClusterBytes) { throw "the volume has $($verdict.source.observed.bytes_per_cluster)-byte clusters, not the $ClusterBytes asked for" }
     if ($LargeRecords -and -not $NativeRefsControl -and $verdict.source.observed.bytes_per_file_record -ne 4096) {
         throw "format /L on V: (disk $($made.disk), partition $($made.partition)) did not produce 4096-byte NTFS file records. Observed: $($verdict.source.observed.bytes_per_file_record). See volume.log for the native format and fsutil output."
@@ -993,8 +1160,8 @@ public static class N2RLabNamedStreams {
         }
         $ranges
     }
-    $filled = Invoke-Command -Session $session -ArgumentList $Content, $ClusterBytes, $Islands, $NamedStreams, $makeNamedStreams.ToString(), $measureSparseIslands.ToString() -ScriptBlock {
-        param($content, $cluster, $islands, $namedStreams, $makeNamedStreams, $measureSparseIslands)
+    $filled = Invoke-Command -Session $session -ArgumentList $Content, $ClusterBytes, $Islands, $NamedStreams, $makeNamedStreams.ToString(), $measureSparseIslands.ToString(), ([bool]$NativeRefsControl) -ScriptBlock {
+        param($content, $cluster, $islands, $namedStreams, $makeNamedStreams, $measureSparseIslands, $native)
         $random = [Random]::new(20261112)
         $bytes = { param([int]$n) $b = New-Object byte[] $n; $random.NextBytes($b); , $b }
         if ($content -eq 'minimal') { [IO.File]::WriteAllBytes('V:\one.bin', (& $bytes 100000)); return 'one file' }
@@ -1064,12 +1231,15 @@ public static class N2RLabNamedStreams {
         if ($cluster -le 4096) {
             $text = [Text.Encoding]::ASCII.GetBytes(('compressible text line ' * 30000))
             [IO.File]::WriteAllBytes('V:\compressed.txt', $text)
-            $null = & compact.exe /c 'V:\compressed.txt'
             $null = New-Item -ItemType Directory -Path 'V:\compressed directory' -Force
-            $null = & compact.exe /c 'V:\compressed directory'
+            # The ReFS control holds the same names and expanded bytes.
+            if (!$native) {
+                $null = & compact.exe /c 'V:\compressed.txt'
+                $null = & compact.exe /c 'V:\compressed directory'
+            }
             [IO.File]::WriteAllBytes('V:\compressed directory\inherits.txt', $text[0..199999])
             [IO.File]::WriteAllBytes('V:\compressed directory\random.bin', (& $bytes 250000))
-            $made.Add('compressed files')
+            $made.Add($(if ($native) { 'expanded files' } else { 'compressed files' }))
         }
         # Two files grown in turns, so that each is in many separate runs.
         $a = [IO.File]::Open('V:\fragmented-a.bin', 'Create'); $b = [IO.File]::Open('V:\fragmented-b.bin', 'Create')
@@ -1113,7 +1283,7 @@ public static class N2RLabNamedStreams {
     }
     $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
     $captureBaseline = {
-        param($root, $unlock, $junctions, $listingState, $previous, $output)
+        param($root, $unlock, $junctions, $listingState, $previous, $output, $binding)
         $state = $null
         $decide = [scriptblock]::Create($listingState)
         $unlock = [scriptblock]::Create($unlock)
@@ -1136,11 +1306,98 @@ public static class N2RLabNamedStreams {
         if ($indexer) { $required += 'IndexerVolumeGuid' }
         if ($junctions) { $required += 'MountPointManagerRemoteDatabase' }
         $deadline = (Get-Date).AddSeconds(150); $captures = 0
-        $mountAfresh = { $number = (Get-Partition -DriveLetter V).DiskNumber; Set-Disk -Number $number -IsOffline $true; Set-Disk -Number $number -IsOffline $false }
+        function Get-BaselineDisk {
+            $disk = Get-Disk -Number $binding.disk -ErrorAction Stop
+            if (!$binding.id -or $disk.UniqueId -cne $binding.id -or $disk.Number -ne $binding.disk -or
+                $binding.style -notin 'gpt','mbr' -or $disk.PartitionStyle -ne $binding.style -or
+                $disk.IsBoot -or $disk.IsSystem) { throw "Unexpected baseline disk $($binding.disk) before listing V:\" }
+            if ($binding.style -eq 'mbr' -and (!$binding.signature -or $disk.Signature -ne $binding.signature)) {
+                throw "Changed MBR signature on disk $($binding.disk) partition $($binding.partition) before listing V:\"
+            }
+            $disk
+        }
+        function Assert-BaselinePartition($part) {
+            if ($part.DiskNumber -ne $binding.disk -or $part.PartitionNumber -ne $binding.partition -or
+                $part.IsBoot -or $part.IsSystem -or $part.Offset -ne $binding.offset -or $part.Size -ne $binding.bytes) {
+                throw "V:\ no longer identifies baseline disk $($binding.disk) partition $($binding.partition)"
+            }
+            if ($binding.style -eq 'gpt') {
+                $expected = [guid]::Empty
+                $found = [guid]::Empty
+                if (![guid]::TryParse([string]$binding.guid, [ref]$expected) -or $expected -eq [guid]::Empty -or
+                    ![guid]::TryParse([string]$part.Guid, [ref]$found) -or $found -ne $expected) {
+                    throw "Missing or changed GPT identity for V:\ disk $($binding.disk) partition $($binding.partition) before listing"
+                }
+            }
+        }
+        function Wait-BaselineRoot([scriptblock]$open) {
+            # An online disk and a returned letter can both precede the
+            # file system. Never retry a listing that has already started.
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            $last = 'V: is absent'
+            do {
+                $part = Get-Partition -DriveLetter V -ErrorAction SilentlyContinue -ErrorVariable absent
+                if ($part) {
+                    Assert-BaselinePartition $part
+                    if ((Get-BaselineDisk).IsOffline) {
+                        $last = 'disk still offline'
+                    } else {
+                        & $unlock
+                        try { & $open; return }
+                        catch {
+                            $reason = $_.Exception.GetBaseException()
+                            $code = $reason.HResult -band 65535
+                            $last = "Windows error $code, $($reason.Message)"
+                            if ($code -notin 2, 3, 21, 1167) { break }
+                        }
+                    }
+                } else {
+                    $last = if ('V:\' -in [IO.Directory]::GetLogicalDrives()) { 'V: is mapped but its partition is unavailable' }
+                        else { 'V: is absent' }
+                    if ($absent) { $last += " ($($absent[0].Exception.Message))" }
+                }
+                Start-Sleep -Milliseconds 250
+            } while ($wait.Elapsed.TotalSeconds -lt 60)
+            throw "Cannot read V:\ for the baseline of disk $($binding.disk) partition $($binding.partition) after remount. $last"
+        }
+        function Wait-BaselineDeparture([scriptblock]$letters) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $present = @(& $letters)
+                if ('V:\' -notin $present -and (!$binding.sibling -or
+                    ('W:\' -notin $present -and 'X:\' -notin $present))) { return }
+                Start-Sleep -Milliseconds 100
+            } while ($clock.Elapsed.TotalSeconds -lt 60)
+            throw "Old drive letters on baseline disk $($binding.disk) did not disappear before remount"
+        }
+        $mountAfresh = {
+            $disk = Get-BaselineDisk
+            $part = Get-Partition -DriveLetter V -ErrorAction Stop
+            Assert-BaselinePartition $part
+            if ($disk.IsOffline) { throw "Baseline disk $($binding.disk) was already offline" }
+            if ($binding.sibling) {
+                $w = Get-Partition -DriveLetter W -ErrorAction Stop
+                if ($w.DiskNumber -ne $binding.disk -or [guid]$w.Guid -ne [guid]$binding.sibling -or
+                    $w.IsReadOnly -or $w.IsBoot -or $w.IsSystem -or $w.PartitionNumber -eq $binding.partition) {
+                    throw "Unexpected W: on baseline disk $($binding.disk) before remount"
+                }
+                Write-VolumeCache -InputObject ($w | Get-Volume -ErrorAction Stop) -ErrorAction Stop
+                Write-VolumeCache -InputObject ($part | Get-Volume -ErrorAction Stop) -ErrorAction Stop
+            }
+            Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop
+            $held = Get-BaselineDisk
+            if (!$held.IsOffline) { throw "Baseline disk $($binding.disk) did not go offline" }
+            try { Wait-BaselineDeparture { [IO.Directory]::GetLogicalDrives() } }
+            finally {
+                $held = Get-BaselineDisk
+                if (!$held.IsOffline) { throw "Baseline disk $($binding.disk) unexpectedly returned online" }
+                Set-Disk -InputObject $held -IsOffline $false -ErrorAction Stop
+            }
+        }
         & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
         do {
             Start-Sleep -Seconds 2
-            & $unlock
+            Wait-BaselineRoot { $null = [IO.File]::GetAttributes('V:\') }
             $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\$output" 2>&1
             $code = $LASTEXITCODE
             $captures++
@@ -1166,7 +1423,7 @@ public static class N2RLabNamedStreams {
     # Only the full capture after adding all features is used for comparison.
     $previousWindowsFiles = ''
     if ($manyFiles -or 'bigfile' -in $wanted -or 'large-sparse' -in $wanted -or 'full' -in $wanted) {
-        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl'
+        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl', $captureBinding -ErrorAction Stop
         if ($initial.exit -ne 0) { throw "listing the NTFS fixture before population failed (exit $($initial.exit)): $($initial.text)" }
         if ($initial.settled) { $previousWindowsFiles = $initial.current }
         $verdict.source.windows_files_initialized = $initial.settled
@@ -1204,36 +1461,57 @@ public static class N2RLabNamedStreams {
         }
     }
     if ($IntegrityRecords) { $integrityBeforeVolumes = Get-IntegrityVolumePaths $session }
-    if ($NativeRefsControl) {
-        # Nothing to convert: the volume is ReFS as Windows made it.
-        $use = Invoke-UseTest $guestRoot
-        $verdict.outcome = if ($use.passed) { 'control-passed' } else { 'control-use-failed' }
-        return
-    }
-    if ($IntegrityRecords) {
-        Save-IntegritySource -Session $session -Name $Name -Output $integrityStorage
-    }
+    # A fresh mount is also needed on the control for X: to become
+    # write-protected. Capture V: before the use test on the same layout.
+    if (!$NativeRefsControl -or $Siblings) {
+        if ($IntegrityRecords) {
+            Save-IntegritySource -Session $session -Name $Name -Output $integrityStorage
+        }
 
-    # A volume the bitlocker feature encrypted locks whenever it is mounted
-    # again (the converter's freeze and return are such a remount, and so is
-    # the one below); a volume in use is unlocked, so the lab unlocks it.
-    $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
-    $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl'
-    if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
-    Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
-    $sourceListingSummary = $listed.text
-    # Keep the independent WOF observations apart from the converter's ledger.
-    if ('wof' -in $Features) {
-        $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 |
-            Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
-        [IO.File]::WriteAllLines((Join-Path $records 'wof-listed-before.jsonl'), [string[]]$wofListed, [Text.UTF8Encoding]::new($false))
-        Say "WOF files as listed before: $($wofListed.Count), in wof-listed-before.jsonl"
+        # A volume the bitlocker feature encrypted locks whenever it is mounted
+        # again (the converter's freeze and return are such a remount, and so is
+        # the one below); a volume in use is unlocked, so the lab unlocks it.
+        $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
+        if ($NativeRefsControl) { $unlock = ' ' }
+        $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl', $captureBinding -ErrorAction Stop
+        if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
+        Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
+        $sourceListingSummary = $listed.text
+        if ($markRoot) {
+            $rootEntry = Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 -TotalCount 1 | ConvertFrom-Json
+            if (!$rootEntry -or $rootEntry.path -ne '\' -or !$rootEntry.PSObject.Properties['case_sensitive'] -or $rootEntry.case_sensitive -ne $true) {
+                $verdict.outcome = 'feature-not-made'
+                throw "The independent listing for $Name did not find the case-sensitive NTFS root on V:\"
+            }
+        }
+        # Keep the independent WOF observations apart from the converter's ledger.
+        if ('wof' -in $Features) {
+            $wofListed = @(Get-Content -LiteralPath (Join-Path $records 'manifest-before.jsonl') -Encoding UTF8 |
+                Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
+            [IO.File]::WriteAllLines((Join-Path $records 'wof-listed-before.jsonl'), [string[]]$wofListed, [Text.UTF8Encoding]::new($false))
+            Say "WOF files as listed before: $($wofListed.Count), in wof-listed-before.jsonl"
+        }
     }
     # The volumes beside the source, as they are before the run and after.
     # (Their listings are kept in the attempt's first folder: a recovery works in one of its own.)
     $siblingRoot = $guestRoot
     $observeSiblings = {
-        param($root, $tag)
+        param($root, $tag, $binding, $listingState)
+        function Assert-SiblingIdentity($binding, $disk, $left, $right) {
+            if (!$binding.unique_id -or $disk.UniqueId -cne $binding.unique_id -or $disk.Number -ne $binding.disk -or
+                $disk.IsBoot -or $disk.IsSystem -or $disk.IsOffline -or $disk.BusType -ne 'File Backed Virtual' -or
+                $disk.PartitionStyle -ne 'GPT' -or $left.DiskNumber -ne $disk.Number -or $right.DiskNumber -ne $disk.Number -or
+                $left.IsSystem -or $left.IsBoot -or $right.IsSystem -or $right.IsBoot -or !$right.IsReadOnly -or
+                !$left.Guid -or !$right.Guid -or $left.Guid -eq $right.Guid -or
+                [guid]$left.Guid -ne [guid]$binding.w -or [guid]$right.Guid -ne [guid]$binding.x) {
+                throw "Unexpected W: or X: during sibling capture on disk $($binding.disk) of $($binding.image)"
+            }
+        }
+        function Confirm-SiblingDisk {
+            $disk = @(Get-DiskImage -ImagePath $binding.image -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+            if ($disk.Count -ne 1) { throw "Cannot identify the sibling disk of $($binding.image)" }
+            Assert-SiblingIdentity $binding $disk[0] (Get-Partition -DriveLetter W -ErrorAction Stop) (Get-Partition -DriveLetter X -ErrorAction Stop)
+        }
         if (-not ('SiblingRaw' -as [type])) {
             Add-Type -TypeDefinition @'
 using System; using System.IO; using System.Runtime.InteropServices; using System.Security.Cryptography; using Microsoft.Win32.SafeHandles;
@@ -1276,18 +1554,32 @@ public static class SiblingRaw {
         # when it arrives, as it does to the source: before the run it is
         # listed when they are there and two listings in a row agree.
         $indexer = [bool](Get-Service -Name WSearch -ErrorAction SilentlyContinue | Where-Object { "$($_.StartType)" -ne 'Disabled' })
-        $listed = 'no W:'; $listedOk = $false; $settled = $tag -ne 'before'; $previous = -1; $deadline = (Get-Date).AddSeconds(90)
+        $listed = 'no W:'; $listedOk = $false; $settled = $tag -ne 'before'; $previous = $null; $deadline = (Get-Date).AddSeconds(90)
+        $required = @('WPSettings.dat')
+        if ($indexer) { $required += 'IndexerVolumeGuid' }
+        $decide = [scriptblock]::Create($listingState)
+        $captures = 0; $missing = @(); $unpopulated = @()
+        if (!$w -or !$x) {
+            # Neither the protection probe nor raw I/O is safe on an
+            # incompletely identified fixture.
+            return [pscustomobject]@{ a=[bool]$w; b=[bool]$x; a_listed=$false; a_settled=$false
+                a_filesystem=$null; b_filesystem=$null; a_note=$null; b_note=$null; b_write_protected=$null
+                raw_sha256=[pscustomobject]@{}; raw_errors=@("could not bind both W: and X: on disk $($binding.disk)") }
+        }
+        Confirm-SiblingDisk
         if ($w) {
             do {
                 $listed = & "$root\lab-volume-manifest.exe" capture --root 'W:\' --output "$root\sibling-a-$tag.jsonl" 2>&1 | Out-String
                 $listedOk = $LASTEXITCODE -eq 0
+                $captures++
                 if (-not $listedOk -or $settled) { break }
-                $own = @(Select-String -LiteralPath "$root\sibling-a-$tag.jsonl" -Pattern 'System Volume Information' -SimpleMatch)
-                $has = { param($leaf) [bool]($own | Where-Object { $_.Line -like "*$leaf*" }) }
-                $settled = (& $has 'WPSettings.dat') -and (-not $indexer -or (& $has 'IndexerVolumeGuid')) -and $own.Count -eq $previous
-                $previous = $own.Count
-                if (-not $settled) { Start-Sleep -Seconds 2 }
-            } until ($settled -or (Get-Date) -gt $deadline)
+                $own = @(Select-String -LiteralPath "$root\sibling-a-$tag.jsonl" -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object Line)
+                $state = & $decide $own $required $previous ((Get-Date) -ge $deadline) -RequireFileData
+                $settled = $state.settled; $missing = $state.missing; $unpopulated = $state.unpopulated
+                if ($state.action -eq 'finish') { break }
+                $previous = $state.current
+                Start-Sleep -Seconds 2
+            } while ($true)
         }
         # X: is write-protected in the partition table, the EFI system
         # partition has no letter, and the partition of another system has
@@ -1296,9 +1588,21 @@ public static class SiblingRaw {
         # content of its own first: a run of zeros would not show a part
         # that was zeroed.)
         $protected = $null
-        if ($x) { try { [IO.File]::WriteAllText('X:\kept\written.txt', 'x'); $protected = $false; Remove-Item -LiteralPath 'X:\kept\written.txt' -Force } catch { $protected = $true } }
+        if ($x) {
+            Confirm-SiblingDisk
+            $probe = Join-Path 'X:\kept' ([guid]::NewGuid().ToString('N'))
+            try {
+                $stream = [IO.FileStream]::new($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+                    [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            }
+            catch {
+                if (($_.Exception.GetBaseException().HResult -band 65535) -notin 5, 19) { throw }
+                $protected = $true
+            }
+            if (!$protected) { $stream.Dispose(); $protected = $false }
+        }
         $raw = [ordered]@{}; $rawErrors = @()
-        $number = if ($w) { (Get-Partition -DriveLetter W).DiskNumber } elseif ($x) { (Get-Partition -DriveLetter X).DiskNumber } else { $null }
+        $number = if ($w -and $x) { $binding.disk } else { $null }
         if ($null -ne $number) {
             $device = "\\.\PhysicalDrive$number"
             $parts = @(Get-Partition -DiskNumber $number)
@@ -1317,6 +1621,7 @@ public static class SiblingRaw {
             }
         } else { $rawErrors += 'neither W: nor X: is there to find the disk by' }
         [pscustomobject]@{ a = [bool]$w; a_filesystem = "$($w.FileSystem)"; a_health = "$($w.HealthStatus)"; a_listed = [bool]$listedOk; a_settled = [bool]$settled; a_listing = "$listed".Trim()
+            a_captures = $captures; a_missing = @($missing); a_unpopulated = @($unpopulated)
             b = [bool]$x; b_filesystem = "$($x.FileSystem)"; b_write_protected = $protected
             raw_sha256 = [pscustomobject]$raw; raw_errors = @($rawErrors)
             b_note = $(if (Test-Path -LiteralPath 'X:\kept\note.txt') { (Get-Content -LiteralPath 'X:\kept\note.txt' -Raw).Trim() } else { $null })
@@ -1325,16 +1630,30 @@ public static class SiblingRaw {
     # Whatever the run did, the volumes beside the source are what they
     # were, and are back under their letters.
     $holdSiblings = {
-        param($saidOfThem)
-        $siblingsAfter = Invoke-Command -Session $session -ArgumentList $siblingRoot, 'after' -ScriptBlock $observeSiblings
-        $sameListing = $false; $listingSummary = ''
+        param($saidOfThem, [switch]$AfterUse)
+        # Preserve the result before the use workload separately. Losing a
+        # guest session or failing to copy a receipt cannot leave a pass.
+        $prior = $verdict.outcome
+        $verdict.outcome = "$prior-but-siblings-unverified"
+        if ($AfterUse -and !$verdict.siblings.kept) { throw 'Missing initial sibling comparison' }
+        $verdict.siblings.kept = $false
+        $stage = 'after'; $report = 'sibling-a-report.json'
+        $receipt = $verdict.siblings
+        if ($AfterUse) {
+            $stage = 'after-use'; $report = 'sibling-a-use-report.json'
+            $receipt = [ordered]@{}
+            $verdict.siblings.after_use = $receipt
+        }
+        $siblingsAfter = Invoke-Command -Session $session -ArgumentList $siblingRoot, $stage, $fixturePeers, $listingState -ScriptBlock $observeSiblings -ErrorAction Stop
+        $sameListing = $false; $listingSummary = ''; $comparisonExit = $null
         if ($siblingsAfter.a_listed) {
-            $compared = Invoke-Command -Session $session -ArgumentList $siblingRoot -ScriptBlock {
-                param($root)
-                $summary = & "$root\lab-volume-manifest.exe" compare --exact --before "$root\sibling-a-before.jsonl" --after "$root\sibling-a-after.jsonl" --report "$root\sibling-a-report.json" 2>&1
+            $compared = Invoke-Command -Session $session -ArgumentList $siblingRoot, $stage, $report -ErrorAction Stop -ScriptBlock {
+                param($root, $stage, $report)
+                $summary = & "$root\lab-volume-manifest.exe" compare --exact --before "$root\sibling-a-before.jsonl" --after "$root\sibling-a-$stage.jsonl" --report "$root\$report" 2>&1
                 [pscustomobject]@{ exit = $LASTEXITCODE; summary = ($summary -join ' ') }
             }
-            $sameListing = $compared.exit -eq 0; $listingSummary = $compared.summary
+            $comparisonExit = $compared.exit
+            $sameListing = $comparisonExit -eq 0; $listingSummary = $compared.summary
         }
         if ($SiblingState -eq 'snapshot') {
             # A shadow copy of W: keeps its storage in files on W: that
@@ -1345,24 +1664,36 @@ public static class SiblingRaw {
             $names = @(if ($kinds) { $kinds.PSObject.Properties.Name })
             $onlyStorage = $kinds -and $names.Count -eq 2 -and ($names -contains 'unreadable before') -and ($names -contains 'unreadable afterwards') -and $kinds.'unreadable before' -eq $kinds.'unreadable afterwards'
             $shadows = Invoke-Command -Session $session -ScriptBlock { $w = (Get-Volume -DriveLetter W -ErrorAction SilentlyContinue).Path; @(Get-CimInstance Win32_ShadowCopy | Where-Object { $w -and $_.VolumeName -eq $w }).Count }
-            $verdict.siblings.shadow_copies_after = $shadows
+            $receipt.shadow_copies_after = $shadows
             if ($onlyStorage -and $shadows -ge 1) { $sameListing = $true; $listingSummary = "identical apart from the shadow copy's storage, which cannot be read; the shadow copy is still there: $listingSummary" }
         }
-        foreach ($leaf in 'sibling-a-before.jsonl', 'sibling-a-after.jsonl', 'sibling-a-report.json') { try { Copy-Item -FromSession $session -LiteralPath "$siblingRoot\$leaf" -Destination $records } catch { } }
-        # (A partition that could not be read, on a disk that is still offline, has no hash.)
-        $shaOf = { param($state, $name) $entry = $state.raw_sha256.PSObject.Properties[$name]; if ($entry) { $entry.Value } }
-        $differing = @('efi', 'x', 'other' | Where-Object { $now = & $shaOf $siblingsAfter $_; -not $now -or $now -ne (& $shaOf $verdict.siblings.before $_) })
-        $verdict.siblings.after = $siblingsAfter
-        $verdict.siblings.a_listing_identical = $sameListing
-        $verdict.siblings.a_listing_summary = $listingSummary
-        $verdict.siblings.raw_bytes_identical = $differing.Count -eq 0
-        $verdict.siblings.raw_bytes_differ = $differing
-        $verdict.siblings.said = $saidOfThem
-        $siblingsKept = $sameListing -and $differing.Count -eq 0 -and $siblingsAfter.a_filesystem -eq 'NTFS' -and $siblingsAfter.b_filesystem -eq 'NTFS' -and $siblingsAfter.a_note -eq 'sibling W' -and $siblingsAfter.b_note -eq 'sibling X' -and $siblingsAfter.b_write_protected
-        $verdict.siblings.kept = [bool]$siblingsKept
-        Say "siblings after the run: W: $(if ($siblingsAfter.a) { "$($siblingsAfter.a_filesystem), listing $(if ($sameListing) { 'identical' } else { "DIFFERS: $listingSummary" })" } else { 'NOT BACK' }); X: $(if ($siblingsAfter.b) { "$($siblingsAfter.b_filesystem)" } else { 'NOT BACK' }); bytes of the EFI system partition, X: and the other system's partition: $(if ($differing.Count -eq 0) { 'identical' } else { "DIFFER in $($differing -join ', ') $($siblingsAfter.raw_errors -join '; ')" })"
+        if ($siblingsAfter.a_listed) {
+            foreach ($leaf in "sibling-a-$stage.jsonl", $report) {
+                Copy-Item -FromSession $session -LiteralPath "$siblingRoot\$leaf" -Destination $records -ErrorAction Stop
+            }
+        }
+        $observed = Get-FixtureSiblingComparison $verdict.siblings.before $siblingsAfter $sameListing $comparisonExit
+        $receipt.after = $siblingsAfter
+        $receipt.a_listing_identical = $observed.listing -eq 'identical'
+        $receipt.a_comparison = $observed.listing
+        $receipt.a_listing_summary = $listingSummary
+        $receipt.raw_bytes_identical = $observed.raw_identical
+        $receipt.raw_bytes_differ = $observed.different
+        $receipt.raw_bytes_unavailable = $observed.missing
+        $receipt.said = $saidOfThem
+        $receipt.result = $observed.result
+        $verdict.siblings.kept = $observed.result -eq 'kept'
+        $raw = @(
+            if ($observed.raw_identical) { 'identical' }
+            if ($observed.different.Count) { "differ in $($observed.different -join ', ')" }
+            if ($observed.missing.Count) { "unverified for $($observed.missing -join ', ')" }
+            $siblingsAfter.raw_errors
+        ) -join '; '
+        $when = if ($AfterUse) { 'after use' } else { 'after the run' }
+        Say "siblings $when on disk $sourceDisk, W: $(if ($siblingsAfter.a) { "$($siblingsAfter.a_filesystem), listing $($observed.listing)" } else { 'NOT BACK' }), X: $(if ($siblingsAfter.b) { "$($siblingsAfter.b_filesystem)" } else { 'NOT BACK' }). Raw partition checks $raw"
+        if ($listingSummary -and !$sameListing) { Say "W: comparison: $listingSummary" }
         if ($saidOfThem) { Say "the converter said: $saidOfThem" }
-        if (-not $siblingsKept) { $verdict.outcome = "$($verdict.outcome)-but-siblings-changed" }
+        $verdict.outcome = if ($verdict.siblings.kept) { $prior } else { "$prior-but-siblings-$($observed.result)" }
     }
     if ($Siblings) {
         if ($SiblingState) {
@@ -1394,12 +1725,37 @@ public static class SiblingRaw {
             $verdict.sibling_state = [ordered]@{ kind = $SiblingState; made = "$made" }
             Say "sibling state '$SiblingState': $made"
         }
-        $siblingsBefore = Invoke-Command -Session $session -ArgumentList $siblingRoot, 'before' -ScriptBlock $observeSiblings
+        $siblingsBefore = Invoke-Command -Session $session -ArgumentList $siblingRoot, 'before', $fixturePeers, $listingState -ScriptBlock $observeSiblings -ErrorAction Stop
+        $verdict.siblings = [ordered]@{ before = $siblingsBefore }
+        if ($siblingsBefore.a_listed) {
+            Copy-Item -FromSession $session -LiteralPath "$siblingRoot\sibling-a-before.jsonl" -Destination $records -ErrorAction Stop
+        }
+        $warnings = @(Invoke-Command -Session $session -ArgumentList $siblingLocks, $fixturePeers.protection.started_utc -ErrorAction Stop -ScriptBlock {
+            param($locks, $start)
+            . ([scriptblock]::Create($locks))
+            Read-SiblingSetupEvents $start
+        })
+        $verdict.source.sibling_protection.events = $warnings
+        if ($warnings | Where-Object on_sibling) {
+            $verdict.outcome = 'siblings-not-made'
+            throw "NTFS reported a write failure on X: in $($fixturePeers.image) during setup. See source.sibling_protection.events in verdict.json."
+        }
+        if ($siblingsBefore.a_listed -and !$siblingsBefore.a_settled) {
+            $verdict.outcome = 'siblings-not-made'
+            throw "W: in $($fixturePeers.image) did not settle before conversion after $($siblingsBefore.a_captures) captures. Missing Windows files [$($siblingsBefore.a_missing -join ', ')]. Empty or invalid Windows files [$($siblingsBefore.a_unpopulated -join ', ')]. See sibling-a-before.jsonl."
+        }
         if (-not ($siblingsBefore.a_listed -and $siblingsBefore.a_settled -and $siblingsBefore.b_write_protected -and $siblingsBefore.a_note -eq 'sibling W' -and $siblingsBefore.b_note -eq 'sibling X' -and $siblingsBefore.raw_sha256.efi -and $siblingsBefore.raw_sha256.x -and $siblingsBefore.raw_sha256.other)) {
             $verdict.outcome = 'siblings-not-made'; throw "the volumes beside the source could not be recorded: $($siblingsBefore | ConvertTo-Json -Compress -Depth 4)"
         }
-        $verdict.siblings = [ordered]@{ before = $siblingsBefore }
         Say "siblings before the run: W: $($siblingsBefore.a_filesystem), listed; X: $($siblingsBefore.b_filesystem), write-protected; SHA-256 of the EFI system partition $($siblingsBefore.raw_sha256.efi.Substring(0, 12)), of X: $($siblingsBefore.raw_sha256.x.Substring(0, 12)), of the other system's partition $($siblingsBefore.raw_sha256.other.Substring(0, 12))"
+    }
+    if ($NativeRefsControl) {
+        # Windows formatted this volume directly. Run the same use and
+        # sibling checks as a conversion, without invoking the converter.
+        $use = Invoke-UseTest $guestRoot
+        $verdict.outcome = if ($use.passed) { 'control-passed' } else { 'control-use-failed' }
+        if ($Siblings) { & $holdSiblings $null }
+        return
     }
     $verdict.source.windows_files_settled = $listed.settled; $verdict.source.search_indexer = $listed.indexer
     $verdict.source.baseline_captures = $listed.captures
@@ -1412,11 +1768,15 @@ public static class SiblingRaw {
     # folder with these converter arguments: as SYSTEM from a scheduled task,
     # or as the elevated administrator in a session of its own.
     function Start-Worker([string]$Root, [string[]]$Arguments, [string]$Task, [string[]]$Replies = @()) {
+        if ($workerState.pending) { throw "The previous worker at $($workerState.pending) has no confirmed exit" }
+        $workerState.pending = $Root
         # A run that is asked about its plain conversions as well asks twice.
         # $Replies, where given, are typed instead, in order.
         $answers = if ($Unattended) { 0 } elseif ($AcceptPlain) { 2 } else { 1 }
         Invoke-Command -Session $session -ArgumentList $Root, ($Arguments -join "`t"), (-not $Unattended), $answers, ($Replies -join "`t") -ScriptBlock {
             param($root, $joined, $answer, $answers, $replies)
+            if ((Test-Path -LiteralPath "$root\native-terminal.json") -or (Test-Path -LiteralPath "$root\worker-error.txt") -or
+                (Test-Path -LiteralPath "$root\native-process.json")) { throw "Existing worker records at $root" }
             $run = @{ arguments = @([string[]]$joined.Split("`t")); answer = [bool]$answer; answers = [int]$answers }
             if ($replies) { $run.replies = @([string[]]$replies.Split("`t")) }
             [IO.File]::WriteAllText("$root\run.json", ($run | ConvertTo-Json), [Text.UTF8Encoding]::new($false)) }
@@ -1512,7 +1872,7 @@ public static class SiblingRaw {
             if ($measureResources) {
                 $hostSample = Get-ScaleHostStorageSample $Root $backing.backing_files $backing.volumes | ConvertTo-Json -Depth 4 -Compress
                 try {
-                    [IO.File]::AppendAllText($hostStorageSamples, $hostSample + [Environment]::NewLine)
+                    Add-FixtureLogLine $hostStorageSamples $hostSample
                 } catch {
                     $script:KeepVolume = $true
                     throw "Recording host storage for $Root in $hostStorageSamples failed: $($_.Exception.GetBaseException().Message)"
@@ -1528,8 +1888,16 @@ public static class SiblingRaw {
                     } else { $false } }
                 if ($closed) { Say 'the converter''s downloads are done; the lab provider is stopped, so that the volume can be taken offline'; $script:cloudStopOnDownloads = $null }
             }
-            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources, $ReleaseTakenMemoryAfterSeconds -ScriptBlock {
-                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources, $releaseSeconds)
+            $state = Invoke-Command -Session $session -ArgumentList $Root, ([bool]$HoldAt -and -not $held), $(if ($stopped) { '' } else { $StopInPhase }), $turnOff, $TakeMemoryMB, $TakeMemoryAt, $measureResources, $ReleaseTakenMemoryAfterSeconds, $working -ScriptBlock {
+                param($root, $watchHold, $phase, $turnOff, $takeMB, $takeAt, $measureResources, $releaseSeconds, $workingRoot)
+                function Stop-FixtureConverter {
+                    $launch = Get-Content -LiteralPath "$root\native-process.json" -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $process = Get-Process -Id $launch.pid -ErrorAction Stop
+                    if ($process.ProcessName -ne 'ntfs2refs' -or $process.Path -ine (Join-Path $root 'ntfs2refs.exe')) {
+                        throw "Cannot bind process $($launch.pid) to the converter in $root for interruption"
+                    }
+                    Stop-Process -InputObject $process -Force -ErrorAction Stop
+                }
                 $ended = (Test-Path "$root\native-terminal.json") -or (Test-Path "$root\worker-error.txt")
                 $atHold = $false; $inPhase = $false; $shown = ''; $taken = $null
                 if ($takeMB -gt 0 -and -not $ended -and -not (Test-Path "$root\memory-taken.txt") -and (Test-Path "$root\stdout.log") -and
@@ -1564,7 +1932,7 @@ public static class SiblingRaw {
                                 $shown = [string](Get-Content -LiteralPath "$root\stdout.log" -Raw -Encoding UTF8)
                                 $inPhase = $true; break
                             }
-                            Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue | Stop-Process -Force
+                            Stop-FixtureConverter
                             $inPhase = $true; break
                         }
                         Start-Sleep -Milliseconds 100
@@ -1574,13 +1942,13 @@ public static class SiblingRaw {
                 if ($watchHold -and -not $ended -and (Test-Path "$root\stdout.log")) {
                     $atHold = [bool](Select-String -LiteralPath "$root\stdout.log" -SimpleMatch -Pattern '"kind":"lab-hold-v1"' -Quiet)
                     # The lab ends a process; it cannot cut power to the storage.
-                    if ($atHold) { Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue | Stop-Process -Force }
+                    if ($atHold) { Stop-FixtureConverter }
                 }
                 # A sample that cannot be taken is left out: the process may end, and
                 # the working files come and go, between the look and the reading.
                 $sample = { param($take) try { [long](& $take) } catch { 0L } }
                 $running = @(Get-Process -Name ntfs2refs -ErrorAction SilentlyContinue)
-                $workingRoot = if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }
+                # Count this attempt's working files only.
                 $workingBytes = & $sample { (Get-ChildItem -LiteralPath $workingRoot -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
                 $sampleLines = if ($measureResources -and $running.Count) {
                     $exe = Join-Path $root 'ntfs2refs.exe'
@@ -1628,7 +1996,7 @@ public static class SiblingRaw {
             foreach ($measure in 'peak_working_set', 'private_bytes', 'working_bytes') { if ($state.$measure -gt $usage[$measure]) { $usage[$measure] = $state.$measure } }
             if ($state.resource_jsonl) {
                 try {
-                    [IO.File]::AppendAllText($resourceSamples, $state.resource_jsonl + [Environment]::NewLine)
+                    Add-FixtureLogLine $resourceSamples $state.resource_jsonl
                 } catch {
                     throw "Recording process resources for $Root in $resourceSamples failed: $($_.Exception.GetBaseException().Message)"
                 }
@@ -1670,6 +2038,22 @@ public static class SiblingRaw {
                 break
             } elseif ($state.in_phase) { $stopped = $true; Say "the converter reported the phase '$StopInPhase' and was ended" }
         } until ($state.ended -or (Get-Date) -gt $deadline)
+        if (!$poweredOff -and !$state.ended) {
+            $verdict.outcome = 'converter-timed-out'
+            throw "The converter at $Root did not stop within $TimeoutMinutes minutes"
+        }
+        $observedExit = Invoke-Command -Session $session -ArgumentList $Root, $poweredOff -ErrorAction Stop -ScriptBlock {
+            param($dir, $restarted)
+            $receipt = [bool]$restarted
+            if (!$restarted -and (Test-Path -LiteralPath "$dir\native-terminal.json")) {
+                $end = Get-Content -LiteralPath "$dir\native-terminal.json" -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $receipt = ($end.native_exit -is [int] -or $end.native_exit -is [long]) -and
+                    (Test-Path -LiteralPath "$dir\native-process.json") -and !(Test-Path -LiteralPath "$dir\worker-error.txt")
+            }
+            $live = @(Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop)
+            [pscustomobject]@{ stopped = ($live.Count -eq 0); receipt = [bool]$receipt }
+        }
+        Confirm-FixtureWorkerExit $workerState $Root $observedExit
         [pscustomobject]@{ ended = [bool]$state.ended; held = $held; stopped = $stopped; powered_off = $poweredOff; back_seconds = $backSeconds }
     }
     # Waits until the control OS answers PowerShell Direct again after the VM
@@ -1831,6 +2215,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         foreach ($refusal in $checkRefusals) { Say ("check refusal: " + $refusal.Substring(0, [Math]::Min(400, $refusal.Length))) }
         foreach ($line in $verdict.check.takes) { Say "check: $($line.Trim())" }
         if ($checked.exit -notin 0, 3, 5, 7) { $verdict.outcome = 'check-failed'; throw "the check ended with exit $($checked.exit): $(($checked.text | Select-Object -Last 3) -join ' / ')" }
+        if ($markRoot -and $checked.exit -eq 0 -and !($checked.text -match 'The converter does not set the mark on the new volume')) {
+            $verdict.outcome = 'check-failed'
+            throw "--check omitted the case mark warning for the marked NTFS root on V:\ in $Name"
+        }
         # Exit 7: nothing refused, and a list of objects to make plain files, with its checksum.
         $plainSha = [string]($checked.text | ForEach-Object { if ($_ -match '--accept-plain ([0-9a-f]{64})') { $Matches[1] } } | Select-Object -Last 1)
         if ($plainSha) { $verdict.check.plain_list_sha256 = $plainSha; Say "check: a list of objects to make plain files, sha256 $plainSha" }
@@ -2941,6 +3329,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             Say "case-sensitive marks: $($compared.marks_before) listed before, $($compared.marks_after) after; $(if ($marksLeft) { "the run said it does not set them; $($compared.marks_left) counted as not carried" } else { 'the run carries them over' })"
             if ($listing -eq 'identical' -and $marksLeft -and ($compared.marks_after -ne 0 -or $compared.marks_left -ne $compared.marks_before)) { $listing = 'differs' }
             if ($listing -eq 'identical' -and -not $marksLeft -and $compared.marks_after -ne $compared.marks_before) { $listing = 'differs' }
+            if ($markRoot -and !$marksLeft) { $listing = 'differs'; Say 'Missing conversion warning for the marked NTFS root on V:\' }
         }
         if ($converted -and $compared.stage -eq 'compare') {
             # Objects made plain files: the content verdict has to pass for
@@ -3060,10 +3449,12 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         elseif ($verdict.outcome -in 'preparation-cancelled', 'preparation-cancelled-after-power-off', 'restart-refused-then-cancelled') { $verdict.outcome = "$($verdict.outcome)-without-naming-what-is-left" }
     }
     $reviewRecovery = $Review -and ($InterruptAt -or $reviewStopped)
-    if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -eq 'rolled-back')) {
+    if ($reviewRecovery -or ($InterruptAt -and $verdict.outcome -in 'rolled-back', 'resumed')) {
         # Keep the recovery's own result as well as the independent listing.
         # A review rollback must report the frozen-source fingerprint check.
-        $recordsLine = & $said '^Recovery completed\. Records: (.+)$'
+        # Redirected input does not echo the answer or its newline. Require
+        # the exact optional prompt and the output shape drive_resource uses.
+        $recordsLine = & $said '^(?:Proceed with this resource-profile recovery\? \[y/N\] )?Recovery completed\. Records: ([a-z]:\\ntfs2refs-recovery-[0-9a-f]{32})\s*$'
         $result = $null
         if ($recordsLine) {
             # (A record that cannot be read is one that does not say it: the outcome set above must not stand on an error here.)
@@ -3076,7 +3467,17 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $verified = if ($parsed -and $parsed.PSObject.Properties['source_fingerprint_verified'] -and
             $parsed.source_fingerprint_verified -is [bool]) { $parsed.source_fingerprint_verified } else { $null }
         $verdict.recovery_result = [ordered]@{ records = "$recordsLine"; direction = $(if ($parsed -and $parsed.PSObject.Properties['direction']) { "$($parsed.direction)" } else { $null }); source_fingerprint_verified = $verified }
-        Say "the recovery's own record: direction $($verdict.recovery_result.direction); source fingerprint verified: $(if ($null -eq $verified) { 'not said' } else { $verified })"
+        $direction = $verdict.recovery_result.direction
+        if ($direction) {
+            Say "the recovery's own record gives direction $direction"
+            if ($null -ne $verified) { Say "the recovery reports source_fingerprint_verified=$verified" }
+            if (($verdict.outcome -eq 'resumed' -and $direction -ne 'resume') -or
+                ($verdict.outcome -eq 'rolled-back' -and $direction -ne 'rollback')) {
+                $verdict.outcome = 'recovery-direction-disagrees'
+            }
+        } else {
+            Say "no recovery direction was available from the recovery record"
+        }
         if ($reviewRecovery -and $verdict.outcome -eq 'rolled-back' -and $verified -ne $true) {
             $verdict.outcome = 'rolled-back-without-the-fingerprint-check'
         }
@@ -3207,6 +3608,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $verdict.outcome = "$conversionOutcome-but-use-failed"
         $use = Invoke-UseTest $guestRoot
         if ($use.passed) { $verdict.outcome = $conversionOutcome }
+        if ($Siblings) { & $holdSiblings $null -AfterUse }
     }
     if ($ReleaseTakenMemoryAfterSeconds -gt 0 -and $verdict.outcome -in 'converted','resumed','rolled-back' -and
         (!$verdict.Contains('memory_taken') -or !$verdict.Contains('memory_returned_utc'))) {
@@ -3214,8 +3616,16 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
     }
 } catch {
     $verdict.error = "$($_.Exception.Message)"
+    if ($verdict.outcome -eq 'harness-error') { $KeepVolume = $true }
     Say "error: $($_.Exception.Message)"
 } finally {
+    if ($workerState.pending) {
+        $verdict.cleanup_ok = $false
+        $verdict.cleanup_deferred_for_worker = $workerState.pending
+        Save-Verdict
+        if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue }
+        throw "Unconfirmed worker at $($workerState.pending). Leaving its disk, working files and providers alone. $($verdict['error'])"
+    }
     if ($worker) { Remove-PSSession $worker -ErrorAction SilentlyContinue }
     if ($originalScratchDacl) {
         try {
@@ -3260,8 +3670,13 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     if (!$mounted.partition -or !$integrityBeforeVolumes -or $mounted.partition.Guid -ne $integrityBeforeVolumes.partition) {
                         throw 'The mounted fixture partition differs from the original'
                     }
-                    $detach = Invoke-IntegrityFixtureDetach -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber
+                    . "$PSScriptRoot\AcceptanceDetach.ps1"
+                    $detach = Invoke-AcceptanceDetach -Session $session -Name $Name -Partition $mounted.partition.Guid -DiskNumber $mounted.partition.DiskNumber -AfterUse
                     $integrityDetached = $detach.verified_detached -eq $true
+                    if (!$integrityDetached -or $detach.failure -or $detach.event_error -or $detach.event_reads -ne 2 -or
+                        $detach.locked_and_dismounted -isnot [bool] -or !$detach.locked_and_dismounted) {
+                        throw "Unverified fixture removal for $Name on disk $($mounted.partition.DiskNumber). $($detach.failure) $($detach.event_error)"
+                    }
                 } catch {
                     $verdict.integrity_detach_error = "$_"
                     $verdict.outcome = 'integrity-detach-incomplete'
@@ -3280,7 +3695,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 }
             }
             if ($verdict.outcome -notin 'converted', 'control-passed') {
-                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage
+                Save-IntegrityFailure -Session $session -Name $Name -GuestRoot $attemptGuestRoot -Output $integrityStorage -WorkingDirectory $privateScratch
             }
         } catch {
             $verdict.integrity_error = "$_"
@@ -3358,48 +3773,123 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
             Say "projfs provider: $($stopped -join '; ')"
         }
+        # A successful conversion or recovery ends with the disk attached.
+        # On a guest GPT disk close the tested partition and keep the
+        # detach evidence before allowing deletion. The integrity gate
+        # already verified its own detach after reboot.
+        $afterUse = ($Acceptance -or $NativeRefsControl) -and $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and
+            $verdict['acceptance'].passed
+        $afterConversion = $verdict.outcome -eq 'converted' -and $verdict['manifest'].result -eq 'identical'
+        $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
+            $verdict['manifest'].result -eq 'identical'
+        $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back','control-passed' -and
+            $verdict['siblings'].kept -and ($NativeRefsControl -or $verdict['manifest'].result -eq 'identical')
+        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
+            !$WorkingMbr -and ($afterConversion -or $afterUse -or $afterRecovery -or $afterSiblings)) {
+            try {
+                . "$PSScriptRoot\AcceptanceDetach.ps1"
+                $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
+                if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
+                $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
+                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
+                $integrityDetached = $true
+                $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
+                    filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
+                Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json."
+            } catch {
+                $verdict.acceptance_detach = @{ verified = $false; error = "$_" }
+                $verdict.outcome = 'acceptance-detach-failed'
+                $KeepVolume = $true
+                Say "fixture detach failed, keeping the backing file: $_"
+            }
+        }
         if (-not $KeepVolume) {
-            Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $privateScratch, $integrityDetached -ErrorAction Stop -ScriptBlock {
-                param($root, $name, $privateScratch, $integrityDetached)
-                foreach ($file in "S:\datalab\$name.vhdx", "S:\datalab\$name.vhd") {
-                    if (Test-Path -LiteralPath $file) {
-                        if ($integrityDetached -and $file -ieq "S:\datalab\$name.vhdx") {
-                            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
-                            if (Test-Path -LiteralPath $file) { throw "Detached fixture backing file remains at $file" }
-                            continue
+            $guestContainer = if (!$hostDisk) { $container }
+            $cancelled = if ($PowerOffDuringPreparation -and $guestContainer -eq 'vhdx' -and !$WorkingMbr -and !$SourceMbr) {
+                Get-CancelledFixtureShadow $verdict $privateScratch $fixturePartition
+            }
+            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled -ErrorAction Stop -ScriptBlock {
+                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled)
+                if (Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) {
+                    throw "A converter is running. Refusing to clean up $name."
+                }
+                function Confirm-CancelledShadow([string]$file, $proof, [string]$queryError) {
+                    # A power cut can leave a shadow that Windows will not
+                    # open as a disk. Require an exclusive file handle and
+                    # prove that the only attached image is the NTFS source.
+                    $hold = [IO.File]::Open($file, 'Open', 'Read', 'None')
+                    try {
+                        $disks = @(Get-Disk -ErrorAction Stop | Where-Object BusType -eq 'File Backed Virtual')
+                        $source = @(Get-DiskImage -ImagePath $proof.source -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+                        $part = Get-Partition -DriveLetter V -ErrorAction Stop
+                        if ($disks.Count -ne 1 -or $source.Count -ne 1 -or $source[0].IsSystem -or $source[0].IsBoot -or
+                            !$source[0].UniqueId -or $source[0].Number -ne $proof.disk -or $disks[0].Number -ne $proof.disk -or
+                            $source[0].UniqueId -cne $disks[0].UniqueId -or $disks[0].Location -ine $proof.source -or
+                            $part.DiskNumber -ne $proof.disk -or [guid]$part.Guid -ne [guid]$proof.partition -or
+                            ($part | Get-Volume -ErrorAction Stop).FileSystem -ne 'NTFS') {
+                            throw 'Cannot establish the unique attached NTFS fixture'
                         }
-                        Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$file`"`r`ndetach vdisk") -Encoding ASCII
-                        $null = & diskpart.exe /s "$root\detach.txt" 2>&1
-                        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+                        [pscustomobject]@{ image = $file; query_error = $queryError; exclusive_read = $true
+                            only_attached_image = $proof.source; disk = $proof.disk; partition = $proof.partition }
+                    } finally { $hold.Dispose() }
+                }
+                function Close-DataFixtureFile([string]$file, [bool]$alreadyDetached) {
+                    if ((Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Redirected fixture image $file"
+                    }
+                    $phase = 'querying the attachment'
+                    try {
+                        if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) {
+                            if ($alreadyDetached) { throw "Previously detached fixture was mounted again at $file" }
+                            $phase = 'detaching'
+                            Dismount-DiskImage -ImagePath $file -ErrorAction Stop | Out-Null
+                        }
+                        $phase = 'verifying detach'
+                        if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) { throw "Still attached at $file" }
+                    } catch {
+                        $detail = "Windows reported an error while $phase for $file during cleanup of $name. $($_.Exception.Message.Trim()) ($($_.FullyQualifiedErrorId))"
+                        if ($phase -eq 'querying the attachment' -and !$alreadyDetached -and $cancelled -and
+                            $file -ieq $cancelled.shadow -and $_.FullyQualifiedErrorId -eq 'HRESULT 0x80070005,Get-DiskImage') {
+                            try { Confirm-CancelledShadow $file $cancelled $detail; return }
+                            catch { throw "$detail Independent detach check failed. $($_.Exception.GetBaseException().Message)" }
+                        }
+                        throw $detail
                     }
                 }
-                # The run's working files: a shadow as large as the volume.
-                $runs = if ($privateScratch) {
+                function Remove-DataFixtureFile([string]$leaf, [bool]$alreadyDetached) {
+                    $file = Join-Path 'S:\datalab' $leaf
+                    if ((Split-Path -Parent ([IO.Path]::GetFullPath($file))) -ine 'S:\datalab' -or
+                        (Get-Item -LiteralPath 'S:\datalab' -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Unexpected fixture image path $file"
+                    }
+                    if (Test-Path -LiteralPath $file) {
+                        Close-DataFixtureFile $file $alreadyDetached
+                        Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                        if (Test-Path -LiteralPath $file) { throw "Detached fixture backing file remains at $file" }
+                    }
+                }
+                if ($privateScratch) {
+                    $parent = if ($workingMbr) { 'M:\runs' } else { 'S:\datalab\runs' }
                     $directory = Get-Item -LiteralPath $privateScratch -ErrorAction Stop
-                    $base = Get-Item -LiteralPath 'S:\datalab\runs' -ErrorAction Stop
-                    if ($directory.Parent.FullName -ine $base.FullName -or $directory.Name -notmatch '^efs-acl-[0-9a-f]{32}$' -or
+                    $base = Get-Item -LiteralPath $parent -ErrorAction Stop
+                    if ($directory.Parent.FullName -ine $base.FullName -or $directory.Name -notmatch '^(job|efs-acl)-[0-9a-f]{32}$' -or
                         (($directory.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint) -or
                         @(Get-ChildItem -LiteralPath $directory.FullName -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop).Count) {
-                        throw 'Unexpected private scratch cleanup directory'
+                        throw "Unexpected private scratch cleanup directory $privateScratch"
                     }
-                    $directory
-                } else {
-                    Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath 'M:\runs') { 'M:\runs' } else { 'S:\datalab\runs' }) -Directory -ErrorAction SilentlyContinue
-                }
-                $runs | ForEach-Object {
-                    Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter '*.vhdx' -ErrorAction SilentlyContinue | ForEach-Object {
-                        Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$($_.FullName)`"`r`ndetach vdisk") -Encoding ASCII
-                        $null = & diskpart.exe /s "$root\detach.txt" 2>&1
+                    foreach ($image in @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse -Filter '*.vhdx' -ErrorAction Stop)) {
+                        Close-DataFixtureFile $image.FullName $false
                     }
-                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction $(if ($privateScratch) { 'Stop' } else { 'SilentlyContinue' })
+                    Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop
+                    if (Test-Path -LiteralPath $privateScratch) { throw "Working files remain in $privateScratch" }
                 }
-                # The MBR working disk of -WorkingMbr, after what it held.
-                $work = "S:\datalab\$name-work.vhdx"
-                if (Test-Path -LiteralPath $work) {
-                    Set-Content -LiteralPath "$root\detach.txt" -Value ("select vdisk file=`"$work`"`r`ndetach vdisk") -Encoding ASCII
-                    $null = & diskpart.exe /s "$root\detach.txt" 2>&1
-                    Remove-Item -LiteralPath $work -Force -ErrorAction SilentlyContinue
-                }
+                if ($container -in 'vhdx','vhd') { Remove-DataFixtureFile "$name.$container" $integrityDetached }
+                if ($workingMbr) { Remove-DataFixtureFile "$name-work.vhdx" $false }
+            }
+            if ($cleanupEvidence) {
+                $verdict.cancelled_shadow_detach = $cleanupEvidence | Select-Object image,query_error,exclusive_read,only_attached_image,disk,partition
+                Say "$($cleanupEvidence.query_error) Verified the cancelled working image by exclusive read and disk inventory."
             }
             if ($hostDisk) {
                 Get-VMHardDiskDrive -VM $vm | Where-Object Path -EQ $hostDisk | Remove-VMHardDiskDrive
@@ -3407,7 +3897,11 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
         } elseif ($hostDisk) { Say "kept: the 4Kn disk stays attached to the VM ($hostDisk)" }
         $verdict.cleanup_ok = -not $KeepVolume -and -not $verdict['scratch_dacl_restore_error']
-    } catch { $verdict.cleanup_ok = $false; Say "cleanup failed: $($_.Exception.Message)" }
+    } catch {
+        $verdict.cleanup_ok = $false
+        $verdict.cleanup_error = $_.Exception.Message
+        Say "cleanup failed: $($verdict.cleanup_error)"
+    }
     if ($lfs2) {
         # NtfsDisableLfsDowngrade as it was before the attempt, as the attempt noted it.
         if (-not $verdict.Contains('lfs2')) { $verdict.lfs2 = [ordered]@{} }

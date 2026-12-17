@@ -36,10 +36,8 @@ enum ObservedMarkerState {
 /// What a pass over every byte of the journal asks the file for at once:
 /// what a conversion hashes the same body with (`bulk_digest::hash_next`).
 const SCAN_WINDOW: usize = 4 * BUFFER;
-/// What a pass over the descriptors alone asks the file for at once where
-/// they follow each other closely (no more than 8 KiB between two, see
-/// [`InOrder`]): hundreds of the rows that store nothing. A fraction of the
-/// megabytes every observation of a journal leases for its buffers.
+/// Initial window of a descriptor-only pass. The reader can expand it
+/// when several consecutive descriptors lie close together.
 const DESCRIPTOR_WINDOW: usize = 4 * 1024;
 /// The mean distance between two rows below which a pass over the
 /// descriptors alone reads through the payloads between them: a request
@@ -57,36 +55,43 @@ const DENSE_STRIDE: u64 = 4 * 1024;
 /// [`InOrder`] passes over an eighth of it, eight rows' worth, without
 /// giving up the window: one request for dozens of descriptors where a
 /// 4 KiB window took one for each row with more than 512 bytes stored (a
-/// scan of 0.45 GiB took 46 s). Where they are far apart, each descriptor
-/// comes with a request of its own, as before. The window is paid for by
+/// scan of 0.45 GiB took 46 s). On a sparse journal, the reader adapts to
+/// local runs and still reads isolated descriptors individually. Paid by
 /// the scan's own lease (`12 * BUFFER`), which a descriptor pass uses little
 /// else of: it hashes no payload.
-fn descriptor_window(ticket: &SelectedTicket) -> usize {
+fn descriptor_reader(ticket: &SelectedTicket, position: u64) -> InOrder {
     let stride = ticket.journal_length / u64::from(ticket.range_count.max(1));
     if stride > DENSE_STRIDE {
-        return DESCRIPTOR_WINDOW;
+        return InOrder::mixed_descriptors(position, ticket.journal_length);
     }
-    usize::try_from(stride.saturating_mul(64))
+    let size = usize::try_from(stride.saturating_mul(64))
         .unwrap_or(SCAN_WINDOW)
         .next_power_of_two()
-        .clamp(DESCRIPTOR_WINDOW, SCAN_WINDOW)
+        .clamp(DESCRIPTOR_WINDOW, SCAN_WINDOW);
+    InOrder::through(vec![0; size], position, ticket.journal_length)
 }
 
 /// The window a pass over every byte of the journal reads it through
 /// ([`InOrder`]), and the lease that pays for it. A window only buys speed,
-/// so it is spare memory: where the ledger has none to spare, or Windows no
+/// so it uses spare memory in steps down to 64 KiB. Where there is none, or Windows no
 /// memory, the window is empty, and the pass reads each descriptor and each
 /// payload with a request of its own, as every pass did before there were
 /// windows. The lease is the caller's to drop when its pass is over.
 fn scan_window(group: &ArtifactGroupPermit) -> (Vec<u8>, Option<ArenaRamLease>) {
-    let Ok(lease) = group.arena().reserve_spare_ram(SCAN_WINDOW as u64) else {
+    const UNIT: usize = 64 * 1024;
+    let Some((lease, units)) =
+        group
+            .arena()
+            .reserve_spare_units(0, UNIT as u64, SCAN_WINDOW / UNIT, 1)
+    else {
         return (Vec::new(), None);
     };
+    let size = units * UNIT;
     let mut window = Vec::new();
-    if window.try_reserve_exact(SCAN_WINDOW).is_err() {
+    if window.try_reserve_exact(size).is_err() {
         return (Vec::new(), None);
     }
-    window.resize(SCAN_WINDOW, 0);
+    window.resize(size, 0);
     (window, Some(lease))
 }
 
@@ -773,12 +778,15 @@ impl<'a> JournalObservation<'a> {
         // those that follow it closely with it. Where the pass is in the
         // file is counted by the reader, which is what the positions below
         // are held to: the file is not asked after every payload.
-        let (window, spare_window) = if descriptors_only {
-            (vec![0u8; descriptor_window(ticket)], None)
+        let (mut reader, spare_window) = if descriptors_only {
+            (descriptor_reader(ticket, position), None)
         } else {
-            scan_window(group)
+            let (window, lease) = scan_window(group);
+            (
+                InOrder::through(window, position, ticket.journal_length),
+                lease,
+            )
         };
-        let mut reader = InOrder::through(window, position, ticket.journal_length);
         let mut row_digests = RowDigests::new(algorithm, !descriptors_only);
         let rows = (|| -> Result<()> {
             for _ in 0..ticket.range_count {
@@ -1089,11 +1097,7 @@ impl<'a> JournalObservation<'a> {
         // Each descriptor is read where the index says it lies, as before.
         // Descriptors with little or nothing stored between them come with
         // one request for many of them, and the others with one each.
-        let mut reader = InOrder::through(
-            vec![0u8; DESCRIPTOR_WINDOW],
-            expected_descriptor,
-            self.ticket.journal_length,
-        );
+        let mut reader = descriptor_reader(self.ticket, expected_descriptor);
         for ordinal in 0..self.ticket.range_count {
             let item = self.index.row(u64::from(ordinal))?;
             let (offset, length, descriptor, flags) =

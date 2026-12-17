@@ -420,7 +420,7 @@ pub(super) struct Placement {
     pub mapping_page_proof: crate::retrieval_paging::Proof,
     pub destination_bitmap: DestinationWindows,
     #[serde(skip)]
-    _resource_memory: Option<Box<dyn super::report_memory::ReportMemoryLease>>,
+    _resource_memory: Option<resource::MoveMemory>,
 }
 
 /// A resource move's proof: every field as JSON except the mapping after the
@@ -435,7 +435,7 @@ pub(super) struct Placement {
 pub(super) struct ResourceMoveValue {
     value: serde_json::Value,
     mapping_after: Vec<u8>,
-    _memory: Box<dyn super::report_memory::ReportMemoryLease>,
+    _memory: resource::MoveMemory,
 }
 const MAPPING_AFTER: &str = "mapping_after";
 impl std::ops::Deref for ResourceMoveValue {
@@ -477,8 +477,8 @@ impl Placement {
         if self._resource_memory.is_none() {
             return Err(invalid("actual prepaid resource proof owner absent"));
         }
-        // This same guard was acquired before FSCTL_MOVE_FILE and covers
-        // native capture, the raw map, and the JSON serialization workspace.
+        // Native capture, the raw map and the serialization workspace
+        // stay paid by the initial guard and all page-growth leases.
         let mapping_after = mem::take(&mut self.mapping_after);
         let mut value = serde_json::to_value(&self).map_err(io::Error::other)?;
         if value
@@ -550,6 +550,20 @@ impl std::ops::Deref for PrivatePlaceholder {
 const STATE_RECORD_VERSION: u8 = 1;
 
 impl PlaceholderState {
+    /// No complete target cluster, no tracked pieces and no possible
+    /// valid-data advancement. The initial live tracking pass has already
+    /// opened this exact stream. A recovered or failed state always goes
+    /// through the original live checks.
+    pub(super) fn no_prefix_work(&self) -> bool {
+        self.initial_mapping_tracked
+            && !self.recovered_origin
+            && !self.poisoned
+            && self.bytes < crate::target_cluster::bytes()
+            && self.placed.is_empty()
+            && !self.valid_data_submitted
+            && self.valid_prefix == 0
+            && self.move_submissions == 0
+    }
     fn fresh_for_resource(&self) -> bool {
         self.resource.is_none()
             && !self.poisoned
@@ -1511,7 +1525,7 @@ impl PrivatePlaceholder {
             clusters,
             self.state.partition / crate::target_cluster::bytes(),
         )?;
-        let resource_memory = self
+        let mut resource_memory = self
             .resource
             .as_ref()
             .map(|r| {
@@ -1521,6 +1535,9 @@ impl PrivatePlaceholder {
                     self.state.placed.len(),
                     !fast_skip_bitmap,
                 )
+                .map_err(|error| io::Error::new(error.kind(),format!(
+                    "reserving private ReFS placement workspace for {}, {clusters} clusters from VCN {starting_vcn} to LCN {destination_lcn}: {error}",
+                    self.state.path)))
             })
             .transpose()?;
         let max_submissions = self
@@ -1618,12 +1635,25 @@ impl PrivatePlaceholder {
             starting_lcn: destination_lcn,
             clusters: u64::from(clusters),
         };
-        let capture_destination_windows =
+        let mut capture_destination_windows =
             |move_error: Option<&io::Error>| -> io::Result<DestinationWindows> {
-                let legacy = bitmap_window_native::capture(volume, request, &[0; 8], limits)?;
+                let mut fund = |bytes: usize| -> io::Result<()> {
+                    if let Some(resource) = self.state.resource.as_ref() {
+                        let memory = resource_memory
+                            .as_mut()
+                            .ok_or_else(|| invalid("move lost its destination bitmap lease"))?;
+                        resource.fund_bitmap(memory,bytes).map_err(|e|io::Error::new(e.kind(),
+                            format!("reserving destination bitmap for {}, VCN {starting_vcn} to LCN {destination_lcn} ({clusters} clusters, {bytes} bitmap bytes): {e}",self.state.path)))?;
+                    }
+                    Ok(())
+                };
+                let legacy = bitmap_window_native::capture_accounted(
+                    volume, request, &[0; 8], limits, &mut fund,
+                )?;
                 let mut ex = [0u8; 16];
                 ex[8] = 1;
-                let metadata = bitmap_window_native::capture(volume, request, &ex, limits)?;
+                let metadata =
+                    bitmap_window_native::capture_accounted(volume, request, &ex, limits, fund)?;
                 if legacy.request() != request
                     || metadata.request() != request
                     || legacy.proof().declared_volume_clusters != request.volume_clusters
@@ -2282,7 +2312,7 @@ pub(in crate::shadow_native) mod proof_samples {
                 legacy: window(lcn, u64::from(clusters), 8),
                 metadata: window(lcn, u64::from(clusters), 16),
             },
-            _resource_memory: Some(payer.reserve(1).unwrap()),
+            _resource_memory: Some(resource::MoveMemory::test(payer.reserve(1).unwrap())),
         }
     }
 
@@ -2449,6 +2479,46 @@ mod reopen_route_tests {
     };
 
     const ROOT: &str = r"\\?\Volume{48d9b640-aafd-45d9-b372-3894df444011}";
+
+    #[test]
+    fn only_a_clean_tracked_short_stream_has_no_prefix_work() {
+        let mut state = PlaceholderState {
+            path: "placeholder".into(),
+            bytes: crate::target_cluster::bytes() - 1,
+            partition: 1 << 30,
+            placed: vec![],
+            valid_data_submitted: false,
+            valid_prefix: 0,
+            materialized_bytes: 0,
+            readback_bytes: 0,
+            verification_read_bytes: 0,
+            poisoned: false,
+            move_submissions: 0,
+            initial_mapping_tracked: false,
+            retrieval_extents: 0,
+            retire_identity: None,
+            resource: None,
+            recovered_origin: false,
+            identity: [1; 24],
+            access: 0,
+            flags: 0,
+        };
+        assert!(!state.no_prefix_work());
+        state.initial_mapping_tracked = true;
+        assert!(state.no_prefix_work());
+        state.bytes += 1;
+        assert!(!state.no_prefix_work());
+        state.bytes = 0;
+        assert!(state.no_prefix_work());
+        state.recovered_origin = true;
+        assert!(!state.no_prefix_work());
+        state.recovered_origin = false;
+        state.placed.push((0, 0, 1));
+        assert!(!state.no_prefix_work());
+        state.placed.clear();
+        state.poison();
+        assert!(!state.no_prefix_work());
+    }
 
     #[test]
     fn a_carrier_is_opened_again_by_its_path_and_other_streams_as_before() {

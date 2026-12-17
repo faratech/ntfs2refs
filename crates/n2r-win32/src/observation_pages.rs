@@ -12,7 +12,9 @@ use std::{
     path::Path,
 };
 
+mod directory;
 pub(crate) mod memory;
+use directory::RowDirectory;
 
 const PURPOSE: [u8; 8] = *b"N2RNAT01";
 const INDEX_BYTES: u64 = 24;
@@ -751,7 +753,7 @@ impl Write for ChunkSink<'_> {
         Ok(())
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RowIndex {
     first: u64,
     records: u64,
@@ -839,8 +841,8 @@ pub struct PagedNativeObservation {
     // per-file row remain the original authenticated historical evidence.
     refreshed_header: Option<Report>,
     header_wire_bytes: u64,
-    files: Vec<RowIndex>,
-    namespace: Vec<RowIndex>,
+    files: RowDirectory,
+    namespace: RowDirectory,
     budget: NativeObservationBudget,
     total_bytes: u64,
     sha256: String,
@@ -985,12 +987,18 @@ impl PagedNativeObservation {
                 "native header count changed before index allocation",
             )?;
         }
-        let mut files = Vec::new();
-        let mut namespace = Vec::new();
-        files.try_reserve_exact(count).map_err(io::Error::other)?;
-        namespace
-            .try_reserve_exact(count)
-            .map_err(io::Error::other)?;
+        let mut files = RowDirectory::new(
+            count,
+            reader.len(),
+            budget.max_row_bytes,
+            budget.chunk_bytes(),
+        )?;
+        let mut namespace = RowDirectory::new(
+            count,
+            reader.len(),
+            directory_row_limit(budget).min(budget.max_total_row_bytes),
+            budget.chunk_bytes(),
+        )?;
         let mut header_index = None;
         let mut at = 0;
         let mut total = 0;
@@ -1027,7 +1035,7 @@ impl PagedNativeObservation {
                 chunk == 0
                     && match phase {
                         0 => {
-                            namespace.is_empty()
+                            namespace.len() == 0
                                 && header_index.is_none()
                                 && ordinal == files.len() as u64
                                 && files.len() < count
@@ -1153,8 +1161,8 @@ impl PagedNativeObservation {
                 index.records |= RowIndex::REPEATED;
             }
             match phase {
-                0 => files.push(index),
-                1 => namespace.push(index),
+                0 => files.push(index)?,
+                1 => namespace.push(index)?,
                 _ => {
                     header_index = Some(index);
                     require(at == reader.len(), "native observation has trailing rows")?;
@@ -1263,7 +1271,7 @@ impl PagedNativeObservation {
         Ok(result)
     }
     fn file_row(&self, i: usize) -> io::Result<FileRow> {
-        let row = *self
+        let row = self
             .files
             .get(i)
             .ok_or_else(|| io::Error::other("native observation index outside domain"))?;
@@ -1284,7 +1292,10 @@ impl PagedNativeObservation {
         row: RowIndex,
     ) -> io::Result<(NamespaceFile, Option<DirectoryQueries<'_>>)> {
         let preceding = if i == 0 {
-            self.files.last()
+            self.files
+                .len()
+                .checked_sub(1)
+                .and_then(|at| self.files.get(at))
         } else {
             self.namespace.get(i - 1)
         }
@@ -1488,11 +1499,11 @@ impl NativeObservationDomain for PagedNativeObservation {
         self.namespace.len()
     }
     fn row_view(&self, i: usize) -> io::Result<NativeObservationRow<'_>> {
-        let file_index = *self
+        let file_index = self
             .files
             .get(i)
             .ok_or_else(|| io::Error::other("native row ordinal outside domain"))?;
-        let namespace_index = *self
+        let namespace_index = self
             .namespace
             .get(i)
             .ok_or_else(|| io::Error::other("native namespace ordinal outside domain"))?;
@@ -1527,7 +1538,7 @@ impl NativeObservationDomain for PagedNativeObservation {
         Ok(Cow::Owned(self.file_row(i)?.logical))
     }
     fn namespace_file(&self, i: usize) -> io::Result<Cow<'_, NamespaceFile>> {
-        let row = *self
+        let row = self
             .namespace
             .get(i)
             .ok_or_else(|| io::Error::other("namespace index outside domain"))?;

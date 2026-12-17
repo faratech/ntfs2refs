@@ -1,10 +1,44 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
+& "$PSScriptRoot/Test-SoakFixture.ps1"
+& "$PSScriptRoot/../../lab/Test-WindowsAcceptance.ps1"
 . "$PSScriptRoot\NativeRegressionCases.ps1"
 . "$PSScriptRoot/../../lab/QualificationInterruption.ps1"
+. "$PSScriptRoot/../../lab/BootObservation.ps1"
 . "$PSScriptRoot/SeededSoakPlan.ps1"
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/../../lab/ReleaseArchiveDocuments.ps1"
+
+# Exercise the runner's own settling policy. Seed 315781002 left a
+# zero-length settings file in a three-entry inventory on hosted x64.
+$svi = '{"path":"\\System Volume Information","directory":true}'
+$database = '{"path":"\\System Volume Information\\MountPointManagerRemoteDatabase","directory":false,"bytes":64}'
+$emptyWp = '{"path":"\\System Volume Information\\WPSettings.dat","directory":false,"bytes":0}'
+$fullWp = '{"path":"\\System Volume Information\\WPSettings.dat","directory":false,"bytes":12}'
+$emptySvi = @($svi,$database,$emptyWp)
+$readySvi = @($svi,$database,$fullWp)
+$writing = Get-SoakBaselineState $emptySvi $true 22 22 1 $false $null $false
+$retry = Get-SoakBaselineState $emptySvi $true 60 60 1 $true $writing.current $false
+$timedOut = Get-SoakBaselineState $emptySvi $true 151 90 2 $true $retry.current $false
+$lost = Get-SoakBaselineState @($svi,$database) $true 151 91 2 $true $null $false
+$mustWait = Get-SoakBaselineState @($svi,$fullWp) $true 30 30 1 $true $null $false
+$first = Get-SoakBaselineState $readySvi $true 64 2 2 $true $null $false
+$second = Get-SoakBaselineState $readySvi $true 66 4 2 $true $first.current $false
+$changed = Get-SoakBaselineState @($svi,$database,$fullWp.Replace('12','16')) $true 66 4 2 $true $first.current $false
+if (!$writing.seen -or $writing.bytes -ne 0 -or $writing.action -ne 'wait' -or $retry.action -ne 'remount' -or
+    $timedOut.action -ne 'timeout' -or $lost.action -ne 'timeout' -or $mustWait.initialized -or
+    $first.action -ne 'wait' -or $second.action -ne 'ready' -or $changed.action -eq 'ready') {
+    throw 'A missing, empty or changing Windows settings record cannot establish the hosted baseline'
+}
+$neverMade = Get-SoakBaselineState @($svi) $false 46 2 3 $false $null $false
+$neverMadeAgain = Get-SoakBaselineState @($svi) $false 49 5 3 $false $neverMade.current $false
+$long = Get-SoakBaselineState $readySvi $true 175 175 1 $false $null $false
+$confirmed = Get-SoakBaselineState $readySvi $true 351 351 1 $true $long.current $true
+$failed = Get-SoakBaselineState $emptySvi $true 351 351 1 $true $long.current $true
+if ($neverMade.action -ne 'wait' -or $neverMadeAgain.action -ne 'ready' -or
+    $long.action -ne 'confirm' -or $confirmed.action -ne 'ready' -or $failed.action -ne 'timeout') {
+    throw 'Hosted baseline requires two consistent initialized inventories, including slow captures'
+}
 
 $decideListing = [scriptblock]::Create((Get-Content -LiteralPath "$PSScriptRoot/../../lab/guest/Get-FixtureListingState.ps1" -Raw))
 $requiredFiles = @('WPSettings.dat', 'IndexerVolumeGuid')
@@ -126,6 +160,23 @@ function Test-ReleaseArchive([string]$Qualification) {
     }
 
     Check-Archive
+    # A link may work in the checkout yet lead nowhere in the published ZIP.
+    # Resolve local Markdown targets relative to the document in the package.
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        foreach ($entry in $zip.Entries | Where-Object FullName -like '*.md') {
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $directory = Split-Path -Parent (Join-Path $stage $entry.FullName)
+            foreach ($link in [regex]::Matches($text, '\]\(([^#\s)]+)')) {
+                $target = $link.Groups[1].Value
+                if ($target -match '://|^mailto:') { continue }
+                $path = [IO.Path]::GetFullPath($target, $directory)
+                $name = [IO.Path]::GetRelativePath($stage, $path).Replace('\','/')
+                if (!$zip.GetEntry($name)) { throw "Missing ZIP link target $name in $($entry.FullName)" }
+            }
+        }
+    } finally { $zip.Dispose() }
     "$archiveHash  other.zip" | Set-Content -LiteralPath "$archive.sha256"
     Check-Archive 'Published archive checksum differs from the verified ZIP'
     "$archiveHash  candidate.zip" | Set-Content -LiteralPath "$archive.sha256"
@@ -174,8 +225,13 @@ try {
     $hosted = @{ converter_sha256 = $hashes['ntfs2refs.exe']; listing_tool_sha256 = $hashes['lab-volume-manifest.exe']
         manifest_matches = $true; refs_version = '3.14'; cleanup_ok = $true; outcome = 'converted'; terminated = $true
         passed = $true; failures = @(); retention = 'not requested'; events = @()
-        event_observation = @{ schema = 1; completed = $true; started_utc = '2026-11-26T00:00:00Z'; ended_utc = '2026-11-26T00:01:00Z'
-            target = @{ image = 'C:/test/image.vhdx'; partition_guid = '33333333-3333-3333-3333-333333333333'; aliases = @($targetVolume); other_aliases = @($otherVolume) } } }
+        event_observation = @{ schema = 2; reads = 2; completed = $true; started_utc = '2026-11-26T00:00:00Z'; ended_utc = '2026-11-26T00:01:00Z'
+            target = @{ image = 'C:/test/image.vhdx'; disk_number = 5; disk_id = 'disk-five'; volume_id = $targetVolume
+                partition_guid = '33333333-3333-3333-3333-333333333333'; aliases = @($targetVolume); other_aliases = @($otherVolume) }
+            detach = @{ schema = 1; image = 'C:/test/image.vhdx'; disk_number = 5; disk_id = 'disk-five'; volume_id = $targetVolume
+                partition = '33333333-3333-3333-3333-333333333333'; other_disk_numbers = @(0, 1)
+                started_utc = '2026-11-26T00:00:55.300Z'; finished_utc = '2026-11-26T00:00:58Z'
+                cache_flushed = $true; volumes_absent = $true; verified_detached = $true } } }
     $nativeRows = @{}
     foreach ($case in $NativeRegressionCases.Keys) {
         $spec = $NativeRegressionCases[$case]
@@ -270,12 +326,24 @@ try {
     $boot.outcome = 'BOOTED-ON-REFS'; $boot.expected = $boot.outcome; $boot.manifest = 'identical'; $boot.refs = '3.14'
     $boot.route = 'boot'; $boot.windows = '26300'; $boot.windows_edition = 48; $boot.windows_revision = 9457
     $boot.observed_target_format = 'dev-drive'; $boot.observed_target_clusters = 4096; $boot.observed_target_sectors = 512
-    $boot.boot = @{ filesystem = 'ReFS'; disk = 0; disks = @(@{ Number = 0 }); partition = 3; cluster_bytes = 4096; secure_boot = $true
+    $partitionId = [guid]::NewGuid().ToString('B')
+    $booted = @{ filesystem = 'ReFS'; disk = 0; disks = @(@{ Number = 0 }); partition = 3; cluster_bytes = 4096; secure_boot = $true
+        system_drive = 'C:'; health = 'Healthy'; newer_than_control_boot = $true; partition_guid = $partitionId; windows_directory = 'C:\Windows'
         build = '26300'; windows_edition = 48; windows_revision = 9457; refs_version = '3.14'; sector_bytes = 512
         signatures = @(
             @{ file = 'System32\winload.efi'; status = 'Valid'; signer = 'CN=Microsoft Windows, O=Microsoft Corporation'; sha256 = '1' * 64 },
             @{ file = 'System32\drivers\refs.sys'; status = 'Valid'; signer = 'CN=Microsoft Windows, O=Microsoft Corporation'; sha256 = '2' * 64 }
         ) }
+    $originalBoot = @{ guest = @{ source_partition=3; source_guid=$partitionId }
+        boot = @{ observed=$booted; desktop_checked=$true; reached_windows=$true; desktop=@{ shell=$true; user='LabAdmin' } } }
+    $boot.boot = Get-Disk0QualificationRecord $originalBoot
+    $export = $boot.boot | ConvertTo-Json -Depth 8
+    if (!$boot.boot.original_partition -or !$boot.boot.desktop_verified -or $export -match 'LabAdmin|windows_directory' -or
+        $export.Contains($partitionId)) { throw 'Incorrect public projection of the private boot observation' }
+    $originalBoot.guest.source_guid = [guid]::NewGuid()
+    $originalBoot.boot.desktop_checked = $false
+    $mismatchBoot = Get-Disk0QualificationRecord $originalBoot
+    if ($mismatchBoot.original_partition -or $mismatchBoot.desktop_verified) { throw 'Exported an unproven boot' }
     $data = $cases | Where-Object { $_.case_id -eq 'lived-in' }
     $data.route = 'data'; $data.windows = '26300'; $data.windows_edition = 48; $data.refs = '3.14'
     $data.observed_target_format = 'dev-drive'; $data.observed_target_clusters = 4096
@@ -434,7 +502,9 @@ try {
     $runningConvert = $cases | Where-Object case_id -CEQ 'c-convert'
     $runningConvert.running_use = @{
         passed = $true; restarts = @('start 1: ReFS Healthy', 'start 2: ReFS Healthy')
-        steps = @(foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature', 'ReFS events') { @{ step = $step; ok = $true } })
+        setup_exit = '0xC1900208'
+        steps = @(foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature',
+            'Setup compatibility scan from installation media, observed', 'ReFS events') { @{ step = $step; ok = $true } })
     }
     $runningPreparation = $cases | Where-Object case_id -CEQ 'c-cut-preparation'
     $runningPreparation.interruption = 'vm-turned-off'; $runningPreparation.recovery = 'rollback'
@@ -502,6 +572,18 @@ try {
         $row.converter_sha256 = $hashes['ntfs2refs.exe']
         if ($row.route -ne 'running') { $row.listing_tool_sha256 = $hashes['lab-volume-manifest.exe'] }
         if ($row.route -eq 'restart') { $row.recovery_sha256 = $hashes['ntfs2refs-recovery.exe'] }
+    }
+    # The public release runs before any private receipts are present.
+    # Its report must neither require nor claim a private Windows boot.
+    $hostedOnly = Join-Path $root 'without-lab'
+    $gateArguments = @{ Candidate=$candidate; Evidence=$evidence; Output=$hostedOnly
+        Commit=$identity.commit; Request=$identity.request; Tag=$identity.tag }
+    & "$PSScriptRoot\Confirm-ReleaseQualification.ps1" @gateArguments -WithoutLab
+    $public = Get-Content -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.json') -Raw | ConvertFrom-Json -AsHashtable
+    if (!$public.deterministic.Count -or !$public.soak.Count -or @($public.hyper_v).Count -or
+        @($public.recovery).Count -or @($public.profiles).Count -or
+        !(Select-String -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.md') -Quiet -Pattern 'private Hyper-V lab qualification.+was not run')) {
+        throw 'Incorrect hosted-only qualification evidence'
     }
     $labPath = Join-Path $evidence 'release-lab/lab.json'
     $lab = @{ identity = $identity.Clone(); cases = $cases }
@@ -604,6 +686,15 @@ try {
     $otherEvent.events = @(@{ provider = 'Microsoft-Windows-ReFS'; id = 131; attribution = 'other'; volume = $otherVolume; phase = 'conversion' })
     Assert-HostedRoundPassed $otherEvent 'known unrelated volume'
     $invalidObservation = $hosted.event_observation.Clone(); $invalidObservation.completed = $false
+    $noDetach = $hosted.event_observation.Clone(); $noDetach.Remove('detach')
+    $wrongDisk = $hosted.event_observation.Clone(); $wrongDisk.detach = $wrongDisk.detach.Clone(); $wrongDisk.detach.disk_id = 'changed'
+    $oneRead = $hosted.event_observation.Clone(); $oneRead.reads = 1
+    $targetWrite = @{ provider = 'disk'; id = 51; time_utc = '2026-11-26T00:00:57.934Z'; storage_device = '\Device\Harddisk5\DR25' }
+    $filterError = @{ provider = 'Microsoft-Windows-FilterManager'; id = 3; time_utc = '2026-11-26T00:00:56Z'; storage_device = '\Device\Harddisk5\DR25' }
+    $otherWrite = $targetWrite.Clone(); $otherWrite.storage_device = '\Device\Harddisk1\DR1'
+    $earlyWrite = $targetWrite.Clone(); $earlyWrite.time_utc = [datetimeoffset]::Parse('2026-11-26T00:00:55.299Z').UtcDateTime
+    $otherEvent.events = @($otherWrite, $earlyWrite)
+    Assert-HostedRoundPassed $otherEvent 'verified other disk and pre-detach warning'
 
     foreach ($test in @(
         @('fixture10', 'converter_sha256', 'ntfs2refs.exe'),
@@ -901,6 +992,15 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'missing-running-windows-reboot' 'Incomplete running-Windows servicing or reboot evidence for c-convert'
     $runningConvert.running_use.restarts = @('start 1: ReFS Healthy', 'start 2: ReFS Healthy')
+    $runningConvert.running_use.setup_exit = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-setup-exit' 'Incomplete Windows Setup observation'
+    $runningConvert.running_use.setup_exit = '0xC1900208'
+    $setupStep = $runningConvert.running_use.steps | Where-Object step -like 'Setup compatibility*'
+    $setupStep.ok = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'skipped-setup-step' 'Incomplete running-Windows servicing step'
+    $setupStep.ok = $true
     $runningVerify.reached_hold = $false
     Save-Json $lab $labPath
     Invoke-Gate 'missing-running-windows-verify-hold' 'Incomplete running-Windows recovery evidence for c-cut-verify'
@@ -979,6 +1079,13 @@ try {
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 131; attribution = 'target'; volume = $targetVolume; phase = 'conversion'}), 'ReFS event 131'),
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 134; attribution = 'unresolved'}), 'Unattributed ReFS event 134'),
         @('many', 'event_observation', $invalidObservation, 'storage event observation is incomplete'),
+        @('many', 'event_observation', $oneRead, 'storage event observation is incomplete'),
+        @('many', 'event_observation', $noDetach, 'hosted fixture detach is missing'),
+        @('many', 'event_observation', $wrongDisk, 'hosted fixture detach is missing'),
+        @('many', 'events', @($targetWrite), 'Disk event 51 on'),
+        @('many', 'events', @($filterError), 'FilterManager event 3 on'),
+        @('many', 'events', @(@{ provider = 'disk'; id = 51; time_utc = '2026-11-26T00:00:59Z' }), 'no attributable device'),
+        @('many', 'events', @(@{ provider = 'disk'; id = 51; time_utc = '2026-11-26T00:00:59Z'; storage_device = '\Device\Harddisk9\DR1' }), 'unverified device'),
         @('many', 'cleanup_ok', $false, 'cleanup did not pass'),
         @('many', 'retention', 'failed', 'failure evidence retention failed')
     )) {
@@ -1051,6 +1158,21 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'ambiguous-boot-loader-hash' 'Full Windows boot proof is incomplete'
     $boot.boot.signatures = $signatures
+    foreach ($change in @(
+        @{ field = 'secure_boot'; value = 'false' },
+        @{ field = 'newer_than_control_boot'; value = $false },
+        @{ field = 'desktop_verified'; value = $null },
+        @{ field = 'original_partition'; value = $false },
+        @{ field = 'system_drive'; value = 'E:' },
+        @{ field = 'health'; value = 'Warning' },
+        @{ field = 'disks'; value = @(@{ Number = 1 }) }
+    )) {
+        $prior = $boot.boot[$change.field]
+        $boot.boot[$change.field] = $change.value
+        Save-Json $lab $labPath
+        Invoke-Gate "incomplete-boot-$($change.field)" 'Full Windows boot proof is incomplete'
+        $boot.boot[$change.field] = $prior
+    }
 
     foreach ($mismatch in @(
         @{ field = 'windows'; value = '26100' },
@@ -1148,6 +1270,15 @@ try {
         $raw = Get-Content -LiteralPath (Join-Path $root 'storage-events.json') -Raw | ConvertFrom-Json -AsHashtable
         if ($raw.events[0].xml -notmatch '<Binary>ABCD</Binary>' -or $raw.detach.partition -ne $partition) {
             throw 'Private detach evidence lost its raw XML or bound partition'
+        }
+        $detach.events = @($raw.events[0], @{
+            provider = 'Microsoft-Windows-FilterManager'; id = 3; record = 1721
+            time = '2026-11-24T12:00:56Z'; time_utc = '2026-11-24T12:00:56Z'
+            xml = '<Event><EventData><Data>\Device\Harddisk5\DR7</Data></EventData></Event>'
+        })
+        $retained = Save-IntegrityEvents -Session $null -Started $started -GuestRoot 'S:\datalab\records\detach-test' -Output $root -Acceptance $null -BeforeVolumes $before -Mounted $mounted -Detach $detach
+        if ($retained.events.Count -ne 2 -or @(Get-IntegrityDetachFailures $retained.event_scope $retained.events).Count -ne 2) {
+            throw 'A separate fixture observation must retain both removal errors and count the duplicate only once'
         }
     }
     & {

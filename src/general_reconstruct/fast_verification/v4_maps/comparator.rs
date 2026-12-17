@@ -8,6 +8,98 @@ struct BoundedHashSink {
     bytes: u64,
     limit: u64,
 }
+
+/// A live file export has no recovery journal. Keep a constant-space
+/// commitment to *all* of the same validated ordinal map rows. Only a
+/// protected target observation can issue it.
+pub(crate) struct ImageMaps {
+    digest: [u8; 32],
+    rows: u64,
+}
+
+impl ImageMaps {
+    pub(crate) fn capture(
+        proof: &ProtectedPagedTargetSelection,
+        expected: &PagedExpectedTree,
+    ) -> Result<Self> {
+        Self::of(Some(proof), proof.native().report().native(), expected)
+    }
+    fn of(
+        proof: Option<&ProtectedPagedTargetSelection>,
+        report: &shadow_native::Report,
+        expected: &PagedExpectedTree,
+    ) -> Result<Self> {
+        let admission = expected
+            .header()
+            .resource_admission
+            .context("image map resource admission missing")?;
+        let mut hash = Sha256::new();
+        hash.update(b"n2r-independent-image-maps-v1");
+        let rows = visit_report(proof, report, expected, |key, entry| {
+            let mut row = BoundedHashSink {
+                hash: Sha256::new(),
+                bytes: 0,
+                limit: admission.budget.max_row_bytes,
+            };
+            serde_json::to_writer(&mut row, entry)?;
+            hash.update(key);
+            hash.update(row.bytes.to_le_bytes());
+            hash.update(row.hash.finalize());
+            Ok(())
+        })?;
+        Ok(Self {
+            digest: hash.finalize().into(),
+            rows,
+        })
+    }
+    pub(crate) fn verify(
+        &self,
+        converted: &shadow_native::GeneralConvertedReport,
+        expected: &PagedExpectedTree,
+    ) -> Result<u64> {
+        let admission = expected
+            .header()
+            .resource_admission
+            .context("converted VHDX admission missing")?;
+        let observation = converted
+            .content_observation
+            .as_ref()
+            .context("converted VHDX observation missing")?;
+        let known = observation
+            .known_content
+            .as_ref()
+            .context("converted VHDX content proof missing")?;
+        ensure!(
+            converted.native.resource_profile
+                == Some(n2r_win32::attestation::ResourceProfile::ResourceBoundedV4(
+                    Some(admission)
+                ))
+                && converted.native.retained_rows_ram_accounted()
+                && converted.native.base_sectors == 0
+                && observation.metadata_and_namespace_verified
+                && observation.complete_stream_mappings_observed
+                && observation.data_storage_validity_checked
+                && !observation.full_file_hashes
+                && known
+                    .streams_hashed
+                    .checked_add(known.streams_without_content_baseline)
+                    == Some(usize::try_from(
+                        n2r_win32::plain_ledger::declared()
+                            .expected_streams(admission.data_streams)
+                            .map_err(anyhow::Error::msg)?
+                    )?)
+                && known.payload_bytes_read == observation.admitted_payload_bytes_read,
+            "native VHDX observation or stream coverage differs"
+        );
+        let actual = Self::of(None, &converted.native, expected)?;
+        ensure!(
+            actual.rows == self.rows && actual.digest == self.digest,
+            "converted VHDX stream maps differ from verified shadow"
+        );
+        expected.revalidate()?;
+        Ok(actual.rows)
+    }
+}
 impl std::io::Write for BoundedHashSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let next = self

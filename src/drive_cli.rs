@@ -3,6 +3,9 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use std::path::PathBuf;
 
+#[path = "drive_image.rs"]
+pub mod image;
+
 #[cfg(windows)]
 #[path = "drive_boot.rs"]
 mod boot;
@@ -51,7 +54,7 @@ pub enum VerifyMode {
     Thorough,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct DriveArgs {
     /// Show the disks and partitions, and for each NTFS partition whether
     /// it can be converted and, if not, why.
@@ -616,6 +619,10 @@ fn review_stop_message(
 }
 
 pub fn run(args: DriveArgs) -> Result<u8> {
+    run_worker(args, None)
+}
+
+fn run_worker(args: DriveArgs, file: Option<image::Paths>) -> Result<u8> {
     #[cfg(windows)]
     {
         // Windows executables normally reserve only 1 MiB for the main
@@ -662,7 +669,7 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             n2r_win32::console::set_status_directory(directory);
         }
         // Says once if Windows' drive optimization runs during a conversion (#132).
-        if args.drive.is_some() || args.recover.is_some() {
+        if args.drive.is_some() || args.recover.is_some() || file.is_some() {
             n2r_win32::maintenance_watch::start();
             // A click in the console window starts no selection while a
             // volume is checked, converted or recovered: a selection holds
@@ -674,7 +681,10 @@ pub fn run(args: DriveArgs) -> Result<u8> {
             .name("ntfs2refs-drive".to_owned())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let result = windows::run(args);
+                let result = match file {
+                    Some(paths) => image::execute(args, paths),
+                    None => windows::run(args, None),
+                };
                 n2r_win32::console::finish();
                 n2r_win32::perf::finish();
                 result
@@ -691,7 +701,7 @@ pub fn run(args: DriveArgs) -> Result<u8> {
     }
     #[cfg(not(windows))]
     {
-        let _ = args;
+        let _ = (args, file);
         anyhow::bail!("drive selection and conversion require Windows")
     }
 }
@@ -1645,7 +1655,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     }
     /// Administrator rights, asked before a disk is opened. Without them the
     /// first device open failed, with an OS error and no advice.
-    fn require_elevation(action: &str) -> Result<()> {
+    pub(super) fn require_elevation(action: &str) -> Result<()> {
         ensure!(
             n2r_win32::run_environment::is_elevated()?,
             "{action} needs administrator rights: run ntfs2refs from an elevated terminal (\"Run as administrator\"). Nothing was changed."
@@ -1655,7 +1665,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     /// The running Windows build, refused here when it is too old. It used to
     /// be found out when the frozen source's observations were checked,
     /// minutes into a run and with the disk offline.
-    fn require_windows_build(action: &str) -> Result<[u32; 3]> {
+    pub(super) fn require_windows_build(action: &str) -> Result<[u32; 3]> {
         let version = n2r_win32::run_environment::windows_version()?;
         ensure!(
             n2r_win32::windows_build::supported(version),
@@ -1665,7 +1675,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
         Ok(version)
     }
-    pub(super) fn run(args: DriveArgs) -> Result<u8> {
+    pub(super) fn run(args: DriveArgs, work: Option<&image::Work<'_>>) -> Result<u8> {
         if let Some(session) = &args.running_windows_session {
             return crate::running_windows::run_session(session);
         }
@@ -1753,6 +1763,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 std::path::absolute(&directory)
                     .with_context(|| format!("resolving the folder {}", directory.display()))?
             };
+            image::refuse_drive_recovery(&named)?;
             // Whatever the recovery finds: the Defender exclusion an
             // interrupted run added goes now, before anything can stop it.
             crate::defender_exclusion::settle_interrupted(&named);
@@ -1832,7 +1843,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // otherwise. Before the inventory, which then lists what is left. An
         // unelevated run is refused below, and looks for none.
         let elevated = n2r_win32::run_environment::is_elevated().unwrap_or(false);
-        let detached = (args.list || (args.drive.is_some() && elevated))
+        let detached = work.is_none()
+            && (args.list || (args.drive.is_some() && elevated))
             && super::left_behind::settle(if elevated && !args.check {
                 super::left_behind::Settle::Detach
             } else {
@@ -1911,6 +1923,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             _ => anyhow::bail!("use --drive D or --drive DISK partition NUMBER"),
         };
         let selected = drive_inventory::resolve_selection(&inventory, drive, partition)?;
+        if let Some(work) = work {
+            work.require_selection(&selected, &inventory)?;
+        }
         if let Some(wanted) = args.volume_serial {
             // The volume that was meant, checked before anything is opened.
             let found = selected.partition.volume_serial;
@@ -1936,6 +1951,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 drive,
                 target_cluster,
                 windows,
+                work,
             );
             // After the check's own lines, on stderr: whether a newer
             // release is published.
@@ -1948,7 +1964,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
         // The listing reads the volume as its files are opened, through a
         // drive letter, which the volume has again when it is converted.
-        let listing_root = if args.compare_listing {
+        // A standalone job compares two separate read-only attachments.
+        // Its writable work disk never supplies a listing.
+        let listing_root = if args.compare_listing && work.is_none() {
             Some(
                 selected
                     .partition
@@ -2146,11 +2164,16 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     .as_deref()
                     .is_some_and(|kind| kind.eq_ignore_ascii_case(EFI_SYSTEM_PARTITION))
             });
-            let installed = selected.partition.mount_paths.iter().any(|root| {
-                std::path::Path::new(root)
-                    .join("Windows\\System32\\ntoskrnl.exe")
-                    .exists()
-            });
+            let installed = selected
+                .partition
+                .mount_paths
+                .iter()
+                .chain(std::iter::once(&selected.volume_guid_path))
+                .any(|root| {
+                    std::path::Path::new(root)
+                        .join("Windows\\System32\\ntoskrnl.exe")
+                        .exists()
+                });
             ensure!(
                 !(efi && installed),
                 "this volume holds an installed Windows (Windows\\System32\\ntoskrnl.exe) on a disk with an EFI system partition. Converted as a data volume it would no longer start. Convert it with --windows-boot-volume, which is admitted for the boot profiles `ntfs2refs capabilities` lists. Nothing was changed."
@@ -2261,7 +2284,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 "NTFS-compressed streams, when present, are decoded into ordinary ReFS data and require space for their logical contents."
             );
         }
-        if verification_policy.is_fast() && mode == crate::execution_mode::ExecutionMode::Convert {
+        if work.is_none()
+            && verification_policy.is_fast()
+            && mode == crate::execution_mode::ExecutionMode::Convert
+        {
             println!(
                 "Reduced scratch: rollback restores allocated NTFS data and metadata; unused-space contents may change. Volumes with VSS snapshots or hosted diff areas are refused."
             );
@@ -2276,7 +2302,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         if let Some(decision) = boot_geometry {
             super::boot::describe_geometry(decision);
         }
-        for line in beside.iter().flatten() {
+        for line in beside
+            .iter()
+            .flatten()
+            .take(if work.is_some() { 1 } else { usize::MAX })
+        {
             println!("{line}");
         }
         if !n2r_win32::windows_build::shown_in_lab(windows) {
@@ -2309,7 +2339,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             Some(super::boot::GeometryDecision::Shrink { shrink_bytes, .. }) => Some(shrink_bytes),
             _ => None,
         };
-        let mut observed_handles = None;
+        let mut hints = super::resource::PreflightHints {
+            private_image: work.is_some(),
+            ..Default::default()
+        };
         if !args.windows_boot_volume {
             // A data volume's objects with a feature ReFS does not have are
             // counted and listed, and made plain only once agreed below.
@@ -2346,7 +2379,32 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         println!("Note: {note}");
                     }
                     if let Some(estimate) = &report.estimate {
-                        observed_handles = Some(estimate.projected_handles()?);
+                        if let Some(work) = work {
+                            work.check_room(estimate.working_needed_bytes)?;
+                        }
+                        hints.handles = Some(estimate.projected_handles()?);
+                        if verification_policy.is_fast()
+                            && !args.minimize_scratch
+                            && !args.recheck_everything
+                            && !args.winre_converter
+                            && n2r_win32::same_disk::active().is_none()
+                        {
+                            hints.working_bytes = Some(estimate.working_needed_bytes);
+                            if shrink.is_none()
+                                && report.plain.is_empty()
+                                && mode == crate::execution_mode::ExecutionMode::Convert
+                            {
+                                hints.moves = estimate.moves;
+                                hints.file_record_ms = report
+                                    .laps
+                                    .iter()
+                                    .find(|(part, _)| *part == "file records")
+                                    .and_then(|(_, elapsed)| {
+                                        u64::try_from(elapsed.as_millis()).ok()
+                                    })
+                                    .unwrap_or_default();
+                            }
+                        }
                         println!("Nothing was found that refuses it. What this run takes:");
                         for line in super::precheck::describe(estimate, target_cluster) {
                             println!("  {line}");
@@ -2403,11 +2461,23 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 });
             }
         }
-        if !confirm(confirmation_prompt(mode))? {
+        let prompt = if work.is_some() {
+            if args.diagnose {
+                "Diagnose this partition on private storage and leave the original image unchanged? [y/N]"
+            } else {
+                "Create a new, independent ReFS image and leave the original unchanged? [y/N]"
+            }
+        } else {
+            confirmation_prompt(mode)
+        };
+        if !confirm(prompt)? {
             println!("Cancelled. No conversion started.");
             return Ok(0);
         }
         let current = discovery::discover(&selected.volume_guid_path, source_role)?;
+        if let Some(work) = work {
+            work.require_selection(&selected, &inventory)?;
+        }
         ensure!(
             current.binding == before.binding && current.filesystem == "NTFS",
             "selected drive identity changed while awaiting confirmation"
@@ -2439,14 +2509,20 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             mode,
             boot_geometry,
             listing_root,
-            observed_handles,
+            hints,
             defender,
             &mut exclusion,
             args.running_windows_build.as_ref(),
             winre,
+            work,
         );
         if let Some(exclusion) = exclusion {
             exclusion.finish();
+        }
+        if let Some(work) = work
+            && matches!(result, Ok(0))
+        {
+            work.complete();
         }
         result
     }
@@ -2660,7 +2736,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
     }
 
     /// A name for this run's directory that no other run has.
-    fn new_run_id() -> Result<String> {
+    pub(super) fn new_run_id() -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(
             SystemTime::now()
@@ -2789,6 +2865,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         drive: &str,
         target_cluster: u64,
         windows: [u32; 3],
+        work: Option<&image::Work<'_>>,
     ) -> Result<u8> {
         println!(
             "Checking {} — disk {}, partition {}. A check changes nothing on it: the volume stays online and is only read.",
@@ -2915,11 +2992,15 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     .as_deref()
                     .is_some_and(|kind| kind.eq_ignore_ascii_case(EFI_SYSTEM_PARTITION))
             });
-            let installed = partition.mount_paths.iter().any(|root| {
-                std::path::Path::new(root)
-                    .join("Windows\\System32\\ntoskrnl.exe")
-                    .exists()
-            });
+            let installed = partition
+                .mount_paths
+                .iter()
+                .chain(std::iter::once(&selected.volume_guid_path))
+                .any(|root| {
+                    std::path::Path::new(root)
+                        .join("Windows\\System32\\ntoskrnl.exe")
+                        .exists()
+                });
             if efi && installed {
                 return stopped(
                     "it holds an installed Windows (Windows\\System32\\ntoskrnl.exe) on a disk with an EFI system partition; converted as a data volume it would no longer start. Such a volume is converted with --windows-boot-volume",
@@ -2928,7 +3009,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             if installed && disk.partition_style.as_deref() == Some("MBR") {
                 return stopped(&format!("it {MBR_INSTALLED_WINDOWS}"));
             }
-            for line in shared_disk_lines(selected.disk_number, &others) {
+            for line in shared_disk_lines(selected.disk_number, &others)
+                .into_iter()
+                .take(if work.is_some() { 1 } else { usize::MAX })
+            {
                 println!("{line}");
             }
         }
@@ -2993,6 +3077,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         for line in super::precheck::lines(&outcome, target_cluster) {
             println!("{line}");
         }
+        if let Some(work) = work
+            && let super::precheck::Outcome::Read(report) = &outcome
+            && let Some(estimate) = &report.estimate
+        {
+            work.check_room(estimate.working_needed_bytes)?;
+        }
         if let super::precheck::Outcome::Read(report) = &outcome
             && !report.plain.is_empty()
         {
@@ -3048,13 +3138,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         boot_geometry: Option<super::boot::GeometryDecision>,
         // The drive root to list before and after, for --compare-listing.
         compare_listing: Option<String>,
-        observed_handles: Option<u64>,
+        hints: super::resource::PreflightHints,
         defender: Option<crate::defender_exclusion::Offer>,
         exclusion: &mut Option<crate::defender_exclusion::Exclusion>,
         // The running Windows' record of its build, where this is that
         // Windows converted in its recovery environment.
         running_windows_build: Option<&crate::boot_profile::RunningWindowsBuild>,
         winre: Option<crate::running_windows::RecoveryDelivery>,
+        work: Option<&image::Work<'_>>,
     ) -> Result<u8> {
         // Room on the volume for the new file system itself, before anything
         // is made: a volume short of it was found out only while the new
@@ -3097,6 +3188,19 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         n2r_win32::run_environment::create_private_working_directory(&run).with_context(|| {
             format!("creating this run's protected directory {}", run.display())
         })?;
+        if hints.private_image {
+            work.context("missing private image owner")?
+                .keep_records(&run);
+            save_new(
+                &run.join(image::IMAGE_JOB),
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "kind": "detached-vhdx-work",
+                    "partition": selected.partition_number,
+                    "drive_recovery": false
+                }),
+            )?;
+        }
         save_new(
             &run.join(super::left_behind::TOKEN_RECORD),
             &super::left_behind::TokenRecord::of_this_process(token),
@@ -3144,18 +3248,28 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             Some(super::boot::GeometryDecision::Shrink { target_bytes, .. }) => target_bytes,
             _ => before.binding.identity.partition_bytes,
         };
-        println!(
-            "Preparing temporary ReFS metadata storage. Recovery files: {}",
-            run.display()
-        );
+        let lifetime = if hints.private_image {
+            println!(
+                "Preparing temporary ReFS metadata in {}. If interrupted, start a new VHDX job from the unchanged input.",
+                run.display()
+            );
+            n2r_win32::managed_shadow::ShadowLifetime::ImageJob
+        } else {
+            println!(
+                "Preparing temporary ReFS metadata storage. Recovery files: {}",
+                run.display()
+            );
+            n2r_win32::managed_shadow::ShadowLifetime::Recoverable
+        };
         native_creation_admission.check()?;
         let shadow_path = run.join("shadow.vhdx");
-        let staged = match n2r_win32::managed_shadow::create_with_profile(
+        let staged = match n2r_win32::managed_shadow::create_with_lifetime(
             &shadow_path,
             converted_partition_bytes,
             before.binding.identity.logical_sector_bytes,
             before.binding.identity.physical_sector_bytes,
             target_format,
+            lifetime,
         ) {
             Ok(shadow) => super::staging::StageOwner::Vhdx(shadow),
             // Windows may have attached the new image before the step that
@@ -3287,14 +3401,30 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             0,
             staging_meter,
             mode,
-            observed_handles,
+            hints,
             release_shadow,
             winre,
+            work.and_then(|image| image.export),
         );
         // `None`: the image was given up when the capture ended.
         let staged = staged.borrow_mut().take();
         let output = run.join("conversion");
         match result {
+            Ok(super::resource::ConversionOutcome::Exported) => {
+                // At this point the private NTFS work disk is restored and
+                // the fresh file still has no exposed partition table.
+                if let Some(staged) = staged {
+                    let retirement = staged.retire_unpublished();
+                    ensure!(
+                        retirement.success(),
+                        "retiring the captured image shadow at {}: {}",
+                        retirement.phase(),
+                        retirement.error().unwrap_or("cleanup incomplete")
+                    );
+                }
+                remove_plain_copies(&run);
+                Ok(0)
+            }
             Ok(super::resource::ConversionOutcome::Diagnosed(outcome)) => {
                 // The shadow was built only to be examined; nothing was
                 // published from it, so it is detached and removed.
@@ -3398,10 +3528,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         "Conversion completed; the source policy report could not be saved: {error}"
                     );
                 }
-                println!(
-                    "Conversion completed. Recovery records: {}",
-                    output.display()
-                );
+                if hints.private_image {
+                    println!("Private work partition converted. Publication checks remain.");
+                } else {
+                    println!(
+                        "Conversion completed. Recovery records: {}",
+                        output.display()
+                    );
+                }
                 if let Some((root, marked_root)) = &compare_listing {
                     // The conversion stands whatever this finds or fails at.
                     // The decision the run took when it admitted the

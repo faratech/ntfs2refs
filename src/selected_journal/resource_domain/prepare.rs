@@ -2154,18 +2154,18 @@ impl RowPaths {
     }
 
     fn line(&self) -> String {
-        let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         format!(
-            "journal-preparation: {} rows staged ({:.2} GB, written {}), {} rows written one at a time ({:.2} GB); {}; OLD-zero ranges the preparation did not read: {:.2} GB{}",
+            "journal-preparation: {} rows staged ({:.2} GiB, written {}), {} rows written one at a time ({:.2} GiB); {}; OLD-zero ranges the preparation did not read: {:.2} GiB{}",
             self.staged_rows,
-            gb(self.staged_bytes),
+            gib(self.staged_bytes),
             if self.threaded {
                 "on a thread of their own"
             } else {
                 "by the preparing thread"
             },
             self.direct_rows,
-            gb(self.direct_bytes),
+            gib(self.direct_bytes),
             match self.hashing {
                 Some(true) => "every row read back as it was written",
                 Some(false) => {
@@ -2173,7 +2173,7 @@ impl RowPaths {
                 }
                 None => "the whole journal read back once written",
             },
-            gb(self.old_zero_unread_bytes),
+            gib(self.old_zero_unread_bytes),
             match self.old_zero {
                 OldZero::Unread {
                     read_ahead_passes_over: false,
@@ -2935,6 +2935,16 @@ mod tests {
 
     #[test]
     fn the_preparation_line_says_what_was_read_back_and_left_unread() {
+        let sizes = RowPaths {
+            staged_bytes: 1 << 30,
+            direct_bytes: 3 << 29,
+            old_zero_unread_bytes: 1 << 28,
+            ..RowPaths::default()
+        }
+        .line();
+        for expected in ["1.00 GiB", "1.50 GiB", "0.25 GiB"] {
+            assert!(sizes.contains(expected), "{sizes}");
+        }
         let line = |hashing, old_zero| {
             RowPaths {
                 hashing,

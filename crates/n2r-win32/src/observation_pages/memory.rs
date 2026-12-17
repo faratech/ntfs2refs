@@ -131,9 +131,9 @@ impl Memory {
             mul(u64::from(budget.pages.max_page_bytes), 12)?,
         )?;
         let header = accountant.reserve(working)?;
-        // The file and namespace directories, `rows` entries each, reserved
-        // at their exact length (`open_accounted` makes them so); twice that
-        // was prepaid, 96 bytes an object, until `close` gave half back.
+        // The full-width entries of both directories are covered before
+        // collection. Once the physical row count is known, any directory
+        // that fits in one word per entry gives back the difference.
         let index_reserved = add(
             mul(rows as u64, 2 * mem::size_of::<RowIndex>() as u64)?,
             256,
@@ -195,14 +195,14 @@ impl Memory {
     pub(super) fn close(
         &mut self,
         header: &Report,
-        files: &Vec<RowIndex>,
-        namespace: &Vec<RowIndex>,
+        files: &RowDirectory,
+        namespace: &RowDirectory,
     ) -> io::Result<()> {
         require(
             files.len() == self.expected_rows && namespace.len() == self.expected_rows,
             "accounted native complete row count changed",
         )?;
-        let index = add(vec_bytes(files)?, vec_bytes(namespace)?)?;
+        let index = add(files.allocated_bytes()?, namespace.allocated_bytes()?)?;
         require(
             index <= self.index_reserved,
             "native index capacity exceeded prepaid reservation",

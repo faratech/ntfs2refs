@@ -7,6 +7,9 @@ this guide says how to run it, what it refuses and why, and what to do if a
 run stops. What the lab has shown is in the [feature matrix](feature-matrix.md)
 and the [recovery matrix](recovery-matrix.md).
 
+For a detached image, see [Convert a standalone VHDX](#convert-a-standalone-vhdx).
+For a drive, keep the recovery command printed by the conversion.
+
 ## Before you start
 
 1. **Have a backup you have restored from.** This is a beta, and every volume
@@ -17,7 +20,7 @@ and the [recovery matrix](recovery-matrix.md).
    (Windows Server 2025) and 26300 (Windows 11). On another build, or when
    Windows formats a ReFS other than 3.14,
    the run says before it starts that the lab has not tried that.
-3. **Working storage on another disk than the volume's.** Given with
+3. **For an in-place conversion, working storage on another disk than the volume's.** Given with
    `--scratch-directory`, or chosen by the run: the Windows volume where it
    has room for what the run needs (which follows the volume's number of
    files, not its bytes; `--check` says how much), else the volume of
@@ -92,6 +95,81 @@ the whole trial 30 and 135 (on the server most of that was the wait for
 Windows' own files), and in both the two comparisons found every file as it
 was.
 
+## Convert a standalone VHDX
+
+Use an elevated Windows terminal and an executable whose help lists
+`vhdx`. Shut the guest down cleanly, detach the image, verify your backup
+and identify the NTFS partition by its number **inside the guest disk**.
+An installed Windows normally shares the disk with other partitions. The
+number in the example is specific to that disk.
+
+```powershell
+.\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --check
+.\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --output E:\Images\Data-ReFS.vhdx --scratch-directory S:\runs --compare-listing
+.\ntfs2refs.exe vhdx --input D:\Images\Windows.vhdx --output E:\Images\Windows-ReFS.vhdx --partition 3 --windows-boot-volume --scratch-directory S:\runs
+```
+
+The input must be a standalone fixed or dynamic VHDX. Use absolute paths
+on local NTFS or ReFS volumes with existing directories. The converter
+refuses an attached image, a differencing input, a file with another hard
+link, a compressed or encrypted container, a redirected path and an existing
+destination. Keep both input and output detached during the job.
+
+- **Check or rehearse.** `--check` reports the NTFS serial and checks a data
+  partition. For an installed Windows use `--windows-boot-volume --diagnose`.
+  Neither command needs an output. Windows mounts a disposable child during
+  these operations. Both leave the original unchanged and publish no image.
+  A diagnosis never shrinks a partition.
+- **Choose the target.** The same format and geometry rules apply as for a
+  drive. Data volumes support `--target-cluster-bytes 4096` and `65536`.
+  Windows boot volumes require the supported Dev Drive profile and 4096.
+  Use `--yes --volume-serial XXXX-XXXX` for an unattended job, with the
+  serial shown for this input. Consent to a list of plain files is separate.
+- **Allow room.** Scratch defaults to the output directory, or the input
+  directory when no output was named. Input, output and scratch may share
+  a host volume. Leave room for the retained original, temporary files
+  and the independent output. A fixed image needs the whole virtual capacity
+  plus VHDX overhead. Dynamic images allocate blocks as they grow. Cloning
+  on ReFS initially shares extents, then needs space for changed blocks.
+  If the selected partition must shrink and the destination cannot clone
+  the input, `--check` with `--output` includes the entire input file in
+  the storage estimate. It adds this to scratch when both share a volume.
+- **Verify.** Fast mode is the default. `--verify thorough` reads the
+  complete contents. `--compare-listing` lists the original input read-only
+  before staging and the sealed output read-only before publication.
+  A difference or a listing error prevents publication. The printed
+  `vhdx-listing-…` folder under scratch holds both listings and their report.
+
+On the same ReFS host volume the converter first tries a block clone.
+For an exceptionally sparse dynamic image it may copy the small container
+and convert that private copy when there is enough room. This avoids an
+extra transfer and readback of empty guest ranges.
+For an eligible fast conversion on other storage, it builds the Windows
+ReFS layout using a private child and streams every referenced byte to a
+fresh disk. This includes file data an in-place conversion would leave at
+its old address. It flushes and reads back the result, verifies the mounted
+ReFS filesystem under read-only protection, and checks its stream maps.
+A conversion requiring partition shrink, `--minimize-scratch`, thorough
+verification or `--recheck-everything` uses a private clone or copy with
+the ordinary drive conversion protocol. The original remains held read-only.
+
+The output preserves fixed or dynamic allocation, guest capacity, logical
+and physical sector sizes, the partition identities and sibling contents.
+Only the selected partition can shrink, by the amount announced before
+conversion. The last check reopens the independent image read-only and
+compares the partition layout and every sibling's digest. After detachment
+the converter renames the verified file without replacing an existing file.
+**Never attach both images at once.** Their on-disk identities match.
+
+**After a stop** start a new `vhdx` job from the unchanged input. The
+drive recovery command does not apply to private image jobs. A normal
+refusal or cancellation retires the temporary output. A terminated process
+can leave a scratch folder and files ending in `.partial.vhdx`. Keep the
+log. After the process has ended, verify that Windows has detached the
+images and remove only the temporary files named by that job. Do not use
+a partial file as a guest disk, and do not delete the original. If the
+final name already exists, inspect it before choosing a new output name.
+
 ## Look first: `--list`
 
 ```powershell
@@ -157,7 +235,11 @@ seconds on one of 23,000 files. It prints:
   target. The release evidence comes from the adjacent `QUALIFICATION.json`
   when its version and converter hash match. `ntfs2refs capabilities` lists
   the exercised profiles and the geometry and platform ranges the converter
-  admits.
+  admits. A package qualified only on hosted runners has no private
+  Windows platform entries. Use the report inside the ZIP for your
+  architecture. The separately published ARM64 report has the suffix
+  `-arm64` on the release page. Inside the ZIP its name is
+  `QUALIFICATION.json` on both architectures.
 
 The lab's Windows 11 Pro build 26300.9457 refused standard ReFS formatting.
 On that exact edition and update, `--list` reports the formatter result and
@@ -285,7 +367,19 @@ check refuses is refused there, online and untouched. Then:
 6. It writes the new file system onto the volume, checks the result, and
    brings the volume online as ReFS under its drive letter and label.
 
-Until step 5 the volume is NTFS and unchanged, with one exception:
+The volume stays NTFS through preparation. Some preparation can change
+the source before the journal takes effect, including partition shrink,
+optional NTFS moves and any approved hydration of placeholders.
+
+**Optional NTFS moves.** A fast data-volume job may leave small moves to
+the conversion when the copy estimate fits beside the working reserve.
+When both cluster sizes are 4 KiB, the initial inspection can rule out
+a separate move plan if space covers copying all eligible extents. The
+converter considers both the sizes of the extents and the cost of scanning
+the file records again. Otherwise the decision uses the actual proposed
+moves. The converter always inspects the frozen volume again.
+`--minimize-scratch` keeps the full placement pass. Completed NTFS moves
+survive cancellation and rollback.
 
 **A partition whose length is not a multiple of 64 MiB is shrunk first.** ReFS
 covers a volume in whole units of that size, so the converter asks the Windows
@@ -408,7 +502,7 @@ Not carried over, and said so by the run:
 | Disk quotas: quota management, limits and the entries for users | ReFS has no NTFS quotas | Both quota indexes are read in full and every entry, with its limits and usage, is kept in the run's records (`internal-indexes\quotas-not-carried-over.jsonl`); `--check` and the lines before the question say so. The converted volume has no limits. (A volume that holds a Windows still needs quota management off, with no entries) |
 | 8.3 short names (the default; `--short-names drop` says the same) | ReFS has no short names | `--check` and the lines before the conversion's question say how many there are, one of them, and where the run lists them; the conversion goes ahead only once that is agreed (`--yes` with `--volume-serial`). Every file and directory is created under its long name; each short name is kept in the run's records (`source-short-names-not-carried.json` in the run's working directory). A program that stored a path in its short form no longer finds it. With `--short-names refuse` the volume is refused instead, see below |
 | The TEMPORARY or OFFLINE attribute of a file or directory without a reparse point, once its list is agreed | ReFS keeps neither as NTFS does | Converted to plain: the attribute is cleared, contents and every other attribute stay. See "Converted to plain" below |
-| The case-sensitive mark of a directory, except on Windows Server 2025 | WSL and Git set it on the directories they make. The converter sets it on the new volume only for a data volume converted on Windows Server 2025 (build 26100), where Windows was shown to keep such a directory on ReFS. The lab's Windows 11 (build 26300, an Insider build) stopped with a bugcheck both times a ReFS volume with such a directory was taken offline, which a conversion does with the volume it builds; so it is not set there, on any other Windows, in a recovery environment, on a volume that holds a Windows, on a partition converted through a restart, or on a volume whose root directory is itself marked (the new root is never empty when its mark could be set) | Where no two names in the directory differ only by case, every name stays reachable. The directories are listed in the run's records (`case-sensitive-directories`, `source-case-sensitive-directories.json`), and the run and `--check` say before the prompt how many there are, whether the mark is set and, where it is not, why. On Windows Server 2025 every directory of the new volume is made with the mark its source directory has, the mark is read back, and a directory whose mark differs afterwards fails the run. Windows lets a directory on ReFS be marked again with `fsutil file setCaseSensitiveInfo`; because of that bugcheck, try it where a restart costs nothing |
+| Case-sensitive directory marks, including those set by WSL and Git | A marked NTFS root means **all** marks are lost, even on Server. Windows populates the new ReFS root before the converter can mark it. For an unmarked root, only data volumes converted directly on Windows Server 2025 (build 26100) keep their marks. Windows boot volumes, restart conversions and recovery environments are excluded. | The converter refuses two names in the same directory that differ only by case. `--check` and the run report the count and handling before the prompt. See `case-sensitive-directories` and `source-case-sensitive-directories.json` in the records. On the supported Server route, the converter reads back each mark and stops on a mismatch. On Windows 11 build 26300, taking a Windows-formatted ReFS volume with marked directories offline caused two lab bugchecks. Test any manual changes only on a disposable volume. |
 
 Backup software, and the tools of some hypervisors, install a shadow-copy
 provider of their own. Where such a provider answers Windows and holds no
@@ -673,15 +767,24 @@ as NTFS allows and a sparse file as many islands as it has; one stream may be
 in as many separate extents as a sixty-fourth of the memory budget can
 describe (about 200,000 with 13 GB available), and never fewer than 65,536.
 
-The largest volume converted in the lab was the Windows volume: 23 GB in
-about 190,000 files and directories. The largest data volume held 500,000
-small files. One historical 500,000-file conversion took 1,815 seconds.
-Disk activity, memory and workload shape affect timing. See the
-[recorded performance measurements](performance.md).
+The lab converted a 100 GiB virtual volume containing a fully allocated
+60 GiB file and a separate 60 GiB sparse file with only 2 MiB allocated.
+A fresh run on that layout resumed after interruption halfway through
+source writes.
+
+On a 2 GiB Windows guest, a 50 GiB virtual disk with two million small
+files in 2,000 directories passed both an uninterrupted conversion and
+a separate recovery test. In the latter, the converter stopped after
+writing the source and another process finished verification and handoff.
+Both runs matched all 2,002,026 objects exactly. The highest sampled
+working file total was 33.75 GiB. Use `--check` to size storage for your
+own layout. All lab disks were virtual. See the
+[volume and memory measurements](performance.md#data-volume-size-and-allocation).
 
 **Object count still affects memory and handle use.** The native walks spill
-their rows to working storage. Constructor handles, identity tables and
-some validation indexes still grow with the number and shape of objects.
+their rows to working storage. The constructor can reopen files by ID when
+its handle window fills. Identity tables and some validation indexes still
+grow with the number and shape of objects.
 Use `--check` for the estimate on this source and consult the
 [recorded resource measurements](performance.md) for tested workloads.
 
@@ -727,6 +830,12 @@ shadow. Recovery accepts the option too. The automatic recovery of a running
 Windows conversion uses the conversion's configured ceiling. Older staged
 sessions retain their recorded recovery behavior, including an automatic
 retry under the default budget.
+
+If rollback needs the original NTFS fingerprint, it reads the stored
+pages at the size recorded by the conversion. Recovery may choose a
+different page size for new files. Both use the current memory budget.
+If the original pages cannot be read and verified, rollback stops before
+replay. Keep the working files and leave the source offline.
 
 Every phase samples available physical memory and commit, including when
 a memory ceiling is set. Under `--memory-limit`, preparation, finalization,
@@ -1153,8 +1262,8 @@ The lab compares a listing of the volume taken before the conversion with one
 taken after, reading every file and stream in full: names, sizes, contents,
 streams, hard links, timestamps, attributes, security, reparse points and
 extended attributes. `lab-volume-manifest.exe`, shipped beside the converter,
-is that tool; [the lab guide](../lab/README.md) says how it is used and which
-differences it accepts.
+performs the comparison. The [lab guide on GitHub](https://github.com/faratech/ntfs2refs/blob/main/lab/README.md)
+describes how to run it and which differences it accepts.
 
 ## Update
 
@@ -1226,7 +1335,7 @@ and is refused by it: download that one from the releases page.
 | `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
 | `--target-cluster-bytes 4096\|65536` | ReFS cluster size |
 | `--target-format dev-drive\|standard` | How Windows formats the new file system; standard is the default on Windows Server, dev-drive elsewhere |
-| `--progress auto\|bar\|json\|text\|none` | How progress is shown: at a console a bar with the time left, redrawn in place (a range at first, one figure once the run's pace is known); where the output is redirected one JSON row every two seconds, as before. `auto`, the default, chooses between the two. `text` prints one whole line every five seconds and whenever the step changes, as chkdsk does, for example `ntfs2refs [2/13] Inspecting NTFS` then `Scanning the MFT: 1,040,000 of 9,000,000 records (11%), 52,000/s, about 3 min left` and the time elapsed; the running-Windows route uses it in its recovery environment, whose console is behind a pipe. Each long step counts what it does (MFT records, files, ranges, bytes) and its time left comes from its own rate; Windows' shrink of the volume before the restart, which reports nothing, shows a time estimated from the disk's measured read speed and says it is an estimate. In every mode the console's title carries the same line. Under the bar the run's timing lines are left out; `N2R_TIMING=1` prints them |
+| `--progress auto\|bar\|json\|text\|none` | `auto` uses a live bar at a console and JSON when redirected. `bar` starts with a range and narrows it as the pace settles. `json` emits progress records at two-second intervals and on transitions. `text` prints a line every five seconds and at step changes, including in the recovery environment. Counts and rates describe the current step. Object walks wait for at least 1% coverage before projecting time left because early directory checks can be unusually slow. Windows reports no progress during shrink, so that step labels its estimate from measured read speed. The console title carries the status even with `none`. Set `N2R_TIMING=1` to print timing lines alongside the bar. |
 | `--explain` | Says why as well as what before the question: what the verification proves, what is left to Windows, where the recovery records are, how the run compares and writes (allocation-bounded: free space is not verified), and what memory Windows reports beside the check's estimate. Without it the run prints the volume, the target, the verification and the way back only |
 | `--defender-exclusion add\|skip` | Excludes this program's process from Microsoft Defender scanning until the run ends, or not; without it a run at a terminal asks. See "Microsoft Defender" |
 | `--short-names refuse\|drop` | What to do with a data volume's 8.3 short names: convert without them and keep a list (the default; said before the question), or refuse the volume |
@@ -1298,11 +1407,36 @@ plain").
     record again and check both deferred directories for children in one
     walk. Thorough verification and `--recheck-everything` search the
     inventory separately for each role and directory.
+    A payload read keeps the checked FILE row and attribute-list position
+    while opening the stream. The converter still reads the actual MFT
+    record and compares its identity, attributes and allocated ranges.
+    The gate before writing always performs its own checks.
+  - **Planning file placement.** The fast path reads each private file's
+    checked path and length from its working record. The subsequent tracking
+    pass opens each stream and checks its identity before any move. When a
+    tracked stream has no whole target cluster and no placed extents, the
+    final mapping and valid-prefix passes have no work for it. They leave
+    its handle closed. Supply and the final ReFS walk still check the file.
+  - **Directory and alias checks.** The directory pass uses the previously
+    checked object types to skip decoding files that have no listing. In a
+    fast standalone Windows image export the read-only walk supplies the
+    parent and canonical file IDs for checking each short-name link. The
+    link itself, its target, security and directory entry are still checked.
+  - **Windows trust labels.** The frozen shadow's two Object Tables are
+    checked separately. Within one checkpoint, if both name the same
+    security tree by all four address slots and its original checksum, the
+    second uses the first walk's verified descriptor matches and repaired
+    checksum. Every checkpoint uses its own mapping. Thorough verification
+    and `--recheck-everything` walk both references independently.
   - **Building the new volume.** What was written to it is checked as it is
     written, and it is examined once when it is complete; its payloads and
     its metadata (its short-name links' among them) are not read back a
     second time in between, and its directories are not listed again after
-    their metadata is restored. Where each stream lies on the source is
+    their metadata is restored. The closing walk reads each allocated
+    partial last cluster through the same open stream handle and checks
+    its identity, exact end and digest. If the full list of expected tails
+    cannot stay in memory, the walk reads the checked records from working
+    storage in batches. Where each stream lies on the source is
     checked when its copy is planned and not again when the copy is
     verified: the source stays offline and read-only, and its metadata is
     read again at the gate before the first write. A read-only duplicate of
@@ -1535,4 +1669,5 @@ were removed with 0.0.1: `--whole-image-verification`, the thin temporary
 storage of `--experimental-thin-shadow`, and the subcommands that worked from
 request files and raw images (`convert`, `resume`, `rollback`, `finalize`,
 `plan` and others). The tag `archive/hidden-routes` keeps them, and
-[docs/history](history/README.md) holds their documents.
+[docs/history on GitHub](https://github.com/faratech/ntfs2refs/blob/main/docs/history/README.md)
+holds their documents.

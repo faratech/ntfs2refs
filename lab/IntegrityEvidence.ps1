@@ -142,49 +142,6 @@ function Get-IntegrityMountedVolume($Session) {
     }
 }
 
-# Keep the image in place until its detach and event evidence have been read.
-function Invoke-IntegrityFixtureDetach($Session, [string]$Name, [string]$GuestRoot, [guid]$Partition, [int]$DiskNumber) {
-    Invoke-Command -Session $Session -ArgumentList $Name, $GuestRoot, $Partition, $DiskNumber -ErrorAction Stop -ScriptBlock {
-        param($name, $root, $partitionGuid, $diskNumber)
-        $base = Get-Item -LiteralPath 'S:\datalab' -ErrorAction Stop
-        $file = Get-Item -LiteralPath "S:\datalab\$name.vhdx" -ErrorAction Stop
-        if ($file.PSIsContainer -or $file.Directory.FullName -ine $base.FullName -or $file.Name -ine "$name.vhdx" -or
-            (($file.Attributes -bor $base.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Fixture detach requires the attempt's regular guest VHDX: $($file.FullName)"
-        }
-        $image = Get-DiskImage -ImagePath $file.FullName -ErrorAction Stop
-        $disk = if ($image.Attached) { $image | Get-Disk -ErrorAction Stop }
-        $current = Get-Partition -DriveLetter V -ErrorAction Stop
-        if (!$disk -or $disk.Number -ne $diskNumber -or $current.DiskNumber -ne $diskNumber -or [guid]$current.Guid -ne $partitionGuid) {
-            throw "Fixture detach identity differs for $($file.FullName) on V:"
-        }
-        $otherBefore = @{}
-        foreach ($other in (Get-Disk -ErrorAction Stop)) {
-            if ($other.Number -ne $diskNumber -and $other.UniqueId) { $otherBefore[[int]$other.Number] = $other.UniqueId }
-        }
-        $command = Join-Path $root 'detach.txt'
-        Set-Content -LiteralPath $command -Value ("select vdisk file=`"$($file.FullName)`"`r`ndetach vdisk") -Encoding ASCII -ErrorAction Stop
-        $started = [datetime]::UtcNow
-        $output = (& diskpart.exe /s $command 2>&1 | Out-String).Trim()
-        $exit = $LASTEXITCODE
-        $after = Get-DiskImage -ImagePath $file.FullName -ErrorAction Stop
-        if ($exit -ne 0 -or $after.Attached -or (Get-Partition -DriveLetter V -ErrorAction SilentlyContinue) -or
-            !(Test-Path -LiteralPath $file.FullName -PathType Leaf)) {
-            throw "Fixture detach did not close $($file.FullName) (diskpart exit ${exit}): $output"
-        }
-        $otherNumbers = @(foreach ($other in (Get-Disk -ErrorAction Stop)) {
-            if ($other.Number -ne $diskNumber -and $other.UniqueId -and
-                $otherBefore[[int]$other.Number] -ceq $other.UniqueId) { [int]$other.Number }
-        })
-        @{
-            schema = 1; verified_detached = $true; partition = $partitionGuid.ToString()
-            disk_number = $diskNumber; other_disk_numbers = $otherNumbers
-            started_utc = $started.ToString('o'); finished_utc = [datetime]::UtcNow.ToString('o')
-            image = $file.FullName; diskpart_output = $output
-        }
-    }
-}
-
 function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, [string]$Output, $Acceptance, $BeforeVolumes, $Mounted, $Detach) {
     $data = Invoke-Command -Session $Session -ArgumentList $Started, $GuestRoot -ScriptBlock {
         param($start, $root)
@@ -192,7 +149,7 @@ function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, 
         $ended = Get-Date
         try {
             $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $start.ToLocalTime(); EndTime = $ended } -ErrorAction Stop |
-                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport' -and ($_.Level -le 3 -or $_.Id -in 51, 131, 134) })
+                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport|FilterManager' -and ($_.Level -le 3 -or $_.Id -in 51, 131, 134) })
         } catch {
             if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
             $events = @()
@@ -223,7 +180,14 @@ function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, 
         detach = if ($Detach) { @{ schema = $Detach.schema; verified_detached = $Detach.verified_detached; partition = $Detach.partition
                 disk_number = $Detach.disk_number; other_disk_numbers = $Detach.other_disk_numbers
                 started_utc = $Detach.started_utc; finished_utc = $Detach.finished_utc } } }
-    $events = @(foreach ($event in $data.events) {
+    # Retain the guest's immediate and delayed detach observations even
+    # if the longer post-reboot query no longer returns the same record.
+    $records = [ordered]@{}
+    foreach ($event in $data.events) { $records[[string]$event.record] = $event }
+    if ($Detach -and $Detach.events) {
+        foreach ($event in $Detach.events) { $records[[string]$event.record] = $event }
+    }
+    $events = @(foreach ($event in $records.Values) {
         $xml = [xml]$event.xml
         $fields = @($xml.SelectNodes('//*[local-name()="EventData" or local-name()="UserData"]//*[not(*)]') | ForEach-Object InnerText)
         $attribution = Get-HostedEventAttribution $fields $aliases $otherAliases
@@ -304,12 +268,13 @@ function Save-IntegrityGuestDumps($Session, [datetime]$Started, [string]$Output)
     $receipts.Count
 }
 
-function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output) {
+function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [string]$Output, [string]$WorkingDirectory) {
     $image = "S:\datalab\$Name.vhdx"
-    $bytes = Invoke-Command -Session $Session -ArgumentList $image, $GuestRoot -ScriptBlock {
-        param($path, $root)
+    if (!$WorkingDirectory) { throw "No owned working directory for $Name" }
+    $bytes = Invoke-Command -Session $Session -ArgumentList $image, $GuestRoot, $WorkingDirectory -ScriptBlock {
+        param($path, $root, $work)
         $files = @(Get-Item -LiteralPath $path) + @(Get-ChildItem -LiteralPath $root -Recurse -File -Force) +
-            @(Get-ChildItem -LiteralPath 'S:\datalab\runs' -Recurse -File -Force -ErrorAction SilentlyContinue)
+            @(Get-ChildItem -LiteralPath $work -Recurse -File -Force -ErrorAction Stop)
         ($files | Measure-Object Length -Sum).Sum
     }
     if ((Get-Volume -FilePath $Output).SizeRemaining -lt $bytes) { throw 'Insufficient private storage for the failed image and recovery records' }
@@ -320,7 +285,10 @@ function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [str
     }
     Copy-Item -FromSession $Session -LiteralPath $image -Destination (Join-Path $Output 'after.vhdx')
     Copy-Item -FromSession $Session -LiteralPath $GuestRoot -Destination (Join-Path $Output 'guest') -Recurse
-    $runs = Invoke-Command -Session $Session -ScriptBlock { Get-ChildItem -LiteralPath 'S:\datalab\runs' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName }
+    $runs = Invoke-Command -Session $Session -ArgumentList $WorkingDirectory -ScriptBlock {
+        param($work)
+        Get-ChildItem -LiteralPath $work -Directory -ErrorAction Stop | Select-Object -ExpandProperty FullName
+    }
     $destination = Join-Path $Output 'runs'
     $null = New-Item -ItemType Directory -Path $destination
     foreach ($run in $runs) { Copy-Item -FromSession $Session -LiteralPath $run -Destination $destination -Recurse }

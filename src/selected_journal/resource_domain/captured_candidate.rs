@@ -520,33 +520,57 @@ impl<'a> ProtectedCapturedCandidate<'a> {
 
     fn find_row(&mut self, offset: u64) -> Result<CaptureIndexRange> {
         let index = self.proof.captured().index();
-        if let Some((_, row)) = self.cached {
-            if row.offset <= offset && offset < add(row.offset, row.length)? {
-                return Ok(row);
-            }
-        }
-        let (mut low, mut high) = (0u64, index.len());
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let row = index.range(mid)?;
-            if add(row.offset, row.length)? <= offset {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        ensure!(
-            low < index.len(),
-            "captured-candidate read escapes selected rows"
-        );
-        let row = index.range(low)?;
-        ensure!(
-            row.offset <= offset && offset < add(row.offset, row.length)?,
-            "captured-candidate read enters an unselected gap"
-        );
-        self.cached = Some((low, row));
+        let (ordinal, row) = locate(index.len(), self.cached, offset, |i| index.range(i))?;
+        self.cached = Some((ordinal, row));
         Ok(row)
     }
+}
+
+/// A held capture is sorted and non-overlapping. Journal generation normally
+/// walks it forward, including seeks across unchanged bytes. On a cold
+/// index this takes one new row read per change rather than a binary search
+/// through the file. Arbitrary seeks still use a bounded binary search.
+fn locate(
+    len: u64,
+    cached: Option<(u64, CaptureIndexRange)>,
+    at: u64,
+    mut read: impl FnMut(u64) -> Result<CaptureIndexRange>,
+) -> Result<(u64, CaptureIndexRange)> {
+    let mut high = len;
+    let mut low = 0;
+    if let Some((ordinal, row)) = cached {
+        if at < row.offset {
+            high = ordinal;
+        } else if at < add(row.offset, row.length)? {
+            return Ok((ordinal, row));
+        } else {
+            low = add(ordinal, 1)?;
+        }
+    }
+    if low < high && (low != 0 || cached.is_none()) {
+        let row = read(low)?;
+        ensure!(
+            at >= row.offset,
+            "captured-candidate read enters an unselected gap"
+        );
+        if at < add(row.offset, row.length)? {
+            return Ok((low, row));
+        }
+        low += 1;
+    }
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let row = read(mid)?;
+        if at < row.offset {
+            high = mid;
+        } else if at < add(row.offset, row.length)? {
+            return Ok((mid, row));
+        } else {
+            low = mid + 1;
+        }
+    }
+    ensure!(low < len, "captured-candidate read escapes selected rows");
+    anyhow::bail!("captured-candidate read enters an unselected gap")
 }
 
 impl Read for ProtectedCapturedCandidate<'_> {
@@ -770,6 +794,52 @@ impl<'a> ProtectedCapturedCandidate<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locating_each_change_once_handles_partial_reads_gaps_and_rewinds() {
+        let mut changes = rows(&[(8192, Some(12288)); 127]);
+        for (i, row) in changes.iter_mut().enumerate() {
+            row.offset += i as u64 * 4096;
+        }
+        let n = changes.len() as u64;
+        let mut reads = 0;
+        let mut last = None;
+        for (i, row) in changes.iter().enumerate() {
+            for at in [row.offset, row.offset + 1, row.offset + 8191] {
+                let found = locate(n, last, at, |k| {
+                    reads += 1;
+                    Ok(changes[k as usize])
+                })
+                .unwrap();
+                assert_eq!(found, (i as u64, *row));
+                last = Some(found);
+            }
+        }
+        assert_eq!(reads, changes.len());
+        for i in (0..changes.len()).map(|i| i * 43 % changes.len()) {
+            let row = changes[i];
+            for at in [row.offset - 1, row.offset + 8192] {
+                assert!(locate(n, last, at, |k| Ok(changes[k as usize])).is_err());
+            }
+            let found = locate(n, last, row.offset + 6000, |k| Ok(changes[k as usize])).unwrap();
+            assert_eq!(found, (i as u64, row));
+            last = Some(found);
+        }
+        assert!(locate(0, None, 0, |_| unreachable!()).is_err());
+        assert!(
+            locate(1, None, u64::MAX, |_| Ok(CaptureIndexRange {
+                offset: u64::MAX,
+                ..changes[0]
+            }))
+            .is_err()
+        );
+        assert!(
+            locate(1, None, 0, |_| anyhow::bail!("read denied"))
+                .unwrap_err()
+                .to_string()
+                .contains("read denied")
+        );
+    }
 
     /// Rows one after another from offset 1 MiB on; `Some(source)` makes a
     /// COPY row.

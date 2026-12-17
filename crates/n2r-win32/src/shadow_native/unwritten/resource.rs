@@ -13,6 +13,55 @@ use std::{fs::File, io, mem, sync::Arc};
 
 type Lease = Box<dyn ReportMemoryLease>;
 
+/// Both bitmap selectors use the same upper bound. The estimate already
+/// accounts for their coexistence, native scratch and the persisted form.
+/// Pay the larger selector's high-water mark, retaining every lease through
+/// serialization of the move receipt.
+pub(super) struct MoveMemory {
+    _base: Lease,
+    growth: Vec<Lease>,
+    paid: usize,
+    maximum: usize,
+    scale: u64,
+}
+impl MoveMemory {
+    pub(super) fn fund_bitmap(
+        &mut self,
+        payer: &dyn ReportMemoryAccountant,
+        capacity: usize,
+    ) -> io::Result<()> {
+        if capacity <= self.paid {
+            return Ok(());
+        }
+        if capacity > self.maximum {
+            return Err(invalid(
+                "destination bitmap request exceeds its move budget",
+            ));
+        }
+        let next = capacity.max(self.paid.saturating_mul(2)).min(self.maximum);
+        let bytes = ((next - self.paid) as u64)
+            .checked_mul(self.scale)
+            .and_then(|n| n.checked_add(payer.lease_heap_bytes()))
+            .and_then(|n| n.checked_add(128))
+            .ok_or_else(|| invalid("destination bitmap growth charge overflow"))?;
+        let lease = payer.reserve(bytes)?;
+        self.growth.try_reserve(1).map_err(io::Error::other)?;
+        self.growth.push(lease);
+        self.paid = next;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn test(base: Lease) -> Self {
+        Self {
+            _base: base,
+            growth: Vec::new(),
+            paid: 0,
+            maximum: 0,
+            scale: 0,
+        }
+    }
+}
+
 pub(super) struct ResourcePlacement {
     pub(super) max_tracked_slots: usize,
     pub(super) max_moves: usize,
@@ -209,14 +258,30 @@ impl ResourcePlacement {
         windows: bitmap_window::Limits,
         tracked: usize,
         record_destination_bitmap: bool,
-    ) -> io::Result<Lease> {
+    ) -> io::Result<MoveMemory> {
         if tracked > self.max_tracked_slots {
             return Err(invalid("resource move workspace bounds differ"));
         }
         let retrieval_bytes = self.retrieval_bytes_for(file_bytes);
+        // The collector starts at 4 KiB. A short move can usually be
+        // described in that single page, even on a multi-terabyte disk.
+        // Prepay the first possible diagnostic page in fast mode. A
+        // recorded move pays for the window, headers and two pages.
+        // A rounded reply that needs more is funded before issuing it.
+        let initial = if record_destination_bitmap {
+            windows
+                .max_window_bytes
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(windows.page_bytes.min(4096) * 2))
+                .and_then(|n| n.checked_add(windows.max_pages.checked_mul(16)?))
+                .ok_or_else(|| invalid("destination bitmap initial charge overflow"))?
+                .min(windows.max_returned_bytes)
+        } else {
+            windows.page_bytes.min(4096).min(windows.max_returned_bytes)
+        };
         let bytes = (retrieval_bytes as u64)
             .checked_mul(8)
-            .and_then(|n| n.checked_add((windows.max_returned_bytes as u64).checked_mul(16)?))
+            .and_then(|n| n.checked_add((initial as u64).checked_mul(16)?))
             .and_then(|n| n.checked_add((windows.max_window_bytes as u64).checked_mul(8)?))
             .and_then(|n| n.checked_add((windows.max_pages as u64).checked_mul(2048)?))
             .and_then(|n| n.checked_add((tracked as u64).checked_add(4)?.checked_mul(256)?))
@@ -235,7 +300,7 @@ impl ResourcePlacement {
         // bitmap queries that diagnose a failed move. Its persisted proof
         // has the omission marker, so it needs no JSON copy of those buffers.
         let bitmap_json = if record_destination_bitmap {
-            (windows.max_returned_bytes as u64)
+            (initial as u64)
                 .checked_mul(32)
                 .and_then(|n| n.checked_add((windows.max_window_bytes as u64).checked_mul(16)?))
                 .and_then(|n| n.checked_add((windows.max_pages as u64).checked_mul(4096)?))
@@ -249,7 +314,17 @@ impl ResourcePlacement {
             .and_then(|n| n.checked_add(bitmap_json))
             .and_then(|n| n.checked_add(8 * 1024 * 1024 + self.payer.lease_heap_bytes()))
             .ok_or_else(|| invalid("resource JSON proof bound overflow"))?;
-        self.payer.reserve(bytes.max(json))
+        Ok(MoveMemory {
+            _base: self.payer.reserve(bytes.max(json))?,
+            growth: Vec::new(),
+            paid: initial,
+            maximum: windows.max_returned_bytes,
+            scale: if record_destination_bitmap { 32 } else { 16 },
+        })
+    }
+
+    pub(super) fn fund_bitmap(&self, memory: &mut MoveMemory, bytes: usize) -> io::Result<()> {
+        memory.fund_bitmap(self.payer.as_ref(), bytes)
     }
 
     pub(super) fn coverage_workspace(&self, capacity: usize) -> io::Result<Lease> {
@@ -390,6 +465,47 @@ mod workspace_tests {
         assert!(fast < full, "fast {fast}, full {full}");
         drop(fast_workspace);
         assert_eq!(payer.held(), state);
+    }
+
+    #[test]
+    fn one_cluster_moves_pay_for_rounded_replies_only_as_they_are_requested() {
+        use crate::shadow_native::report_memory::test_payer::Counted;
+        let payer = Arc::new(Counted::with_limit(16 << 20));
+        let placement = ResourcePlacement::restore(4096, 1, 16 << 20, payer.clone());
+        let cluster = crate::target_cluster::bytes();
+        let windows = destination_limits(1, (50u64 << 30) / cluster).unwrap();
+        for record in [false, true] {
+            let mut memory = placement
+                .move_workspace(cluster, windows, 1, record)
+                .unwrap();
+            let initial = payer.held();
+            assert!(initial > 0 && initial < 16 << 20);
+            placement.fund_bitmap(&mut memory, 4096).unwrap();
+            assert_eq!(payer.held(), initial);
+            placement.fund_bitmap(&mut memory, 65536).unwrap();
+            let extended = payer.held();
+            assert!(extended > initial);
+            placement.fund_bitmap(&mut memory, 65536).unwrap();
+            assert_eq!(
+                payer.held(),
+                extended,
+                "second selector shares the allowance"
+            );
+            let paid = memory.paid;
+            assert!(
+                placement
+                    .fund_bitmap(&mut memory, windows.max_returned_bytes)
+                    .is_err()
+            );
+            assert_eq!(paid, memory.paid, "a failed extension grants nothing");
+            assert!(
+                placement
+                    .fund_bitmap(&mut memory, windows.max_returned_bytes + 1)
+                    .is_err()
+            );
+            drop(memory);
+            assert_eq!(payer.held(), 0);
+        }
     }
 
     #[test]

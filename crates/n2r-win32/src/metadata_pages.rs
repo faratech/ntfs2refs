@@ -523,6 +523,7 @@ pub struct Writer {
     file: File,
     purpose: [u8; 8],
     budget: PageBudget,
+    preferred_page_bytes: u32,
     max_write_bytes: u64,
     body: Vec<u8>,
     pending: u32,
@@ -582,6 +583,7 @@ impl Writer {
             file,
             purpose,
             budget,
+            preferred_page_bytes: budget.max_page_bytes,
             max_write_bytes,
             body: Vec::with_capacity(budget.max_page_bytes as usize - FRAME as usize),
             pending: 0,
@@ -630,6 +632,39 @@ impl Writer {
         self.max_write_bytes = limit;
         Ok(())
     }
+    /// Prefer smaller pages for random access only when even one page
+    /// per remaining record fits. The caller supplies upper bounds for
+    /// the record count and the sum of key and payload bytes. All actual
+    /// writes remain subject to the original limits, and a single large
+    /// record can still take a whole page.
+    pub fn prefer_page_bytes(
+        &mut self,
+        target: u32,
+        remaining_records: u64,
+        key_and_payload_bytes: u64,
+    ) -> io::Result<bool> {
+        require(!self.poisoned, "metadata writer is poisoned")?;
+        let pages = self.pages + u64::from(self.pending != 0);
+        if target < 80
+            || target >= self.budget.max_page_bytes
+            || remaining_records > self.budget.max_records.saturating_sub(self.records)
+            || remaining_records > self.budget.max_pages.saturating_sub(pages)
+        {
+            return Ok(false);
+        }
+        let available = self
+            .max_write_bytes
+            .saturating_sub(self.projected_file_bytes()?);
+        if !remaining_records
+            .checked_mul(Self::record_overhead(0))
+            .and_then(|extra| extra.checked_add(key_and_payload_bytes))
+            .is_some_and(|total| total <= available)
+        {
+            return Ok(false);
+        }
+        self.preferred_page_bytes = target;
+        Ok(true)
+    }
     /// Keys are strictly increasing binary strings; only the first may be empty.
     /// A refused record poisons the writer, so finish cannot certify a prefix.
     pub fn push(&mut self, key: &[u8], payload: &[u8]) -> io::Result<()> {
@@ -654,7 +689,7 @@ impl Writer {
         valid_json(payload)?;
         if self.pending > 0
             && (self.pending == self.budget.max_records_per_page
-                || self.body.len() as u64 + bytes + FRAME > self.budget.max_page_bytes as u64)
+                || self.body.len() as u64 + bytes + FRAME > u64::from(self.preferred_page_bytes))
         {
             self.flush_page()?;
         }
@@ -675,6 +710,26 @@ impl Writer {
         self.records += 1;
         self.last_key = Some(key.to_vec());
         Ok(())
+    }
+    /// Separate records that are read independently. Keep normal packing
+    /// when the page count could run out before the byte or record limit.
+    /// Even a one-record page has a frame, an index entry, two lengths
+    /// and at least one payload byte. This only frames a page, not a
+    /// durability flush. The caller still pays for every frame it adds.
+    pub(crate) fn end_record_group(&mut self) -> io::Result<()> {
+        require(!self.poisoned, "metadata writer is poisoned")?;
+        let available = self.budget.max_file_bytes - Self::EMPTY_FILE_BYTES;
+        let most_pages = (available / (FRAME + INDEX + 8 + 1)).min(self.budget.max_records);
+        if self.budget.max_pages < most_pages
+            || available <= u64::from(self.budget.max_page_bytes) + INDEX
+        {
+            return Ok(());
+        }
+        let result = self.flush_page();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
     fn flush_page(&mut self) -> io::Result<()> {
         if self.pending == 0 {
@@ -1536,6 +1591,10 @@ impl Reader {
     }
     pub fn page_count(&self) -> u64 {
         self.pages
+    }
+    #[cfg(test)]
+    pub(crate) fn cached_page_body_bytes(&self) -> usize {
+        self.body.len()
     }
     pub fn byte_len(&self) -> u64 {
         self.snapshot.bytes

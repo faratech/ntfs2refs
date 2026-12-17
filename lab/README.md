@@ -101,14 +101,40 @@ otherwise the harness uses `target/release`. `-VmId` selects the second lab VM.
 `-NoInstallMedia` leaves the VM's DVD drive empty after restoring the
 checkpoint. Use it when the host cannot open the installer ISO. The image
 and the checkpoint stay intact. `-Acceptance` needs the media. If the
-booted guest times out before the desktop probe, the verdict records the
-last PowerShell Direct error and the stage reached.
+guest session times out before the desktop probe, the outcome ends in
+`-guest-session-timeout`. The boot record retains the last PowerShell
+Direct error and leaves `reached_windows` unknown. A session that
+connects without a desktop has a separate `-without-desktop` outcome.
+Neither passes.
+
+For a verified boot the guest must report C: on the original partition,
+only disk0, Secure Boot and a healthy filesystem after a fresh start.
+ReFS must report version 3.14 with 4 KiB clusters. The record must include
+one valid Microsoft signature and SHA-256 for each of `winload.efi` and
+`refs.sys`. A successful listing and the lab account's Explorer desktop
+are still required. See `boot.check_failures` for missing boot evidence.
+
+For Windows acceptance, the harness records the installer from the
+checkpoint before removing the DVD. After Windows boots on disk0 alone,
+both the unconverted NTFS control and the ReFS run reattach that image
+and verify its path and VM identity. The running-Windows harness checks
+its installer the same way. The guest records the Setup compatibility
+scan's exit code in `setup_exit`. A compatibility block is an observation.
+Missing media, a failed attachment or a missing scan cannot pass acceptance.
+Run `lab\Test-WindowsAcceptance.ps1` to check these paths with simulated
+devices and no guest login.
 
 `-BootScreensOnly -BootTimeoutMinutes 3` is for a disk0 installation
 without a usable lab login. The control OS records the converted
 partition and the two boot files' hashes and signatures. The harness starts
 disk0 alone and saves the console each minute without signing in.
 `boot-unverified` never passes a boot gate.
+
+With `-NoManifest`, the Windows harness still records any requested boot
+and use observations. Conversion ends as `converted-not-compared` or
+`booted-not-compared`, and diagnosis as `diagnose-source-not-compared`
+when the source otherwise returns intact. None qualifies a conversion
+or establishes that diagnosis left every source object unchanged.
 
 `-SampleStacks` requires the matching PDB beside the executable and writes
 `stacks.txt`: phase, step and stack per line, a hundred samples a second, helper
@@ -444,13 +470,39 @@ when it starts, so the harness stops it after each change.
 makes its own listings as always, and the run's comparison has to say what
 the harness's says, or the outcome gets `-but-own-listing-disagreed`.
 
+At each baseline remount, the harness checks the disk identity, partition
+number, offset and length before listing `V:`. It also checks the GPT
+partition GUID or, with `-SourceMbr`, the MBR disk signature.
+
 `-Siblings` puts the source on a disk it shares with four other partitions:
 an EFI system partition (FAT32, no letter), `W:` (NTFS), `X:` (NTFS,
 write-protected in the partition table) and a partition of another operating
 system (no file system Windows knows). Before the run and after it, or after
 its recovery, `W:` is listed and compared exactly, the other three are hashed
-through the disk, and `W:` and `X:` have to be back under their letters;
-anything else adds `-but-siblings-changed` to the outcome. `-SiblingState`
+through the disk, and `W:` and `X:` have to be back under their letters.
+
+To prepare `X:`, the harness hashes the three test files, flushes NTFS and
+removes the letter. It checks the volume handle's disk extent before
+locking and dismounting the file system. Windows can reject a partition
+attribute change while that lock is held, so the harness closes the handle,
+checks the unlettered partition again and sets its GPT read-only flag.
+It verifies protection before restoring `X:` and reads all three files
+back. The verdict keeps the result and NTFS setup events in
+`source.sibling_protection`. A write failure naming `X:` stops the test.
+
+Before the run the fixture verifies the disk and partition identities and
+requires two matching listings of the Windows files on `W:`, including a
+populated `WPSettings.dat` and, with Windows Search, `IndexerVolumeGuid`.
+A setup timeout retains `sibling-a-before.jsonl` and names missing or
+unpopulated files. A proven difference adds `-but-siblings-changed` to the
+outcome. Missing evidence, including a disk left offline after failed
+verification, adds `-but-siblings-unverified` when no change was established.
+Both outcomes fail. The verdict lists unavailable and differing raw
+partition hashes separately. A conversion or resume with `-Acceptance`
+checks the siblings again after use. The second comparison also uses the
+original baseline and keeps `sibling-a-after-use.jsonl` and
+`sibling-a-use-report.json` separate from the first comparison.
+`-SiblingState`
 arranges something about `W:` for which the disk has to be refused: `busy` (a
 process keeps a file on it open), `snapshot` (a shadow copy of it, which has
 to be there still afterwards) and `dump` (the running Windows' crash-dump file
@@ -483,10 +535,20 @@ volume), `copy`
 (a directory of the control OS, copied with its security), `usn` (a change
 journal), `casemark` (directories marked case-sensitive, none holding two
 names that differ only by case, and an ordinary directory inside a marked
-one), `casemark-root` (the root directory itself marked: no mark is set on
-such a volume, and the run says so) and `shortnames-stripped` (8.3 names removed
+one), `casemark-root` (mark the NTFS root before filling the fixture and
+verify it again afterwards, then check the reported loss of case marks on
+ReFS) and `shortnames-stripped` (8.3 names removed
 with `fsutil`, the remedy the refusal gives). `-Content lived-in` is the mixed content with `copy`,
 `objectids`, `security`, `ea`, `links`, `longpath`, `deep`, `bigdir` and `usn`.
+
+For `casemark-root`, Windows may create System Volume Information before
+the first call to `fsutil` and refuse the mark with error 0x91. Only on a
+new guest-created GPT VHDX with one data partition, 512-byte logical
+sectors, 4 KiB clusters and 1 KiB records, the harness can then take the
+disk offline and set the root flag with the lab NTFS fixture tool.
+It checks the record on read-back and requires Windows to report a clean,
+healthy volume and the enabled mark on remount. See the original error,
+record hashes and remount checks in `volume.log`.
 
 `manyfiles` makes a volume for measuring how a run grows with the number of
 files: `-FileCount` of them (500,000 by default) in directories of 1,000, nine
@@ -840,11 +902,107 @@ frees it again, makes and reads a shadow copy, runs the consistency scan
 Windows offers, takes the volume offline and brings it back five times, reads
 the converted files again, and looks for ReFS errors in the event log. A
 failed step makes the outcome `converted-but-use-failed`; `acceptance.json`
-has every step. `-NativeRefsControl` is its control: nothing is converted,
-Windows formats the volume as ReFS itself, the content goes on it (`-Content
-minimal` with features ReFS can hold) and the same use test runs
-(`control-passed`, `control-use-failed`). A step that fails there too is how
-ReFS or this Windows behaves, not what a conversion left.
+has every step. With `-NativeRefsControl`, Windows formats the volume as
+ReFS and the same use test runs without conversion (`control-passed`,
+`control-use-failed`). Select `-TargetFormat standard` or `dev-drive` and
+`-Content minimal` or `mixed` with features ReFS can hold. The mixed
+control creates the same files with their expanded bytes and skips the
+NTFS compression commands.
+
+For a shared GPT disk, run both the conversion and the native control
+with `-Siblings -Content mixed -Acceptance`. Each records the neighboring
+partitions and checks their contents and the protection on X:. For both
+shared cases and for any failed use test, `acceptance-events.json`
+preserves the guest's System storage events and the ReFS Operational
+events when enabled. Match their UTC times to the steps and `mounts` in
+`acceptance.json`. Each cycle flushes the identified ReFS volume and any
+designated writable NTFS sibling before starting the offline interval.
+
+For a VHD or VHDX created in the guest, the harness checks the attachment,
+disk identity and partition again. It opens the ReFS volume by GUID and
+checks that the handle spans exactly the expected disk, offset and length.
+It [locks the volume](https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_lock_volume)
+before dismounting it and holds the lock through the request to take the
+disk offline. If the lock fails, the test stops that step. Each of the
+five cycles must report `locked_and_dismounted`. When the harness removes
+the used GPT image it also locks and dismounts the checked ReFS volume
+for the final offline request. A failed lock leaves the image for
+investigation. This step applies only to the guest's own images. A 4Kn
+image attached by Hyper-V follows the host-backed path.
+
+The test waits for the disk to be offline and the letter to disappear,
+then verifies that the same disk, partition and healthy ReFS volume
+returned before reading the sample again.
+
+Even on a successful single-volume test, `acceptance.json` keeps each
+System event evaluated by the use test in `storage_events`. The record
+includes the original XML, event record number, UTC time and whether the
+test classified it as a planned removal.
+
+For ReFS event 135 the use test accepts device removal only when the
+event XML names the test drive and reports `FailureReason=0xc000000e`
+during a single completed remount. Read the matching Operational event
+5 for the volume GUID, status and start of the failed mount. Compare
+it with event 303 (dismounted) and event 4 (mounted) for that GUID.
+Server 2025 has reported `0xc0000032` on both a converted volume and a
+Windows-formatted control during these transitions (#462). Both reported
+the same driver source line and then mounted with a clean last shutdown.
+That status still fails the test. A later successful mount cannot clear
+an earlier corruption error, and event 131 requires its own investigation.
+
+After a successful conversion, use check, resume or rollback on a GPT
+VHD or VHDX in the guest, the harness verifies the original partition identity
+and the resulting filesystem (NTFS for rollback), flushes the volume,
+removes its test drive letter and takes the disk offline. Before requesting
+detach it checks that Windows no longer lists the fixture's volumes or
+drive letters and that the same disk remains offline. This includes the
+read-only sibling, whose letter stays assigned until the disk goes offline.
+It then confirms that both the attachment and the device have disappeared.
+It reads the System log immediately and again two seconds later to catch
+events queued during removal. It saves the volume identities, both reads'
+distinct event records and any cleanup error in `acceptance-detach.json`
+before retiring the file. An incomplete observation or a storage warning or
+error during detach gives `acceptance-detach-failed` and keeps the
+backing file for investigation. This includes Filter Manager errors,
+Disk event 51 and ReFS events 131, 134 and 135, even when the independent
+listing matched and the image eventually detached. For the sibling fixture the
+harness binds both additional drive letters to their original partition
+GUIDs and verifies that X: remains read-only. It flushes only V: and W:.
+`-KeepVolume` still leaves the image attached. With `-IntegrityRecords`,
+the same removal procedure runs after reboot. The harness combines both
+detach observations with the full event window in `storage-events.json`.
+It checks disk identities before and after removal to distinguish warnings
+on other devices.
+Both a Windows-formatted control and a converted volume have taken about
+three minutes to detach after the use workload without rebooting (#452).
+This cleanup is outside the converter's job clock.
+
+To exercise cleanup of a shadow after an unpublished preparation, build
+the test with `cargo test --locked -p n2r-win32 --test unpublished_shadow --no-run`.
+Copy the test executable to the disposable control VM. In an elevated guest
+session, set `N2R_SHADOW_TEST_DIRECTORY` to an existing scratch directory
+and run that executable with `--ignored --nocapture`. It creates two fresh
+dynamic VHDX files. One is online when cleanup begins and one is already
+offline and read-only. The test verifies the identities, provider detach
+and file removal. The test directory keeps both retirement receipts and
+the formatting and volume policy records for inspection.
+
+Each data attempt has its own working directory, recorded in the verdict.
+If the harness loses contact with a worker or cannot prove it exited, it
+sets `cleanup_ok` to false, records `cleanup_deferred_for_worker` and leaves
+the disk and working files in place. Preserve the evidence before restoring
+the control checkpoint. Never start a new fixture over a retained V: drive.
+Read live JSON Lines logs with write sharing (for example, a stream opened
+with `FileShare.ReadWrite`) and close it promptly. An append retries a
+sharing conflict only when opening the log, before writing any bytes.
+
+After `-PowerOffDuringPreparation`, Windows may deny `Get-DiskImage` on the
+interrupted job's private shadow. Only after successful cancellation and
+an exact NTFS comparison can the harness check that specific shadow by
+opening the file exclusively and confirming that the only attached image
+is the original test source on its recorded partition. The verdict retains
+the query error and the independent check in `cancelled_shadow_detach`.
+An uncertain result leaves the files for inspection.
 
 `-Diagnose` builds the shadow, lists every per-object failure and stops before
 publication, writing nothing to the source. It ends `diagnose-clean` (exit 0) or
@@ -1076,6 +1234,105 @@ Before any cleanup, preserve the verdict, progress, source and target listings,
 comparison report, binary hashes, recovery output and boot evidence with hashes.
 Do not delete the reference baseline checkpoint: the second VM's disks depend
 on its parent chain. Ask before deleting `.lab` artifacts.
+
+## Standalone VHDX checks
+
+Run the guest scripts elevated in the isolated control OS with copies of
+the same build's `ntfs2refs.exe` and `lab-volume-manifest.exe`. Use fresh
+local directories for every attempt. The tests create their own disk and
+retain evidence. The generated files stay on disposable storage. No host
+disk number is an argument.
+
+```powershell
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case1 -ImageDirectory S:\input1 -OutputDirectory S:\output1 -Check -Diagnose -CompareListing -Siblings -Refusals
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case2 -ImageDirectory C:\images2 -Allocation fixed -Style MBR -Verify thorough -TargetCluster 65536
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case3 -ImageDirectory S:\images3 -SectorBytes 4096 -BlankTemplate S:\empty4kn.vhdx -TargetCluster 65536
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case4 -ImageDirectory C:\images4 -SparseHostFile -Check -CompareListing
+```
+
+For `-BlankTemplate`, supply a **new, detached, unpartitioned** VHDX with
+the selected sector geometry and capacity `PartitionMiB + 512` MiB. The
+script copies it before use. The default capacity is 2560 MiB. A native
+512-byte template is useful for `-SourceCluster 512` when the Windows
+formatter refuses small clusters on a 512e disk. `-FileCount` adds the
+lab's many-file workload and needs `Add-VolumeFeatures.ps1` beside the
+script. `-PayloadMiB` sets the length of the dense test file. Leave enough
+room in the partition for ReFS and in the guest for both images and scratch.
+
+Use a ReFS host for case 4. `-SparseHostFile` sets the sparse attribute on
+the newly created detached input and checks that the contents stay identical.
+The converter should skip block cloning even if the file is cluster-aligned
+and the output is on that same ReFS volume.
+
+Use `-PartitionMiB 2051 -Check` on an NTFS host to exercise the private
+copy required for a partition shrink. The check must include one copy of
+the input file. Put `-OutputDirectory` on a different volume from
+`-Records` to check separate output and scratch estimates.
+
+The script hashes the detached input, converts a specific guest partition,
+requires an independent listing comparison and verifies geometry, detachment,
+the NTFS input hash and the job timing record. `-Refusals` adds a live
+attachment, a differencing image, an invalid serial, a missing partition,
+a path alias and an existing output. The generated input and its serial are
+recorded in `image.json`. To test a forced stop during direct export use
+`guest\Test-VhdxInterruption.ps1 -Tools S:\build -Source <original.vhdx>
+-Records <new-directory> -Partition <number> -Serial <XXXX-XXXX> -Restart`.
+Choose a fast job with aligned geometry on NTFS, so it takes the direct
+path. Add `-WindowsBootVolume` for the offline Windows fixture. The test
+holds the original to its hash, checks for detached temporary images and
+an absent output, then starts a new job and compares the listing.
+
+## Comparing complete jobs
+
+`Compare-ConversionJobs.ps1` reads saved evidence only. Each build JSON
+needs `tree` (Git tree ID), `converter` and `listing` (SHA-256 of each executable),
+`toolchain` and `profile` (`release`). For a new copy-based image
+reference, the optional guest script `Measure-VhdxReferenceJob.ps1` takes
+`-FixtureRecords` from the image test, `-ReferenceTools` from the reference
+build and a new `-Records` folder on the same scratch host volume. It uses
+the same input file. Keep the lab isolated and preserve each trial's
+independent manifest report. A sample file with one pair is deliberately
+incomplete.
+
+```json
+{
+  "reference_build": "reference/build.json",
+  "candidate_build": "candidate/build.json",
+  "scenarios": [{
+    "route": "vhdx-ntfs",
+    "family": "many-files",
+    "name": "grouped",
+    "environment": "Win11 x64, NTFS, same storage and memory",
+    "workload": "same detached GPT image, partition 2, 4 KiB target",
+    "pairs": [{
+      "reference": "reference/first",
+      "candidate": "candidate/first",
+      "quiet": true,
+      "matched": true,
+      "unattended": true
+    }]
+  }]
+}
+```
+
+Run `lab\Compare-ConversionJobs.ps1 -Samples samples.json -Report result.json`.
+Each pair names two different trial folders. Set the three flags only for
+an undisturbed pair with matched fixture, hardware, options and no manual
+wait. The calculator rejects a reused folder, a sampled run and a mismatch
+in listing tool, before or after object counts, source and target geometry,
+or Windows checkpoint. For images it compares the original file hashes
+and target cluster sizes. Check the remaining fixture and host details
+before marking the pair matched. It uses
+the harness's wall time for the reference drive and the full file job's
+active time for the image reference. Candidate runs must have a successful
+`timing-job:` record, and both builds must pass the listing comparison.
+Use `large-volume` and `many-files` for each route. The routes are
+`physical-data` (requires an explicit `physical_disk` verdict),
+`offline-windows`, `vhdx-ntfs`, `vhdx-refs` and `lab-data`. The last one
+is reported separately and cannot qualify a physical disk. See the
+[performance criteria](../docs/performance.md#end-to-end-optimization-criteria).
+`lab\Test-ConversionJobComparison.ps1` tests the calculation on synthetic
+records without invoking the converter.
 
 ## Building a release
 

@@ -348,6 +348,7 @@ pub(crate) fn reopen_source_fingerprint(
     conversion_directory: &Path,
     publication_source_sha256: &str,
     publication_inspection_sha256: &str,
+    published_page_bytes: u32,
     scratch: &SourceScratch,
 ) -> Result<PagedSourceFingerprint> {
     let candidates = [
@@ -393,6 +394,13 @@ pub(crate) fn reopen_source_fingerprint(
     let mut moved = false;
     for store in [&mut pins.allocated, &mut pins.covered, &mut pins.omitted] {
         for page in [&mut store.data, &mut store.directory] {
+            ensure!(
+                page.page_budget.max_page_bytes == published_page_bytes,
+                "rollback check: {} declares {}-byte pages, but the publication admitted {}",
+                page.path.display(),
+                page.page_budget.max_page_bytes,
+                published_page_bytes
+            );
             let now = found_below_conversion_directory(&page.path, conversion_directory);
             moved |= !now.as_os_str().eq_ignore_ascii_case(page.path.as_os_str());
             page.path = now;
@@ -412,7 +420,38 @@ pub(crate) fn reopen_source_fingerprint(
             stores.display()
         );
     }
-    pins.open(scratch).with_context(|| {
+    // The writer's page size comes from the authenticated publication.
+    // A later observation of free memory can choose smaller pages for new
+    // files. Only this reader needs the old width. Its buffers still pay
+    // the live recovery arena, alongside the journal and recovery index.
+    let mut limits = scratch.budget();
+    let owner = if published_page_bytes > limits.page_bytes {
+        ensure!(
+            !scratch.is_poisoned(),
+            "rollback check: recovery scratch is poisoned"
+        );
+        let group = scratch
+            .artifact_group()
+            .context("rollback check: no recovery arena")?;
+        ensure!(
+            group.group() == crate::artifact_arena::ArtifactGroup::RecoveryCopy,
+            "rollback check: expected the recovery copy group"
+        );
+        limits.page_bytes = published_page_bytes;
+        // Keep the ordinary budget invariant for a wider page, without
+        // raising the current RAM, scratch, record or merge limits.
+        let fan_in = limits.ram_bytes / (2 * u64::from(limits.page_bytes));
+        limits.merge_fan_in = u32::try_from(fan_in.min(u64::from(limits.merge_fan_in)))?;
+        SourceScratch::new_bounded_auxiliary_in_arena(limits, group).with_context(|| {
+            format!(
+                "rollback check: admitting {published_page_bytes}-byte fingerprint pages for {}",
+                path.display()
+            )
+        })?
+    } else {
+        scratch.clone()
+    };
+    pins.open(&owner).with_context(|| {
         format!(
             "rollback check: reopening the fingerprint of {} from its stores in {}",
             path.display(),
@@ -706,9 +745,14 @@ mod tests {
         drop(writer);
         // A recovery reopens it in a process of its own: another scratch.
         let recovery = scratch();
-        let reopened =
-            reopen_source_fingerprint(conversion.path(), &expected, &inspection, &recovery)
-                .unwrap();
+        let reopened = reopen_source_fingerprint(
+            conversion.path(),
+            &expected,
+            &inspection,
+            recovery.budget().page_bytes,
+            &recovery,
+        )
+        .unwrap();
         let hash = |bytes: &[u8]| {
             reopened
                 .hash_partition_reader(&mut std::io::Cursor::new(bytes), 16384)
@@ -719,9 +763,13 @@ mod tests {
         changed[4096 + 100] ^= 1;
         assert_ne!(hash(&changed), expected, "a covered byte changed");
         // A record of another source is refused, before anything is read.
-        let Err(foreign) =
-            reopen_source_fingerprint(conversion.path(), &"ef".repeat(32), &inspection, &recovery)
-        else {
+        let Err(foreign) = reopen_source_fingerprint(
+            conversion.path(),
+            &"ef".repeat(32),
+            &inspection,
+            recovery.budget().page_bytes,
+            &recovery,
+        ) else {
             panic!("a record of another source was accepted");
         };
         assert!(
@@ -731,7 +779,96 @@ mod tests {
         // A run without its records is refused too.
         let empty = tempfile::tempdir().unwrap();
         assert!(
-            reopen_source_fingerprint(empty.path(), &expected, &inspection, &recovery).is_err()
+            reopen_source_fingerprint(
+                empty.path(),
+                &expected,
+                &inspection,
+                recovery.budget().page_bytes,
+                &recovery
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rollback_reads_original_fingerprint_pages_on_a_smaller_recovery_budget() {
+        use crate::artifact_arena::{ArtifactArena, ArtifactGroup};
+        use crate::ntfs_inspect::SourceMetadataBudget;
+        use n2r_win32::tree_resources::ResourceBudget;
+
+        let conversion = tempfile::tempdir().unwrap();
+        let source = conversion.path().join("source").join("source");
+        std::fs::create_dir_all(source.join("fingerprint")).unwrap();
+        let writer = scratch();
+        let pins = fingerprint_stores(&source.join("fingerprint"), &writer);
+        let image = [7u8; 16384];
+        let digest = pins
+            .clone()
+            .open(&writer)
+            .unwrap()
+            .hash_partition_reader(&mut std::io::Cursor::new(image), 16384)
+            .unwrap();
+        let inspection = "cd".repeat(32);
+        let path = source.join("source-frozen.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "source_sha256": digest, "inspection_sha256": inspection, "fingerprint": pins
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        drop(writer);
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 64 << 20,
+            scratch_bytes: 256 << 20,
+            page_bytes: 256,
+            max_row_bytes: 65536,
+            retained_index_bytes: 4 << 20,
+            handle_slots: 16384,
+        };
+        let arena = ArtifactArena::new_fixed(root.path(), runtime, &[]).unwrap();
+        let limits = SourceMetadataBudget::from_resource_budget(runtime).unwrap();
+        let group = arena
+            .reserve_required_group(ArtifactGroup::RecoveryCopy, limits.scratch_bytes)
+            .unwrap();
+        let recovery = SourceScratch::new_auxiliary_in_arena(limits, group).unwrap();
+        let ordinary = pins.clone().open(&recovery).err().unwrap();
+        assert!(format!("{ordinary:#}").contains("owner page cap"));
+        let open = |page| {
+            reopen_source_fingerprint(conversion.path(), &digest, &inspection, page, &recovery)
+        };
+        let wrong = open(8192).err().unwrap();
+        assert!(format!("{wrong:#}").contains("publication admitted"));
+        // Leave space for the arena registry, but not for the reader.
+        let held = arena.reserve_ram(runtime.ram_bytes - (64 << 10)).unwrap();
+        let exhausted = open(4096).err().unwrap();
+        assert!(
+            format!("{exhausted:#}").contains("arena RAM exhausted"),
+            "{exhausted:#}"
+        );
+        drop(held);
+        let reopened = open(4096).unwrap();
+        assert_eq!(
+            reopened
+                .hash_partition_reader(&mut std::io::Cursor::new(image), 16384)
+                .unwrap(),
+            digest
+        );
+        assert_eq!(recovery.budget().page_bytes, 256);
+        let ordinary = pins.open(&recovery).err().unwrap();
+        assert!(format!("{ordinary:#}").contains("owner page cap"));
+        drop(reopened);
+        let mut bad: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        bad["fingerprint"]["covered"]["directory"]["file_sha256"] = "00".repeat(32).into();
+        std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(
+            open(4096).is_err(),
+            "a changed directory digest was accepted"
         );
     }
 

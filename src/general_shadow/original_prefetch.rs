@@ -5,12 +5,9 @@
 //! most 4 MiB after another, on one thread: it read one disk, then the other,
 //! then hashed and compared the chunk. Neither disk had a read outstanding
 //! while the other was read or the chunk was compared. Here helper threads
-//! each own a read lane of one of the disks and the list of ranges the
-//! comparison walks, and read the same chunks at the same places, ahead of
-//! the comparison: the chunks are dealt to the lanes in turn (the first to
-//! the first lane, the second to the second, and so on), so that as many
-//! reads as there are lanes are outstanding at once. Each lane can hash its
-//! chunks as it reads them, so that the comparing thread does not.
+//! each own a read lane of one of the disks. The coordinator walks a single
+//! list and deals adjacent groups of chunks to the lanes in turn. Each lane
+//! can hash its chunks while the comparing thread processes the prior group.
 //!
 //! The comparison takes the chunks in order (from the lanes in the same
 //! turn) and says, for each, the place and the length it expects. A read
@@ -73,83 +70,88 @@ fn whole(buffer: &mut Vec<u8>, length: usize, chunk: usize) {
     }
 }
 
-/// One lane's helper: the chunks it read, in its order, and the buffers it
-/// may read into.
+/// A lane receives only its assigned work. It holds at most a bounded
+/// number of read requests, regardless of the virtual capacity.
 struct Lane {
+    work: mpsc::SyncSender<CoalescedSpan>,
     filled: mpsc::Receiver<io::Result<PrefetchedChunk>>,
     free: mpsc::SyncSender<Vec<u8>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Maximum gap between two consecutive chunks that are coalesced into a single
-/// sequential lane read (up to `chunk` bytes).
 const COALESCE_GAP: u64 = 64 * 1024;
 
+/// Position in the original, already leased list. We never expand a
+/// multi-terabyte range into one allocation per chunk.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cursor {
+    range: usize,
+    consumed: u64,
+}
+
+#[derive(Clone, Copy)]
 struct CoalescedSpan {
     start: u64,
     len: usize,
-    first_chunk: usize,
+    cursor: Cursor,
     chunk_count: usize,
 }
 
-fn build_coalesced_spans(
-    ranges: &[ByteRange],
-    chunk: usize,
-) -> (Vec<(u64, usize)>, Vec<CoalescedSpan>) {
-    let mut chunks = Vec::new();
-    for range in ranges {
-        let mut done = 0u64;
-        while done < range.length {
-            let length = (range.length - done).min(chunk as u64) as usize;
-            chunks.push((range.offset + done, length));
-            done += length as u64;
+impl Cursor {
+    // Start validates ends and a nonzero chunk size once. A copy of a
+    // cursor is enough to look ahead or replay the pieces of a span.
+    fn piece(&mut self, ranges: &[ByteRange], chunk: usize) -> Option<(u64, usize)> {
+        while let Some(selected) = ranges.get(self.range) {
+            if self.consumed == selected.length {
+                self.range += 1;
+                self.consumed = 0;
+                continue;
+            }
+            let len = (selected.length - self.consumed).min(chunk as u64);
+            let offset = selected.offset + self.consumed;
+            self.consumed += len;
+            return Some((offset, len as usize));
         }
+        None
     }
-    let mut spans: Vec<CoalescedSpan> = Vec::new();
-    let mut idx = 0usize;
-    while idx < chunks.len() {
-        let (start, first_len) = chunks[idx];
-        let mut end = start + first_len as u64;
-        let first_chunk = idx;
-        idx += 1;
-        while idx < chunks.len() {
-            let (next_off, next_len) = chunks[idx];
-            if next_off < end || next_off - end > COALESCE_GAP {
+
+    fn span(&mut self, ranges: &[ByteRange], chunk: usize) -> Option<CoalescedSpan> {
+        let cursor = *self;
+        let (start, first) = self.piece(ranges, chunk)?;
+        let mut end = start + first as u64;
+        let mut count = 1;
+        while end - start < chunk as u64 {
+            let mut after = *self;
+            let Some((next, len)) = after.piece(ranges, chunk) else {
+                break;
+            };
+            if next < end || next - end > COALESCE_GAP || next + len as u64 - start > chunk as u64 {
                 break;
             }
-            let next_end = next_off + next_len as u64;
-            if next_end - start > chunk as u64 {
-                break;
-            }
-            end = next_end;
-            idx += 1;
+            end = next + len as u64;
+            count += 1;
+            *self = after;
         }
-        spans.push(CoalescedSpan {
+        Some(CoalescedSpan {
             start,
             len: (end - start) as usize,
-            first_chunk,
-            chunk_count: idx - first_chunk,
-        });
+            cursor,
+            chunk_count: count,
+        })
     }
-    (chunks, spans)
 }
 
 pub(crate) struct OriginalPrefetch {
     lanes: Vec<Lane>,
-    // The lane the next chunk comes from, and the one the last came from
-    // (whose buffer count the buffer handed back restores).
     next: usize,
     last: usize,
-    // Chunk counts of each coalesced span, in order, so `next()` consumes
-    // every chunk of a span from its assigned lane before advancing `next`.
-    span_counts: Vec<usize>,
-    span_index: usize,
-    span_left: usize,
-    // What pays for the buffers, the list, the lanes and the stacks:
-    // returned once the helpers have ended and they are gone.
+    ranges: Arc<Vec<ByteRange>>,
+    cursor: Cursor,
+    chunk: usize,
+    // Number of chunks left in each outstanding span, in delivery order.
+    pending: std::collections::VecDeque<usize>,
     _paid: Option<Box<dyn std::any::Any>>,
 }
-
 impl OriginalPrefetch {
     /// How many lanes to read one disk through, from the number of reads
     /// Windows says it takes at once (`IoProfile::queue_depth`): none on a
@@ -177,7 +179,16 @@ impl OriginalPrefetch {
     /// refused it reads as it did.
     pub(crate) fn workspace_bytes(lanes: usize, chunk: usize, ranges: u64) -> Option<u64> {
         let buffers = (Self::ahead(lanes) as u64 + 2).checked_mul(chunk as u64)?;
+        // Each outstanding span holds its start cursor, one chunk count
+        // and queue slots. No term depends on the number of future chunks.
+        let queue = (Self::ahead(lanes) as u64).checked_mul(
+            (std::mem::size_of::<CoalescedSpan>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<io::Result<PrefetchedChunk>>()
+                + std::mem::size_of::<Vec<u8>>()) as u64,
+        )?;
         let lane = buffers
+            .checked_add(queue)?
             .checked_add(GeneralFrozenPartition::read_buffer_memory_bytes())?
             .checked_add(LANE_OPEN_BYTES)?
             .checked_add(STACK_BYTES)?;
@@ -232,8 +243,8 @@ impl OriginalPrefetch {
 
     /// Starts a helper for each lane. Together they read every range of
     /// `ranges` in order, each in chunks of at most `chunk` bytes from the
-    /// range's start, as the comparison does: the n-th chunk is read by lane
-    /// n modulo the number of lanes. Each hashes its chunks when `hash` is
+    /// range's start, as the comparison does. Consecutive coalesced reads
+    /// rotate through the available lanes. Each hashes its chunks when `hash` is
     /// set. `paid` is whatever reserved [`Self::workspace_bytes`] for as
     /// many lanes; it is kept until the helpers have ended.
     ///
@@ -252,166 +263,127 @@ impl OriginalPrefetch {
         if count == 0 {
             return Err(io::Error::other("a prefetch needs a lane"));
         }
+        if chunk == 0
+            || ranges
+                .iter()
+                .any(|r| r.offset.checked_add(r.length).is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid frozen-source prefetch window or range",
+            ));
+        }
         let ahead = Self::ahead(count);
-        let (chunks, spans) = build_coalesced_spans(&ranges, chunk);
-        let span_counts: Vec<usize> = spans.iter().map(|s| s.chunk_count).collect();
-        let initial_left = span_counts.first().copied().unwrap_or(0);
-        let chunks: Arc<[(u64, usize)]> = chunks.into();
-        let spans: Arc<[CoalescedSpan]> = spans.into();
+        let ranges = Arc::new(ranges);
         let mut started = Self {
             lanes: Vec::with_capacity(count),
             next: 0,
             last: 0,
-            span_counts,
-            span_index: 0,
-            span_left: initial_left,
+            cursor: Cursor::default(),
+            ranges: Arc::clone(&ranges),
+            chunk,
+            pending: std::collections::VecDeque::with_capacity(count * ahead),
             _paid: paid,
         };
-        for (turn, mut lane) in lanes.into_iter().enumerate() {
+        for mut lane in lanes {
+            let (work, requests) = mpsc::sync_channel::<CoalescedSpan>(ahead);
             let (filled_tx, filled) = mpsc::sync_channel(ahead);
             let (free, free_rx) = mpsc::sync_channel::<Vec<u8>>(ahead + 1);
-            for _ in 0..=ahead {
-                let mut buffer = Vec::new();
-                buffer.try_reserve_exact(chunk).map_err(|_| {
+            let make_buffer = || -> io::Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(chunk).map_err(|_| {
                     io::Error::new(io::ErrorKind::OutOfMemory, "no memory to read ahead")
                 })?;
-                buffer.resize(chunk, 0);
-                let _ = free.send(buffer);
+                bytes.resize(chunk, 0);
+                Ok(bytes)
+            };
+            for _ in 0..=ahead {
+                let _ = free.send(make_buffer()?);
             }
-            let mut span_buf = Vec::new();
-            span_buf.try_reserve_exact(chunk).map_err(|_| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "no memory for coalesce buffer")
-            })?;
-            span_buf.resize(chunk, 0);
-            let chunks = Arc::clone(&chunks);
-            let spans = Arc::clone(&spans);
+            let mut span_buf = make_buffer()?;
+            let ranges = Arc::clone(&ranges);
             let worker = std::thread::Builder::new()
                 .name(name.into())
+                .stack_size(STACK_BYTES as usize)
                 .spawn(move || {
+                    use n2r_win32::perf::{Point::CaptureLaneSendWait, waited};
                     let _sampled = n2r_win32::stack_sampler::helper();
-                    for (span_idx, span) in spans.iter().enumerate() {
-                        if span_idx % count != turn {
-                            continue;
-                        }
-                        if span.chunk_count == 1 {
-                            let (offset, length) = chunks[span.first_chunk];
-                            let Ok(mut buffer) = n2r_win32::perf::waited(
-                                n2r_win32::perf::Point::CaptureLaneSendWait,
-                                || free_rx.recv(),
-                            ) else {
+                    for span in requests {
+                        // A failed read of a gap is not an error in the
+                        // selection. Retry each actual piece on this lane so
+                        // any error still belongs to its original byte range.
+                        let coalesced = span.chunk_count > 1
+                            && lane
+                                .seek(SeekFrom::Start(span.start))
+                                .and_then(|_| lane.read_exact(&mut span_buf[..span.len]))
+                                .is_ok();
+                        let mut cursor = span.cursor;
+                        for _ in 0..span.chunk_count {
+                            let Some((offset, length)) = cursor.piece(&ranges, chunk) else {
+                                return;
+                            };
+                            let Ok(mut buffer) = waited(CaptureLaneSendWait, || free_rx.recv())
+                            else {
                                 return;
                             };
                             whole(&mut buffer, length, chunk);
-                            let result = lane
-                                .seek(SeekFrom::Start(offset))
-                                .and_then(|_| lane.read_exact(&mut buffer[..length]))
-                                .map(|()| PrefetchedChunk {
-                                    offset,
-                                    xxh3_128: hash.then(|| {
-                                        crate::parallel_digest::xxh3_128(&buffer[..length])
-                                    }),
-                                    bytes: buffer,
-                                    length,
-                                });
-                            let stop = result.is_err();
-                            if n2r_win32::perf::waited(
-                                n2r_win32::perf::Point::CaptureLaneSendWait,
-                                || filled_tx.send(result),
-                            )
-                            .is_err()
-                                || stop
+                            let read = if coalesced {
+                                let start = (offset - span.start) as usize;
+                                buffer[..length].copy_from_slice(&span_buf[start..start + length]);
+                                Ok(())
+                            } else {
+                                lane.seek(SeekFrom::Start(offset))
+                                    .and_then(|_| lane.read_exact(&mut buffer[..length]))
+                            };
+                            let result = read.map(|()| PrefetchedChunk {
+                                offset,
+                                length,
+                                xxh3_128: hash
+                                    .then(|| crate::parallel_digest::xxh3_128(&buffer[..length])),
+                                bytes: buffer,
+                            });
+                            let failed = result.is_err();
+                            if waited(CaptureLaneSendWait, || filled_tx.send(result)).is_err()
+                                || failed
                             {
                                 return;
                             }
-                        } else {
-                            let read_res = lane
-                                .seek(SeekFrom::Start(span.start))
-                                .and_then(|_| lane.read_exact(&mut span_buf[..span.len]));
-                            if read_res.is_ok() {
-                                for &(offset, length) in
-                                    &chunks[span.first_chunk..span.first_chunk + span.chunk_count]
-                                {
-                                    let Ok(mut buffer) = n2r_win32::perf::waited(
-                                        n2r_win32::perf::Point::CaptureLaneSendWait,
-                                        || free_rx.recv(),
-                                    ) else {
-                                        return;
-                                    };
-                                    let rel = (offset - span.start) as usize;
-                                    whole(&mut buffer, length, chunk);
-                                    buffer[..length].copy_from_slice(&span_buf[rel..rel + length]);
-                                    let item = PrefetchedChunk {
-                                        offset,
-                                        xxh3_128: hash.then(|| {
-                                            crate::parallel_digest::xxh3_128(&buffer[..length])
-                                        }),
-                                        bytes: buffer,
-                                        length,
-                                    };
-                                    if n2r_win32::perf::waited(
-                                        n2r_win32::perf::Point::CaptureLaneSendWait,
-                                        || filled_tx.send(Ok(item)),
-                                    )
-                                    .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                            } else {
-                                // A bridged gap or later chunk failed: fall back to
-                                // per-chunk reads so any error is reported on its
-                                // exact chunk and never on a gap or earlier chunk.
-                                for &(offset, length) in
-                                    &chunks[span.first_chunk..span.first_chunk + span.chunk_count]
-                                {
-                                    let Ok(mut buffer) = n2r_win32::perf::waited(
-                                        n2r_win32::perf::Point::CaptureLaneSendWait,
-                                        || free_rx.recv(),
-                                    ) else {
-                                        return;
-                                    };
-                                    whole(&mut buffer, length, chunk);
-                                    let result = lane
-                                        .seek(SeekFrom::Start(offset))
-                                        .and_then(|_| lane.read_exact(&mut buffer[..length]))
-                                        .map(|()| PrefetchedChunk {
-                                            offset,
-                                            xxh3_128: hash.then(|| {
-                                                crate::parallel_digest::xxh3_128(&buffer[..length])
-                                            }),
-                                            bytes: buffer,
-                                            length,
-                                        });
-                                    let stop = result.is_err();
-                                    if n2r_win32::perf::waited(
-                                        n2r_win32::perf::Point::CaptureLaneSendWait,
-                                        || filled_tx.send(result),
-                                    )
-                                    .is_err()
-                                        || stop
-                                    {
-                                        return;
-                                    }
-                                }
-                            }
                         }
                     }
-                });
-            // `started` stops the helpers already running if this one
-            // cannot be.
-            let worker = worker?;
+                })?;
             started.lanes.push(Lane {
+                work,
                 filled,
                 free,
                 worker: Some(worker),
             });
         }
+        for i in 0..count * ahead {
+            if !started.issue(i % count) {
+                break;
+            }
+        }
         Ok(started)
     }
 
+    /// A slot is available when priming the queue or after consuming a
+    /// complete span on this lane. If a helper has ended, its queued error
+    /// or disconnect is reported when its turn arrives, never prematurely.
+    fn issue(&mut self, turn: usize) -> bool {
+        let Some(span) = self.cursor.span(&self.ranges, self.chunk) else {
+            return false;
+        };
+        self.pending.push_back(span.chunk_count);
+        let _ = self.lanes[turn].work.send(span);
+        true
+    }
     /// The next chunk, which the comparison expects to be `count` bytes at
     /// `offset`. A read a helper failed is returned here, for its chunk.
     pub(crate) fn next(&mut self, offset: u64, count: usize) -> Result<PrefetchedChunk> {
+        ensure!(
+            !self.pending.is_empty(),
+            "prefetch has no more selected chunks"
+        );
         let turn = self.next;
         let lane = self.lanes.get(turn).context("prefetch has ended")?;
         let chunk = n2r_win32::perf::waited(n2r_win32::perf::Point::CaptureTakeWait, || {
@@ -420,10 +392,14 @@ impl OriginalPrefetch {
         .map_err(|_| anyhow::anyhow!("prefetch stopped early"))?
         .with_context(|| format!("reading {count} bytes at partition offset {offset} ahead"))?;
         self.last = turn;
-        self.span_left = self.span_left.saturating_sub(1);
-        if self.span_left == 0 {
-            self.span_index += 1;
-            self.span_left = self.span_counts.get(self.span_index).copied().unwrap_or(0);
+        let remaining = self
+            .pending
+            .front_mut()
+            .context("missing outstanding capture span")?;
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.pending.pop_front();
+            self.issue(turn);
             self.next = (turn + 1) % self.lanes.len();
         }
         ensure!(
@@ -449,10 +425,12 @@ impl OriginalPrefetch {
         let mut workers = Vec::with_capacity(self.lanes.len());
         for lane in self.lanes.drain(..) {
             let Lane {
+                work,
                 filled,
                 free,
                 worker,
             } = lane;
+            drop(work);
             drop(filled);
             drop(free);
             workers.extend(worker);
@@ -469,7 +447,8 @@ impl OriginalPrefetch {
     /// The comparison is over: the helpers must have read exactly its
     /// chunks.
     pub(crate) fn finish(mut self) -> Result<()> {
-        let beyond = self.lanes.iter().any(|lane| lane.filled.try_recv().is_ok());
+        let beyond = !self.pending.is_empty()
+            || self.lanes.iter().any(|lane| lane.filled.try_recv().is_ok());
         let ended = self.stop();
         ensure!(!beyond, "prefetch read beyond the comparison");
         ended
@@ -881,8 +860,9 @@ mod tests {
                 length: 8192,
             },
         ];
-        let (chunks, spans) = build_coalesced_spans(&ranges, 64 * 1024);
-        assert_eq!(chunks.len(), 3);
+        let mut cursor = Cursor::default();
+        let spans: Vec<_> = std::iter::from_fn(|| cursor.span(&ranges, 64 * 1024)).collect();
+        assert_eq!(spans.iter().map(|span| span.chunk_count).sum::<usize>(), 3);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].start, 0);
         assert_eq!(spans[0].len, 16 * 1024);
@@ -890,5 +870,129 @@ mod tests {
         assert_eq!(spans[1].start, 200 * 1024);
         assert_eq!(spans[1].len, 8192);
         assert_eq!(spans[1].chunk_count, 1);
+    }
+
+    #[test]
+    fn a_bad_gap_is_retried_as_two_short_reads_in_selection_order() {
+        struct BadGap(Disk);
+        impl Seek for BadGap {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                self.0.seek(from)
+            }
+        }
+        impl Read for BadGap {
+            fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+                let start = self.0.position;
+                if start < 16 && start + data.len() as u64 > 8 {
+                    return Err(io::Error::other("gap is unreadable"));
+                }
+                let n = data.len().min(3);
+                self.0.read(&mut data[..n])
+            }
+        }
+        let ranges = vec![
+            ByteRange {
+                offset: 0,
+                length: 8,
+            },
+            ByteRange {
+                offset: 16,
+                length: 8,
+            },
+        ];
+        let mut ahead = OriginalPrefetch::start(
+            "gap-fallback",
+            vec![BadGap(disk(None))],
+            ranges,
+            64,
+            true,
+            None,
+        )
+        .unwrap();
+        for at in [0, 16] {
+            let result = ahead.next(at, 8).unwrap();
+            assert_eq!(result.data(), (at as u8..at as u8 + 8).collect::<Vec<u8>>());
+            assert_eq!(
+                result.xxh3_128,
+                Some(crate::parallel_digest::xxh3_128(result.data()))
+            );
+            ahead.recycle(result.bytes);
+        }
+        ahead.finish().unwrap();
+    }
+    #[test]
+    fn very_large_ranges_schedule_only_the_outstanding_reads() {
+        let mut reads = OriginalPrefetch::start(
+            "large-capture",
+            vec![disk(None), disk(None)],
+            vec![ByteRange {
+                offset: 0,
+                length: 10u64 << 40,
+            }],
+            4096,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reads.pending.len(), 2 * AHEAD_EACH);
+        assert_eq!(reads.cursor.consumed, (2 * AHEAD_EACH * 4096) as u64);
+        for i in 0..7 {
+            let item = reads.next(i * 4096, 4096).unwrap();
+            reads.recycle(item.bytes);
+            assert_eq!(reads.pending.len(), 2 * AHEAD_EACH);
+        }
+        assert!(
+            reads.finish().is_err(),
+            "undelivered chunks must not be accepted"
+        );
+    }
+
+    #[test]
+    fn zero_chunks_and_wrapping_extents_are_refused_before_start() {
+        assert!(
+            OriginalPrefetch::start("bad-chunk", vec![disk(None)], ranges(), 0, false, None)
+                .is_err()
+        );
+        assert!(
+            OriginalPrefetch::start(
+                "bad-range",
+                vec![disk(None)],
+                vec![ByteRange {
+                    offset: u64::MAX,
+                    length: 1
+                }],
+                4096,
+                false,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn consecutive_fragments_and_empty_selections_keep_their_order() {
+        let runs: Vec<_> = (0..257)
+            .map(|i| ByteRange {
+                offset: i * 1024,
+                length: if i % 9 == 0 { 0 } else { 200 },
+            })
+            .collect();
+        for count in [1, 2, 5] {
+            let mut reads = OriginalPrefetch::start(
+                "fragmented",
+                (0..count).map(|_| disk(None)).collect(),
+                runs.clone(),
+                8192,
+                false,
+                None,
+            )
+            .unwrap();
+            for (at, len) in chunks(&runs, 8192) {
+                let result = reads.next(at, len).unwrap();
+                assert_eq!(result.data()[0], (at % 251) as u8);
+                reads.recycle(result.bytes);
+            }
+            reads.finish().unwrap();
+        }
     }
 }

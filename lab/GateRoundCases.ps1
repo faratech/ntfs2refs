@@ -117,9 +117,8 @@ $dataCases = @(
     'links|-Content minimal -Features links -Check'
     'bigdir|-Content minimal -Features bigdir -Check'
     'casemark|-Content minimal -Features casemark -Check'
-    # No casemark-root here: Windows 11 marks only an empty directory, and a
-    # mounted root always holds System Volume Information (0x91), so the
-    # feature is never made (g3a, w39a, w39b). The Server set keeps its case.
+    # Exercise the marked NTFS root even if Windows has already populated it.
+    'casemark-root|-Content minimal -Features casemark-root -Check -Acceptance'
     # What the Windows Subsystem for Linux leaves on a volume, and names
     # that Win32 does not take and the file systems hold.
     'wsl|-Content minimal -Features wsl -Check'

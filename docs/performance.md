@@ -7,6 +7,38 @@ will do.
 
 ## How a conversion is timed
 
+For total job time use the **`timing-job:` JSON record** on the error
+stream. Run with `--progress text` to capture the timings. The job clock
+starts at process entry and includes online inspection, optional live
+placement, setup and cleanup. For `vhdx` it also includes staging, the final
+read-only reopen, detachment and publication. A failed job has a nonzero
+`exit`. A clean exit alone cannot establish that a conversion completed,
+since declining a prompt is also a clean exit.
+
+The job counters give exact byte counts. In the accompanying text,
+`GiB` means 1,073,741,824 bytes and `GB` means 1,000,000,000 bytes.
+Logs through 0.0.7 labelled the binary sizes in `timing:`, `page-loads:`,
+`journal-preparation:` and `apply-writes:` as `GB`. Treat those entries as
+GiB when reading older logs. The working-storage and journal-class lines
+use decimal GB throughout.
+
+| Field | Interpretation |
+|---|---|
+| `active_seconds` | Elapsed time minus the time waiting for answers. Use this for matched comparisons. |
+| `elapsed_seconds`, `user_wait_seconds` | Wall time and the part spent on user input. Each process of a restart has its own clock. Record restart delays separately. |
+| `device_read_bytes`, `device_write_bytes`, `logical_read_bytes` | Instrumented device and content operations. The process I/O totals cover other operations too. |
+| `image_copy_bytes`, `image_clone_bytes`, `image_verify_bytes` | Bytes transferred, cloned and checked by the image code. A cloned extent is a logical length. These counters are not physical media traffic. |
+| `page_loads`, `page_bytes`, `row_decodes`, `directory_lookups`, `full_directory_searches` | Working-page and index activity, including the fallback when a lookup cannot use a hint. |
+| `batch_cuts`, `evictions`, `peak_required_bytes`, `peak_reservations_bytes` | Batch and ledger pressure. Process memory and sampled handle counts are separate fields. |
+| `inline_tails`, `reopened_tails` | Stream tails verified during the ReFS layout walk and in a separate pass that reopens the streams, respectively. |
+
+Keep `timing: TOTAL` for comparison of the original phases. It starts
+after some of the work a user waits for. On a merged-reference attempt with
+2,002,026 objects in a 2 GiB guest, optional file placement took 568.7 s
+before that total. The attempt stopped during payload planning and restored
+NTFS with an exact listing. It is a reliability case and cannot establish a
+conversion speedup.
+
 Every run prints, to its error stream, a `timing:` line for each phase and a
 `timing-steps:` line with the wall clock of each step, then the totals and
 `memory: the run set aside … MiB at its start (…); its reservations peaked at
@@ -535,6 +567,358 @@ their keys, using 4 KiB pages and no optional caches. It counted 23,392
 chunk decodes starting every search at the root and 256 reusing the
 decoded chunks. Asking for each record, FILE 0, then that record again
 took 454 decodes. These counts measure the work on those lookup sequences.
+
+When the whole directory is resident, a lookup borrows it once and
+checks each probed entry's range in the borrowed slice. A test with 511
+records and 1,022 alternating hits and misses counted 8,696 cache borrows
+with one borrow per probe and 1,022 with one per search. Both searches
+reject an invalid intermediate record. The cold reader stays available
+after eviction.
+
+The payload route and NTFS allocation directories also support a search
+for the first start beyond a physical position. During capture on the
+earlier two-million-file fixture `dvq18two`, their readers decoded
+307.69 GiB and 170.53 GiB respectively across 431,588 page loads. Those
+figures include repeated decodes of the same pages. They cannot establish
+how much data reached the disk.
+
+These searches now use the resident directory, a recent page that covers
+both sides of the answer, or the block indicated by the sparse keys. A
+partial entry at the edge of a page cannot prove a boundary. If neither
+the page nor an index is available, the reader searches the full directory.
+The 4,099-record test removes both optional indexes and checks that
+lookups bracketed by complete entries on one previously loaded page
+require no new page decodes.
+
+The interrupted two-million-file conversion described below recorded 133
+route-directory loads (0.14 GiB decoded) and 2,090 allocation-directory
+loads (2.41 GiB) during protected capture. The counters cover directory
+pages only. Cache residency varies during a job, and these observations
+provide no elapsed-time comparison.
+
+The `WINAIDX1` data reader uses both of its paid chunk slots. A short-name
+lookup usually alternates between a FILE record and its parent. With all
+optional caches evicted, a test alternating between two such records 64
+times decoded 128 chunks with one slot and two with both slots.
+
+Two other changes reduce how much a lookup reads after eviction.
+The expected tree (`N2REXP01`) targets 64 KiB pages when the validated
+projection could pay for even one frame per record. A larger record
+still fits up to the existing maximum. The tree's semantic digest is
+independent of the grouping. The report (`N2RROW04`) can put each block's
+file IDs and end record on separate pages from the much larger JSON rows.
+Both readers still validate the file, its page index and every loaded page.
+Use `page-loads:` to see the bytes processed by each reader. The count
+includes data that Windows may have satisfied from its cache.
+
+### Data volume size and allocation
+
+In `wrbench6dense` (#86), Windows 11 build 26300 converted a 100 GiB
+virtual data partition from NTFS to Dev Drive ReFS 3.14 with 4 KiB
+clusters. One file had 60 GiB allocated plus a 1 MiB named stream. A
+second file had the same 60 GiB logical length but occupied only 2 MiB in
+two ranges. The main payload stayed in place. Both listings covered 80
+objects and 128,928,645,798 logical bytes with no unreadable objects or
+differences. The subsequent use test passed.
+
+The harness recorded 167.5 seconds for that converter process in fast
+mode. The earlier phase total excluded part of the job. The process
+reported peaks of 256 MiB of working set and 296 MiB of private memory.
+The highest sampled working file total was 144 MiB. Two-second samples
+can miss temporary files, so use `--check` to size working storage for a
+new job. This run used a virtual disk and gives no physical-disk throughput
+estimate.
+
+The same layout also passed an interruption test with the x64 build
+from `fcf1a7b8` (`dv27largeresume`). The lab stopped the worker at
+`apply-mid-ranges` and resumed from the journal in a separate process.
+The read-only check predicted that most file data could stay in place,
+which the supply records confirmed. The independent listings matched
+all 80 objects and 128,928,645,798 logical bytes, with no unreadable
+entries. The volume stayed healthy through five remounts and the final
+detach check reported no storage warnings. The external process samples
+recorded up to 289.8 MiB of private memory during conversion and 19.6 MiB
+during recovery.
+
+### Memory use with millions of files
+
+On a **2 GiB Windows 11 guest**, the x64 build from `d7b76bb1` converted
+a 50 GiB virtual NTFS volume to Dev Drive ReFS 3.14 in fast mode. Both
+filesystems used 4 KiB clusters. The fixture `dvq25two` contained two
+million generated files in 2,000 directories. Both listings contained
+2,002,026 objects and 4,724,987,376 logical bytes, all readable. Their
+SHA-256 digests matched. A separate `compare --exact` check also found
+zero differences with no allowances. The disk detached cleanly.
+
+| Resource | Observed peak |
+|---|---:|
+| Process working set | 598.1 MiB |
+| Process private memory | 741.7 MiB |
+| Required RAM reservations | 616.3 MiB |
+| RAM reservations including reclaimable caches | 1,311 MiB |
+| Sampled working files, by logical length | 33.75 GiB |
+| Open handles in the external worker samples | 60,274 |
+
+The figures measure different resources and need not peak together.
+The program sampled 8,084 handles at its own observation points. The
+external trace caught a higher count during construction. Neither
+sampler can bound a peak between observations. The capture and final
+verification walks each moved 7,890 report blocks to working storage,
+using 0.22 GiB and 0.33 GiB respectively. The working-file peak belongs
+to this grouped, small-file layout. The planning estimate was 99.9 GiB
+for 2,002,176 NTFS file records plus two copies of the data that had to
+move. Use `--check` on the intended volume before sizing working storage.
+
+A second **2 GiB** guest run (`dv27twocut`, x64 `fcf1a7b8`) exercised
+recovery on a fresh copy of that layout. The lab stopped the fast-mode
+converter at `apply-seal-recorded`, after the source writes and before
+verification. A separate process resumed from the journal. It verified
+2,002,026 file and directory mappings, completed the handoff and restored
+the label and mount paths. Windows mounted the result as healthy ReFS
+3.14 with 4 KiB clusters. Both independent listings were byte-identical.
+An additional `compare --exact` passed with no allowances.
+
+| Resource | Interrupted converter | Recovery process |
+|---|---:|---:|
+| Windows peak working set | 698.8 MiB | 438.5 MiB |
+| Peak sampled private memory | 738.3 MiB | 471.5 MiB |
+| Peak sampled handles | 63,420 | 200 |
+| Peak sampled logical working files | 33.38 GiB | 33.38 GiB |
+
+Recovery reused the existing working files, so the two storage figures
+overlap. The external trace contained 5,932 conversion samples and 1,146
+recovery samples. The interrupted worker never printed its final memory
+summary. The recovery ledger reported 244 MiB of required reservations
+and 1,033 MiB including reclaimable caches. Capture spilled 7,890 report
+blocks (0.22 GiB) and the resumed verification spilled 7,890 (0.32 GiB).
+Neither run establishes a memory ceiling for other directory layouts.
+
+The wide-directory test `dv29widerollback` placed **500,000 files in one
+directory** on the same 2 GiB profile. The harness stopped a fast
+`--review` conversion halfway through the writes to the source. A new
+process rolled the volume back, verified its original fingerprint and
+returned healthy NTFS. The exact comparison covered 500,006 objects
+and 1,181,362,268 logical bytes. There were no unreadable entries or
+allowances. The Windows peak working sets were 595.6 MiB for conversion
+and 55.1 MiB for rollback. The largest sampled working file total was
+8.73 GiB. The two processes reached 17,995 and 151 sampled handles.
+
+An earlier rollback on this layout stopped before replay. The writer
+had used 1,138,713-byte pages and the recovery process chose a
+1,087,983-byte page limit for new files. The reader now checks each
+fingerprint store against the page width in the authenticated publication.
+Larger original pages still have to fit the recovery process's current
+memory budget. The ordinary readers keep their own limits.
+
+The lab repeated that interruption on a fresh volume, this time passing
+`--memory-limit 320` only to recovery (`dv29widecapped`). It verified the
+original fingerprint and again restored all 500,006 objects exactly.
+Recovery reported 85 MiB of required reservations, 94 MiB including caches
+and a Windows peak working set of 54.3 MiB. These figures cover rollback
+after the interruption. The initial conversion used the automatic budget.
+
+The [earlier interrupted conversion](https://github.com/faratech/ntfs2refs/blob/main/docs/completion-plan.md#payload-and-resource-evidence)
+on a 22 GiB guest reached the apply seal, then resumed in a new process.
+The independent comparison covered all 2,002,026 objects and 4,724,987,376
+logical bytes. There were no differences or unreadable entries. The
+original worker peaked at 2,003,422 handles, 15,900 MiB of private memory
+and 50.8 GiB of logical working files. These figures describe the older
+constructor in `scale-compact-constructor-1128-1836-2m-resume`.
+
+The fresh constructor now keeps ordinary file handles in a window. When
+transferring them to metadata completion in object order, it chooses the
+smaller RAM reservation for the identity index where working storage is
+available. A presence bitmap with a count before each 64 objects locates
+the corresponding record. Each record carries the object number, the full
+volume serial and the 128-bit file ID. The run reserves the file before
+transferring any handle and verifies each page against the digest held in
+memory when it loads that page. Reopening a handle still verifies the ID
+and volume. A parent-first metadata recovery keeps its sorted RAM index.
+
+For 2,000,001 file handles among 2,002,026 objects on x64, the resident
+index takes a 56,065,564-byte reservation. The paged alternative charges
+1,314,304 bytes of RAM for the window, presence map, page digests and
+overhead, plus 56,000,028 bytes of working file data. These figures cover
+the identity index alone. Open handles, pinned reparse points and query
+workspaces have separate leases. The constructor also grows its registry
+of leases as it fills, so several files sharing one allocation no longer
+require bookkeeping proportional to the projected file count.
+
+The constructor empties its temporary record stores after their last
+use. At the first check of a closed working file, the hash buffer follows
+the length observed on the held handle, up to 4 MiB. An emptied file
+needs no data buffer, even if it once held millions of records. Its
+digest and identity still have to match, and a change in length during
+verification still stops the run. If a file fails to close, a later
+request to register a file in that group names the first unfinished file.
+
+During shadow allocation, earlier jobs could retry a speculative batch
+for nearly every file. One 2 GiB run cut 1,973,348 batches in this step
+alone. The constructor now bases spare grants on the current allocation
+pass. If even the first file cannot be prepared ahead, it creates one
+round in order before trying again. The ordinary path still reads and
+checks every object, including a row that speculative decoding refused.
+
+The memory ledger reports reservations. These examples explain how to
+interpret them on a large tree.
+
+| Stage | What determines the reservation |
+|---|---|
+| Source observation | Both row directories are prepaid at full width. Where the record location, chunk count, row length and repeat flag fit together, each entry takes 8 bytes instead of 24. Two compact directories save about 61 MiB for two million objects. |
+| Payload supply | The plan lives on checked working pages. The current batch and any prefetched batch hold their own leases. A serial write pays for its actual data, path, stream name and the source check. |
+| Checking names | For short records a 32-way merge with 64 KiB pages reserves 10 MiB for readers. The output writer is paid separately. Long records or tighter page-count limits can require larger pages. If the preferred group does not fit, the merge takes fewer readers, down to two. |
+| Capturing the layout | Each expected content digest occupies 17 bytes, including the presence flag. The report still encodes the same hexadecimal strings and nulls. |
+| Verifying contents | Rows held in blocks stay immutable. Verification checks each known stream against its digest, and only mutable rows need storage for a retained copy. |
+
+If the constructor cannot reserve the working file for closed placeholders,
+it can hold records on separately paid memory pages. It retries working
+storage at the next page boundary. A file write failure or a damaged
+record still stops the run. Look for `placeholder records:` in the
+diagnostic log to distinguish a temporary reservation refusal from a
+persistent shortage.
+
+For a ReFS walk whose row slots alone would exceed the admitted RAM, the
+converter requests its working file before it gathers a query batch. It
+writes completed blocks in order and retains the existing read window.
+The first refusal to create the file is logged. A temporary shortage of RAM
+or working space can be retried when a block closes or memory is reclaimed.
+An error writing an admitted file still stops the job.
+
+The read-only verification report can be larger than the earlier capture.
+In a 2 GiB guest the report reached its file allowance after 1,445,866
+objects. Keeping subsequent rows in RAM exhausted the available commit
+before the handoff (#481). For walks whose row slots exceed the RAM budget,
+the writer now requests a separate lease for a zlib encoder and one output
+page. It can retry at a block boundary if the lease was unavailable. It
+keeps a chunk raw whenever compression would not shrink it. A tight
+reservation measures the encoded records, including the unchanged identity
+records and page framing, before writing.
+
+The reader uses the original lengths in the writer's in-memory index and
+accepts only complete chunks with exactly those lengths. The file digest,
+page checks and independent identity lookups still apply. Only this
+process's temporary report uses the encoding. The journal and recovery
+file formats, scratch allowance and commit reserve are unchanged.
+
+The first object of each batch has a required reservation. Later objects in
+a paged walk use spare RAM. When even a second object does not fit, the next
+objects are taken individually for the remainder of one scheduling run
+before another batch is tried. A failed speculative decode is always tried
+again in order as a required decode. Look at `batches cut short for memory`
+alongside the object count and the rows written to working storage.
+
+In fast mode the closing walk can check the last partial cluster of each
+allocated stream even when the complete list of expected tails exceeds
+the cache budget. The current batch takes its records from the held
+provider in the same order used by the counting pass. The checks still
+cover stream names, offsets, lengths, identities, contents and EOF.
+Thorough verification and `--recheck-everything` retain the separate pass.
+
+### Cost of optional NTFS moves
+
+For 4 KiB to 4 KiB fast data conversions, the online inspection counts
+all eligible initialized bytes. Skipping a separate planning pass requires
+space for four times that count above the ordinary working estimate and
+reserves. The cost model allows 2 ms per move and four transfers at
+64 MiB/s for a copy. It charges each extent large enough to benefit from a
+move at its full copy cost, even when only part might collide with ReFS.
+That total must be less than a quarter of the time just spent inspecting
+file records. A tie or missing scan timing keeps the detailed plan if
+there are any such extents. The decision is recorded with the estimates
+in `ntfs-prealignment-estimate`. It has no role in frozen admission.
+
+### Windows trust-label inspection
+
+Windows preparation reserves 96 MiB of memory and 128 MiB of working
+storage for trust-label repair. On a small machine the remaining memory
+can fund fewer handle slots than the initial estimate. A fresh plan can
+trim spare slots after paying for rows, pages and the index. It keeps
+measured demand and reports any adjustment in `windows-budget:`. A
+saved plan must still fit with exactly its recorded allowances.
+
+The existing full Windows drive logs recorded 3.6 and 3.9 seconds in
+`shadow-original-trust-label-repair` out of 1,186.1 and 3,097.4 seconds
+of timed phases. A standalone Windows image recorded 2.3 of 1,439.5
+seconds. These runs had different resource conditions. The entire repair
+accounted for at most 0.31% in those records. Walking the security tree
+twice is only part of that cost. Fast conversion reuses an identical
+reference within one frozen checkpoint. It still checks both Object
+Tables and each checkpoint independently.
+
+### How much of a volume the capture compares
+
+The `capture-selection:` line gives exact byte counts from the frozen
+target. `allocated_bytes` covers clusters in the Windows allocation bitmap.
+`anchor_bytes` covers the raw metadata anchors and `raw_read_coverage_bytes`
+covers the ranges the raw inspection read. These can overlap. The converter
+takes their union as `required_bytes`, then subtracts only the file data
+proved to be in place. The result is `compare_bytes`.
+
+For a drive conversion, the comparison examines both the original and
+the composed candidate for those ranges. Equal bytes need no journal
+entry. A standalone writer must also materialize the in-place bytes in
+the independent output. Neither the size of the literal file nor the
+number of bytes read by a worker describes the selection by itself.
+The portion of the partition covered depends on the formatted volume,
+its allocation and file placement. No fixed fraction is reserved for it.
+
+Three fast standalone correctness cases illustrate the difference. Each
+source held seven entries including a 48 MiB test file. In each case the
+required union exactly matched the allocation bitmap. The anchors and
+inspection reads added no ranges outside it. All three independent
+listings matched with zero differences.
+
+| Partition | ReFS cluster | Allocated and required (bytes) | In place (bytes) | Compared (bytes) | Compared share |
+|---|---:|---:|---:|---:|---:|
+| 2 GiB | 4 KiB | 857,608,192 | 51,380,224 | 806,227,968 | 37.54% |
+| 2 GiB | 64 KiB | 861,536,256 | 0 | 861,536,256 | 40.12% |
+| 10 TiB | 4 KiB | 58,705,448,960 | 51,343,360 | 58,654,105,600 | 0.53% |
+
+The 10 TiB image was mostly empty. Even there, the Windows allocation
+map requires coverage far beyond the files' contents. Skipping its
+zero-filled ranges based on the size of the host file would lose that
+coverage. The lab checks the union against the published partition size
+and records these counts in `capture_selection` in the image verdict.
+
+### Choosing a VHDX path
+
+The direct writer must materialize and verify the entire required ReFS
+layout. On a 10 TiB sparse partition in a 326 MiB dynamic image this meant
+58,705,448,960 bytes, including zero-filled metadata ranges. The independent
+listing matched. The two extra passes took 43.6 s to supply the bytes and
+38.2 s to read them back on that attempt. For a dynamic container at most
+1/1024 of its selected partition's size the converter prefers a private
+copy if the working estimate and two container lengths fit beside the free
+space reserve. This is a planning heuristic. The usual conversion on that
+copy still needs an actual frozen admission, journal and protected checks.
+On ReFS, an eligible block clone takes precedence.
+
+## End-to-end optimization criteria
+
+The comparison reference is the release build of `541f55f7`. Keep the
+architecture, toolchain, machine, storage arrangement, available memory,
+fixture, verification settings and optional listing choices matched. For a
+standalone VHDX, the reference covers copying the original to private
+storage, attachment, the drive conversion, verification, detachment and
+publication. Timing only the drive command would omit the cost of making
+an independent image. The independent acceptance listing on each side is
+outside the job clock.
+
+Judge dedicated physical data disks, offline Windows, NTFS-hosted images
+and ReFS-hosted images independently. For each scenario, take the median
+of paired candidate/reference active-time ratios. Require three undisturbed
+pairs, or five when the spread of the times or ratios exceeds 10% of their
+median. The target in each route is a geometric mean ratio of at most
+0.70, with at most 0.90 for each of the large-volume and many-file
+families and no scenario over 1.05. These are targets. A missing family,
+an unmatched reference, a failed conversion or a differing independent
+listing cannot qualify a route. A sparse 10 TiB image exercises address
+and bitmap scaling. It does not measure ten terabytes of populated data.
+
+[The lab guide on GitHub](https://github.com/faratech/ntfs2refs/blob/main/lab/README.md#comparing-complete-jobs) describes how to
+score saved trials. The calculator keeps virtual data disks in a separate
+lab series. Always report recovery qualification, memory-limit failures and
+restart overhead separately from the paired times.
 
 ## The cycle: checks and gates
 

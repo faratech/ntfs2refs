@@ -11,6 +11,20 @@ use n2r_win32::{
     PagedRecoveryDirection, PagedRecoveryPins,
 };
 
+fn replay_label(forward: bool) -> &'static str {
+    if forward {
+        "Resuming ReFS conversion"
+    } else {
+        "Restoring NTFS ranges"
+    }
+}
+
+#[test]
+fn recovery_progress_names_the_file_system_being_restored() {
+    assert_eq!(replay_label(false), "Restoring NTFS ranges");
+    assert_eq!(replay_label(true), "Resuming ReFS conversion");
+}
+
 /// Constructed privately only after the real native paged-recovery gate has
 /// authenticated the held journal, device, policy and durable lifecycle.
 struct ExcludedRecoveryAuthority<'a> {
@@ -893,7 +907,7 @@ impl JournalObservation<'_> {
         let mut buffers = Buffers::new();
         let mut rows = n2r_win32::AscendingRanges::new(u64::from(self.ticket.range_count));
         let shown_checked = n2r_win32::progress::activity(
-            "Checking what was put back",
+            "Checking volume ranges against the journal",
             n2r_win32::progress::Unit::Ranges,
             Some(u64::from(self.ticket.range_count)),
         );
@@ -901,7 +915,6 @@ impl JournalObservation<'_> {
             self.index_entry(ordinal)
                 .map(|(offset, length, _, _)| (ordinal, offset, length))
         })? {
-            shown_checked.advance(1);
             if let Some(end) = group_end {
                 reach(target, end);
             }
@@ -958,6 +971,7 @@ impl JournalObservation<'_> {
                 n2r_win32::perf::add_bytes(n2r_win32::perf::Point::TargetCheck, count as u64);
                 done = add(done, count as u64)?;
             }
+            shown_checked.advance(1);
         }
         let actual = finish(digest)?;
         ensure!(
@@ -1019,7 +1033,7 @@ impl JournalObservation<'_> {
         let mut buffers = Buffers::new();
         let mut rows = n2r_win32::AscendingRanges::new(u64::from(self.ticket.range_count));
         let shown_checked = n2r_win32::progress::activity(
-            "Checking what was put back",
+            "Checking restored NTFS ranges",
             n2r_win32::progress::Unit::Ranges,
             Some(u64::from(self.ticket.range_count)),
         );
@@ -1027,7 +1041,6 @@ impl JournalObservation<'_> {
             self.index_entry(ordinal)
                 .map(|(offset, length, _, _)| (ordinal, offset, length))
         })? {
-            shown_checked.advance(1);
             if let Some(end) = group_end {
                 reach(target, end);
             }
@@ -1059,6 +1072,7 @@ impl JournalObservation<'_> {
                 }
                 done = add(done, count as u64)?;
             }
+            shown_checked.advance(1);
         }
         let actual = finish(digest)?;
         ensure!(actual == expected, "replay restore-required digest differs");
@@ -1258,12 +1272,11 @@ impl JournalObservation<'_> {
         // written last, and then megabyte chunks of what follows it.
         let mut chunk = 0u64;
         let shown = n2r_win32::progress::activity(
-            "Writing ReFS in place again",
+            replay_label(forward),
             n2r_win32::progress::Unit::Ranges,
             Some(u64::from(self.ticket.range_count)),
         );
         for ordinal in 0..u64::from(self.ticket.range_count) {
-            shown.set(ordinal);
             let row = self.record(ordinal)?;
             let skip = if row.offset == 0 { GRANULE } else { 0 };
             chunk = add(chunk, skip / GRANULE)?;
@@ -1282,8 +1295,11 @@ impl JournalObservation<'_> {
                 }),
             )?;
             chunk = add(chunk, (row.length - skip).div_ceil(BUFFER as u64))?;
+            // Only the range containing the boot granule is still pending.
+            if skip == 0 {
+                shown.advance(1);
+            }
         }
-        drop(shown);
         n2r_win32::perf::step("replay: flush and write boot sector");
         target.sync_all()?;
         let first = self.record(0)?;
@@ -1304,9 +1320,11 @@ impl JournalObservation<'_> {
                     unread,
                 }),
             )?;
+            shown.advance(1);
         }
         drop(buffers);
         target.sync_all()?;
+        drop(shown);
         n2r_win32::perf::step("replay: read back changed ranges");
         let digest = if forward {
             self.check_target(target, Some(self.ticket.new_selected_sha256), false)?
@@ -1790,12 +1808,11 @@ impl BoundJournalObservation<'_> {
 
         let forward = direction == PagedRecoveryDirection::Resume;
         let shown_replay = n2r_win32::progress::activity(
-            "Writing ReFS in place again",
+            replay_label(forward),
             n2r_win32::progress::Unit::Ranges,
-            Some((u64::from(ticket.range_count)) as u64),
+            Some(u64::from(ticket.range_count)),
         );
         for ordinal in 0..u64::from(ticket.range_count) {
-            shown_replay.set(ordinal as u64);
             let row = {
                 let mut journal = writer.journal_read_view()
                 .context("partition replay: opening same-J read view after pending source flush/readback")?;
@@ -1814,6 +1831,9 @@ impl BoundJournalObservation<'_> {
                 forward,
                 &mut buffers,
             )?;
+            if skip == 0 {
+                shown_replay.advance(1);
+            }
         }
         writer
             .sync_all()
@@ -1837,10 +1857,12 @@ impl BoundJournalObservation<'_> {
                 forward,
                 &mut buffers,
             )?;
+            shown_replay.advance(1);
         }
         writer
             .sync_all()
             .context("partition replay: discovery pending source flush/readback")?;
+        drop(shown_replay);
         writer.revalidate(events)?;
         if forward {
             writer.finish_new(events)?;

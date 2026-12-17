@@ -135,6 +135,7 @@ fn save(path: &Path, value: &impl Serialize) -> Result<()> {
 /// How a confirmed run on the default route ended.
 pub(crate) enum ConversionOutcome {
     Converted,
+    Exported,
     /// `--review` (#110): converted and mounted read-only, no handoff.
     Reviewed {
         directory: PathBuf,
@@ -144,6 +145,17 @@ pub(crate) enum ConversionOutcome {
     },
     /// A diagnose run: the shadow was built and examined; nothing was applied.
     Diagnosed(crate::resource_preparation::DiagnoseOutcome),
+}
+
+/// Online observations can guide optional work. They never replace a
+/// frozen inspection or increase a spending limit.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PreflightHints {
+    pub handles: Option<u64>,
+    pub working_bytes: Option<u64>,
+    pub private_image: bool,
+    pub moves: Option<crate::ntfs_preparation::resource::MoveEnvelope>,
+    pub file_record_ms: u64,
 }
 
 pub(crate) fn convert_owned(
@@ -163,6 +175,7 @@ pub(crate) fn convert_owned(
         0,
         Ok(None),
         crate::execution_mode::ExecutionMode::Convert,
+        PreflightHints::default(),
         None,
         None,
         None,
@@ -182,9 +195,10 @@ pub(crate) fn convert_owned_with_provider_commitment(
     provider_minimum_free_bytes: u64,
     staging_meter: std::io::Result<Option<n2r_win32::managed_shadow::StagingAllocationMeter>>,
     mode: crate::execution_mode::ExecutionMode,
-    observed_handles: Option<u64>,
+    hints: PreflightHints,
     release_shadow: Option<Box<dyn FnOnce() -> Result<()>>>,
     winre: Option<crate::running_windows::RecoveryDelivery>,
+    export: Option<&crate::resource_preparation::image_export::Export<'_>>,
 ) -> Result<ConversionOutcome> {
     // The run's rule for file data in the new file system's zone, beside its
     // records: a recovery of this run follows it, whatever it is told.
@@ -308,10 +322,12 @@ pub(crate) fn convert_owned_with_provider_commitment(
         .max(working_provider_floor)
         .checked_add(working_provider_commitment)
         .context("provider and working-storage reserve overflow")?;
+    let image_commitment = export.map_or(0, |target| target.fixed_commitment());
     let usable = first
         .scratch_available_bytes
         .checked_sub(keep)
-        .context("working storage reserve underflow")?;
+        .and_then(|n| n.checked_sub(image_commitment))
+        .context("working storage cannot cover its reserve and any fixed VHDX allocation")?;
     let log_path = run.join("native-events.log");
     let log_ram = FilePreparationObserver::required_ram(&log_path)?;
     let mut observer = FilePreparationObserver::create(
@@ -323,6 +339,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
         keep,
     )?;
     observer.attach_staging_meter(Ok(staging_meter));
+    if hints.private_image {
+        observer.for_private_image();
+    }
     if let Some(delivery) = winre {
         observer.attach_winre(delivery, run.join("conversion"));
     }
@@ -340,7 +359,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // through live NTFS before that certificate exists.
     // Free-space accounting is the fast default, even in a diagnosis.
     // Only a conversion may plan live moves.
-    if selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile, mode) {
+    if export.is_none()
+        && selected_capacity_policy.uses_live_prealignment(pair.source.layout_profile, mode)
+    {
         // These moves happen on the live source, before any diagnose stop.
         let authority = mode.source_change_authority("NTFS prealignment (--minimize-scratch)")?;
         println!("Preparing NTFS file placement to reduce recovery storage.");
@@ -360,9 +381,29 @@ pub(crate) fn convert_owned_with_provider_commitment(
                     .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
                     .context("prealignment cannot preserve free-space and evidence reserves")?,
             );
+            if let Some(extra) = preparation::skip_live_plan(
+                hints.moves,
+                hints.working_bytes,
+                scratch,
+                hints.file_record_ms,
+            ) {
+                observer.note(&serde_json::json!({
+                    "phase":"ntfs-prealignment-estimate", "optional_move_planning_skipped":true,
+                    "maximum_eligible_bytes":hints.moves.map(|m|m.bytes),
+                    "largest_eligible_extent":hints.moves.map(|m|m.largest),
+                    "larger_extent_bytes":hints.moves.map(|m|m.larger_bytes),
+                    "observed_file_record_ms":hints.file_record_ms,
+                    "copy_allowance_bytes":extra, "spare_after_reserves":scratch,
+                    "source_admission":false
+                }))?;
+                println!(
+                    "Skipping optional NTFS placement planning. Copying is estimated to cost less, and working storage allows for {extra} additional bytes."
+                );
+                return Ok(());
+            }
             let resources = fund_observed_handles(
                 budget(available, scratch, observer.ram_bytes())?,
-                observed_handles,
+                hints.handles,
             );
             let evidence_remaining = observer.remaining_reservation_bytes();
             preparation::run(
@@ -372,6 +413,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 resources,
                 keep,
                 evidence_remaining,
+                hints.working_bytes,
                 &mut observer,
                 &authority,
             )
@@ -395,13 +437,33 @@ pub(crate) fn convert_owned_with_provider_commitment(
         available
             .scratch_available_bytes
             .checked_sub(keep)
+            .and_then(|n| n.checked_sub(image_commitment))
             .and_then(|n| n.checked_sub(observer.remaining_reservation_bytes()))
             .context("working storage no longer covers reserve")?,
     );
     let resources = fund_observed_handles(
         budget(available, scratch, observer.ram_bytes())?,
-        observed_handles,
+        hints.handles,
     );
+    let resources = if pair.source.layout_profile
+        == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows
+    {
+        let fitted = crate::refs_security_integration::TrustRepairAllocation::fit_fresh(
+            resources,
+            hints.handles,
+        )
+        .with_context(|| format!("budgeting offline Windows preparation in {}", run.display()))?;
+        available.validate_budget(fitted)?;
+        if fitted.handle_slots < resources.handle_slots {
+            n2r_win32::perf::print_line(&format!(
+                "windows-budget: handle allowance reduced from {} to {} slots to fit trust repair within {} bytes of RAM",
+                resources.handle_slots, fitted.handle_slots, fitted.ram_bytes
+            ));
+        }
+        fitted
+    } else {
+        resources
+    };
     let capture = aligned(scratch / 3);
     let combined = aligned(scratch - scratch / 6);
     // Literal backing and the journal compete for the same bounded space.
@@ -466,7 +528,7 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // and the apply step below ends before the handoff because of this choice.
     // Journals from older releases that did not record `verify_before_handoff`
     // continue to recover using their recorded apply-time handoff lifecycle.
-    if mode == crate::execution_mode::ExecutionMode::Convert {
+    if mode == crate::execution_mode::ExecutionMode::Convert && export.is_none() {
         crate::verify_first::choose();
         if crate::explain::on() {
             println!(
@@ -494,6 +556,14 @@ pub(crate) fn convert_owned_with_provider_commitment(
             // per-object failure is reported and the source is returned as NTFS.
             return crate::resource_preparation::diagnose(request, &prepared_output, &mut observer)
                 .map(ConversionOutcome::Diagnosed);
+        }
+        if let Some(export) = export {
+            ensure!(
+                hints.private_image,
+                "independent output requires the private-image route"
+            );
+            export.prepare(request, &prepared_output, &mut observer)?;
+            return Ok(ConversionOutcome::Exported);
         }
         let authority = mode.source_change_authority("the journal apply")?;
         let (publication, sha) = crate::resource_preparation::prepare_with(
@@ -1423,6 +1493,76 @@ fn detach_after_completed_recovery(directory: &Path) {
 #[cfg(test)]
 mod bootstrap_budget_tests {
     use super::*;
+
+    #[test]
+    fn windows_trust_repair_funds_only_the_handles_that_fit_the_remaining_ram() {
+        use crate::refs_security_integration::TrustRepairAllocation;
+        // The 2 GiB control OS reported this starting share for its 1-in-10
+        // fixture. The old plan charged 313,170 handles against only 209 MiB.
+        let original = budget_layout(320_752_000, 100 << 30).unwrap();
+        assert_eq!(original.page_bytes, 626_468);
+        assert_eq!(original.max_row_bytes, 5_011_750);
+        assert_eq!(original.handle_slots - 64, 313_170);
+        let error = TrustRepairAllocation::split(original).err().unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("reserving 96 MiB"), "{message}");
+        assert!(message.contains("bytes of RAM"), "{message}");
+
+        let fitted = TrustRepairAllocation::fit_fresh(original, None).unwrap();
+        let split = TrustRepairAllocation::split(fitted).unwrap();
+        assert!(fitted.handle_slots < original.handle_slots);
+        assert_eq!(
+            ResourceBudget {
+                handle_slots: original.handle_slots,
+                ..fitted
+            },
+            original
+        );
+        assert_eq!(split.main.ram_bytes + (96 << 20), original.ram_bytes);
+        assert_eq!(split.repair.ram_bytes, 96 << 20);
+        assert_eq!(split.repair.scratch_bytes, 128 << 20);
+        assert_eq!(split.repair.handle_slots, 64);
+        assert_eq!(
+            split.main.handle_slots + split.repair.handle_slots,
+            fitted.handle_slots
+        );
+        let funded = split.main.handle_slots;
+        assert_eq!(split.main.affordable_handles(), Some(funded));
+        assert!(
+            TrustRepairAllocation::split(ResourceBudget {
+                handle_slots: fitted.handle_slots + 1,
+                ..fitted
+            })
+            .is_err()
+        );
+        assert_eq!(
+            TrustRepairAllocation::fit_fresh(original, Some(funded)).unwrap(),
+            fitted
+        );
+        assert!(TrustRepairAllocation::fit_fresh(original, Some(funded + 1)).is_err());
+        // Loading a saved plan must not fit it retroactively.
+        assert!(TrustRepairAllocation::split(original).is_err());
+    }
+
+    #[test]
+    fn windows_trust_repair_keeps_a_funded_plan_and_rejects_an_unfunded_metadata_base() {
+        use crate::refs_security_integration::TrustRepairAllocation;
+        let ample = budget_layout(1 << 30, 100 << 30).unwrap();
+        assert_eq!(
+            TrustRepairAllocation::fit_fresh(ample, None).unwrap(),
+            ample
+        );
+        let small = budget_layout(192 << 20, 100 << 30).unwrap();
+        assert!(TrustRepairAllocation::fit_fresh(small, None).is_err());
+        let short = budget_layout(1 << 30, 128 << 20).unwrap();
+        assert!(TrustRepairAllocation::fit_fresh(short, None).is_err());
+        let overflow = ResourceBudget {
+            max_row_bytes: u64::MAX,
+            ..ample
+        };
+        assert_eq!(overflow.affordable_handles(), None);
+        assert!(TrustRepairAllocation::fit_fresh(overflow, None).is_err());
+    }
 
     #[test]
     fn observed_handles_use_only_fully_funded_space_in_a_new_budget() {

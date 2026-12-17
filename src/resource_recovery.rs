@@ -162,6 +162,7 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
                     .context("the recovery publication has no directory")?,
                 recovery.source_sha256(),
                 recovery.source_inspection_sha256(),
+                recovery.resource_admission().budget.page_bytes,
                 recovery.runtime_scratch(),
             )
             .context(

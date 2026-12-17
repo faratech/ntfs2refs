@@ -275,6 +275,9 @@ pub(crate) struct InOrder {
     gap: u64,
     // The bytes the file was asked for.
     read: u64,
+    // Descriptor-only scans of a mixed journal can contain runs of
+    // small rows far closer together than the journal-wide average.
+    nearby: Option<u8>,
 }
 
 impl InOrder {
@@ -290,7 +293,18 @@ impl InOrder {
             limit,
             gap: 0,
             read: 0,
+            nearby: None,
         }
+    }
+
+    /// On a journal with a large mean stride do not assume a whole
+    /// payload read is worthwhile. Expand the read window only after
+    /// observing consecutive nearby descriptors. Payload verification
+    /// and all decisions about which bytes to check stay with the caller.
+    pub(crate) fn mixed_descriptors(position: u64, limit: u64) -> Self {
+        let mut reader = Self::through(vec![0; 64 * 1024], position, limit);
+        reader.nearby = Some(0);
+        reader
     }
 
     /// Where in the file the next byte handed out lies.
@@ -306,6 +320,11 @@ impl InOrder {
     /// The next byte handed out is the one at `offset`. Costs nothing: what
     /// the window already holds of it is kept.
     pub(crate) fn seek_to(&mut self, offset: u64) {
+        if offset < self.position
+            && let Some(count) = &mut self.nearby
+        {
+            *count = 0;
+        }
         match offset.checked_sub(self.position) {
             Some(forward) if forward <= (self.to - self.from) as u64 => {
                 self.from += forward as usize;
@@ -322,6 +341,15 @@ impl InOrder {
         io: &mut R,
         bytes: &mut [u8],
     ) -> Result<()> {
+        if !bytes.is_empty()
+            && let Some(count) = &mut self.nearby
+        {
+            *count = if self.gap <= (self.window.len() / 8) as u64 {
+                count.saturating_add(1)
+            } else {
+                0
+            };
+        }
         let mut done = 0;
         while done < bytes.len() {
             if self.from == self.to && !self.fill(io, bytes.len() - done) {
@@ -376,14 +404,16 @@ impl InOrder {
     /// wanted, and no long stretch was passed over to come here. False
     /// where it does not: the caller reads those bytes alone.
     fn fill<R: Read + Seek>(&mut self, io: &mut R, asked: usize) -> bool {
-        if self.gap > (self.window.len() / 8) as u64 {
+        let window = if self.nearby.is_some_and(|count| count < 4) {
+            self.window.len().min(4096)
+        } else {
+            self.window.len()
+        };
+        if self.gap > (window / 8) as u64 {
             return false;
         }
         let left = self.limit.saturating_sub(self.position);
-        let count = self
-            .window
-            .len()
-            .min(usize::try_from(left).unwrap_or(usize::MAX));
+        let count = window.min(usize::try_from(left).unwrap_or(usize::MAX));
         if count <= asked {
             return false;
         }
@@ -399,6 +429,81 @@ impl InOrder {
         (self.from, self.to) = (0, count);
         self.read += count as u64;
         true
+    }
+}
+
+#[cfg(test)]
+mod mixed_descriptor_tests {
+    use super::InOrder;
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+    struct Reads {
+        data: Cursor<Vec<u8>>,
+        reads: usize,
+        max_read: usize,
+        fail_ahead: bool,
+    }
+    impl Seek for Reads {
+        fn seek(&mut self, at: SeekFrom) -> io::Result<u64> {
+            self.data.seek(at)
+        }
+    }
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.fail_ahead && buf.len() > 104 {
+                return Err(io::Error::other("speculative read"));
+            }
+            let len = self.max_read.min(buf.len());
+            self.data.read(&mut buf[..len])
+        }
+    }
+    fn data() -> Reads {
+        Reads {
+            data: Cursor::new((0..(2 << 20)).map(|i| (i % 251) as u8).collect()),
+            reads: 0,
+            max_read: usize::MAX,
+            fail_ahead: false,
+        }
+    }
+    #[test]
+    fn close_descriptors_group_together_but_isolated_ones_do_not_read_through_payloads() {
+        let mut file = data();
+        let mut reader = InOrder::mixed_descriptors(0, 2 << 20);
+        let mut pos = 0;
+        let mut bytes = [0; 104];
+        for _ in 0..192 {
+            reader.seek_to(pos);
+            reader.read_exact(&mut file, &mut bytes).unwrap();
+            assert_eq!(bytes, file.data.get_ref()[pos as usize..pos as usize + 104]);
+            pos += 4200;
+        }
+        assert!(file.reads < 32, "{} requests", file.reads);
+        let initial = reader.bytes_read();
+        for _ in 0..8 {
+            pos += 128 * 1024;
+            reader.seek_to(pos);
+            reader.read_exact(&mut file, &mut bytes).unwrap();
+            assert_eq!(bytes, file.data.get_ref()[pos as usize..pos as usize + 104]);
+        }
+        assert_eq!(reader.bytes_read() - initial, 8 * 104);
+    }
+    #[test]
+    fn short_reads_and_failed_read_ahead_keep_exact_bytes_and_eof_errors() {
+        for fail_ahead in [false, true] {
+            let mut file = data();
+            file.fail_ahead = fail_ahead;
+            file.max_read = 31;
+            let mut reader = InOrder::mixed_descriptors(0, 2 << 20);
+            for pos in [0, 123, 234, 345, 9000, 123, 1, (2 << 20) - 104] {
+                let mut bytes = [0; 104];
+                reader.seek_to(pos);
+                reader.read_exact(&mut file, &mut bytes).unwrap();
+                assert_eq!(bytes, file.data.get_ref()[pos as usize..pos as usize + 104]);
+            }
+            reader.seek_to((2 << 20) - 103);
+            assert!(reader.read_exact(&mut file, &mut [0; 104]).is_err());
+        }
     }
 }
 

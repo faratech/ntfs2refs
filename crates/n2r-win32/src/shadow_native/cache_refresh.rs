@@ -295,6 +295,16 @@ struct DepthOrder {
     runs: Vec<(usize, usize)>,
 }
 impl DepthOrder {
+    const DIRECTORY: u8 = 1;
+    /// The immutable input's shape was checked before listing. Its flags
+    /// stay in object order even when the restoration order is by depth.
+    fn needs_directory_row(&self, index: usize, fast: bool) -> bool {
+        !fast
+            || self
+                .flags
+                .get(index)
+                .is_none_or(|flag| flag & Self::DIRECTORY != 0)
+    }
     /// Notes object `index` (the objects come in order).
     fn push(&mut self, index: usize, depth: usize, flags: u8) -> io::Result<()> {
         if index != self.flags.len() {
@@ -1212,7 +1222,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         },
         None => false,
     };
-    const DIRECTORY: u8 = 1;
+    const DIRECTORY: u8 = DepthOrder::DIRECTORY;
     const EXTENDED_ATTRIBUTES: u8 = 2;
     const REPARSE: u8 = 4;
     const LINKED: u8 = 8;
@@ -1438,8 +1448,10 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             owned_namespace.insert(path, OwnedName::Alias { observed: 0 })?;
         }
     }
+    let directory_flags = !recovering && crate::verify_policy::verifies_once();
     let mut namespace = |points_installed: bool,
-                         aliases: Option<&super::windows_aliases::StagedWindowsAliases>|
+                         aliases: Option<&super::windows_aliases::StagedWindowsAliases>,
+                         order: &DepthOrder|
      -> io::Result<()> {
         let pass = if points_installed { 7 } else { 1 };
         if let (true, Some(payer)) = (sorted_namespace, namespace_payer) {
@@ -1474,6 +1486,9 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             // unaccounted runs use their existing bounds.
             for index in 0..input.len() {
                 metadata_progress(pass, index as u64);
+                if !order.needs_directory_row(index, directory_flags) {
+                    continue;
+                }
                 let owned = input.object(index)?;
                 let directory = owned.input();
                 if !directory.directory {
@@ -1519,6 +1534,10 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
             metadata_progress(pass, next as u64);
             let mut batch = Vec::with_capacity(super::PARALLEL_BATCH);
             while next < input.len() && batch.len() < super::PARALLEL_BATCH {
+                if !order.needs_directory_row(next, directory_flags) {
+                    next += 1;
+                    continue;
+                }
                 let first = batch.is_empty();
                 let gathered = (|| -> io::Result<_> {
                     let owned = input.object(next)?;
@@ -1587,7 +1606,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
         Ok(())
     };
     crate::perf::step("metadata: check directory listings");
-    namespace(false, aliases.as_deref())?;
+    namespace(false, aliases.as_deref(), &ordered)?;
     crate::perf::step("metadata: restore security");
     // Pass 2 gathered `ordered` and `linked`; they come from the first pass
     // now, and this says that there is nothing left of it to wait for.
@@ -2105,7 +2124,7 @@ fn complete_owned_metadata_scoped_windows_aliases_domain_inner(
     input.before_mutation(0)?;
     if check_listings_again {
         crate::perf::flush(crate::perf::Point::VolumeFlush, &volume)?;
-        namespace(true, aliases.as_deref())?;
+        namespace(true, aliases.as_deref(), &ordered)?;
     }
     crate::perf::step("metadata: read restored metadata back");
     // Every object's metadata is read back through its held handle and
@@ -2743,6 +2762,28 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_directory_pass_uses_object_order_on_both_sides_of_the_depth_sort() {
+        let mut order = DepthOrder::default();
+        for (i, (depth, flags)) in [(0, 1), (3, 0), (4, 5), (2, 2), (1, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            order.push(i, depth, flags).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                (0..order.len())
+                    .filter(|i| order.needs_directory_row(*i, true))
+                    .collect::<Vec<_>>(),
+                [0, 2, 4]
+            );
+            assert!((0..order.len()).all(|i| order.needs_directory_row(i, false)));
+            assert!(order.needs_directory_row(order.len(), true));
+            order.finish().unwrap();
+        }
+    }
 
     #[test]
     fn listing_refresh_sets_every_name_of_a_linked_file() {

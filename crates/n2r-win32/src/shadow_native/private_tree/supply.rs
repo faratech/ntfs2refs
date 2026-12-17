@@ -66,42 +66,17 @@ pub struct StreamSupplySummary {
     pub ordered_range_sha256: String,
 }
 
-/// No native query, path construction, owned key, or map clone precedes this
-/// estimate. A caller can therefore pay before the first summary observation.
+/// Charge this stream before deriving its ranges. The placeholder store
+/// accounts for its own handle and path when the stream is reopened.
 ///
 /// The mapping term follows the file's own length, as for a batch: a file
 /// has no more extents than clusters. Sized by the longest mapping any file
 /// may have, a stream of 312 bytes taken by itself asked for 72 MB and a
 /// 2 GiB machine was refused for it (minq-50k-8g-s10).
 pub(super) fn workspace_bytes(tree: &PrivateTree, index: usize, name: &[u16]) -> io::Result<u64> {
-    workspace_bytes_with(
-        tree,
-        index,
-        name,
-        crate::retrieval_paging::returned_bytes_for_stream,
-    )
-}
-/// [`workspace_bytes`] for a stream that a batch pays for before a helper
-/// thread observes it. A batch holds one of these for every stream it
-/// takes, as memory the pass can do without, so it is as long as that
-/// memory reaches: the term for the mapping follows the file's own length
-/// here (a file has no more extents than clusters;
-/// [`crate::retrieval_paging::returned_bytes_for_stream`]), where the
-/// estimate above takes the longest mapping any file may have, 67 MB at the
-/// least, for a file of one cluster too. The comparison of the mapping
-/// itself is paid for apart, as it is today
-/// ([`unwritten::PrivatePlaceholder::mapping_workspace_bytes`]).
-pub(super) fn batch_workspace_bytes(
-    tree: &PrivateTree,
-    index: usize,
-    name: &[u16],
-) -> io::Result<u64> {
-    workspace_bytes_with(
-        tree,
-        index,
-        name,
-        crate::retrieval_paging::returned_bytes_for_stream,
-    )
+    let key = StreamKey::named(index, name);
+    let file = tree.files.get(&key)?;
+    workspace_for(tree, &key, file.as_deref())
 }
 /// At least the largest [`workspace_bytes`] of any stream of the tree:
 /// what a supply pass that takes its streams in batches declares it may
@@ -161,11 +136,12 @@ pub(super) fn largest_workspace_bytes(tree: &PrivateTree) -> io::Result<u64> {
     }
     Ok(bytes)
 }
-fn workspace_bytes_with(
+/// A batch already holds its exact placeholder. Use it for sizing too,
+/// avoiding a second window lookup and a copy of every sibling stream name.
+pub(super) fn workspace_for(
     tree: &PrivateTree,
-    index: usize,
-    name: &[u16],
-    mapping_bytes: impl Fn(u64) -> usize,
+    key: &StreamKey,
+    file: Option<&unwritten::PrivatePlaceholder>,
 ) -> io::Result<u64> {
     let add = |a: u64, b: u64| {
         a.checked_add(b)
@@ -175,46 +151,19 @@ fn workspace_bytes_with(
         a.checked_mul(b)
             .ok_or_else(|| invalid("stream supply working RAM overflow"))
     };
-    // The empty-name lower bound owns no allocation. Only this object's
-    // existing keys are visited; the getter never constructs a named key.
-    let lower = || StreamKey {
-        object_index: index,
-        name_utf16: Vec::new(),
-    };
-    // The stream's placeholder, opened only where its path is asked for.
-    let file_key = tree
-        .files
-        .object_keys(index)
-        .into_iter()
-        .find(|key| key.name_utf16.as_slice() == name);
-    let sparse = tree
-        .sparse_targets
-        .range(lower()..)
-        .take_while(|(key, _)| key.object_index == index)
-        .find(|(key, _)| key.name_utf16.as_slice() == name);
-    let key = file_key
-        .as_ref()
-        .or_else(|| sparse.map(|(key, _)| key))
-        .ok_or_else(|| invalid("private supply stream absent"))?;
+    let sparse = tree.sparse_targets.get(key);
     let references = tree.original_coordinates.count(key);
-    let file = match &file_key {
-        Some(key) => tree.files.get(key)?,
-        None => None,
-    };
     let path = file
-        .as_ref()
         .map(|file| file.path.len())
-        .or_else(|| sparse.map(|(_, target)| target.path.len()))
-        .unwrap_or(0);
-    // check_placements uses the existing intrinsic retrieval capture and a
-    // second parsed PreparedMapping. This is the same conservative query
-    // multiplier used by the native constructor, independent of source row
-    // size. Coordinate cloning and stable-sort scratch can coexist with it.
-    let mapped = file.as_ref().map_or(0, |file| file.logical_length());
-    let mut bytes = mul(mapping_bytes(mapped) as u64, 32)?;
-    bytes = add(bytes, 4 * 1024 * 1024)?;
+        .or_else(|| sparse.map(|target| target.path.len()))
+        .ok_or_else(|| invalid("private supply stream absent"))?;
+    let mut bytes = mapping_workspace(
+        file.map(|f| f.logical_length()),
+        file.is_some_and(|f| f.no_prefix_work()),
+        sparse.is_some(),
+    )?;
     bytes = add(bytes, mul(path as u64 + 4096, 16)?)?;
-    bytes = add(bytes, mul(name.len() as u64, 32)?)?;
+    bytes = add(bytes, mul(key.name_utf16.len() as u64, 32)?)?;
     bytes = add(
         bytes,
         mul(
@@ -222,7 +171,7 @@ fn workspace_bytes_with(
             2 * std::mem::size_of::<(u64, u64, u64)>() as u64,
         )?,
     )?;
-    if let Some((_, target)) = sparse {
+    if let Some(target) = sparse {
         // Sparse translation may build an island vector. Preserve the old
         // complete-row allowance as well as paying for its actual islands;
         // sparse forms do not inherit the cheaper ordinary-stream estimate.
@@ -241,6 +190,33 @@ fn workspace_bytes_with(
         )?;
     }
     Ok(bytes)
+}
+
+/// A tracked, ordinary stream shorter than a target cluster has no
+/// mapping query in either check_placements or the duplicate's fingerprint.
+/// Snapshot metadata, names, coordinates and emitted ranges remain paid.
+fn mapping_workspace(length: Option<u64>, no_prefix: bool, sparse: bool) -> io::Result<u64> {
+    if no_prefix && !sparse && length.is_some_and(|n| n < crate::target_cluster::bytes()) {
+        return Ok(0);
+    }
+    (crate::retrieval_paging::returned_bytes_for_stream(length.unwrap_or(0)) as u64)
+        .checked_mul(32)
+        .and_then(|n| n.checked_add(4 << 20))
+        .ok_or_else(|| invalid("stream supply mapping RAM overflow"))
+}
+
+#[test]
+fn only_an_empty_ordinary_prefix_avoids_mapping_workspace() {
+    let unit = crate::target_cluster::bytes();
+    assert_eq!(mapping_workspace(Some(unit - 1), true, false).unwrap(), 0);
+    for (bytes, empty, sparse) in [
+        (Some(unit - 1), false, false),
+        (Some(unit - 1), true, true),
+        (Some(unit), true, false),
+        (None, true, true),
+    ] {
+        assert!(mapping_workspace(bytes, empty, sparse).unwrap() >= 4 << 20);
+    }
 }
 
 /// How the comparison of a file's complete mapping with its tracked pieces

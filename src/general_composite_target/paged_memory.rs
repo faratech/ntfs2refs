@@ -147,7 +147,13 @@ impl SpillSource for ArenaSpillSource {
         let permit = self
             .group
             .reserve_file(&path, INITIAL_RESERVATION)
-            .map_err(crate::artifact_arena::scratch_write_error)?;
+            .map_err(|error| {
+                let error = crate::artifact_arena::scratch_write_error(error);
+                io::Error::new(
+                    error.kind(),
+                    format!("reserving {}: {error}", path.display()),
+                )
+            })?;
         Ok(Box::new(ArenaSpillFile {
             permit,
             reserved: INITIAL_RESERVATION,
@@ -186,7 +192,12 @@ impl SpillFile for ArenaSpillFile {
             if next > self.budget.max_file_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
-                    "report exceeds its pinned file allowance",
+                    format!(
+                        "extending {} from {} to {next} bytes would exceed the pinned report allowance of {} bytes",
+                        self.path().display(),
+                        self.written,
+                        self.budget.max_file_bytes,
+                    ),
                 ));
             }
             let mut growth = needed

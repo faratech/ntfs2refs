@@ -200,9 +200,22 @@ fn check_binding(
 fn visit(
     proof: &ProtectedPagedTargetSelection,
     expected: &PagedExpectedTree,
+    emit: impl FnMut([u8; 16], &MapEntryRef<'_>) -> Result<()>,
+) -> Result<u64> {
+    visit_report(
+        Some(proof),
+        proof.native().report().native(),
+        expected,
+        emit,
+    )
+}
+
+fn visit_report(
+    proof: Option<&ProtectedPagedTargetSelection>,
+    report: &shadow_native::Report,
+    expected: &PagedExpectedTree,
     mut emit: impl FnMut([u8; 16], &MapEntryRef<'_>) -> Result<()>,
 ) -> Result<u64> {
-    let report = proof.native().report().native();
     ensure!(
         report.objects.len() == expected.len(),
         "V4 map object coverage differs"
@@ -244,7 +257,8 @@ fn visit(
                 named,
             };
             location.view(report, |(components, name_utf16), map| {
-                if let Some(stream) = object.stream(name_utf16)
+                if let Some(proof) = proof
+                    && let Some(stream) = object.stream(name_utf16)
                     && stream.source_evidence
                         == Some(SourceStreamEvidence::ExtentIdentityWithMaterializedTailV1)
                 {

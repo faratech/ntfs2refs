@@ -548,10 +548,29 @@ jobs:
             echo
             echo '## Downloads'
             echo
-            echo "- Windows on x64: \`ntfs2refs-$TAG-windows-x64.zip\`"
-            echo "- Windows on ARM64: \`ntfs2refs-$TAG-windows-arm64.zip\`, built, signed and qualified the same way on Windows 11 on ARM64 (\`QUALIFICATION-arm64.md\`)"
+            echo 'The executable hashes above describe x64. Each ZIP contains its own qualification report and detailed results.'
             echo
-            cat QUALIFICATION.md
+            echo '| Windows | Archive | SHA-256 | Qualification | Results |'
+            echo '|---|---|---|---|---|'
+            base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+            for architecture in x64 arm64; do
+              label=x64
+              report=QUALIFICATION
+              if [ "$architecture" = arm64 ]; then label=ARM64; report=QUALIFICATION-arm64; fi
+              archive="ntfs2refs-$TAG-windows-$architecture.zip"
+              echo "| $label | [$archive]($base/$archive) | [Checksum]($base/$archive.sha256) | [$report.md]($base/$report.md) | [$report.json]($base/$report.json) |"
+            done
+            echo
+            for label in x64 ARM64; do
+              report=QUALIFICATION
+              if [ "$label" = ARM64 ]; then report=QUALIFICATION-arm64; fi
+              echo "<details><summary>$label qualification</summary>"
+              echo
+              sed "s/QUALIFICATION\\.json/$report.json/g" "$report.md"
+              echo
+              echo '</details>'
+              echo
+            done
             echo
             echo '## Verify the download'
             echo

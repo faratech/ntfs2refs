@@ -26,9 +26,9 @@ Both modes verify the converted volume before handoff, and a rollback round
 draws its hold from the points before handoff.
 
 It lists the volume again and compares the two listings: with a conversion's
-allowances when the volume is ReFS, exactly when it is NTFS again. A round
-that fails stops the soak and keeps its records; the disk is deleted either
-way.
+allowances when the volume is ReFS, exactly when it is NTFS again. A failure
+stops the soak and keeps its records. If the worker's exit or the disk's
+detachment is uncertain, cleanup leaves the image and working files in place.
 
 Every draw comes from the round's seed, which the round prints first, so a
 failed round is made again with:
@@ -106,6 +106,7 @@ if ($automountWasOff) { $null = & mountvol.exe /E; "automatic mounting of new vo
 
 . "$PSScriptRoot/SeededSoakPlan.ps1"
 . "$PSScriptRoot/HostedRoundResult.ps1"
+. "$PSScriptRoot/SoakFixture.ps1"
 $recoverLine = '^To recover: ntfs2refs --recover "(.+)" --recovery-sha256 ([0-9a-f]{64})'
 $cancelLine = 'To get it back as NTFS: ntfs2refs --recover "(.+)" --recovery-sha256 ([0-9a-f]{64}) --rollback'
 
@@ -120,7 +121,10 @@ function Read-Shared([string]$path) {
 # Runs the converter with its output in files of $dir. It answers the one
 # confirmation prompt. With $holdAt it ends the process once the run reports
 # that hold; with $endAfterSeconds it ends it then, wherever it is.
-function Invoke-Converter([string[]]$arguments, [string]$dir, [string]$holdAt = '', [double]$endAfterSeconds = 0, [int]$timeoutMinutes = 90) {
+function Invoke-Converter([Collections.IDictionary]$Worker, [string[]]$arguments, [string]$dir,
+    [string]$holdAt = '', [double]$endAfterSeconds = 0, [int]$timeoutMinutes = 90) {
+    Assert-SoakWorkerStopped $Worker
+    $Worker.directory = $dir
     $null = New-Item -ItemType Directory -Force -Path $dir
     $info = [Diagnostics.ProcessStartInfo]::new($converter)
     foreach ($argument in $arguments) { $info.ArgumentList.Add($argument) }
@@ -129,26 +133,37 @@ function Invoke-Converter([string[]]$arguments, [string]$dir, [string]$holdAt = 
     $out = [IO.FileStream]::new((Join-Path $dir 'stdout.log'), 'Create', 'Write', 'Read', 1)
     $err = [IO.FileStream]::new((Join-Path $dir 'stderr.log'), 'Create', 'Write', 'Read', 1)
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = [Diagnostics.Process]::Start($info)
+    $process = $outTask = $errTask = $null
     $ended = $false; $held = $false
     try {
+        $Worker.process = [Diagnostics.Process]::Start($info)
+        $process = $Worker.process
         $outTask = $process.StandardOutput.BaseStream.CopyToAsync($out)
         $errTask = $process.StandardError.BaseStream.CopyToAsync($err)
         try { $process.StandardInput.WriteLine('y'); $process.StandardInput.Close() } catch [IO.IOException] { }
         while (-not $process.WaitForExit(250)) {
             if ($holdAt) {
                 $holdLine = Read-Shared (Join-Path $dir 'stdout.log') | Select-String -Pattern '"kind":"lab-hold-v1"' -Raw
-                if ($holdLine -match ('"point"\s*:\s*"' + [regex]::Escape($holdAt) + '"')) { $held = $true; $process.Kill($true); $ended = $true; break }
+                if ($holdLine -match ('"point"\s*:\s*"' + [regex]::Escape($holdAt) + '"')) { $held = $true; $ended = $true; break }
             }
-            if ($endAfterSeconds -gt 0 -and $watch.Elapsed.TotalSeconds -ge $endAfterSeconds) { $process.Kill($true); $ended = $true; break }
-            if ($watch.Elapsed.TotalMinutes -ge $timeoutMinutes) { $process.Kill($true); throw "ntfs2refs $($arguments -join ' ') did not end within $timeoutMinutes minutes" }
+            if ($endAfterSeconds -gt 0 -and $watch.Elapsed.TotalSeconds -ge $endAfterSeconds) { $ended = $true; break }
+            if ($watch.Elapsed.TotalMinutes -ge $timeoutMinutes) { throw "ntfs2refs $($arguments -join ' ') did not end within $timeoutMinutes minutes" }
         }
-        $process.WaitForExit()
-        $null = $outTask.GetAwaiter().GetResult(); $null = $errTask.GetAwaiter().GetResult()
-    } finally { $out.Dispose(); $err.Dispose() }
-    [pscustomobject]@{ exit = $process.ExitCode; ended = $ended; held = $held; seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
-        stdout = Read-Shared (Join-Path $dir 'stdout.log'); stderr = Read-Shared (Join-Path $dir 'stderr.log')
-        said = "$(Read-Shared (Join-Path $dir 'stdout.log'))`n$(Read-Shared (Join-Path $dir 'stderr.log'))" }
+    } finally {
+        try {
+            $exitCode = Complete-SoakWorker $Worker
+            if ($outTask) { $null = $outTask.GetAwaiter().GetResult() }
+            if ($errTask) { $null = $errTask.GetAwaiter().GetResult() }
+        } finally {
+            if ($process -and !$Worker.process) { $process.Dispose() }
+            $out.Dispose(); $err.Dispose()
+        }
+    }
+    $watch.Stop()
+    $stdout = Read-Shared (Join-Path $dir 'stdout.log')
+    $stderr = Read-Shared (Join-Path $dir 'stderr.log')
+    [pscustomobject]@{ exit = $exitCode; ended = $ended; held = $held; seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+        stdout = $stdout; stderr = $stderr; said = "$stdout`n$stderr" }
 }
 
 function New-SoakDisk([string]$path, [int]$gib, [int]$cluster) {
@@ -166,14 +181,17 @@ function New-SoakDisk([string]$path, [int]$gib, [int]$cluster) {
 }
 
 function Save-SoakTargetIdentity([string]$Path, [string]$Letter, [Collections.IDictionary]$Target) {
-    $disk = Get-DiskImage -ImagePath $Path -ErrorAction Stop | Get-Disk -ErrorAction Stop
+    if ($Path -ine $Target.image) { throw "Unexpected test image $Path" }
+    $disk = Get-SoakFixtureDisk $Target
     $partition = Get-Partition -DriveLetter $Letter -ErrorAction Stop
     $volume = Get-Volume -Partition $partition -ErrorAction Stop
-    if ($partition.DiskNumber -ne $disk.Number -or -not $partition.Guid -or -not $volume.Path) {
+    if ($partition.DiskNumber -ne $disk.Number -or -not $partition.Guid -or -not $volume.Path -or -not $volume.UniqueId) {
         throw "Could not bind ${Letter}: to its test image $Path"
     }
     $first = -not $Target.partition_guid
     if (-not $first -and $Target.partition_guid -ne $partition.Guid) { throw "Test partition changed on $Path" }
+    $Target.disk_id = $disk.UniqueId
+    $Target.volume_id = $volume.UniqueId
     $Target.partition_guid = $partition.Guid
     $Target.aliases += @($volume.Path, $volume.UniqueId | Where-Object { $_ })
     # Some ReFS events report only the kernel name of the mounted volume.
@@ -188,29 +206,6 @@ function Save-SoakTargetIdentity([string]$Path, [string]$Letter, [Collections.ID
     $Target.aliases = @($Target.aliases | Sort-Object -Unique)
     $other = @(Get-Volume -ErrorAction Stop | Where-Object { $_.Path -and $_.Path -notin $Target.aliases } | ForEach-Object Path)
     $Target.other_aliases = if ($first) { @($other) } else { @($other | Where-Object { $_ -in $Target.other_aliases }) }
-}
-
-function Save-SoakEvents([datetime]$Started, $Phases, [Collections.IDictionary]$Row, [string]$Directory) {
-    $end = Get-Date
-    $Row.event_observation.ended_utc = $end.ToUniversalTime().ToString('o')
-    try {
-        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $Started; EndTime = $end } -ErrorAction Stop |
-            Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport' -and ($_.Level -le 3 -or $_.Id -in 131, 134) })
-    } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
-        $events = @()
-    }
-    if ($events) { $events | ForEach-Object { $_.ToXml() } | Set-Content -LiteralPath (Join-Path $Directory 'storage-events.xml.txt') }
-    $Row.events = @(foreach ($event in $events) {
-        $xml = [xml]$event.ToXml()
-        $fields = @($xml.SelectNodes('//*[local-name()="EventData" or local-name()="UserData"]//*[not(*)]') |
-            ForEach-Object InnerText)
-        $scope = Get-HostedEventAttribution $fields $Row.event_observation.target.aliases $Row.event_observation.target.other_aliases
-        $phase = $Phases | Where-Object at -LE $event.TimeCreated | Select-Object -Last 1
-        @{ provider = $event.ProviderName; id = $event.Id; record = $event.RecordId; time = $event.TimeCreated
-            attribution = $scope.attribution; volume = $scope.volume; phase = if ($phase) { $phase.name } }
-    })
-    $Row.event_observation.completed = $true
 }
 
 function Copy-SoakFailureMaterial([string]$Target, [string]$Image, [string]$Work, [string]$Directory) {
@@ -413,52 +408,68 @@ function Save-SparseSourceLayout([string]$root, [string]$records) {
 # as a difference. So, as lab\Invoke-DataVolumeAttempt.ps1 does, the volume is
 # mounted afresh and listed once those files are there and two listings in a
 # row agree. Taking the disk offline also closes what had the new files open.
-function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction) {
+function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction, [Collections.IDictionary]$target) {
+    $evidence = Join-Path (Split-Path -Parent $path) 'baseline-state.jsonl'
+    $boundDisk = {
+        $disk = @(Get-DiskImage -ImagePath $target.image -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+        if ($disk.Count -ne 1 -or $disk[0].Number -ne $diskNumber -or $disk[0].IsBoot -or $disk[0].IsSystem) {
+            throw "Test image $($target.image) lost its binding to disk $diskNumber before capture"
+        }
+        $disk[0]
+    }
+    $checkLetter = {
+        $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
+        if (!$target.partition_guid -or $part.DiskNumber -ne $diskNumber -or $part.Guid -ne $target.partition_guid) {
+            throw "Unexpected partition at ${letter}: while capturing $path on disk $diskNumber"
+        }
+    }
     $afresh = {
-        Set-Disk -Number $diskNumber -IsOffline $true; Set-Disk -Number $diskNumber -IsOffline $false
+        & $checkLetter
+        $disk = & $boundDisk
+        Set-Disk -InputObject $disk -IsOffline $true
+        $offline = & $boundDisk
+        if (!$offline.IsOffline) { throw "Disk $diskNumber never went offline before capture of $path" }
+        Set-Disk -InputObject $offline -IsOffline $false
         # The harness's own remount: if the letter did not come back, it is given back.
         Start-Sleep -Seconds 2
         if (-not (Get-Partition -DriveLetter $letter -ErrorAction SilentlyContinue)) {
-            Get-Partition -DiskNumber $diskNumber | Where-Object Type -eq 'Basic' | Select-Object -First 1 | Set-Partition -NewDriveLetter $letter
+            $parts = @(Get-Partition -DiskNumber $diskNumber | Where-Object Guid -eq $target.partition_guid)
+            if ($parts.Count -ne 1) { throw "No unique test partition on disk $diskNumber before capture of $path" }
+            $parts[0] | Set-Partition -NewDriveLetter $letter
             Say "  (the remount before the listing left the volume without ${letter}:; given back)"
         }
         $null = Wait-Volume 'NTFS'
+        & $checkLetter
     }
     $inventory = { Select-String -LiteralPath $path -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object Line }
-    & $afresh; $arrived = Get-Date; $remount = $arrived.AddSeconds(20); $deadline = $arrived.AddSeconds(150); $previous = $null
+    & $afresh
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $mountedAt = 0; $mounts = 1; $seen = $false; $previous = $null; $finalCapture = $false
     do {
         Start-Sleep -Seconds 2
         Capture $path
         $own = @(& $inventory)
-        $records = @($own | ForEach-Object { ConvertFrom-Json -InputObject $_ })
-        $has = { param($leaf) [bool]($records | Where-Object { $_.path -eq "\System Volume Information\$leaf" }) }
-        # The storage service may first create an empty WPSettings.dat and
-        # populate it on the next mount. Its presence and the entry count can
-        # remain unchanged throughout that transition.
-        $populated = [bool]($records | Where-Object { $_.path -eq '\System Volume Information\WPSettings.dat' -and $_.bytes -gt 0 })
-        # Not every Windows writes it: Windows 11 on ARM64 (the windows-11-arm
-        # image, build 26200) never did in 150 s and seven mounts, and wrote
-        # BitLocker's folders instead (FveDecryptedVolumeFolder and three
-        # others). Where it is still absent 45 s and two mounts after the
-        # volume arrived, it is not waited for: two listings in a row must
-        # agree all the same, and the comparison after the run is unchanged.
-        $settings = $populated -or (-not (& $has 'WPSettings.dat') -and ((Get-Date) - $arrived).TotalSeconds -ge 45)
-        $current = ($own | Sort-Object -CaseSensitive) -join "`n"
-        # Search may be available without indexing this volume. Its records
-        # still participate in both comparisons whenever Windows writes them.
-        $initialized = $settings -and (-not $hasJunction -or (& $has 'MountPointManagerRemoteDatabase'))
-        $settled = $initialized -and $current -ceq $previous
-        $previous = $current
-        $now = Get-Date
-        # A capture can itself take longer than the remount interval. Once
-        # the files exist, keep the mount so a second inventory can agree.
-        if (-not $initialized -and $now -lt $deadline -and $now -ge $remount) {
+        $elapsed = $clock.Elapsed.TotalSeconds
+        $state = Get-SoakBaselineState $own $hasJunction $elapsed ($elapsed - $mountedAt) $mounts $seen $previous $finalCapture
+        $seen = $state.seen
+        $previous = if ($state.initialized) { $state.current }
+        $service = Get-Service -Name StorSvc -ErrorAction SilentlyContinue
+        $status = if ($service) { "$($service.Status)" } else { 'unknown' }
+        @{ mount=$mounts; elapsed_seconds=$elapsed; settings_seen=$seen; settings_bytes=$state.bytes
+           junction_ready=$state.junction_ready; storage_service=$status; entries=$own.Count; action=$state.action
+           partition_guid=$target.partition_guid } | ConvertTo-Json -Compress | Add-Content -LiteralPath $evidence -Encoding utf8
+        if ($state.action -eq 'timeout') {
+            throw "System Volume Information did not settle on ${letter}: disk $diskNumber after $mounts mounts. WPSettings.dat seen=$seen bytes=$($state.bytes), junction ready=$($state.junction_ready), StorSvc=$status. See $evidence"
+        }
+        $finalCapture = $state.action -eq 'confirm'
+        if ($state.action -eq 'remount') {
             & $afresh
-            $remount = (Get-Date).AddSeconds(20)
+            $mountedAt = $clock.Elapsed.TotalSeconds
+            $mounts++
             $previous = $null
         }
-    } until ($settled -or $now -ge $deadline)
-    if (-not $settled) { throw "System Volume Information did not settle before conversion on ${letter}: ($($own.Count) entries)" }
+    } until ($state.action -eq 'ready')
+    & $checkLetter
 
     # The manifest records the root first. Windows can update it during a
     # long capture even if the System Volume Information records agree.
@@ -531,16 +542,19 @@ for ($round = 1; ; $round++) {
     if ((Test-Path -LiteralPath $vhd) -or (Test-Path -LiteralPath $work)) { throw "Round storage already exists for $name" }
     $roundStarted = Get-Date
     $phases = [Collections.Generic.List[object]]::new()
+    $worker = @{ process = $null; directory = $dir }
     $phases.Add(@{ name = 'preparation'; at = $roundStarted })
     $result = [ordered]@{ round = $round; profile = $kind; scenario = $Scenario; seed = $roundSeed; verify = $verify; ntfs_cluster = $ntfsCluster; refs_cluster = $refsCluster; disk_gib = $gib
         hold_at = $hold; reached_hold = $false; terminated = $false; end_after_seconds = $endAfter; content = ''; convert_seconds = $null
         recovery = ''; recovery_mode = 'none'; outcome = ''; detail = ''; findings = @(); manifest_matches = $false; attached_before_cleanup = @(); cleanup_ok = $false
         converter_sha256 = $converterHash; listing_tool_sha256 = $manifestHash; windows_build = $osBuild; refs_version = ''; events = @(); retention = 'not requested'
-        passed = $false; failures = @(); event_observation = @{ schema = 1; completed = $false; started_utc = $roundStarted.ToUniversalTime().ToString('o')
-            ended_utc = $null; target = @{ image = $vhd; partition_guid = $null; aliases = @(); other_aliases = @() }; error = $null } }
+        passed = $false; failures = @(); event_observation = @{ schema = 2; completed = $false; started_utc = $roundStarted.ToUniversalTime().ToString('o')
+            ended_utc = $null; reads = 0; error = $null; detach = $null
+            target = @{ image = $vhd; disk_number = $null; disk_id = $null; partition_guid = $null; volume_id = $null; aliases = @(); other_aliases = @() } } }
     Say "round ${round}: $kind, seed $roundSeed, --verify $verify, NTFS clusters of $ntfsCluster, ReFS clusters of $refsCluster, a $gib GiB disk$(if ($hold) { ", held at $hold" })$(if ($endAfter) { ", ended after $endAfter s" })"
     try {
         $diskNumber = New-SoakDisk $vhd $gib $ntfsCluster
+        $result.event_observation.target.disk_number = [int]$diskNumber
         Save-SoakTargetIdentity $vhd $letter $result.event_observation.target
         if ($Scenario -eq 'seeded') {
             $result.content = New-SoakContent "${letter}:" $roundSeed $ntfsCluster ($kind -eq 'many') ([Math]::Min(1.5GB, [long]$gib * 1GB / 4))
@@ -558,7 +572,7 @@ for ($round = 1; ; $round++) {
             $result.content = 'ordinary files with named streams around the target allocation unit'
         }
         Say "  content: $($result.content)"
-        Capture-Settled (Join-Path $dir 'before.jsonl') $diskNumber ($Scenario -eq 'seeded')
+        Capture-Settled (Join-Path $dir 'before.jsonl') $diskNumber ($Scenario -eq 'seeded') $result.event_observation.target
         $sparseLayout = $null
         if ($Scenario -eq 'seeded' -and $kind -eq 'many' -and $ntfsCluster -lt $refsCluster) {
             $sparseLayout = Save-SparseSourceLayout "${letter}:\" $dir
@@ -571,7 +585,7 @@ for ($round = 1; ; $round++) {
         if ($WriteTailsSingly) { $arguments += '--lab-write-tails-singly' }
         if ($Scenario -eq 'handled-preparation') { $arguments += '--lab-fail-preparation-after-shadow' }
         $phases.Add(@{ name = 'conversion'; at = Get-Date })
-        $run = Invoke-Converter $arguments (Join-Path $dir 'convert') $hold $endAfter
+        $run = Invoke-Converter $worker $arguments (Join-Path $dir 'convert') $hold $endAfter
         $result.convert_seconds = $run.seconds
         if ($null -ne $sparseLayout) {
             $estimate = ($run.stdout -split '\r?\n') | Where-Object { $_ -match '^\s*To \d+ KiB ReFS clusters:' } | Select-Object -First 1
@@ -604,7 +618,7 @@ for ($round = 1; ; $round++) {
                 $phases.Add(@{ name = 'recovery'; at = Get-Date })
                 $result.recovery_mode = if ($recovery -contains '--rollback') { 'rollback' } else { 'resume' }
                 $result.recovery = $recovery -join ' '
-                $again = Invoke-Converter $recovery (Join-Path $dir 'recover')
+                $again = Invoke-Converter $worker $recovery (Join-Path $dir 'recover')
                 Say "  ntfs2refs $($result.recovery): exit $($again.exit) after $($again.seconds) s"
                 # A run ended between publishing its recovery records and
                 # printing its "To recover:" line has only the cancellation
@@ -617,7 +631,7 @@ for ($round = 1; ; $round++) {
                         $recovery = @('--recover', $published.Groups[1].Value, '--recovery-sha256', $published.Groups[2].Value, '--rollback')
                         $result.recovery = $recovery -join ' '
                         $result.recovery_mode = 'rollback'
-                        $again = Invoke-Converter $recovery (Join-Path $dir 'recover-published')
+                        $again = Invoke-Converter $worker $recovery (Join-Path $dir 'recover-published')
                         Say "  ntfs2refs $($result.recovery): exit $($again.exit) after $($again.seconds) s"
                     }
                 }
@@ -685,6 +699,7 @@ for ($round = 1; ; $round++) {
         }
         $canClean = $true
         try {
+            Assert-SoakWorkerStopped $worker
             $before = @(& $attached)
             $result.attached_before_cleanup = @($before | ForEach-Object ImagePath)
             if ($Scenario -eq 'handled-preparation' -and ($before -or $result.findings)) {
@@ -699,12 +714,7 @@ for ($round = 1; ; $round++) {
                 $result.findings += "the run left $($image.ImagePath) attached; detached for harness cleanup"
                 Dismount-DiskImage -ImagePath $image.ImagePath -ErrorAction Stop | Out-Null
             }
-            if (Test-Path -LiteralPath $vhd) {
-                if ((Get-DiskImage -ImagePath $vhd -ErrorAction Stop).Attached) {
-                    Dismount-DiskImage -ImagePath $vhd -ErrorAction Stop | Out-Null
-                }
-                if ((Get-DiskImage -ImagePath $vhd -ErrorAction Stop).Attached) { throw "Test image still attached: $vhd" }
-            }
+            Dismount-SoakFixture $result.event_observation $letter
             if (@(& $attached).Count) { throw "Working image still attached under $work" }
         } catch {
             $canClean = $false
@@ -728,7 +738,8 @@ for ($round = 1; ; $round++) {
                     $result.failures += "Retention: $($_.Exception.Message)"
                 }
             }
-        } elseif ($result.failures) { $result.retention = 'compact' }
+        } elseif (!$canClean) { $result.retention = 'in place' }
+        elseif ($result.failures) { $result.retention = 'compact' }
         if ($canClean) {
             try {
                 if (Test-Path -LiteralPath $vhd) { Remove-Item -LiteralPath $vhd -Force -ErrorAction Stop }

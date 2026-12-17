@@ -42,9 +42,22 @@ fn mul(a: u64, b: u64) -> io::Result<u64> {
         .ok_or_else(|| invalid("known-content RAM arithmetic overflow"))
 }
 
-fn stream_workspace(item: &Input<'_>, root: &str, name: &[u16], maximum: u64) -> io::Result<u64> {
-    // One current metadata snapshot (API/kernel SDs plus fixed EA/reparse
-    // buffers) OR a <=4 MiB logical-read buffer, never a maximum for every row.
+/// Tally::hashed retains digest strings only on mutable, resident rows.
+/// Rows in blocks are never modified, even when a block is cached.
+/// Their comparisons use the paid workspaces of the helpers or the
+/// current stream. Both paths retain the same privilege audit.
+fn retained_maximum(known: u64, in_blocks: bool, lease_bytes: u64) -> io::Result<u64> {
+    let strings = if in_blocks { 0 } else { mul(known, 128)? };
+    add(add(strings, 64 * 1024)?, lease_bytes)
+}
+
+fn stream_workspace(
+    item: &Input<'_>,
+    root: &str,
+    name: &[u16],
+    maximum: u64,
+    length: u64,
+) -> io::Result<u64> {
     // Path formatting, joining, UTF16 conversion and open-type queries are
     // bounded separately from the actual row owner's decoded metadata.
     let path = item
@@ -54,18 +67,19 @@ fn stream_workspace(item: &Input<'_>, root: &str, name: &[u16], maximum: u64) ->
             add(n, add(part.len() as u64, 1)?)
         })?;
     let path = add(path, mul(name.len() as u64, 3)?)?;
-    add(snapshot_or_read_workspace(maximum)?, path_workspace(path)?)
+    add(stream_buffers(maximum, length)?, path_workspace(path)?)
 }
-/// The part of [`stream_workspace`] that does not depend on the stream: one
-/// metadata snapshot or one logical-read buffer.
-fn snapshot_or_read_workspace(maximum: u64) -> io::Result<u64> {
-    add(
-        mul(
-            maximum.max(crate::attestation::MAX_SECURITY_BYTES as u64),
-            8,
-        )?,
-        8 * 1024 * 1024,
-    )
+/// Both the helper and the serial path take two native snapshots and a
+/// content digest. The same bound on the security descriptors applies to
+/// both, and the serial reader knows its exact buffer size.
+fn stream_buffers(maximum: u64, length: u64) -> io::Result<u64> {
+    [
+        crate::query_scratch::KEPT_BYTES as u64,
+        report_memory::residual_query_peak(maximum)?,
+        stream_read_bytes(length),
+    ]
+    .into_iter()
+    .try_fold(0u64, add)
 }
 /// The part of [`stream_workspace`] that follows the stream's path.
 fn path_workspace(path: u64) -> io::Result<u64> {
@@ -197,25 +211,9 @@ struct Ahead {
 /// The memory a helper thread needs until its results are paid for: its
 /// stack, the buffer its queries answer into, the two snapshots of one
 /// stream and the buffer that stream is read through.
-///
-/// The snapshots are sized as every pass that observes at once sizes them
-/// ([`report_memory::residual_query_peak`]: by the largest descriptor there
-/// is, since a descriptor is copied at its own length), not by the row
-/// limit as the reservation of a stream read in turn is: eight row limits
-/// for each helper is two gigabytes on a machine with 24, which the ledger
-/// would spare for a few helpers at best.
 fn helper_workspace_bytes(maximum: u64) -> io::Result<u64> {
     const THREAD_STACK_BYTES: u64 = 2 * 1024 * 1024;
-    // The largest request `hash_exact_stream` makes.
-    const READ_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
-    [
-        THREAD_STACK_BYTES,
-        crate::query_scratch::KEPT_BYTES as u64,
-        report_memory::residual_query_peak(maximum)?,
-        READ_BUFFER_BYTES,
-    ]
-    .into_iter()
-    .try_fold(0u64, add)
+    add(THREAD_STACK_BYTES, stream_buffers(maximum, u64::MAX)?)
 }
 impl Check<'_> {
     /// Whether a stream of `item` is held to its type from the basic
@@ -299,7 +297,7 @@ impl Check<'_> {
             let _query = self.reserve_in_turn(
                 helpers,
                 add(
-                    stream_workspace(item, self.root, &[], maximum)?,
+                    stream_workspace(item, self.root, &[], maximum, item.logical_length())?,
                     self.payer.lease_heap_bytes(),
                 )?,
             )?;
@@ -340,7 +338,13 @@ impl Check<'_> {
                 let query = self.reserve_in_turn(
                     helpers,
                     add(
-                        stream_workspace(item, self.root, stream.name_utf16, maximum)?,
+                        stream_workspace(
+                            item,
+                            self.root,
+                            stream.name_utf16,
+                            maximum,
+                            stream.expected_length,
+                        )?,
                         self.payer.lease_heap_bytes(),
                     )?,
                 )?;
@@ -720,10 +724,11 @@ fn verify_known_contents_in_accounted_report_with_aliases(
         known = add(known, known_streams(item))?;
         Ok(())
     })?;
-    // At most one fixed hexadecimal digest is added for each actual known
-    // original stream. The 64 KiB allowance includes the tiny privilege audit
-    // and root path, and avoids retaining a query maximum per stream.
-    let retained_maximum = add(add(mul(known, 128)?, 64 * 1024)?, payer.lease_heap_bytes())?;
+    let retained_maximum = retained_maximum(
+        known,
+        report.native.objects.in_blocks(),
+        payer.lease_heap_bytes(),
+    )?;
     let retained = payer.reserve(retained_maximum)?;
     // Attach before mutating any report field: native drops BEFORE the
     // content-observation memory owner, including on every early return.
@@ -945,6 +950,34 @@ mod tests {
             source_runs: vec![],
             sparse: None,
         }
+    }
+
+    #[test]
+    fn a_paged_report_keeps_no_per_stream_digest_reservations() {
+        let audit = 65536 + 64;
+        assert_eq!(retained_maximum(0, false, 64).unwrap(), audit);
+        assert_eq!(retained_maximum(2_000_000, true, 64).unwrap(), audit);
+        assert_eq!(
+            retained_maximum(2_000_000, false, 64).unwrap(),
+            audit + 2_000_000 * 128
+        );
+        assert!(retained_maximum(u64::MAX, false, 64).is_err());
+        assert!(retained_maximum(1, true, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn serial_verification_pays_for_native_snapshots_and_the_streams_actual_reader() {
+        let maximum = 256 << 20;
+        let one = stream_buffers(maximum, 0).unwrap();
+        assert_eq!(one, stream_buffers(maximum, 1).unwrap());
+        assert_eq!(one, stream_buffers(1 << 20, 1).unwrap());
+        assert_eq!(stream_buffers(maximum, 4096).unwrap(), one + 4095);
+        let largest = stream_buffers(maximum, u64::MAX).unwrap();
+        assert_eq!(largest, one + 4 * 1024 * 1024 - 1);
+        assert_eq!(
+            helper_workspace_bytes(maximum).unwrap(),
+            largest + 2 * 1024 * 1024
+        );
     }
 
     /// A directory's named streams are read and counted as a file's: the

@@ -2355,6 +2355,12 @@ mod capture {
         let text = String::from_utf16(&text)
             .map_err(|_| io::Error::other("volume root is not Unicode"))?;
         let drive = text.trim_end_matches('\\');
+        // A scoped, no-drive-letter VHDX attachment has a volume GUID.
+        // Accept that exact root only. Subdirectories and device paths
+        // remain invalid. Listing and comparison are unchanged.
+        if crate::discovery::volume_guid(&text).is_ok() {
+            return Ok(drive.to_owned());
+        }
         if drive.len() != 2
             || !drive.as_bytes()[0].is_ascii_alphabetic()
             || drive.as_bytes()[1] != b':'

@@ -347,7 +347,13 @@ impl n2r_win32::shadow_native::input_domain::InputDomain for PagedInputs<'_> {
             self.0
                 .object_leased(index)
                 .map(PagedInputObject::Shared)
-                .map_err(std::io::Error::other)
+                .map_err(|error| {
+                    std::io::Error::other(format!(
+                        "decoding expected object {index}/{} from {}: {error:#}",
+                        self.0.len(),
+                        self.0.final_path()
+                    ))
+                })
         } else {
             self.0
                 .object(index)

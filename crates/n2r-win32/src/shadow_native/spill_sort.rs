@@ -13,14 +13,19 @@
 use super::report_memory::{ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource};
 use crate::metadata_pages::{PageBudget, Reader, Writer};
 use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque, binary_heap::PeekMut};
 use std::io;
 use std::path::PathBuf;
 
 const PURPOSE: [u8; 8] = *b"N2RSORT1";
 /// A batch is written as a run once its records and their slots take this.
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
-/// The runs merged at once.
+/// The most runs merged at once. An individual merge can choose fewer.
 const FAN_IN: usize = 32;
+/// The preferred sequential page. A long record or tight file limits
+/// can warrant a larger page up to the provider's original budget.
+const MERGE_PAGE: u64 = 64 * 1024;
 /// What one record's slot in the batch takes beside its bytes.
 const SLOT_BYTES: u64 = std::mem::size_of::<(Vec<u8>, Vec<u8>)>() as u64;
 /// The sequence number that follows every key: records of equal keys stay
@@ -38,6 +43,77 @@ struct Run {
     records: u64,
     // The records' keys and payloads with their lengths, as written.
     bytes: u64,
+    // Size of the largest actual record, including the sequence and lengths.
+    largest: u64,
+}
+
+/// Each page includes a 64-byte frame. A page boundary due to record
+/// count consumes that many records. At every other boundary the two
+/// adjacent bodies together exceed one page's capacity. Every body
+/// contributes at most twice to this bound. Retain the original budget
+/// where the smaller pages might exceed the file or page allowance.
+fn run_budget(
+    mut limit: PageBudget,
+    records: u64,
+    bytes: u64,
+    largest: u64,
+) -> io::Result<PageBudget> {
+    limit.validate()?;
+    let maximum = u64::from(limit.max_page_bytes);
+    let mut page = largest
+        .checked_add(64)
+        .ok_or_else(|| failed("record size overflow"))?;
+    if page > maximum || records > limit.max_records || largest > bytes {
+        return Err(failed("sort record exceeds its page or count allowance"));
+    }
+    page = page.max(MERGE_PAGE);
+    while page < maximum {
+        let by_count = records.div_ceil(u64::from(limit.max_records_per_page));
+        let by_size = u128::from(bytes) * 2 / u128::from(page - 64);
+        let pages = (u128::from(by_count) + by_size).min(u128::from(records));
+        if pages <= u128::from(limit.max_pages)
+            && u128::from(bytes) + 128 * pages + 192 <= u128::from(limit.max_file_bytes)
+        {
+            limit.max_page_bytes = page as u32;
+            // Nine bytes is the smallest possible framed metadata record.
+            limit.max_records_per_page = limit.max_records_per_page.min((page as u32 - 64) / 9);
+            break;
+        }
+        page *= 2;
+    }
+    Ok(limit)
+}
+
+/// Pay for the current group before removing it from the queue. A failed
+/// spare reservation reduces only this merge's width. Two readers suffice
+/// to make progress. Never retry a failed read, write or comparison.
+fn pay_readers(
+    payer: &dyn ReportMemoryAccountant,
+    runs: &VecDeque<Run>,
+) -> io::Result<(usize, Box<dyn ReportMemoryLease>)> {
+    let first = runs.front().ok_or_else(|| failed("empty merge queue"))?;
+    let mut count = runs.len().min(FAN_IN);
+    loop {
+        // Reader page, index, current record and key workspace.
+        let window = runs.iter().take(count).try_fold(0u64, |total, run| {
+            total
+                .checked_add(4 * u64::from(run.budget.max_page_bytes) + 65536)
+                .ok_or_else(|| failed("merge memory overflow"))
+        })?;
+        if count <= 2 {
+            let lease = payer.reserve(window).map_err(|e| {
+                failed(format!(
+                    "reserving {window} bytes for {count} merge readers starting at {}: {e}",
+                    first.path.display()
+                ))
+            })?;
+            return Ok((count, lease));
+        }
+        if let Ok(lease) = payer.reserve_spare(window) {
+            return Ok((count, lease));
+        }
+        count = count.div_ceil(2);
+    }
 }
 
 pub(super) struct SpillSort<'a> {
@@ -102,14 +178,20 @@ impl<'a> SpillSort<'a> {
         }
         self.batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let batch = std::mem::take(&mut self.batch);
-        let bytes = batch
-            .iter()
-            .map(|(key, payload)| (key.len() + payload.len() + 8) as u64)
-            .sum();
+        let mut bytes = 0u64;
+        let mut largest = 0;
+        for (key, payload) in &batch {
+            let encoded = (key.len() + payload.len() + 8) as u64;
+            largest = largest.max(encoded);
+            bytes = bytes
+                .checked_add(encoded)
+                .ok_or_else(|| failed("run size overflow"))?;
+        }
         let run = write_run(
             &*self.source,
             bytes,
             batch.len() as u64,
+            largest,
             batch
                 .iter()
                 .map(|(key, payload)| Ok((key.as_slice(), payload.as_slice()))),
@@ -141,25 +223,38 @@ impl<'a> SpillSort<'a> {
         let Self {
             payer,
             source,
-            mut runs,
+            runs,
             _batch,
             ..
         } = self;
         drop(_batch);
-        // Runs beyond what is merged at once are merged into fewer first.
-        while runs.len() > FAN_IN {
-            let rest = runs.split_off(FAN_IN);
-            let group = std::mem::replace(&mut runs, rest);
-            let bytes = group.iter().map(|run| run.bytes).sum();
-            let count = group.iter().map(|run| run.records).sum();
-            let run = merge_into_run(payer, &*source, &group, bytes, count)?;
-            runs.try_reserve(1).map_err(io::Error::other)?;
-            runs.push(run);
-        }
+        // The old batch and the earlier construction workspaces are
+        // gone. Only this merge and its visitor compete with the readers.
+        let _pass = payer.begin_batching_pass(0);
+        let mut pending = VecDeque::from(runs);
+        let mut group = Vec::with_capacity(FAN_IN);
+        let window = loop {
+            let (count, lease) = pay_readers(payer, &pending)?;
+            group.clear();
+            group.extend(pending.drain(..count));
+            if pending.is_empty() {
+                break lease;
+            }
+            // A new run goes behind all remaining inputs, even when the
+            // ledger can fund only two readers at a time.
+            let run = merge_into_run(payer, &*source, &group, lease)?;
+            pending.push_back(run);
+        };
         let mut seen = 0u64;
-        merge(payer, &runs, |key, payload| {
-            seen += 1;
-            visit(&key[..key.len() - SEQUENCE_BYTES], payload)
+        merge(&group, window, |key, payload| {
+            let end = key
+                .len()
+                .checked_sub(SEQUENCE_BYTES)
+                .ok_or_else(|| failed("missing record sequence"))?;
+            seen = seen
+                .checked_add(1)
+                .ok_or_else(|| failed("merge count overflow"))?;
+            visit(&key[..end], payload)
         })?;
         if seen != records {
             return Err(failed(format!(
@@ -175,11 +270,12 @@ fn write_run<'k>(
     source: &dyn SpillSource,
     bytes: u64,
     records: u64,
+    largest: u64,
     rows: impl Iterator<Item = io::Result<(&'k [u8], &'k [u8])>>,
 ) -> io::Result<Run> {
     let mut spill = source.create()?;
     let path = spill.path().to_owned();
-    let budget = spill.page_budget();
+    let budget = run_budget(spill.page_budget(), records, bytes, largest)?;
     let written = (|| {
         // The records with their lengths, a page frame and an index entry
         // for every record at most, and the file's header and footer.
@@ -196,7 +292,7 @@ fn write_run<'k>(
         }
         writer.finish()
     })();
-    finish_run(spill, written, path, budget, records, bytes)
+    finish_run(spill, written, path, budget, records, bytes, largest)
 }
 
 fn finish_run(
@@ -206,8 +302,9 @@ fn finish_run(
     budget: PageBudget,
     records: u64,
     bytes: u64,
+    largest: u64,
 ) -> io::Result<Run> {
-    let summary = written.map_err(failed)?;
+    let summary = written.map_err(|e| failed(format!("writing {}: {e}", path.display())))?;
     spill.close(&summary.sha256)?;
     if summary.records != records {
         return Err(failed(format!(
@@ -221,6 +318,7 @@ fn finish_run(
         budget,
         records,
         bytes,
+        largest,
     })
 }
 
@@ -229,12 +327,33 @@ fn merge_into_run(
     payer: &dyn ReportMemoryAccountant,
     source: &dyn SpillSource,
     runs: &[Run],
-    bytes: u64,
-    records: u64,
+    window: Box<dyn ReportMemoryLease>,
 ) -> io::Result<Run> {
+    let mut bytes = 0u64;
+    let mut records = 0u64;
+    let mut largest = 0u64;
+    for run in runs {
+        bytes = bytes
+            .checked_add(run.bytes)
+            .ok_or_else(|| failed("merge size overflow"))?;
+        records = records
+            .checked_add(run.records)
+            .ok_or_else(|| failed("merge record count overflow"))?;
+        largest = largest.max(run.largest);
+    }
     let mut spill = source.create()?;
     let path = spill.path().to_owned();
-    let budget = spill.page_budget();
+    let budget = run_budget(spill.page_budget(), records, bytes, largest)?;
+    // The original batch has been returned. Pay separately for the
+    // output's page, last key and framing while reading this group.
+    let _writer = payer
+        .reserve(2 * u64::from(budget.max_page_bytes) + 65536)
+        .map_err(|e| {
+            failed(format!(
+                "reserving the merged output {}: {e}",
+                path.display()
+            ))
+        })?;
     let written = (|| {
         spill.extend(
             bytes
@@ -243,107 +362,290 @@ fn merge_into_run(
                 .saturating_add(65536),
         )?;
         let mut writer = Writer::new(&path, PURPOSE, budget)?;
-        merge(payer, runs, |key, payload| writer.push(key, payload))?;
+        merge(runs, window, |key, payload| writer.push(key, payload))?;
         writer.finish()
     })();
-    finish_run(spill, written, path, budget, records, bytes)
+    finish_run(spill, written, path, budget, records, bytes, largest)
 }
 
 /// Lends the records of `runs` in ascending order of key, each run read
 /// through its pages from its first record to its last.
 fn merge(
-    payer: &dyn ReportMemoryAccountant,
     runs: &[Run],
+    _window: Box<dyn ReportMemoryLease>,
     mut visit: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     struct Head {
         reader: Reader,
         next: u64,
-        key: Vec<u8>,
         payload: Vec<u8>,
-        live: bool,
     }
-    fn advance(head: &mut Head) -> io::Result<()> {
+    fn advance(head: &mut Head, key: &mut Vec<u8>, run: &Run) -> io::Result<bool> {
         if head.next == head.reader.len() {
-            head.live = false;
-            return Ok(());
+            return Ok(false);
         }
         let Head {
             reader,
             next,
-            key,
             payload,
-            ..
         } = head;
-        reader.with_record(*next, |k, p| {
-            key.clear();
-            key.extend_from_slice(k);
-            payload.clear();
-            payload.extend_from_slice(p);
-            Ok(())
-        })?;
-        head.next += 1;
-        head.live = true;
-        Ok(())
+        reader
+            .with_record(*next, |k, p| {
+                if k.len() < SEQUENCE_BYTES || (k.len() + p.len() + 8) as u64 > run.largest {
+                    return Err(failed("invalid sort record size or sequence"));
+                }
+                key.clear();
+                key.extend_from_slice(k);
+                payload.clear();
+                payload.extend_from_slice(p);
+                Ok(())
+            })
+            .map_err(|e| failed(format!("reading {} row {next}: {e}", run.path.display())))?;
+        *next += 1;
+        Ok(true)
     }
-    // A reader's page and its index, and the record each head holds.
-    let window = runs.iter().try_fold(0u64, |total, run| {
-        u64::from(run.budget.max_page_bytes)
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(65536))
-            .and_then(|n| n.checked_add(total))
-            .ok_or_else(|| failed("merge memory overflow"))
-    })?;
-    let _window = payer.reserve(window)?;
+
     let mut heads = Vec::new();
     heads
         .try_reserve_exact(runs.len())
         .map_err(io::Error::other)?;
-    for run in runs {
-        let mut reader = Reader::open(&run.path, &run.sha256, PURPOSE, run.budget)?;
+    let mut order = BinaryHeap::with_capacity(runs.len());
+    for (index, run) in runs.iter().enumerate() {
+        let mut reader = Reader::open(&run.path, &run.sha256, PURPOSE, run.budget)
+            .map_err(|e| failed(format!("opening {} for merge: {e}", run.path.display())))?;
         reader.read_page_by_page();
         if reader.len() != run.records {
-            return Err(failed("a run holds another number of records"));
+            return Err(failed(format!(
+                "{} holds another number of records",
+                run.path.display()
+            )));
         }
         let mut head = Head {
             reader,
             next: 0,
-            key: Vec::new(),
             payload: Vec::new(),
-            live: false,
         };
-        advance(&mut head)?;
+        let mut key = Vec::new();
+        if advance(&mut head, &mut key, run)? {
+            order.push(Reverse((key, index)));
+        }
         heads.push(head);
     }
-    let mut last: Option<Vec<u8>> = None;
-    loop {
-        let Some(at) = heads
-            .iter()
-            .enumerate()
-            .filter(|(_, head)| head.live)
-            .min_by(|a, b| a.1.key.cmp(&b.1.key))
-            .map(|(at, _)| at)
-        else {
-            break;
-        };
+    // Only the key of the reader that advanced changes. Keep the reader's
+    // own key buffer and restore heap order in logarithmic time.
+    let mut last = Vec::new();
+    while let Some(mut first) = order.peek_mut() {
+        let Reverse((ref mut key, at)) = *first;
         let head = &mut heads[at];
-        // The keys of every run are distinct and in order: so are those of
-        // the merge.
-        if last.as_ref().is_some_and(|last| *last >= head.key) {
-            return Err(failed("records came back out of order"));
+        if last.as_slice() >= key.as_slice() {
+            return Err(failed(format!(
+                "records came back out of order in {}",
+                runs[at].path.display()
+            )));
         }
-        visit(&head.key, &head.payload)?;
-        match &mut last {
-            Some(last) => {
-                last.clear();
-                last.extend_from_slice(&head.key);
-            }
-            None => last = Some(head.key.clone()),
+        visit(key, &head.payload)?;
+        last.clear();
+        last.extend_from_slice(key);
+        if !advance(head, key, &runs[at])? {
+            PeekMut::pop(first);
         }
-        advance(head)?;
     }
-    for head in &mut heads {
-        head.reader.revalidate()?;
+    for (head, run) in heads.iter_mut().zip(runs) {
+        head.reader.revalidate().map_err(|e| {
+            failed(format!(
+                "revalidating {} after merge: {e}",
+                run.path.display()
+            ))
+        })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shadow_native::report_memory::test_payer::Counted;
+    use std::path::Path;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    fn limit() -> PageBudget {
+        PageBudget {
+            max_page_bytes: 4 << 20,
+            max_records_per_page: 8192,
+            max_records: 1 << 22,
+            max_pages: 1 << 20,
+            max_file_bytes: 1 << 34,
+        }
+    }
+
+    struct Files(PathBuf, Arc<AtomicUsize>);
+    struct File {
+        path: PathBuf,
+        allowed: u64,
+    }
+    impl SpillSource for Files {
+        fn create(&self) -> io::Result<Box<dyn SpillFile>> {
+            let i = self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(File {
+                path: self.0.join(format!("run-{i}.pages")),
+                allowed: 0,
+            }))
+        }
+    }
+    impl SpillFile for File {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn page_budget(&self) -> PageBudget {
+            limit()
+        }
+        fn extend(&mut self, bytes: u64) -> io::Result<()> {
+            self.allowed += bytes;
+            Ok(())
+        }
+        fn close(self: Box<Self>, digest: &str) -> io::Result<()> {
+            assert_eq!(digest.len(), 64);
+            assert!(self.path.metadata()?.len() <= self.allowed);
+            Ok(())
+        }
+    }
+
+    struct Account {
+        paid: Counted,
+        spare: u64,
+        cuts: AtomicUsize,
+    }
+    impl ReportMemoryAccountant for Account {
+        fn reserve(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+            self.paid.reserve(bytes)
+        }
+        fn reserve_spare(&self, bytes: u64) -> io::Result<Box<dyn ReportMemoryLease>> {
+            if bytes > self.spare {
+                self.cuts.fetch_add(1, Ordering::SeqCst);
+                return Err(io::Error::other("batch too large for test ledger"));
+            }
+            self.reserve(bytes)
+        }
+        fn lease_heap_bytes(&self) -> u64 {
+            self.paid.lease_heap_bytes()
+        }
+    }
+
+    #[test]
+    fn pages_follow_the_longest_record_and_keep_every_wire_limit() {
+        let generous = limit();
+        let small = run_budget(generous, 150000, 8 * MIB, 320).unwrap();
+        assert_eq!(u64::from(small.max_page_bytes), MERGE_PAGE);
+        let window = FAN_IN as u64 * (4 * u64::from(small.max_page_bytes) + 65536);
+        assert_eq!(window, 10 * MIB);
+        let long = run_budget(generous, 2, 2 * MIB, MIB).unwrap();
+        assert_eq!(u64::from(long.max_page_bytes), MIB + 64);
+        let mut tight = generous;
+        tight.max_pages = 1;
+        let single = run_budget(tight, 10, 128 * 1024, 14000).unwrap();
+        assert!(
+            single.max_page_bytes >= 128 * 1024 + 64
+                && single.max_page_bytes <= tight.max_page_bytes
+        );
+        assert_eq!(single.max_pages, 1);
+        tight.max_file_bytes = 192 + 128 * 1024 + 128;
+        assert_eq!(
+            run_budget(tight, 10, 128 * 1024, 14000)
+                .unwrap()
+                .max_file_bytes,
+            tight.max_file_bytes
+        );
+        tight.max_page_bytes = 4096;
+        assert_eq!(run_budget(tight, 1, 4032, 4032).unwrap(), tight);
+        assert!(run_budget(tight, 1, 4033, 4033).is_err());
+        assert!(run_budget(tight, 1, u64::MAX, u64::MAX).is_err());
+        assert!(run_budget(generous, generous.max_records + 1, 100, 10).is_err());
+    }
+
+    #[test]
+    fn adaptive_merges_keep_equal_keys_in_insertion_order_and_bound_the_lease() -> io::Result<()> {
+        for spare in [0, 3 * MIB, u64::MAX] {
+            let temp = tempfile::tempdir()?;
+            let made = Arc::new(AtomicUsize::new(0));
+            let payer = Account {
+                paid: Counted::with_limit(25 * MIB),
+                spare,
+                cuts: AtomicUsize::new(0),
+            };
+            let mut sorter = SpillSort::new(
+                &payer,
+                Box::new(Files(temp.path().to_owned(), Arc::clone(&made))),
+            )?;
+            let mut expected = Vec::new();
+            for n in 0..(FAN_IN + 5) {
+                for j in (0..19).rev() {
+                    let k = ((n * 31 + j) % 11) as u8;
+                    let key = if n == 1 && j == 7 {
+                        vec![123; 96 * 1024]
+                    } else {
+                        vec![k, b'k']
+                    };
+                    let seq = expected.len();
+                    sorter.push(&key, &seq)?;
+                    expected.push((key, seq));
+                }
+                sorter.spill()?;
+            }
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut count = 0;
+            sorter.visit(|key, payload| {
+                assert_eq!(key, expected[count].0);
+                assert_eq!(serde_json::from_slice::<usize>(payload)?, expected[count].1);
+                count += 1;
+                Ok(())
+            })?;
+            assert_eq!(count, expected.len());
+            assert!(made.load(Ordering::SeqCst) > FAN_IN + 5);
+            assert_eq!(payer.paid.held(), 0);
+            assert!(payer.paid.peak() <= 25 * MIB);
+            assert_eq!(payer.cuts.load(Ordering::SeqCst) > 0, spare != u64::MAX);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_run_or_the_first_visitor_error_stops_without_replaying_records() -> io::Result<()> {
+        for damaged in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let payer = Counted::with_limit(25 * MIB);
+            let source = Files(temp.path().to_owned(), Default::default());
+            let mut sort = SpillSort::new(&payer, Box::new(source))?;
+            for i in (0..6u8).rev() {
+                sort.push(&[i], &i)?;
+                sort.spill()?;
+            }
+            if damaged {
+                // Keep the file held to its original digest and count.
+                sort.runs[2].sha256.replace_range(..2, "xx");
+            }
+            let mut seen = Vec::new();
+            let err = sort
+                .visit(|key, _| {
+                    seen.push(key[0]);
+                    if key == [2] {
+                        return Err(io::Error::other("visitor stopped"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            if damaged {
+                assert!(seen.is_empty());
+                assert!(err.to_string().contains("run-2.pages"), "{err}");
+            } else {
+                assert_eq!(seen, vec![0, 1, 2]);
+                assert_eq!(err.to_string(), "visitor stopped");
+            }
+            assert_eq!(payer.held(), 0);
+        }
+        Ok(())
+    }
 }

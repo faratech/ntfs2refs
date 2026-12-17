@@ -437,6 +437,38 @@ struct ObjectEntry {
     bytes: u64,
 }
 
+/// The page reader already holds its page buffers and its authentication
+/// workspace. An arena row borrows the encoded record, decoding at most
+/// the remaining compact bytes for legacy base64. No page-sized copy is
+/// needed even if a tiny object lives on a very large page.
+fn decode_workspace(compact: u64) -> Option<u64> {
+    compact
+        .checked_mul(8)?
+        .checked_add(DECODED_OBJECT_ALLOWANCE)
+}
+
+fn borrow_chunk<'a>(
+    key: &[u8],
+    payload: &'a [u8],
+    ordinal: u64,
+    part: u64,
+    limit: usize,
+) -> Result<Cow<'a, [u8]>> {
+    ensure!(
+        key == object_key(ordinal, part),
+        "object chunk ordinal key differs"
+    );
+    if let Some((&0, bytes)) = payload.split_first() {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= limit,
+            "decoded object chunk exceeds bound"
+        );
+        Ok(Cow::Borrowed(bytes))
+    } else {
+        decode_chunk(payload, limit).map(Cow::Owned)
+    }
+}
+
 /// Private runtime projection of this exact held Expected owner. Paths use
 /// compact length framing instead of retaining a Vec/String allocation for
 /// every component. No serialized receipt can construct this projection.
@@ -1692,6 +1724,24 @@ fn writer_row_limit(
 }
 
 impl<'c> CompactObjects<'c> {
+    /// The projected objects are already compact JSON. A record holds a
+    /// 16-byte key and a one-byte raw tag beside its share of that JSON.
+    /// Bound partial final chunks by the number of objects. A missing or
+    /// excessive estimate simply keeps the original packing policy.
+    fn prefer_lookup_pages(&mut self, objects: u64, bytes: u64) -> Result<bool> {
+        const TARGET: u32 = 64 * 1024;
+        let Some(chunks) = objects.checked_add(bytes / self.maximum_chunk as u64) else {
+            return Ok(false);
+        };
+        let Some(body) = chunks
+            .checked_mul(17)
+            .and_then(|extra| extra.checked_add(bytes))
+        else {
+            return Ok(false);
+        };
+        Ok(self.writer.prefer_page_bytes(TARGET, chunks, body)?)
+    }
+
     fn begin(
         path: &Path,
         budget: PageBudget,
@@ -2054,6 +2104,9 @@ impl PagedExpectedTree {
                     row_limit,
                     decode_back,
                 )?;
+                if let Some(bytes) = tree.compact_object_bytes() {
+                    compact.prefer_lookup_pages(objects, bytes)?;
+                }
                 for ordinal in 0..tree.object_count() {
                     compact.write(ordinal, tree.object(ordinal)?)?;
                 }
@@ -2978,8 +3031,7 @@ impl PagedExpectedTree {
     /// Its size follows the object: eight times the compact bytes its
     /// directory entry states (the compact buffer, the preflight and the
     /// typed decoder; object_memory_bytes and MemorySeed charge compact bytes
-    /// before they accept a decoded allocation), three pages for the chunks
-    /// it is read through, and a fixed allowance for the decoded object's own
+    /// before they accept a decoded allocation), and a fixed allowance for the decoded object's own
     /// structure. It used to be eight times the largest row the budget
     /// admits, which is a sixty-fourth of the run's memory: every decoding
     /// reserved an eighth of the whole ledger, 566 MB on a machine with 9 GB
@@ -3005,11 +3057,7 @@ impl PagedExpectedTree {
             compact <= admission.budget.max_row_bytes,
             "resource object compact bytes exceed budget"
         );
-        let bytes = compact
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(u64::from(self.budget.max_page_bytes) * 3))
-            .and_then(|n| n.checked_add(DECODED_OBJECT_ALLOWANCE))
-            .context("expected row decode RAM overflow")?;
+        let bytes = decode_workspace(compact).context("expected row decode RAM overflow")?;
         Ok(Some(arena.reserve_ram(bytes)?))
     }
     pub fn object_leased(&self, index: usize) -> Result<LeasedExpectedObject> {
@@ -3148,15 +3196,9 @@ impl PagedExpectedTree {
                 _more: None,
             });
         }
-        // `self._reader_ram` already permanently reserves `3 * max_page_bytes`
-        // for the page reader; charge only the per-object decode workspace
-        // (compact buffers + one chunk window) and then shrink to `keep`.
+        // Spare and required reads use the same decoder and workspace.
         let compact = self.directory.get(index)?.bytes;
-        let workspace = compact
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(u64::from(self.budget.max_page_bytes)))
-            .and_then(|n| n.checked_add(DECODED_OBJECT_ALLOWANCE))
-            .filter(|_| compact <= row)?;
+        let workspace = decode_workspace(compact).filter(|_| compact <= row)?;
         let mut ram = arena.reserve_spare_ram(workspace).ok()?;
         let object = self.decode_object(index).ok()?;
         let keep = object_memory_bytes(&object, 0, row)
@@ -3177,7 +3219,7 @@ impl PagedExpectedTree {
     }
     /// The largest workspace [`Self::object_leased`] reserves to decode one
     /// object of the tree, from the in-memory directory: eight times the
-    /// largest compact object, three pages and the decoded allowance.
+    /// largest compact object and the decoded allowance.
     pub fn largest_decode_bytes(&self) -> u64 {
         let compact = self
             .directory
@@ -3185,10 +3227,7 @@ impl PagedExpectedTree {
             .map(|entry| entry.bytes)
             .max()
             .unwrap_or(0);
-        compact
-            .saturating_mul(8)
-            .saturating_add(u64::from(self.budget.max_page_bytes) * 3)
-            .saturating_add(DECODED_OBJECT_ALLOWANCE)
+        decode_workspace(compact).unwrap_or(u64::MAX)
     }
     /// Opens a batching pass of the tree's ledger
     /// (`ArtifactArena::begin_batching_pass`) for a pass over its objects
@@ -3401,43 +3440,55 @@ impl PagedExpectedTree {
                 "resource object compact bytes exceed budget"
             );
         }
-        // Both callers prepay reserve_decode_ram before entering this private
-        // decoder. For an actual arena-owned row, retain exactly its admitted
-        // compact bytes so the two validation passes need only one authenticated
-        // chunk/base64 read. Legacy and non-arena owners keep the streaming path.
-        let compact = if self.arena.is_some() && self.resource_admission.is_some() {
+        if self.arena.is_some()
+            && let Some(admission) = self.resource_admission
+        {
+            let limit = Some(admission.budget.max_row_bytes);
             let length =
                 usize::try_from(entry.bytes).context("compact object exceeds address space")?;
+            let maximum = chunk_bytes(self.budget)?;
+            let mut reader = self.reader.borrow_mut();
+            if entry.chunks == 1 {
+                return reader.with_record(entry.start, |key, payload| {
+                    let raw = borrow_chunk(key, payload, index as u64, 0, maximum.min(length))
+                        .map_err(io::Error::other)?;
+                    if raw.len() != length {
+                        return Err(io::Error::other("complete object chunk byte count differs"));
+                    }
+                    Ok(decode_compact_object(&raw, limit))
+                })?;
+            }
+            // Authenticate every declared chunk, including any extra one
+            // after the declared byte count. Decode the complete JSON once.
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(length)?;
             ensure!(
                 bytes.capacity() == length,
                 "compact object allocation exceeds its paid byte count"
             );
-            bytes.resize(length, 0);
-            {
-                let mut source = chunks();
-                source
-                    .read_exact(&mut bytes)
-                    .context("read complete bounded expected-object chunks")?;
-                // Exercise ChunkReader's complete chunk-count/byte-count gate,
-                // including a malformed extra chunk after the declared bytes.
-                let mut extra = [0u8; 1];
-                ensure!(
-                    source.read(&mut extra)? == 0,
-                    "expected object has bytes beyond its authenticated directory row"
-                );
+            for part in 0..entry.chunks {
+                let ordinal = entry
+                    .start
+                    .checked_add(part)
+                    .context("expected chunk ordinal overflow")?;
+                reader.with_record(ordinal, |key, payload| {
+                    let raw = borrow_chunk(
+                        key,
+                        payload,
+                        index as u64,
+                        part,
+                        maximum.min(length - bytes.len()),
+                    )
+                    .map_err(io::Error::other)?;
+                    bytes.extend_from_slice(&raw);
+                    Ok(())
+                })?;
             }
-            Some(bytes)
-        } else {
-            None
-        };
-        if let Some(bytes) = compact {
-            return decode_compact_object(
-                &bytes,
-                self.resource_admission
-                    .map(|admission| admission.budget.max_row_bytes),
+            ensure!(
+                bytes.len() == length,
+                "complete object chunk byte count differs"
             );
+            return decode_compact_object(&bytes, limit);
         }
         // Legacy and non-arena owners decode while they read the chunks,
         // with the same pre-check (see `decode_compact_object`).
@@ -3873,6 +3924,28 @@ mod created_tests {
     }
 
     #[test]
+    fn borrowed_expected_chunks_keep_ordinal_encoding_and_compact_limits() {
+        let key = object_key(12, 3);
+        assert!(matches!(
+            borrow_chunk(&key, b"\0abc", 12, 3, 3).unwrap(),
+            Cow::Borrowed(b"abc")
+        ));
+        assert_eq!(
+            &*borrow_chunk(&key, br#""YWJj""#, 12, 3, 3).unwrap(),
+            b"abc"
+        );
+        for payload in [&b"\0abc"[..], br#""YWJj""#] {
+            assert!(borrow_chunk(&key, payload, 12, 4, 3).is_err());
+            assert!(borrow_chunk(&key, payload, 13, 3, 3).is_err());
+            assert!(borrow_chunk(&key, payload, 12, 3, 2).is_err());
+            assert!(borrow_chunk(&key, payload, 12, 3, 0).is_err());
+        }
+        assert!(borrow_chunk(&key, b"\0", 12, 3, 1).is_err());
+        assert!(decode_workspace(1024).unwrap() < 128 * 1024);
+        assert!(decode_workspace(u64::MAX).is_none());
+    }
+
+    #[test]
     fn projection_workspace_covers_a_cold_typed_row_and_checks_overflow() {
         let mut source = object(64, &["dir", "α"], false);
         source.additional_names.push(vec!["alias\"".into()]);
@@ -3939,6 +4012,80 @@ mod created_tests {
 
         let written = serde_json::to_value(&receipt).unwrap();
         assert!(!written.as_object().unwrap().contains_key("created"));
+    }
+
+    #[test]
+    fn projected_lookup_pages_keep_the_digest_budget_and_oversized_rows() {
+        use n2r_win32::tree_resources::{ResourceBudget, SourceResourceAdmission};
+        let directory = tempfile::tempdir().unwrap();
+        let mut objects = vec![object(5, &[], true)];
+        for record in 16..144 {
+            objects.push(object(record, &[&format!("file-{record}")], false));
+        }
+        objects[57].security = vec![1; 48 * 1024];
+        let tree = ExpectedTree {
+            profile: "projected-lookups".into(),
+            logical_bytes: 128 * 5,
+            internal_replacement_pending: Vec::new(),
+            objects,
+        };
+        let budget = ResourceBudget {
+            schema_version: 1,
+            ram_bytes: 128 << 20,
+            scratch_bytes: 64 << 20,
+            page_bytes: 1 << 20,
+            max_row_bytes: 2 << 20,
+            retained_index_bytes: 1 << 20,
+            handle_slots: 1024,
+        };
+        let admission =
+            SourceResourceAdmission::new([7; 32], 200, 129, 128, 1, 128, budget).unwrap();
+        let header = HeaderRef {
+            schema_version: 3,
+            profile: tree.profile(),
+            logical_bytes: tree.logical_bytes(),
+            internal_replacement_pending: tree.internal_replacement_pending(),
+            total_objects: tree.object_count() as u64,
+            resource_admission: Some(admission),
+        };
+        let digest = semantic_sha256_for(&tree, admission).unwrap();
+        let bytes = tree
+            .objects
+            .iter()
+            .map(|o| serde_json::to_vec(o).unwrap().len() as u64)
+            .sum();
+        let pages = admission.expected_page_budget().unwrap();
+        for (file, bound) in [("packed", pages.max_file_bytes), ("short", bytes)] {
+            let path = directory.path().join(file);
+            let mut out = CompactObjects::begin(
+                &path,
+                pages,
+                &header,
+                budget.max_row_bytes,
+                Some(budget.max_row_bytes),
+                None,
+            )
+            .unwrap();
+            assert!(!out.prefer_lookup_pages(u64::MAX, u64::MAX).unwrap());
+            assert_eq!(
+                out.prefer_lookup_pages(header.total_objects, bound)
+                    .unwrap(),
+                file == "short"
+            );
+            for (i, object) in tree.objects.iter().enumerate() {
+                out.write(i, Cow::Borrowed(object)).unwrap();
+            }
+            assert_eq!(hex::encode(out.semantic.take().unwrap().finalize()), digest);
+            let summary = out.writer.finish().unwrap();
+            assert_eq!(summary.pages > 1, file == "short");
+            let reader =
+                PagedExpectedTree::open_with_resources(&path, &summary.sha256, &digest, admission)
+                    .unwrap();
+            assert_eq!(reader.budget(), pages);
+            for i in [128, 57, 0, 56, 58, 57] {
+                assert_eq!(reader.object(i).unwrap(), tree.objects[i]);
+            }
+        }
     }
 
     #[test]

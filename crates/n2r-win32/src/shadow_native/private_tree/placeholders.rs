@@ -58,8 +58,9 @@ const HANDED_TO_METADATA: u64 = u64::MAX - 1;
 /// process's memory: the kernel's file object and context blocks and the
 /// handle table's entry. Charged with every open placeholder.
 pub(super) const HANDLE_BYTES: u64 = 4096;
-/// The least a record store in memory grows by at a time.
-const MEMORY_LOG_STEP: u64 = 1024 * 1024;
+/// Prefer a modest page when storage is temporarily unavailable. The
+/// largest single record determines the minimum needed for that append.
+const MEMORY_LOG_STEP: usize = 1024 * 1024;
 /// The most streams a pass holds open at once where nothing else bounds
 /// it (a tree without an admission's handle budget).
 const UNBOUNDED_ROUND: usize = 4096;
@@ -94,34 +95,115 @@ struct Slot {
     _lease: Option<Lease>,
 }
 
-/// Where closed placeholders' records are: a working file of the payer's
-/// for as long as its storage grants room, and memory for the rest (a
-/// record in memory has [`IN_MEMORY`] in its place).
+/// The working file and the records temporarily kept in RAM have
+/// independent offsets. A record never changes its address when the
+/// working file starts accepting new records again.
 #[derive(Default)]
 struct Log {
     spill: Option<Box<dyn SpillSource>>,
-    // Made with the first record; `None` where the payer offers no storage.
     file: Option<FileLog>,
-    file_tried: bool,
-    memory: Vec<u8>,
-    leases: Vec<Lease>,
-    reserved: u64,
+    refused: Option<io::Error>,
+    memory: MemoryRecords,
 }
 const FILE_LOG_BUFFER: usize = 64 * 1024;
 const READ_RECORD_PROBE: usize = 512;
 
 struct FileLog {
     file: File,
+    reader: std::cell::RefCell<RecordReader>,
     spill: Option<Box<dyn SpillFile>>,
     end: u64,
     /// Bytes flushed to `file`; `[flushed..end]` live in `buffer`.
     flushed: u64,
     buffer: Vec<u8>,
-    // The storage refused more room: later records go to memory.
-    refused: bool,
 }
 /// The place of a record kept in memory carries this bit.
 const IN_MEMORY: u64 = 1 << 62;
+
+#[derive(Default)]
+struct MemoryRecords {
+    pages: Vec<MemoryPage>,
+    end: u64,
+}
+struct MemoryPage {
+    start: u64,
+    data: Vec<u8>,
+    _lease: Option<Lease>,
+}
+impl MemoryRecords {
+    fn fits(&self, length: usize) -> bool {
+        self.pages
+            .last()
+            .is_some_and(|p| p.data.capacity() - p.data.len() >= length)
+    }
+    fn append(
+        &mut self,
+        record: &[u8],
+        payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+    ) -> io::Result<u64> {
+        let offset = self.end;
+        let end = offset
+            .checked_add(record.len() as u64)
+            .filter(|n| *n < IN_MEMORY && *n > offset)
+            .ok_or_else(|| invalid("invalid placeholder memory record extent"))?;
+        if !self.fits(record.len()) {
+            // A whole record fits one page. Pay for the data and the
+            // directory slot, including the old slots during reallocation.
+            // Never double a contiguous log or move its earlier bytes.
+            let preferred = MEMORY_LOG_STEP.max(record.len());
+            let (size, lease) = if let Some(payer) = payer {
+                let charge = |n: usize| {
+                    (n as u64)
+                        .checked_add(4 * std::mem::size_of::<MemoryPage>() as u64)
+                        .and_then(|n| n.checked_add(payer.lease_heap_bytes()))
+                        .ok_or_else(|| invalid("placeholder memory page charge overflow"))
+                };
+                match payer.reserve_spare(charge(preferred)?) {
+                    Ok(lease) => (preferred, Some(lease)),
+                    Err(_) => {
+                        let minimum = FILE_LOG_BUFFER.max(record.len());
+                        (minimum, Some(payer.reserve(charge(minimum)?)?))
+                    }
+                }
+            } else {
+                (preferred, None)
+            };
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).map_err(io::Error::other)?;
+            if data.capacity() != size {
+                return Err(invalid("placeholder memory page exceeds its lease"));
+            }
+            self.pages.try_reserve(1).map_err(io::Error::other)?;
+            self.pages.push(MemoryPage {
+                start: offset,
+                data,
+                _lease: lease,
+            });
+        }
+        self.pages
+            .last_mut()
+            .expect("paid page")
+            .data
+            .extend_from_slice(record);
+        self.end = end;
+        Ok(IN_MEMORY | offset)
+    }
+    fn at(&self, tagged: u64) -> io::Result<&[u8]> {
+        let offset = tagged & !IN_MEMORY;
+        let damaged = || invalid("placeholder memory record outside its paid page");
+        if tagged & IN_MEMORY == 0 || offset >= self.end {
+            return Err(damaged());
+        }
+        let i = self
+            .pages
+            .partition_point(|p| p.start <= offset)
+            .checked_sub(1)
+            .ok_or_else(damaged)?;
+        let page = &self.pages[i];
+        let from = usize::try_from(offset - page.start).map_err(|_| damaged())?;
+        page.data.get(from..).ok_or_else(damaged)
+    }
+}
 
 struct Window {
     // Where each stream's latest record is, in the order of `keys`.
@@ -227,13 +309,7 @@ fn write_at(file: &File, mut offset: u64, mut buffer: &[u8]) -> io::Result<()> {
 }
 
 /// The working file of the records, where the payer offers storage.
-fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
-    let Some(source) = source else {
-        return Ok(None);
-    };
-    let Ok(spill) = source.create() else {
-        return Ok(None);
-    };
+fn make_file(spill: Box<dyn SpillFile>) -> io::Result<FileLog> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -250,14 +326,14 @@ fn make_file(source: Option<&dyn SpillSource>) -> io::Result<Option<FileLog>> {
                 ),
             )
         })?;
-    Ok(Some(FileLog {
+    Ok(FileLog {
         file,
+        reader: Default::default(),
         spill: Some(spill),
         end: 0,
         flushed: 0,
         buffer: Vec::with_capacity(FILE_LOG_BUFFER),
-        refused: false,
-    }))
+    })
 }
 
 /// Appends the record of `state` and says where it is.
@@ -274,12 +350,44 @@ fn write_record(
     record.extend_from_slice(&length.to_le_bytes());
     record.extend_from_slice(&body);
     record.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
-    if !log.file_tried {
-        log.file_tried = true;
-        let made = make_file(log.spill.as_deref())?;
-        log.file = made;
+    append_record(log, payer, &record)
+}
+
+/// A capacity refusal precedes any file write. Keep the first reason
+/// and try storage again at the next memory page boundary. An actual
+/// open, write or checksum failure is never a reason to switch backends.
+fn record_refusal(log: &mut Log, error: io::Error) -> io::Result<()> {
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+    ) {
+        return Err(error);
     }
-    if let Some(file) = log.file.as_mut().filter(|file| !file.refused) {
+    if log.refused.is_none() {
+        crate::perf::print_line(&format!(
+            "placeholder records: working storage declined a reservation ({error}). Retrying at the next memory page."
+        ));
+        log.refused = Some(error);
+    }
+    Ok(())
+}
+
+fn append_record(
+    log: &mut Log,
+    payer: Option<&Arc<dyn ReportMemoryAccountant>>,
+    record: &[u8],
+) -> io::Result<u64> {
+    let try_file = log.refused.is_none() || !log.memory.fits(record.len());
+    if try_file
+        && log.file.is_none()
+        && let Some(source) = &log.spill
+    {
+        match source.create() {
+            Ok(spill) => log.file = Some(make_file(spill)?),
+            Err(error) => record_refusal(log, error)?,
+        }
+    }
+    if try_file && let Some(file) = log.file.as_mut() {
         let room = match file.spill.as_mut() {
             Some(spill) => spill.extend(record.len() as u64),
             None => Ok(()),
@@ -299,35 +407,44 @@ fn write_record(
                     file.buffer.clear();
                 }
                 if record.len() >= FILE_LOG_BUFFER {
-                    write_at(&file.file, offset, &record)?;
+                    write_at(&file.file, offset, record)?;
                     file.flushed = offset + record.len() as u64;
                 } else {
-                    file.buffer.extend_from_slice(&record);
+                    file.buffer.extend_from_slice(record);
                 }
                 file.end += record.len() as u64;
+                if log.refused.take().is_some() {
+                    crate::perf::print_line(
+                        "placeholder records: working storage accepted the next reservation",
+                    );
+                }
                 return Ok(offset);
             }
-            // The working storage has no more room: what is written from
-            // here on is kept in memory, paid for as it is.
-            Err(_) => file.refused = true,
+            Err(error) => record_refusal(log, error)?,
         }
     }
-    let offset = log.memory.len() as u64;
-    let needed = offset + record.len() as u64;
-    if needed > log.reserved {
-        let more = (needed - log.reserved)
-            .max(MEMORY_LOG_STEP)
-            .max(log.reserved);
-        if let Some(payer) = payer {
-            log.leases.push(payer.reserve(more)?);
-        }
-        log.memory
-            .try_reserve_exact(more as usize)
-            .map_err(io::Error::other)?;
-        log.reserved += more;
+    log.memory.append(record,payer).map_err(|error|match log.refused.as_ref(){
+        Some(cause)=>io::Error::new(error.kind(),format!("placeholder storage reservation failed ({cause}), then reserving RAM at byte {} for a {}-byte record failed: {error}",log.memory.end,record.len())),
+        None=>error,
+    })
+}
+
+fn checked_body(record: &[u8]) -> io::Result<&[u8]> {
+    let damaged = || invalid("placeholder record in working storage is damaged");
+    let length = record
+        .get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .ok_or_else(damaged)?;
+    let end = 4usize.checked_add(length).ok_or_else(damaged)?;
+    let body = record.get(4..end).ok_or_else(damaged)?;
+    let sum = record
+        .get(end..)
+        .and_then(|tail| tail.get(..8))
+        .ok_or_else(damaged)?;
+    if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
+        return Err(damaged());
     }
-    log.memory.extend_from_slice(&record);
-    Ok(IN_MEMORY | offset)
+    Ok(body)
 }
 
 /// The state the record at `offset` holds.
@@ -338,50 +455,27 @@ fn read_record(
 ) -> io::Result<PlaceholderState> {
     let damaged = || invalid("placeholder record in working storage is damaged");
     let body = if offset & IN_MEMORY != 0 {
-        let start = usize::try_from(offset & !IN_MEMORY).map_err(|_| damaged())?;
-        let bytes = &log.memory;
-        let length = bytes
-            .get(start..start + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-            .ok_or_else(damaged)?;
-        let body = bytes
-            .get(start + 4..start + 4 + length)
-            .ok_or_else(damaged)?;
-        let sum = bytes
-            .get(start + 4 + length..start + 12 + length)
-            .ok_or_else(damaged)?;
-        if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-            return Err(damaged());
-        }
-        return PlaceholderState::decode(body, payer);
+        return PlaceholderState::decode(checked_body(log.memory.at(offset)?)?, payer);
     } else {
         let file = log.file.as_ref().ok_or_else(damaged)?;
         if offset >= file.flushed {
             let start = usize::try_from(offset - file.flushed).map_err(|_| damaged())?;
-            let length = file
-                .buffer
-                .get(start..start + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                .ok_or_else(damaged)?;
-            let body = file
-                .buffer
-                .get(start + 4..start + 4 + length)
-                .ok_or_else(damaged)?;
-            let sum = file
-                .buffer
-                .get(start + 4 + length..start + 12 + length)
-                .ok_or_else(damaged)?;
-            if xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() != sum {
-                return Err(damaged());
-            }
-            return PlaceholderState::decode(body, payer);
+            let record = file.buffer.get(start..).ok_or_else(damaged)?;
+            return PlaceholderState::decode(checked_body(record)?, payer);
         }
         if offset.checked_add(4).is_none_or(|n| n > file.flushed) {
             return Err(damaged());
         }
         let probe = (file.flushed - offset).min(READ_RECORD_PROBE as u64) as usize;
         let mut head = [0u8; READ_RECORD_PROBE];
-        read_at(&file.file, offset, &mut head[..probe])?;
+        if !crate::verify_policy::verifies_once()
+            || !file
+                .reader
+                .borrow_mut()
+                .read(&file.file, file.flushed, offset, &mut head[..probe])
+        {
+            read_at(&file.file, offset, &mut head[..probe])?;
+        }
         let length = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
         let total = 12u64.checked_add(length).ok_or_else(damaged)?;
         if offset.checked_add(total).is_none_or(|n| n > file.flushed) {
@@ -407,6 +501,366 @@ fn read_record(
         return Err(damaged());
     }
     PlaceholderState::decode(body, payer)
+}
+
+/// The working log is append-only. Consecutive short records normally
+/// need one ReadFile each, including when only their state is needed.
+/// Keep one leased window of the *flushed* prefix. Each record still goes
+/// through the length, checksum and state checks above. A random probe,
+/// a refused lease or an unsuccessful speculative read uses read_at.
+#[derive(Default)]
+struct RecordReader {
+    previous: Option<u64>,
+    retry: usize,
+    page: Option<Arc<RecordPage>>,
+}
+
+struct RecordPage {
+    used: AtomicU64,
+    buffer: Mutex<Option<RecordBuffer>>,
+}
+struct RecordBuffer {
+    offset: u64,
+    data: Vec<u8>,
+    _lease: Box<dyn std::any::Any + Send>,
+}
+
+// The log is Send and owned by the placeholder window. As for LastResort,
+// only a weak link to it is registered on the owning thread.
+struct EvictReader(std::sync::Weak<RecordPage>);
+impl crate::evict::Evict for EvictReader {
+    fn last_used(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |p| p.used.load(Ordering::Relaxed))
+    }
+    fn is_held(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|p| p.buffer.try_lock().map_or(true, |b| b.is_some()))
+    }
+    fn evict(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|p| p.buffer.try_lock().is_ok_and(|mut b| b.take().is_some()))
+    }
+}
+thread_local! {
+    static READERS:std::cell::RefCell<Vec<std::rc::Rc<EvictReader>>>=const {std::cell::RefCell::new(Vec::new())};
+}
+
+impl RecordReader {
+    fn obtain(&mut self) -> Option<Arc<RecordPage>> {
+        let crate::evict::CachePayment::Paid(lease) =
+            crate::evict::pay_for_cache(FILE_LOG_BUFFER as u64 + 512)
+        else {
+            return None;
+        };
+        let page = Arc::new(RecordPage {
+            used: AtomicU64::new(crate::evict::now()),
+            buffer: Mutex::new(Some(RecordBuffer {
+                offset: 0,
+                data: Vec::with_capacity(FILE_LOG_BUFFER),
+                _lease: lease,
+            })),
+        });
+        let holder = std::rc::Rc::new(EvictReader(Arc::downgrade(&page)));
+        crate::evict::register(&holder);
+        READERS.with(|owners| {
+            let mut owners = owners.borrow_mut();
+            owners.retain(|o| o.0.strong_count() != 0);
+            owners.push(holder);
+        });
+        Some(page)
+    }
+    fn read(&mut self, file: &File, flushed: u64, offset: u64, output: &mut [u8]) -> bool {
+        if output.is_empty()
+            || output.len() > FILE_LOG_BUFFER
+            || offset
+                .checked_add(output.len() as u64)
+                .is_none_or(|end| end > flushed)
+        {
+            return false;
+        }
+        let near = self.previous.replace(offset).is_some_and(|prior| {
+            offset >= prior && offset - prior <= (READ_RECORD_PROBE * 4) as u64
+        });
+        if self.page.is_none() {
+            if self.retry > 0 {
+                self.retry -= 1;
+                return false;
+            }
+            if !near {
+                return false;
+            }
+            self.page = self.obtain();
+        }
+        let access = self.page.as_ref().and_then(|page| {
+            let mut guard = page.buffer.try_lock().ok()?;
+            let buffer = guard.as_mut()?;
+            let hit = offset
+                .checked_sub(buffer.offset)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&start| {
+                    start
+                        .checked_add(output.len())
+                        .is_some_and(|end| end <= buffer.data.len())
+                });
+            let start = match hit {
+                Some(start) => start,
+                None if near => {
+                    let size = (flushed - offset).min(FILE_LOG_BUFFER as u64) as usize;
+                    buffer.data.resize(size, 0);
+                    if read_at(file, offset, &mut buffer.data).is_err() {
+                        buffer.data.clear();
+                        return Some(false);
+                    }
+                    buffer.offset = offset;
+                    0
+                }
+                None => return Some(false),
+            };
+            output.copy_from_slice(&buffer.data[start..start + output.len()]);
+            page.used.store(crate::evict::now(), Ordering::Relaxed);
+            Some(true)
+        });
+        if access.is_none() {
+            self.page = None;
+            self.retry = FILE_LOG_BUFFER / READ_RECORD_PROBE;
+        }
+        access.unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::shadow_native::report_memory::test_payer::Counted;
+    use std::path::{Path, PathBuf};
+
+    struct TestStorage {
+        path: PathBuf,
+        creates: Arc<AtomicU64>,
+        extensions: Arc<AtomicU64>,
+    }
+    impl SpillSource for TestStorage {
+        fn create(&self) -> io::Result<Box<dyn SpillFile>> {
+            if self.creates.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "registration pressure",
+                ));
+            }
+            Ok(Box::new(Self {
+                path: self.path.clone(),
+                creates: self.creates.clone(),
+                extensions: self.extensions.clone(),
+            }))
+        }
+    }
+    impl SpillFile for TestStorage {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn page_budget(&self) -> crate::metadata_pages::PageBudget {
+            unreachable!()
+        }
+        fn extend(&mut self, _: u64) -> io::Result<()> {
+            if self.extensions.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "space unavailable",
+                ));
+            }
+            Ok(())
+        }
+        fn close(self: Box<Self>, digest: &str) -> io::Result<()> {
+            assert_eq!(digest.len(), 64);
+            assert_eq!(std::fs::metadata(&self.path)?.len(), 0);
+            Ok(())
+        }
+    }
+    fn test_log(dir: &Path, first: u64) -> (Log, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let creates = Arc::new(AtomicU64::new(first));
+        let extensions = Arc::new(AtomicU64::new(0));
+        let source = TestStorage {
+            path: dir.join("records"),
+            creates: creates.clone(),
+            extensions: extensions.clone(),
+        };
+        (
+            Log {
+                spill: Some(Box::new(source)),
+                ..Default::default()
+            },
+            creates,
+            extensions,
+        )
+    }
+    fn frame(bytes: usize, value: u8) -> Vec<u8> {
+        let body = vec![value; bytes - 12];
+        let mut out = ((bytes - 12) as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&body).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn transient_storage_refusals_only_cover_one_paid_page_and_keep_prior_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, creates, extensions) = test_log(dir.path(), 0);
+        let paid = Arc::new(Counted::with_limit(192 * 1024));
+        let payer: Arc<dyn ReportMemoryAccountant> = paid.clone();
+        let mut append = |value| {
+            append_record(&mut log, Some(&payer), &frame(FILE_LOG_BUFFER / 2, value)).unwrap()
+        };
+        // First the file registration fails. Next the second growth of
+        // that same file fails. Both failures end at a page boundary.
+        let positions = [
+            append(1),
+            append(2),
+            append(3),
+            append(4),
+            append(5),
+            append(6),
+            append(7),
+        ];
+        let half = FILE_LOG_BUFFER as u64 / 2;
+        assert_eq!(
+            positions,
+            [
+                IN_MEMORY,
+                IN_MEMORY + half,
+                0,
+                IN_MEMORY + 2 * half,
+                IN_MEMORY + 3 * half,
+                half,
+                2 * half
+            ]
+        );
+        assert_eq!(creates.load(Ordering::SeqCst), 2);
+        assert_eq!(extensions.load(Ordering::SeqCst), 4);
+        assert_eq!(log.memory.pages.len(), 2);
+        assert!(log.refused.is_none());
+        assert!((2 * FILE_LOG_BUFFER as u64..192 * 1024).contains(&paid.held()));
+        let file = log.file.as_ref().unwrap();
+        for (i, at) in positions.iter().copied().enumerate() {
+            let mut buf = vec![0; half as usize];
+            let bytes = if at & IN_MEMORY != 0 {
+                log.memory.at(at).unwrap()
+            } else if at < file.flushed {
+                read_at(&file.file, at, &mut buf).unwrap();
+                buf.as_slice()
+            } else {
+                &file.buffer[(at - file.flushed) as usize..]
+            };
+            let body = checked_body(bytes).unwrap();
+            assert_eq!(body.len(), half as usize - 12);
+            assert!(body.iter().all(|v| *v == i as u8 + 1));
+        }
+        assert!(log.memory.at(IN_MEMORY + 4 * half).is_err());
+        assert!(log.memory.at(0).is_err());
+        assert!(checked_body(&file.buffer[..file.buffer.len() - 1]).is_err());
+        log.memory.pages[0].data[7] ^= 1;
+        assert!(checked_body(log.memory.at(IN_MEMORY).unwrap()).is_err());
+        close_log(&mut log).unwrap();
+        assert_eq!(paid.held(), 0);
+        assert_eq!(
+            append_record(&mut log, Some(&payer), &frame(16, 8)).unwrap(),
+            IN_MEMORY
+        );
+        assert_eq!(creates.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn memory_growth_never_doubles_the_history_and_accommodates_a_long_record() {
+        let mut records = MemoryRecords::default();
+        let paid = Arc::new(Counted::with_limit(8 * MEMORY_LOG_STEP as u64));
+        let payer: Arc<dyn ReportMemoryAccountant> = paid.clone();
+        let mut offsets = vec![];
+        for n in 0..6 {
+            let len = if n == 2 {
+                MEMORY_LOG_STEP + 17
+            } else {
+                MEMORY_LOG_STEP - 1
+            };
+            let before = paid.held();
+            offsets.push(records.append(&frame(len, n), Some(&payer)).unwrap());
+            assert!(paid.held() - before < len as u64 + 4096);
+        }
+        for (i, at) in offsets.into_iter().enumerate().rev() {
+            let data = records.at(at).unwrap();
+            assert_eq!(checked_body(data).unwrap()[0], i as u8);
+        }
+        drop(records);
+        assert_eq!(paid.held(), 0);
+    }
+
+    #[test]
+    fn record_reservation_reports_both_causes_and_never_masks_a_file_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, creates, _) = test_log(dir.path(), 0);
+        let payer: Arc<dyn ReportMemoryAccountant> = Arc::new(Counted::with_limit(0));
+        let err = append_record(&mut log, Some(&payer), &frame(32, 7)).unwrap_err();
+        assert!(err.to_string().contains("registration pressure"), "{err}");
+        assert!(err.to_string().contains("32-byte record"), "{err}");
+        assert!(log.memory.pages.is_empty());
+        assert_eq!(log.memory.end, 0);
+        let path = dir.path().join("records");
+        std::fs::write(&path, b"held").unwrap();
+        let err = append_record(&mut log, Some(&payer), &frame(32, 8)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"held");
+        assert_eq!(creates.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            record_refusal(&mut log, invalid("bad reservation"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn nearby_records_share_a_flushed_window_and_survive_eviction() {
+    use crate::evict::Evict;
+    let mut file = tempfile::tempfile().unwrap();
+    let mut input = vec![0u8; FILE_LOG_BUFFER * 2];
+    for (i, value) in input.iter_mut().enumerate() {
+        *value = (i % 251) as u8;
+    }
+    std::io::Write::write_all(&mut file, &input).unwrap();
+    let page = Arc::new(RecordPage {
+        used: AtomicU64::new(0),
+        buffer: Mutex::new(Some(RecordBuffer {
+            offset: 0,
+            data: Vec::with_capacity(FILE_LOG_BUFFER),
+            _lease: Box::new(()),
+        })),
+    });
+    let holder = EvictReader(Arc::downgrade(&page));
+    let mut reader = RecordReader {
+        previous: Some(0),
+        retry: 0,
+        page: Some(page.clone()),
+    };
+    let mut bytes = [0; READ_RECORD_PROBE];
+    for n in [1, 123, 1024, 1924] {
+        assert!(reader.read(&file, FILE_LOG_BUFFER as u64, n, &mut bytes));
+        assert_eq!(bytes, input[n as usize..n as usize + READ_RECORD_PROBE]);
+        assert_eq!(page.buffer.lock().unwrap().as_ref().unwrap().offset, 1);
+    }
+    assert!(!reader.read(
+        &file,
+        FILE_LOG_BUFFER as u64,
+        FILE_LOG_BUFFER as u64 - 1,
+        &mut bytes
+    ));
+    assert!(holder.evict());
+    assert!(!holder.is_held());
+    assert!(!reader.read(&file, input.len() as u64, 2000, &mut bytes));
+    read_at(&file, 2000, &mut bytes).unwrap();
+    assert_eq!(bytes, input[2000..2000 + READ_RECORD_PROBE]);
 }
 
 /// Closes the placeholder used longest ago that nothing holds, pins, has
@@ -635,10 +1089,31 @@ impl<'a> Parts<'a> {
     /// `None` where the tree has no placeholder for it. With `batch` it is
     /// held open for the calling thread's batch.
     fn load(&self, window: &mut Window, key: &StreamKey, batch: bool) -> io::Result<Option<Held>> {
+        self.load_for(window, key, batch, false)
+    }
+
+    // For passes visiting every existing key, skip a closed placeholder
+    // where the pass would do no work. Inspect the checked state exactly
+    // once, including for the streams that do need a native handle.
+    fn load_for(
+        &self,
+        window: &mut Window,
+        key: &StreamKey,
+        batch: bool,
+        prefix_only: bool,
+    ) -> io::Result<Option<Held>> {
         if let Some(message) = &window.failed {
             return Err(unusable(message));
         }
         if window.open.contains_key(key) {
+            if prefix_only
+                && window
+                    .open
+                    .get(key)
+                    .is_some_and(|slot| slot.file.no_prefix_work())
+            {
+                return Ok(None);
+            }
             window.clock += 1;
             let clock = window.clock;
             let slot = window.open.get_mut(key).expect("open placeholder");
@@ -654,6 +1129,9 @@ impl<'a> Parts<'a> {
             return Ok(Some(Arc::clone(&slot.file)));
         }
         let Ok(position) = self.position(key) else {
+            if prefix_only {
+                return Err(invalid("private prefix pass lost an existing stream"));
+            }
             return Ok(None);
         };
         let offset = window.records[position];
@@ -681,6 +1159,9 @@ impl<'a> Parts<'a> {
             window.failed.get_or_insert_with(|| message.clone());
             io::Error::new(error.kind(), message)
         })?;
+        if prefix_only && state.no_prefix_work() {
+            return Ok(None);
+        }
         let bytes = self.open_bytes(&state, key)?;
         // Pay the state and its retained mappings before asking Windows
         // for the handle. A failed native reopen still poisons the state.
@@ -879,19 +1360,6 @@ impl Placeholders {
         let view = self.view();
         self.keys.iter().map(move |key| view.key_of(*key))
     }
-    /// The streams of object `index` with a placeholder, in key order.
-    pub(super) fn object_keys(&self, index: usize) -> Vec<StreamKey> {
-        let view = self.view();
-        let Ok(object) = u32::try_from(index) else {
-            return Vec::new();
-        };
-        let start = self.keys.partition_point(|key| key.object < object);
-        self.keys[start..]
-            .iter()
-            .take_while(|key| key.object == object)
-            .map(|key| view.key_of(*key))
-            .collect()
-    }
     /// What the placeholders of object `index` keep in memory while closed:
     /// their keys and the places of their records, and the names of named
     /// streams. What an open one holds is the window's.
@@ -992,6 +1460,10 @@ impl Placeholders {
         let (parts, mut window) = self.locked()?;
         parts.load(&mut window, key, false)
     }
+    pub(super) fn for_prefix_comparison(&self, key: &StreamKey) -> io::Result<Option<Held>> {
+        let (parts, mut window) = self.locked()?;
+        parts.load_for(&mut window, key, false, true)
+    }
 
     /// A pin that keeps the placeholder of `key` open while a duplicate of
     /// its handle lives, without keeping it from being changed.
@@ -1032,9 +1504,20 @@ impl Placeholders {
         &mut self,
         key: &StreamKey,
     ) -> io::Result<Option<&mut PrivatePlaceholder>> {
+        self.get_mut_for(key, false)
+    }
+
+    fn get_mut_for(
+        &mut self,
+        key: &StreamKey,
+        prefix_only: bool,
+    ) -> io::Result<Option<&mut PrivatePlaceholder>> {
         let file = {
             let (parts, mut window) = self.locked()?;
-            if parts.load(&mut window, key, false)?.is_none() {
+            if parts
+                .load_for(&mut window, key, false, prefix_only)?
+                .is_none()
+            {
                 return Ok(None);
             }
             Self::lend(&mut window, key)?
@@ -1178,17 +1661,20 @@ impl Placeholders {
         })
     }
 
-    /// `change` for every placeholder in key order, each open while it is
-    /// changed.
-    pub(super) fn for_each_mut(
+    /// Advance prefixes in key order, with the file open for every change.
+    pub(super) fn for_each_prefix_mut(
         &mut self,
         mut change: impl FnMut(&StreamKey, &mut PrivatePlaceholder) -> io::Result<()>,
     ) -> io::Result<()> {
+        let prefix_only = crate::verify_policy::verifies_once();
         for position in 0..self.keys.len() {
             let key = self.view().key_of(self.keys[position]);
-            let file = self
-                .get_mut(&key)?
-                .ok_or_else(|| invalid("private placeholder vanished while visited"))?;
+            let Some(file) = self.get_mut_for(&key, prefix_only)? else {
+                if prefix_only {
+                    continue;
+                }
+                return Err(invalid("private placeholder vanished while visited"));
+            };
             change(&key, file)?;
         }
         Ok(())
@@ -1337,7 +1823,9 @@ impl Placeholders {
 /// held was this tree's alone), and closed with the digest of what it then
 /// holds, which its storage checks. Later records are kept in memory.
 fn close_log(log: &mut Log) -> io::Result<()> {
-    log.file_tried = true;
+    log.spill = None;
+    log.refused = None;
+    log.memory = MemoryRecords::default();
     let Some(FileLog {
         mut file, spill, ..
     }) = log.file.take()
@@ -1604,8 +2092,8 @@ impl Coordinates {
                 let mut bytes = Vec::new();
                 stored.read(start as u64, count, &mut bytes)?;
                 Ok(Cow::Owned(
-                    bytes
-                        .chunks_exact(COORDINATE_RECORD)
+                    coordinate_records(&bytes, count)?
+                        .iter()
                         .map(decode_piece)
                         .collect(),
                 ))
@@ -1629,7 +2117,32 @@ impl Coordinates {
         key: &StreamKey,
         test: impl Fn(&(u64, u64, u64)) -> bool,
     ) -> io::Result<bool> {
-        Ok(self.get(key)?.is_some_and(|pieces| pieces.iter().any(test)))
+        let Some(entry) = self.entry(key) else {
+            return Ok(false);
+        };
+        let Some(stored) = &self.stored else {
+            return Ok(self.pieces_of(entry)?.iter().any(test));
+        };
+        // An overlap check for a small write must not copy a fragmented
+        // stream's entire coordinate list into two temporary vectors. The
+        // paid reader page holds both full and partial batches. Finish the
+        // reads even after a hit so a later storage error is still reported.
+        let mut at = u64::from(entry.start);
+        let mut left = u64::from(entry.count);
+        let mut bytes = Vec::new();
+        let mut found = false;
+        while left > 0 {
+            let count = left.min(stored.page_records());
+            bytes.clear();
+            stored.read(at, count as usize, &mut bytes)?;
+            let records = coordinate_records(&bytes, count as usize)?;
+            if !found {
+                found = records.iter().any(|record| test(&decode_piece(record)));
+            }
+            at += count;
+            left -= count;
+        }
+        Ok(found)
     }
     /// How many pieces `key` has.
     pub(super) fn count(&self, key: &StreamKey) -> usize {
@@ -1685,7 +2198,14 @@ fn encode_piece(piece: (u64, u64, u64)) -> [u8; COORDINATE_RECORD] {
     out[16..].copy_from_slice(&piece.2.to_le_bytes());
     out
 }
-fn decode_piece(bytes: &[u8]) -> (u64, u64, u64) {
+fn coordinate_records(bytes: &[u8], expected: usize) -> io::Result<&[[u8; COORDINATE_RECORD]]> {
+    let (records, trailing) = bytes.as_chunks::<COORDINATE_RECORD>();
+    if !trailing.is_empty() || records.len() != expected {
+        return Err(invalid("retained coordinate record coverage differs"));
+    }
+    Ok(records)
+}
+fn decode_piece(bytes: &[u8; COORDINATE_RECORD]) -> (u64, u64, u64) {
     let word = |at: usize| u64::from_le_bytes(bytes[at * 8..at * 8 + 8].try_into().unwrap());
     (word(0), word(1), word(2))
 }
@@ -1865,6 +2385,19 @@ mod coordinate_tests {
     }
 
     #[test]
+    fn a_coordinate_page_requires_exactly_the_requested_complete_frames() {
+        let record = encode_piece((4096, 8192, 12288));
+        assert_eq!(
+            decode_piece(&coordinate_records(&record, 1).unwrap()[0]),
+            (4096, 8192, 12288)
+        );
+        assert!(coordinate_records(&record[..record.len() - 1], 1).is_err());
+        assert!(coordinate_records(&record, 0).is_err());
+        assert!(coordinate_records(&record, 2).is_err());
+        assert!(coordinate_records(&[], 0).unwrap().is_empty());
+    }
+
+    #[test]
     fn coordinates_past_the_ceiling_are_kept_in_working_storage_and_read_alike() {
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut next = move || {
@@ -1910,6 +2443,8 @@ mod coordinate_tests {
                 assert_eq!(coordinates.count(key), pieces.len());
                 let first = pieces[0];
                 assert!(coordinates.any_piece(key, |p| *p == first).unwrap());
+                let last = *pieces.last().unwrap();
+                assert!(coordinates.any_piece(key, |p| *p == last).unwrap());
                 assert!(!coordinates.any_piece(key, |p| p.2 == 0).unwrap());
             }
         }

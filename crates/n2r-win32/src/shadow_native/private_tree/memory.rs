@@ -11,6 +11,12 @@ use std::{
 /// The lease small amounts that objects keep are taken from
 /// ([`Owner::retain`]).
 const POOL_BYTES: u64 = 1024 * 1024;
+/// The first allocation for the lease registry. Later growth is funded
+/// from the actual number of live guards, including guards on prior growth.
+const GUARD_STEP: usize = 64;
+// The global disk-state replies and their event copies. Use the same
+// allowance on an individual write that may also perform a source fence.
+const GLOBAL_QUERY_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) struct Owner {
     payer: Arc<dyn ReportMemoryAccountant>,
@@ -121,24 +127,19 @@ impl Owner {
         streams: usize,
         row_bytes: u64,
     ) -> io::Result<Self> {
-        // What an object keeps is taken from a pool ([`Self::retain`]), so
-        // the registry holds a lease for every pool and for every object
-        // that keeps more than a pool's sixteenth: it starts at a sixty-
-        // fourth of the objects and streams and grows, paid, as it fills.
-        // (It was a lease for every object and two for every stream, made
-        // and paid before the first: some 430 MB for two million files.)
+        // Small retained records share a pool. A large count of objects
+        // can need only a few guard slots. Pay for further slots when
+        // the pool actually fills, before growing the vector.
         let count = objects
             .checked_add(
                 streams
                     .checked_mul(2)
                     .ok_or_else(|| invalid("private guard count overflow"))?,
             )
-            .map(|n| n / 64)
-            .and_then(|n| n.checked_add(64))
-            .ok_or_else(|| invalid("private guard count overflow"))?;
+            .ok_or_else(|| invalid("private guard count overflow"))?
+            .min(GUARD_STEP);
         let registry = Self::registry_bytes(&*payer, count)?;
         // (No slots for receipts: this owner's route counts them.)
-        let _ = objects;
         let registry = payer.reserve(add(registry, 4096)?)?;
         let base_bytes = add(mul(row_bytes, 8)?, 64 * 1024 * 1024)?;
         let base = payer.reserve(base_bytes)?;
@@ -218,7 +219,7 @@ impl Owner {
         if guards.len() < guards.capacity() {
             return Ok(());
         }
-        let more = guards.capacity().max(64);
+        let more = guards.capacity().max(GUARD_STEP);
         let lease = self
             .payer
             .reserve(Self::registry_bytes(&*self.payer, more)?)?;
@@ -348,7 +349,7 @@ impl Owner {
         // Remaining global disk-state queries use 64 KiB replies; this also
         // covers their event copies and the fresh-root/constant-SDDL buffers.
         // Per-file queries and input decoding have their own separate leases.
-        let queries = self.working(4 * 1024 * 1024)?;
+        let queries = self.working(GLOBAL_QUERY_BYTES)?;
         let current = Self::static_bytes(
             pair,
             source_before,
@@ -400,12 +401,26 @@ impl Owner {
     pub(super) fn materialization(
         &self,
         bytes: usize,
-        islands: usize,
+        components: &[String],
+        stream: &[u16],
     ) -> io::Result<Box<dyn ReportMemoryLease>> {
-        self.working(add(
-            add(mul(bytes as u64, 8)?, mul(islands as u64, 1024)?)?,
-            32 * 1024 * 1024,
-        )?)
+        // A single write is at most 64 KiB. The readback array, file
+        // identity, fixed receipt and digest workspace fit beside the
+        // source fence. Other copies, including sparse hole checks, follow
+        // this write. Paths can contain several UTF-8 bytes per component
+        // and a sparse receipt serializes each UTF-16 unit as a JSON value.
+        // Mapping queries, reopening, retained proofs and islands each
+        // have their own leases. The old flat 32 MiB failed on a 1 KiB tail.
+        let path = components
+            .iter()
+            .try_fold(0u64, |length, part| add(length, add(part.len() as u64, 1)?))?;
+        let name = mul(
+            stream.len() as u64,
+            16 + 2 * mem::size_of::<serde_json::Value>() as u64,
+        )?;
+        let fixed = add(GLOBAL_QUERY_BYTES, 2 * 65536)?;
+        let variable = add(add(mul(bytes as u64, 8)?, mul(path, 8)?)?, name)?;
+        self.working(add(fixed, variable)?)
     }
 }
 pub(super) fn object_bytes(
@@ -675,6 +690,106 @@ mod workspace_tests {
     }
 
     #[test]
+    fn single_tail_workspace_follows_its_payload_and_path_beside_the_fence() {
+        let limit = 128 * MIB;
+        let payer = Arc::new(Counted::with_limit(limit));
+        let owner = Owner::new(payer.clone(), 2, 2, MIB).unwrap();
+        let initial = payer.held();
+        let pressure = payer.reserve(limit - initial - 8 * MIB).unwrap();
+        let base = payer.held();
+        let components = vec!["feature-manyfiles".into(), "file-0010479.dat".into()];
+        let small = owner.materialization(1087, &components, &[]).unwrap();
+        let charged = payer.held() - base;
+        assert!((GLOBAL_QUERY_BYTES + 65536..8 * MIB).contains(&charged));
+        drop(small);
+        let larger = owner
+            .materialization(65536, &components, &[0x61; 255])
+            .unwrap();
+        assert!(payer.held() > base + charged + (65536 - 1087) * 8);
+        drop(larger);
+        let longer = owner
+            .materialization(1087, &["x".repeat(4096)], &[])
+            .unwrap();
+        assert!(payer.held() > base + charged);
+        drop(longer);
+        assert!(owner.materialization(usize::MAX, &[], &[]).is_err());
+        assert_eq!(payer.held(), base);
+        drop(pressure);
+        assert_eq!(payer.held(), initial);
+    }
+
+    #[test]
+    fn refused_creates_return_to_serial_order_then_try_again_with_free_memory() {
+        use crate::shadow_native::input_domain::SliceInputs;
+        use crate::shadow_native::report_memory::{BatchingPass, BatchingPassGuard};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Largest(Arc<AtomicU64>);
+        impl BatchingPassGuard for Largest {
+            fn raise(&self, bytes: u64) {
+                self.0.fetch_max(bytes, Ordering::Relaxed);
+            }
+        }
+        let count = crate::shadow_native::PARALLEL_BATCH;
+        let names = vec!["one".to_owned()];
+        let mut directory = item(&names, 0, vec![]);
+        directory.directory = true;
+        let objects = vec![directory; count + 2];
+        let domain = SliceInputs(&objects);
+        let limit = 128 * MIB;
+        let payer = Arc::new(Counted::with_limit(limit));
+        let owner = Owner::new(payer.clone(), objects.len(), 0, MIB).unwrap();
+        let initial = payer.held();
+        let largest = Arc::new(AtomicU64::new(0));
+        let pass = BatchingPass::new(Box::new(Largest(largest.clone())));
+        let made = Cell::new(None);
+        let attempt = |start, window| {
+            parallel::look_ahead(
+                start,
+                &domain,
+                "root",
+                MIB,
+                &owner,
+                &pass,
+                2,
+                window,
+                |_| panic!("no files in this fixture"),
+                |index, _| {
+                    assert!(made.replace(Some(index)).is_none());
+                    Err(io::Error::other("first directory failed"))
+                },
+            )
+            .unwrap()
+        };
+        let pressure = payer.reserve(limit - initial).unwrap();
+        let mut ahead = attempt(0, count * 2);
+        assert_eq!(
+            largest.load(Ordering::Relaxed),
+            owner.row_peak(&objects[0]).unwrap()
+        );
+        for i in 1..count {
+            assert!(!ahead.wants_look_at(i));
+            assert!(ahead.take_directory(i).is_none());
+        }
+        assert!(ahead.wants_look_at(count));
+        assert_eq!(made.get(), None);
+        drop(pressure);
+        let limited = attempt(0, 1);
+        assert!(!limited.wants_look_at(1));
+        assert!(limited.wants_look_at(count));
+        assert_eq!(made.get(), None);
+
+        let mut next = attempt(count, count * 2);
+        assert_eq!(made.get(), Some(count));
+        assert!(payer.held() > initial);
+        assert!(next.take_directory(count - 1).is_none());
+        let err = next.take_directory(count).unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "first directory failed");
+        assert_eq!(payer.held(), initial);
+        assert!(next.wants_look_at(count + 1));
+    }
+
+    #[test]
     fn the_workspace_of_an_object_follows_its_streams_not_the_machine() {
         let components = vec![
             "feature-manyfiles".to_owned(),
@@ -794,6 +909,36 @@ mod workspace_tests {
         assert!(reserved >= held, "{reserved} < {held}");
         // And not many times it.
         assert!(reserved < 3 * held, "{reserved} against {held}");
+    }
+
+    #[test]
+    fn the_constructor_registry_grows_only_for_guards_it_can_fund() {
+        let limit = 128 * MIB;
+        let payer = Arc::new(Counted::with_limit(limit));
+        let owner = Owner::new(payer.clone(), 2_002_026, 2_000_000, MIB).unwrap();
+        assert!(payer.held() < 73 * MIB);
+        let slots = owner.guards.borrow().capacity();
+        assert_eq!(slots, GUARD_STEP);
+        let individual = POOL_BYTES / 8;
+        for _ in 0..slots {
+            owner
+                .retain(owner.working(individual).unwrap(), individual)
+                .unwrap();
+        }
+        let full = payer.held();
+        let pressure = payer.reserve(limit - full - individual).unwrap();
+        let next = owner.working(individual).unwrap();
+        assert!(owner.retain(next, individual).is_err());
+        assert_eq!(owner.guards.borrow().len(), slots);
+        assert_eq!(owner.guards.borrow().capacity(), slots);
+        drop(pressure);
+        assert_eq!(payer.held(), full);
+        owner
+            .retain(owner.working(individual).unwrap(), individual)
+            .unwrap();
+        assert!(payer.held() > full + individual);
+        drop(owner);
+        assert_eq!(payer.held(), 0);
     }
 
     #[test]

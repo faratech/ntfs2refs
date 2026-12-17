@@ -246,6 +246,11 @@ pub(crate) fn is_scratch_capacity_error(error: &anyhow::Error) -> bool {
 pub(crate) fn scratch_write_error(error: anyhow::Error) -> std::io::Error {
     if is_scratch_capacity_error(&error) {
         std::io::Error::new(std::io::ErrorKind::StorageFull, error)
+    } else if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+    {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
     } else {
         std::io::Error::other(error)
     }
@@ -280,7 +285,9 @@ struct Group {
     held: u64,
     files: u64,
     sealed: bool,
-    poisoned: bool,
+    // Keep the first abandoned permit's path. Moving it here needs no
+    // allocation when a working file fails to close under RAM pressure.
+    poisoned_by: Option<PathBuf>,
     native_journal:
         Option<crate::general_reconstruct::selected_native_journal::NativeJournalAllocationOwner>,
 }
@@ -908,7 +915,13 @@ enum Hold<'a> {
 /// `expected` is a SHA-256, and every complete re-read after that is
 /// compared with the BLAKE3: it says the same about the same bytes, at the
 /// speed they can be read.
-fn inspect(file: &mut File, maximum: u64, expected: &str, hold: Hold<'_>) -> Result<Verified> {
+fn inspect(
+    file: &mut File,
+    maximum: u64,
+    expected: &str,
+    hold: Hold<'_>,
+    arena: &ArtifactArena,
+) -> Result<Verified> {
     use n2r_win32::bulk_digest::{self, Algorithm};
     ensure!(
         expected.len() == 64
@@ -942,6 +955,22 @@ fn inspect(file: &mut File, maximum: u64, expected: &str, hold: Hold<'_>) -> Res
         );
         (expected.to_owned(), written)
     } else {
+        // A construction store may have been emptied after its last use.
+        // Hash precisely the length observed on this handle. The original
+        // maximum still bounds both snapshots, and a change fails below.
+        // Revalidation already pays by pinned length, including parallel
+        // lanes that cannot ask the arena for RAM while holding its lock.
+        let _hash_ram = if !matches!(hold, Hold::Reread(_)) && snapshot.file_bytes != 0 {
+            let bytes = snapshot.file_bytes.min(HASH_WORKSPACE);
+            Some(arena.reserve_ram(bytes).with_context(|| {
+                format!(
+                    "reserving {bytes} bytes to hash {} at initial verification",
+                    snapshot.final_path
+                )
+            })?)
+        } else {
+            None
+        };
         let position = file.stream_position()?;
         let hashed = (|| -> std::io::Result<(String, [u8; 32])> {
             let algorithm = match hold {
@@ -1032,7 +1061,7 @@ fn validate_prepared_state(
             .get(&tag)
             .context("prepared actual group is missing")?;
         ensure!(
-            !group.poisoned
+            group.poisoned_by.is_none()
                 && group.native_journal.is_none()
                 && group.held == seal.wire_bytes
                 && group.files == seal.pins.pins.len() as u64
@@ -1098,7 +1127,7 @@ fn validate_prepared_state(
         .as_ref()
         .context("prepared native witness missing")?;
     ensure!(
-        !journal.poisoned
+        journal.poisoned_by.is_none()
             && journal.sealed == closed
             && journal.held == 0
             && journal.files == 0
@@ -3058,7 +3087,7 @@ impl ArtifactArena {
                 held: 0,
                 files: 0,
                 sealed: false,
-                poisoned: false,
+                poisoned_by: None,
                 native_journal: None,
             },
         );
@@ -3088,7 +3117,7 @@ impl ArtifactArena {
             !state.prepared_closed
                 && !state.allocation_poisoned
                 && !state.ram_poisoned
-                && !actual.poisoned
+                && actual.poisoned_by.is_none()
                 && !actual.sealed
                 && (if actual.elastic {
                     actual.initial_maximum
@@ -3144,7 +3173,7 @@ impl ArtifactArena {
         ensure!(
             !state.prepared_closed
                 && !state.allocation_poisoned
-                && !group.poisoned
+                && group.poisoned_by.is_none()
                 && !group.sealed
                 && group.native_journal.is_none()
                 && owner.reservation_bytes() == group.maximum,
@@ -3364,7 +3393,7 @@ impl ArtifactGroupPermit {
             !state.prepared_closed
                 && !state.allocation_poisoned
                 && !group.sealed
-                && !group.poisoned,
+                && group.poisoned_by.is_none(),
             "merge probe needs a live metadata group"
         );
         let result = self
@@ -3482,7 +3511,7 @@ impl ArtifactGroupPermit {
                 && !state.allocation_poisoned
                 && !state.ram_poisoned
                 && !group.sealed
-                && !group.poisoned
+                && group.poisoned_by.is_none()
                 && group.native_journal.is_none()
                 && (self.group == ArtifactGroup::RecoveryCopy
                     || (self.group == ArtifactGroup::Map && group.files == 0 && group.held == 0))
@@ -3658,12 +3687,36 @@ impl ArtifactGroupPermit {
                 .checked_mul(6)
                 .context("artifact path memory overflow")?,
         )?;
-        let mut state = self
-            .arena
-            .0
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("arena lock poisoned"))?;
+        // A spill can be requested *because* memory is tight. An optional
+        // cache must not prevent the small mandatory registry entry from
+        // being made. Release the lock for eviction, then check the whole
+        // admission again under the lock before recording anything.
+        let lock = || {
+            self.arena
+                .0
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("arena lock poisoned"))
+        };
+        let mut state = lock()?;
+        loop {
+            let index = add(state.index_bytes, memory)?;
+            let needed = add(index, state.leased_ram_bytes)?;
+            let ceiling = self.arena.needed_ceiling(&state);
+            if state.ram_poisoned
+                || index > self.arena.0.budget.retained_index_bytes
+                || needed <= ceiling
+                || needed.saturating_sub(state.optional_ram_bytes) > ceiling
+            {
+                break;
+            }
+            drop(state);
+            let freed = n2r_win32::evict::evict_oldest();
+            state = lock()?;
+            if !freed {
+                break;
+            }
+        }
         ensure!(
             !state.prepared_closed && !state.entries.contains_key(&path),
             "artifact path already registered"
@@ -3672,9 +3725,19 @@ impl ArtifactGroupPermit {
             .groups
             .get(&self.group)
             .context("artifact group missing")?;
+        if let Some(first) = &group.poisoned_by {
+            anyhow::bail!(
+                "reserving {} in {:?} failed because the earlier working file {} did not finish verification",
+                path.display(),
+                self.group,
+                first.display()
+            );
+        }
         ensure!(
-            !group.sealed && !group.poisoned,
-            "artifact group is sealed or poisoned"
+            !group.sealed,
+            "reserving {} after sealing {:?}",
+            path.display(),
+            self.group
         );
         let growth = self.metadata_growth(&state, maximum, &path)?;
         let all = state
@@ -3686,12 +3749,21 @@ impl ArtifactGroupPermit {
             "artifact allocation slack exceeds aggregate budget"
         );
         ensure!(
-            !state.ram_poisoned
-                && add(state.index_bytes, memory)? <= self.arena.0.budget.retained_index_bytes
-                && add(add(state.index_bytes, memory)?, state.leased_ram_bytes)?
-                    <= self.arena.needed_ceiling(&state),
-            "artifact registry RAM exhausted"
+            !state.ram_poisoned,
+            "artifact registry is poisoned for {}",
+            path.display()
         );
+        let index = add(state.index_bytes, memory)?;
+        let ceiling = self.arena.needed_ceiling(&state);
+        if index > self.arena.0.budget.retained_index_bytes
+            || add(index, state.leased_ram_bytes)? > ceiling
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("artifact registry RAM exhausted for {}: requesting {memory} bytes with {} registered, {} leased, index limit {}, live limit {ceiling}",
+                    path.display(),state.index_bytes,state.leased_ram_bytes,self.arena.0.budget.retained_index_bytes),
+            ).into());
+        }
         // Adoption allocates no disk bytes. Its actual allocation is credited
         // only after verify_file has hashed and pinned this exact file object.
         if !existing || growth != 0 {
@@ -3737,6 +3809,18 @@ impl ArtifactGroupPermit {
                 !state.prepared_closed,
                 "prepared arena disk ledger is closed"
             );
+            if let Some(first) = &state
+                .groups
+                .get(&self.group)
+                .context("artifact group missing")?
+                .poisoned_by
+            {
+                anyhow::bail!(
+                    "sealing {:?} failed because {} did not finish verification",
+                    self.group,
+                    first.display()
+                );
+            }
             let mut count = 0usize;
             let mut hash_bytes = 0u64;
             for entry in state.entries.values().filter(|e| e.group == self.group) {
@@ -3809,7 +3893,7 @@ impl ArtifactGroupPermit {
             .get_mut(&self.group)
             .context("artifact group missing")?;
         ensure!(
-            !group.poisoned
+            group.poisoned_by.is_none()
                 && group.native_journal.is_none()
                 && self.group != ArtifactGroup::NativeJournal,
             "artifact group is poisoned or reserved for a native journal"
@@ -3952,7 +4036,7 @@ impl ArtifactPathPermit {
             .get(&self.group.group)
             .context("artifact group missing")?;
         ensure!(
-            !state.prepared_closed && !group.sealed && !group.poisoned,
+            !state.prepared_closed && !group.sealed && group.poisoned_by.is_none(),
             "artifact reservation cannot grow after its group or preparation is closed or poisoned"
         );
         let growth = self.group.metadata_growth(&state, bytes, &self.path)?;
@@ -4023,10 +4107,14 @@ impl ArtifactPathPermit {
                 .context("artifact entry absent")?
                 .maximum
         };
-        // The handle is read-only here; reserve the maximum hash buffer before
-        // inspecting its current length, so a changing file cannot outgrow it.
-        let _hash_ram = self.group.arena.reserve_ram(maximum.min(HASH_WORKSPACE))?;
-        let verified = inspect(&mut file, maximum, expected_sha256, hold)?;
+        let verified = inspect(&mut file, maximum, expected_sha256, hold, &self.group.arena)
+            .with_context(|| {
+                format!(
+                    "verifying the closed {:?} file {}",
+                    self.group.group,
+                    self.path.display()
+                )
+            })?;
         let parent_guid = n2r_win32::file_storage::final_path_guid(
             self._parents
                 .first()
@@ -4082,6 +4170,13 @@ impl ArtifactPathPermit {
             !state.prepared_closed,
             "prepared arena disk ledger is closed"
         );
+        // Even a zero-length file or a known writer digest must never
+        // publish into a damaged ledger.
+        ensure!(
+            !state.ram_poisoned,
+            "artifact registry is poisoned for {}",
+            self.path.display()
+        );
         let entry = state
             .entries
             .get(&self.path)
@@ -4119,7 +4214,7 @@ impl ArtifactPathPermit {
             .context("artifact slack underflow")?;
         let group = state.groups.get(&self.group.group).unwrap();
         ensure!(
-            !group.sealed && !group.poisoned,
+            !group.sealed && group.poisoned_by.is_none(),
             "artifact group sealed while writing"
         );
         let next_held = group
@@ -4174,12 +4269,12 @@ impl ArtifactPathPermit {
 }
 impl Drop for ArtifactPathPermit {
     fn drop(&mut self) {
-        if !self.complete {
-            if let Ok(mut state) = self.group.arena.0.state.lock() {
-                if let Some(group) = state.groups.get_mut(&self.group.group) {
-                    group.poisoned = true;
-                }
-            }
+        if !self.complete
+            && let Ok(mut state) = self.group.arena.0.state.lock()
+            && let Some(group) = state.groups.get_mut(&self.group.group)
+            && group.poisoned_by.is_none()
+        {
+            group.poisoned_by = Some(std::mem::take(&mut self.path));
         }
     }
 }
@@ -4240,6 +4335,7 @@ impl FilePin {
             self.snapshot.file_bytes,
             &self.sha256,
             Hold::Reread(&self.reread),
+            &self.arena,
         )?;
         ensure!(
             current.snapshot == self.snapshot && current.modified == self.modified,
@@ -4344,6 +4440,7 @@ impl ArtifactLease {
                 pin.snapshot.file_bytes,
                 &pin.sha256,
                 Hold::Reread(&pin.reread),
+                &group.arena,
             )?
         };
         if verified.snapshot != pin.snapshot || verified.modified != pin.modified {
@@ -4878,6 +4975,138 @@ mod cache_tests {
     fn held(arena: &ArtifactArena) -> (u64, u64) {
         let state = arena.0.state.lock().unwrap();
         (state.leased_ram_bytes, state.optional_ram_bytes)
+    }
+
+    #[test]
+    fn a_failed_close_names_the_first_unfinished_path_on_reservation_and_seal() {
+        let (directory, arena) = ledger();
+        let group = arena
+            .reserve_group(ArtifactGroup::Capture, 16 << 20)
+            .unwrap();
+        let first = directory.path().join("first-store.pages");
+        let one = group.reserve_file(&first, 256).unwrap();
+        let two = group
+            .reserve_file(&directory.path().join("second-store.pages"), 256)
+            .unwrap();
+        std::fs::write(&first, b"wrong bytes").unwrap();
+        assert!(one.verify_closed(&"0".repeat(64)).is_err());
+        drop(two);
+        let error = group
+            .reserve_file(&directory.path().join("later.pages"), 256)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("first-store.pages") && error.contains("later.pages"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Capture") && !error.contains("sealed"),
+            "{error}"
+        );
+        let error = group.seal().err().unwrap().to_string();
+        assert!(error.contains("first-store.pages"), "{error}");
+    }
+
+    #[test]
+    fn closed_spills_only_require_ram_for_the_bytes_left_to_hash() {
+        use sha2::{Digest, Sha256};
+        for content in [b"".as_slice(), b"abc".as_slice()] {
+            let (directory, arena) = ledger();
+            let group = arena
+                .reserve_group(ArtifactGroup::Capture, 16 << 20)
+                .unwrap();
+            let path = directory.path().join("construction.pages");
+            let permit = group.reserve_file(&path, 8 << 20).unwrap();
+            let file = File::create(&path).unwrap();
+            file.set_len(8 << 20).unwrap();
+            drop(file);
+            fs::write(&path, content).unwrap();
+            let remaining = {
+                let state = arena.0.state.lock().unwrap();
+                LIMIT - state.index_bytes - state.leased_ram_bytes
+            };
+            let pressure = arena.reserve_ram(remaining - content.len() as u64).unwrap();
+            let before = held(&arena);
+            let lease = permit
+                .verify_closed(&hex::encode(Sha256::digest(content)))
+                .unwrap();
+            assert_eq!(lease.snapshot().file_bytes, content.len() as u64);
+            assert_eq!(before, held(&arena));
+            drop(pressure);
+            lease.revalidate().unwrap();
+            let seal = group.seal().unwrap();
+            seal.revalidate().unwrap();
+            assert!(
+                group
+                    .reserve_file(&directory.path().join("late.pages"), 256)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("after sealing")
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_length_close_cannot_bypass_poison_or_grow_beyond_its_permit() {
+        use sha2::{Digest, Sha256};
+        for poison in [false, true] {
+            let (directory, arena) = ledger();
+            let group = arena
+                .reserve_group(ArtifactGroup::Capture, 16 << 20)
+                .unwrap();
+            let path = directory.path().join("length.pages");
+            let permit = group.reserve_file(&path, 256).unwrap();
+            let contents = vec![0; if poison { 0 } else { 257 }];
+            fs::write(&path, &contents).unwrap();
+            arena.0.state.lock().unwrap().ram_poisoned = poison;
+            assert!(
+                permit
+                    .verify_closed(&hex::encode(Sha256::digest(&contents)))
+                    .is_err()
+            );
+            assert!(group.seal().is_err());
+        }
+    }
+
+    #[test]
+    fn registering_a_spill_releases_only_the_cache_it_needs_and_never_overdraws() {
+        let (directory, arena) = ledger();
+        let group = arena
+            .reserve_group(ArtifactGroup::Capture, 16 << 20)
+            .unwrap();
+        let first = Evictable::new(arena.reserve_cache_ram(LIMIT / 8).unwrap());
+        let second = Evictable::new(arena.reserve_cache_ram(LIMIT / 8).unwrap());
+        let fill = || {
+            let free = {
+                let state = arena.0.state.lock().unwrap();
+                LIMIT - state.leased_ram_bytes - state.index_bytes
+            };
+            arena.reserve_ram(free).unwrap()
+        };
+        let pressure = fill();
+        let path = directory.path().join("placeholder.pages");
+        let permit = group.reserve_file(&path, 256).unwrap();
+        assert!(!first.is_held() && second.is_held());
+        drop(second);
+        let extra = fill();
+        let next = directory.path().join("later.pages");
+        let before = held(&arena);
+        let err = group.reserve_file(&next, 256).err().unwrap();
+        assert!(err.to_string().contains("later.pages"));
+        assert_eq!(
+            scratch_write_error(err).kind(),
+            std::io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(before, held(&arena));
+        assert!(!next.exists());
+        drop((extra, pressure));
+        let later = group.reserve_file(&next, 256).unwrap();
+        for file in [permit, later] {
+            fs::write(file.path(), b"ok").unwrap();
+            file.verify_closed_current().unwrap();
+        }
     }
 
     #[test]

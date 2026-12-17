@@ -146,6 +146,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
+. "$PSScriptRoot/WindowsAcceptance.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 if (-not $ScratchVhdx) { $ScratchVhdx = Join-Path $workspace '.lab\hyperv\attempts\envprobe-c-up\scratch.vhdx' }
 if ($Hold -and ($HoldAt -or $Acceptance -or $Reattach)) { throw '-Hold leaves the VM at a command prompt in the recovery environment: not with -HoldAt, -Acceptance or -Reattach' }
@@ -371,13 +372,14 @@ function Invoke-WindowsUseTest([string]$Expected) {
     try {
         # (As text: the guest's execution policy does not run files, and nothing has to be copied.)
         $script = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedWindowsUse.ps1')
-        $json = Invoke-Command -Session $guest -ArgumentList $script -ScriptBlock { param($script) & ([scriptblock]::Create($script)) }
+        $json = Invoke-Command -Session $guest -ArgumentList $script -ScriptBlock { param($script) & ([scriptblock]::Create($script)) -RequireInstallationMedia }
         $use = ($json | Select-Object -Last 1) | ConvertFrom-Json
         [IO.File]::WriteAllText((Join-Path $records 'acceptance.json'), "$($json | Select-Object -Last 1)", [Text.UTF8Encoding]::new($false))
     } catch { $result.error = "the use test did not run to its end: $($_.Exception.Message)" }
     finally { Remove-PSSession $guest -ErrorAction SilentlyContinue }
     if (-not $use) { return [pscustomobject]$result }
     $result.steps = @($use.steps)
+    if ($use.PSObject.Properties['setup_exit']) { $result.setup_exit = $use.setup_exit }
     foreach ($step in $use.steps) { Say ("use: {0}: {1} ({2} s): {3}" -f $step.step, $(if ($null -eq $step.ok) { 'skipped' } elseif ($step.ok) { 'ok' } else { 'FAILED' }), $step.seconds, $step.detail) }
     $restartsOk = $true
     foreach ($round in 1, 2) {
@@ -393,7 +395,7 @@ function Invoke-WindowsUseTest([string]$Expected) {
         } catch { $result.restarts += "start ${round}: $($_.Exception.Message)"; $restartsOk = $false; break }
     }
     Say "use: shut down and started again twice: $($result.restarts -join '; ')"
-    $result.passed = [bool]$use.passed -and $restartsOk
+    $result.passed = $use.passed -is [bool] -and $use.passed -and $restartsOk
     [pscustomobject]$result
 }
 
@@ -448,6 +450,10 @@ try {
     Set-Content -LiteralPath (Join-Path $records 'detached-disks.json') -Value ($detached | ConvertTo-Json) -Encoding utf8
     $dvdDrives = @(Get-VMDvdDrive -VM $vm | Where-Object Path)
     $dvd = @($dvdDrives | ForEach-Object Path) | Select-Object -First 1
+    $needsMedia = $Acceptance -and $DataPartitionGB -eq 0
+    if ($needsMedia -and ($dvd -or $Image -ne 'media')) {
+        $acceptanceMedia = Get-WindowsAcceptanceMedia $vm $dvdDrives
+    }
     $firstBoot = @((Get-VMFirmware -VM $vm).BootOrder) | Select-Object -First 1
     $firstBootPath = if ($firstBoot -and "$($firstBoot.BootType)" -eq 'Drive' -and $firstBoot.Device -and $firstBoot.Device.Path) { "$($firstBoot.Device.Path)" } else { '' }
     Save-DetachedDisks $others $(if ($Image -ne 'media') { $dvdDrives } else { @() }) $firstBootPath
@@ -456,6 +462,9 @@ try {
     elseif (-not $dvd) { Add-VMDvdDrive -VM $vm -Path 'C:\Users\mfara\Downloads\Windows11_Client_x64_en-us_26300_9457.iso' }
     Set-VMFirmware -VM $vm -FirstBootDevice $disk0
     # What the VM starts with, as Hyper-V shows it.
+    if ($needsMedia -and $Image -eq 'media' -and !$dvd) {
+        $acceptanceMedia = Get-WindowsAcceptanceMedia $vm @(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
+    }
     $verdict.drives_at_start = Get-DriveView
     Say "starting the VM's own Windows (disk0), working disk $($scratch.Path)"
     Start-VM -VM $vm
@@ -1055,19 +1064,7 @@ try {
         if ($Acceptance -and $DataPartitionGB -gt 0) { Say 'no use test: the use test is of a converted Windows, and C: was not converted' }
         elseif ($Acceptance -and $after.filesystem -eq 'ReFS' -and $verdict.outcome -in 'PASSED', 'CUT-RECOVERED-TO-REFS') {
             # Coming back is not the same as going on being used and serviced.
-            # (The installation media comes back for the use test, whose Setup scan reads it.)
-            # At the place it had: the first free place was that of a disk the
-            # attempt had detached, which then could not return (#228).
-            if ($dvd -and -not (Get-VMDvdDrive -VM (Get-LabVm) | Where-Object Path -EQ $dvd)) {
-                $place = $dvdDrives | Where-Object Path -EQ $dvd | Select-Object -First 1
-                $taken = $place -and (@(Get-VMHardDiskDrive -VM (Get-LabVm)) + @(Get-VMDvdDrive -VM (Get-LabVm)) | Where-Object { $_.ControllerNumber -eq $place.ControllerNumber -and $_.ControllerLocation -eq $place.ControllerLocation })
-                try {
-                    if ($place -and -not $taken) { Invoke-DriveChange { Add-VMDvdDrive -VM (Get-LabVm) -ControllerNumber $place.ControllerNumber -ControllerLocation $place.ControllerLocation -Path $dvd -ErrorAction Stop } }
-                    else { Invoke-DriveChange { Add-VMDvdDrive -VM (Get-LabVm) -Path $dvd -ErrorAction Stop } }
-                    Say "installation media attached again for the use test: $dvd"
-                } catch { Say "the installation media could not be attached again: $($_.Exception.Message)" }
-            }
-            $use = Invoke-WindowsUseTest 'ReFS' | Select-Object -Last 1
+            $use = Invoke-WindowsAcceptance 'ReFS' $acceptanceMedia
             $verdict.acceptance = $use
             if (-not $use.passed) { $verdict.result = $verdict.outcome; $verdict.outcome = "$($verdict.outcome)-BUT-USE-FAILED" }
         } elseif ($Acceptance) { Say "no use test: C: is $($after.filesystem) and the outcome is $($verdict.outcome)" }

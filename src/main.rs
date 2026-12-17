@@ -41,6 +41,8 @@ struct Cli {
 /// `archive/hidden-routes` keeps them.
 #[derive(Subcommand)]
 enum Command {
+    /// Convert one partition of a detached VHDX into a new, independent image.
+    Vhdx(Box<ntfs2refs::drive_cli::image::ImageArgs>),
     /// Print, as JSON, what this executable admits, refuses and does not carry over.
     Capabilities,
     /// Install the newest release in this executable's folder, once its
@@ -77,16 +79,47 @@ fn output(value: &impl Serialize, destination: Option<&Path>) -> Result<()> {
     }
     Ok(())
 }
-fn run() -> Result<u8> {
+fn timed_job(
+    started: std::time::Instant,
+    route: &str,
+    run: impl FnOnce() -> Result<u8>,
+) -> Result<u8> {
+    let result = run();
+    n2r_win32::perf::finish_job(started, route, result.as_ref().copied().unwrap_or(1));
+    result
+}
+fn run(started: std::time::Instant) -> Result<u8> {
     let cli = Cli::parse();
     // The task that gives a run's working partitions back names no drive.
     if cli.drive.requested() || cli.drive.give_back_working_storage {
-        return ntfs2refs::drive_cli::run(cli.drive);
+        if cli.drive.list
+            || cli.drive.give_back_working_storage
+            || cli.drive.running_windows_guard.is_some()
+        {
+            return ntfs2refs::drive_cli::run(cli.drive);
+        }
+        let route = if cli.drive.check {
+            "check"
+        } else if cli.drive.diagnose {
+            "diagnose"
+        } else if cli.drive.recover.is_some() {
+            "recover"
+        } else if cli.drive.running_windows_session.is_some() {
+            "winre"
+        } else if cli.drive.windows_boot_volume {
+            "offline-windows"
+        } else {
+            "drive"
+        };
+        return timed_job(started, route, || ntfs2refs::drive_cli::run(cli.drive));
     }
     match cli
         .command
         .context("use --list, --drive, or a subcommand")?
     {
+        Command::Vhdx(args) => {
+            return timed_job(started, args.route(), || args.run());
+        }
         Command::Update { check, force } => {
             return ntfs2refs::update::run(ntfs2refs::update::Request { check, force });
         }
@@ -118,6 +151,8 @@ fn run() -> Result<u8> {
                     "refs_metadata_builder": "windows",
                     "raw_refs_writes": ["trust-label patch on the temporary shadow"],
                     "conversion_routes": [
+                        {"route": "standalone-vhdx", "option": "vhdx", "in_help": true,
+                         "status": "detached fixed or dynamic VHDX, local NTFS or ReFS, explicit partition, new independent output; input held read-only; never attach both copies of the same disk at once"},
                         {"route": "dedicated-data-volume", "option": "--drive", "in_help": true,
                          "status": "the default route; what the lab showed of it is in docs/feature-matrix.md and docs/recovery-matrix.md"},
                         {"route": "windows-boot-volume", "option": "--windows-boot-volume", "in_help": true,
@@ -417,6 +452,7 @@ fn run() -> Result<u8> {
     Ok(0)
 }
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     // From here on no line is written by the thread that prints it: a
     // window that holds its output (text selected in it) holds no step of a
     // run (`n2r_win32::console`, the output pump).
@@ -425,7 +461,7 @@ fn main() -> ExitCode {
     // before the arguments are read: what refuses them prints by itself.
     ntfs2refs::disclaimer::print();
     n2r_win32::console::flush(None);
-    let code = match run() {
+    let code = match run(started) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             n2r_win32::console::finish();

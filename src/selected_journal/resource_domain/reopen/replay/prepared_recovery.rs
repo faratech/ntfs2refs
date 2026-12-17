@@ -192,12 +192,11 @@ impl BoundJournalObservation<'_> {
         let forward = direction == PagedRecoveryDirection::Resume;
         let mut buffers = Buffers::new();
         let shown_recovery = n2r_win32::progress::activity(
-            "Writing ReFS in place again",
+            replay_label(forward),
             n2r_win32::progress::Unit::Ranges,
-            Some((u64::from(ticket.range_count)) as u64),
+            Some(u64::from(ticket.range_count)),
         );
         for ordinal in 0..u64::from(ticket.range_count) {
-            shown_recovery.set(ordinal as u64);
             let row = {
                 let mut view = writer.journal_read_view()?;
                 partition_record(&policy, &mut view, format, ticket, ordinal)?
@@ -215,6 +214,9 @@ impl BoundJournalObservation<'_> {
                 forward,
                 &mut buffers,
             )?;
+            if delayed == 0 {
+                shown_recovery.advance(1);
+            }
         }
         writer
             .sync_all()
@@ -238,10 +240,12 @@ impl BoundJournalObservation<'_> {
                 forward,
                 &mut buffers,
             )?;
+            shown_recovery.advance(1);
         }
         writer
             .sync_all()
             .context("prepared recovery discovery-last flush/readback")?;
+        drop(shown_recovery);
         let native_bytes_written = writer.native_bytes_written();
         if forward {
             writer.finish_new(events)?;

@@ -25,3 +25,34 @@ function Get-SeededSoakPlan([int]$Seed, [string]$Profile, [int]$TargetClusterByt
         verify = $verify; hold_at = $hold; end_after_seconds = $endAfter
     }
 }
+
+# Decide whether the fixture can be listed before starting the converter.
+# Once Windows has created WPSettings.dat, only a populated file qualifies.
+# An empty file is distinct from a Windows image that never creates one.
+function Get-SoakBaselineState {
+    param([string[]]$Rows, [bool]$HasJunction, [double]$Elapsed, [double]$Mounted,
+        [int]$Mounts, [bool]$SeenSettings, $Previous, [bool]$FinalCapture)
+    $records = @($Rows | ForEach-Object { ConvertFrom-Json -InputObject $_ -AsHashtable })
+    $settings = @($records | Where-Object { $_['path'] -eq '\System Volume Information\WPSettings.dat' })
+    if ($settings.Count -gt 1) { throw 'Duplicate WPSettings.dat entries in the baseline' }
+    $seen = $SeenSettings -or $settings.Count -eq 1
+    $bytes = if ($settings.Count -eq 1) { $settings[0]['bytes'] }
+    $populated = $bytes -is [long] -and $bytes -gt 0 -and $settings[0]['directory'] -eq $false
+    $junctionReady = !$HasJunction -or [bool]($records | Where-Object {
+        $_['path'] -eq '\System Volume Information\MountPointManagerRemoteDatabase'
+    })
+    $unavailable = !$seen -and $Elapsed -ge 45 -and $Mounts -ge 2
+    $initialized = ($populated -or $unavailable) -and $junctionReady
+    $current = ($Rows | Sort-Object -CaseSensitive) -join "`n"
+    # A remount interrupts pending service work. Leave a longer uninterrupted
+    # interval for a file that Windows has begun writing. Never populate it
+    # here. A slow first good capture still needs an independent second one.
+    $retryAfter = if ($seen -and !$populated) { 60 } else { 20 }
+    $action = if ($initialized -and $null -ne $Previous -and $current -ceq $Previous) { 'ready' }
+        elseif ($FinalCapture) { 'timeout' }
+        elseif ($Elapsed -ge 150) { if ($initialized) { 'confirm' } else { 'timeout' } }
+        elseif (!$initialized -and $Mounted -ge $retryAfter) { 'remount' }
+        else { 'wait' }
+    @{ action=$action; seen=$seen; bytes=$bytes; initialized=$initialized
+        junction_ready=$junctionReady; current=$current }
+}

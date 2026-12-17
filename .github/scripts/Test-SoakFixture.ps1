@@ -1,0 +1,165 @@
+#Requires -Version 7.2
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. "$PSScriptRoot/SoakFixture.ps1"
+
+# No real worker is launched or stopped in these tests.
+foreach ($state in 'exited', 'hold', 'timeout', 'read-error', 'exit-race', 'denied', 'still-running') {
+    $process = [pscustomobject]@{
+        Id = 42; HasExited = ($state -eq 'exited'); ExitCode = 7
+        state = $state; stopped = $false; waited = $false
+    }
+    $process | Add-Member ScriptMethod Kill {
+        param($tree)
+        if (!$tree) { throw 'Expected to stop the entire test process tree' }
+        $this.stopped = $true
+        if ($this.state -eq 'denied') { throw 'Cannot stop the process' }
+        if ($this.state -eq 'exit-race') { $this.HasExited = $true; throw 'Already exited' }
+    }
+    $process | Add-Member ScriptMethod WaitForExit {
+        param($milliseconds)
+        if ($milliseconds -le 0) { throw 'A bounded wait is required' }
+        $this.waited = $true
+        $this.HasExited = $this.state -ne 'still-running'
+        $this.HasExited
+    }
+    $worker = @{ directory = 'test-records'; process = $process }
+    $message = $null
+    $code = $null
+    try {
+        try {
+            if ($state -in 'timeout', 'read-error') { throw $state }
+        } finally { $code = Complete-SoakWorker $worker }
+    } catch { $message = $_.Exception.Message }
+    $blocked = $false
+    try { Assert-SoakWorkerStopped $worker } catch { $blocked = $_.Exception.Message -match 'exit is unconfirmed' }
+    if ($state -in 'denied', 'still-running') {
+        if (!$blocked -or $worker.process -ne $process -or $message -notmatch 'worker 42 for test-records') {
+            throw "Lost the process or permitted cleanup without exit after $state"
+        }
+    } elseif ($blocked -or $worker.process -or $code -ne 7 -or $process.stopped -ne ($state -ne 'exited') -or
+        $process.waited -ne $process.stopped -or ($state -in 'timeout', 'read-error' -and $message -ne $state) -or
+        ($state -notin 'timeout', 'read-error' -and $message)) {
+        throw "Unexpected completion of $state worker. $message"
+    }
+}
+
+# Simulate a delayed Disk warning. The first query sees a filter error,
+# the second sees both events. Only one copy of each XML record survives.
+& {
+    . "$PSScriptRoot/HostedRoundResult.ps1"
+    . "$PSScriptRoot/SoakFixture.ps1"
+    $observed = @{ calls = 0; waited = $false; fail = $false; xml = @() }
+    $start = (Get-Date).AddMinutes(-1)
+    $phases = @(@{ name = 'cleanup and detach'; at = $start })
+    $target = @{ image = 'fixture.vhdx'; aliases = @(); other_aliases = @() }
+    function Start-Sleep($Seconds) { $observed.waited = $Seconds -gt 0 }
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable)
+        if ($FilterHashtable.StartTime -ne $start -or $FilterHashtable.LogName -ne 'System') { throw 'Incorrect event scope' }
+        $observed.calls++
+        if ($observed.calls -eq 2 -and $observed.fail) { throw 'Late query failed' }
+        foreach ($id in 3, 51) {
+            if ($id -eq 51 -and !$observed.waited) { continue }
+            $event = [pscustomobject]@{ Id = $id; RecordId = 900 + $id; Level = 3; TimeCreated = $start.AddSeconds(1)
+                ProviderName = if ($id -eq 3) { 'Microsoft-Windows-FilterManager' } else { 'disk' } }
+            $event | Add-Member ScriptMethod ToXml {
+                "<Event><EventData><Data>\Device\Harddisk5\DR25</Data><Data>$($this.RecordId)</Data></EventData></Event>"
+            }
+            $event
+        }
+    }
+    function Set-Content {
+        [CmdletBinding()]param($LiteralPath, [Parameter(ValueFromPipeline)]$Value)
+        process { $observed.xml += $Value }
+    }
+    foreach ($fail in $false, $true) {
+        $observed = @{ calls = 0; waited = $false; fail = $fail; xml = @() }
+        $row = @{ event_observation = @{ target = $target; reads = 0; error = $null; completed = $false } }
+        Save-SoakEvents $start $phases $row $PSScriptRoot
+        $expected = if ($fail) { 1 } else { 2 }
+        if ($observed.calls -ne 2 -or !$observed.waited -or $observed.xml.Count -ne $expected -or
+            $row.events.Count -ne $expected -or $row.event_observation.completed -eq $fail -or
+            [bool]$row.event_observation.error -ne $fail -or $row.event_observation.reads -ne $expected -or
+            $row.events[0].storage_device -cne '\Device\Harddisk5\DR25' -or
+            (!$fail -and ($row.events[1].id -ne 51 -or !$row.events[1].time_utc))) {
+            throw 'The delayed log read must preserve distinct events and fail closed on a query error'
+        }
+    }
+}
+
+# Fixture-only stand-ins. A changed volume or disk must prevent writes,
+# and the image must stay attached until the original volume disappears.
+& {
+    . "$PSScriptRoot/SoakFixture.ps1"
+    function Get-Item {
+        [CmdletBinding()]param($LiteralPath)
+        [pscustomobject]@{ PSIsContainer = $false; FullName = $LiteralPath; Extension = '.vhdx'; Attributes = 0; Directory = @{ Attributes = 0 } }
+    }
+    function Get-DiskImage {
+        [CmdletBinding()]param($ImagePath)
+        [pscustomobject]@{ Attached = !$state.removed }
+    }
+    function Get-Disk {
+        [CmdletBinding()]param([Parameter(ValueFromPipeline)]$InputObject)
+        process {
+            if (!$InputObject) { [pscustomobject]@{ Number = 0; UniqueId = 'host' } }
+            if (!$state.removed -or $state.problem -eq 'still-present') { $disk }
+        }
+    }
+    function Get-Partition {
+        [CmdletBinding()]param($DriveLetter)
+        [pscustomobject]@{ Guid = $target.partition_guid; DiskNumber = 5; IsReadOnly = $false }
+    }
+    function Get-Volume {
+        [CmdletBinding()]param($Partition)
+        if (!$Partition) { [pscustomobject]@{ DriveLetter = 'C'; UniqueId = 'os' } }
+        if ($Partition -or !$disk.IsOffline -or !$state.waited) {
+            $id = if ($state.problem -eq 'volume') { 'different' } else { 'volume' }
+            [pscustomobject]@{ DriveLetter = 'fixture'; FileSystem = 'ReFS'; UniqueId = $id }
+        }
+    }
+    function Write-VolumeCache {
+        [CmdletBinding()]param($InputObject)
+        $state.order += 'flush'
+        if ($state.problem -eq 'replaced') { $disk.UniqueId = 'replaced' }
+    }
+    function Remove-PartitionAccessPath {
+        [CmdletBinding()]param($InputObject, $AccessPath)
+        $state.order += 'unmount'
+    }
+    function Set-Disk {
+        [CmdletBinding()]param($InputObject, $IsOffline)
+        $state.order += 'offline'
+        $disk.IsOffline = $IsOffline
+    }
+    function Start-Sleep($Milliseconds) { $state.waited = $true }
+    function Dismount-DiskImage {
+        [CmdletBinding()]param($ImagePath)
+        if (!$state.waited -or !$disk.IsOffline) { throw 'Detached early' }
+        $state.order += 'detach'
+        $state.removed = $true
+    }
+    function Test-Path($LiteralPath, $PathType) { $true }
+    foreach ($name in 'Get-DiskImage','Get-Disk','Get-Partition','Get-Volume','Write-VolumeCache','Set-Disk','Remove-PartitionAccessPath','Dismount-DiskImage') {
+        if ((Get-Command $name).CommandType -ne 'Function') { throw "Missing storage stand-in for $name" }
+    }
+    foreach ($problem in '', 'volume', 'replaced', 'still-present', 'physical') {
+        $state = @{ order = @(); removed = $false; problem = $problem; waited = $false }
+        $disk = [pscustomobject]@{ Number = 5; UniqueId = 'disk'; IsOffline = $false; IsReadOnly = $false
+            IsBoot = $false; IsSystem = $false; PartitionStyle = 'GPT'; BusType = 'File Backed Virtual' }
+        if ($problem -eq 'physical') { $disk.BusType = 'SAS' }
+        $target = @{ image = 'fixture.vhdx'; disk_id = 'disk'; disk_number = 5; partition_guid = [guid]::NewGuid().ToString(); volume_id = 'volume' }
+        $obs = @{ target = $target; detach = $null }
+        $failure = $null
+        try { Dismount-SoakFixture $obs 'fixture' } catch { $failure = $_.Exception.Message }
+        if ([bool]$failure -ne [bool]$problem -or ($failure -and $obs.detach -and $obs.detach.verified_detached) -or
+            ($problem -in 'physical', 'volume' -and $state.order.Count) -or
+            ($problem -eq 'replaced' -and ($state.order -join ',') -ne 'flush') -or
+            ($problem -in '', 'still-present' -and ($state.order -join ',') -ne 'flush,unmount,offline,detach') -or
+            (!$problem -and (!$obs.detach.verified_detached -or !$obs.detach.volumes_absent -or !$obs.detach.cache_flushed -or
+                $obs.detach.other_disk_numbers.Count -ne 1 -or $obs.detach.other_disk_numbers[0] -ne 0))) {
+            throw "Unexpected cleanup result with '$problem'. $failure"
+        }
+    }
+}

@@ -29,7 +29,11 @@ param(
     [string]$WorkDirectory = "$env:TEMP\n2r-use",
     # Each step and each file it is about to change is written here before
     # it is done, through to the disk: if Windows goes down, this says where.
-    [string]$ProgressFile
+    [string]$ProgressFile,
+    # Only the shared data fixture has a second writable test volume.
+    [string]$WritableSiblingGuid = '',
+    # Present only for a lab VHD or VHDX created inside the guest.
+    [Collections.IDictionary]$FixtureImage
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $drive = $Root.TrimEnd('\')
@@ -64,8 +68,43 @@ function Step([string]$name, [scriptblock]$body) {
         started_utc = $begin.ToString('o'); finished_utc = [datetime]::UtcNow.ToString('o')
     })
 }
+function Assert-UseDisk($expected, $current, $round) {
+    if ([string]::IsNullOrWhiteSpace($expected.UniqueId) -or $expected.Number -ne $current.Number -or
+        $expected.UniqueId -cne $current.UniqueId -or $current.IsBoot -or $current.IsSystem) {
+        throw "remount $round cannot identify the test disk $($expected.Number)"
+    }
+}
+
+# Only the disposable image named by the data harness can use this lock.
+# Offlining a mounted ReFS volume repeatedly left the provider unable to
+# remove the device cleanly even after Windows stopped listing the volume.
+function Assert-UseImage($fixture, $disk, $part, $round) {
+    $image = Get-Item -LiteralPath $fixture.image -ErrorAction Stop
+    if ($image.PSIsContainer -or $image.Directory.FullName -ine 'S:\datalab' -or $image.Extension -notin '.vhd','.vhdx' -or
+        $image.FullName -ine $fixture.image -or (($image.Attributes -bor $image.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "remount $round requires the original lab image $($fixture.image)"
+    }
+    $attachment = Get-DiskImage -ImagePath $image.FullName -ErrorAction Stop
+    if (!$attachment.Attached) { throw "remount $round lost the attachment of $($fixture.image)" }
+    $bound = @($attachment | Get-Disk -ErrorAction Stop)
+    if ($bound.Count -ne 1 -or $bound[0].BusType -ne 'File Backed Virtual' -or $bound[0].IsReadOnly -or
+        $fixture.style -notin 'gpt','mbr' -or $disk.Number -ne $fixture.disk -or
+        $bound[0].IsOffline -or $bound[0].UniqueId -cne $fixture.id -or $part.DiskNumber -ne $disk.Number -or
+        $part.PartitionNumber -ne $fixture.partition -or $part.Offset -ne $fixture.offset -or
+        $part.IsReadOnly -or $part.IsBoot -or $part.IsSystem -or $bound[0].PartitionStyle -ine $fixture.style -or
+        ($fixture.style -eq 'gpt' -and ([guid]$fixture.guid -eq [guid]::Empty -or [guid]$part.Guid -ne [guid]$fixture.guid)) -or
+        ($fixture.style -eq 'mbr' -and (!$fixture.signature -or $bound[0].Signature -ne $fixture.signature))) {
+        throw "remount $round cannot bind disk $($disk.Number) partition $($part.PartitionNumber) to $($fixture.image)"
+    }
+    Assert-UseDisk $disk $bound[0] $round
+}
+
 $volume = Get-Volume -DriveLetter $letter
 if ($volume.FileSystem -ne 'ReFS') { throw "$drive is $($volume.FileSystem), not ReFS" }
+if ($FixtureImage) {
+    $testPart = Get-Partition -DriveLetter $letter -ErrorAction Stop
+    Assert-UseImage $FixtureImage (Get-Disk -Number $testPart.DiskNumber -ErrorAction Stop) $testPart 'before use'
+}
 $null = New-Item -ItemType Directory -Path $WorkDirectory -Force
 
 # What was on the volume before this script touched it: a sample of files
@@ -203,14 +242,114 @@ Step 'consistency scan' {
     if (-not $ran) { throw 'skipped: this Windows offers no consistency scan for the volume' }
     $ran -join '; '
 }
+function Assert-UsePartition($expected, $current, $round) {
+    if ($expected.DiskNumber -ne $current.DiskNumber -or $expected.PartitionNumber -ne $current.PartitionNumber -or
+        $expected.Guid -ne $current.Guid -or $expected.Offset -ne $current.Offset -or $expected.Size -ne $current.Size) {
+        throw "remount $round changed disk $($expected.DiskNumber) partition $($expected.PartitionNumber)"
+    }
+}
+function Sync-UseVolumes($part, $expected, [string]$peerGuid, $round) {
+    $primary = $part | Get-Volume -ErrorAction Stop
+    if ($part.IsReadOnly -or $part.IsSystem -or $part.IsBoot -or !$expected.UniqueId -or
+        $primary.UniqueId -ine $expected.UniqueId -or $primary.FileSystem -ne 'ReFS') {
+        throw "remount $round cannot flush the expected writable ReFS partition $($part.Guid)"
+    }
+    if ($peerGuid) {
+        $peer = Get-Partition -DriveLetter W -ErrorAction Stop
+        $other = $peer | Get-Volume -ErrorAction Stop
+        if ($peer.DiskNumber -ne $part.DiskNumber -or $peer.PartitionNumber -eq $part.PartitionNumber -or
+            [guid]$peerGuid -eq [guid]::Empty -or [guid]$peer.Guid -ne [guid]$peerGuid -or
+            $peer.IsReadOnly -or $peer.IsSystem -or $peer.IsBoot -or
+            $other.FileSystem -ne 'NTFS' -or $other.FileSystemLabel -ne 'SIBLING-A') {
+            throw "remount $round cannot flush the expected NTFS sibling $peerGuid on W:"
+        }
+        Write-VolumeCache -InputObject $other -ErrorAction Stop
+    }
+    Write-VolumeCache -InputObject $primary -ErrorAction Stop
+}
+function Set-UseDiskOffline($disk, $part, $volume, $fixture, $transition) {
+    try {
+        if ($fixture) {
+            Assert-UseImage $fixture $disk $part $transition.round
+            Set-LockedFixtureOffline $disk $part $volume $transition
+        } else {
+            $transition.started_utc = [datetime]::UtcNow.ToString('o')
+            Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop
+        }
+    } catch {
+        throw "remount $($transition.round) on disk $($disk.Number) partition $($part.PartitionNumber), $($volume.Path): $($_.Exception.GetBaseException().Message)"
+    }
+}
+
+function Test-PlannedReFSRemoval($record, [string]$drive, $mounts) {
+    # The System log includes all volumes. A missing device is expected
+    # only while this test takes its own partition offline and back.
+    if ($record.ProviderName -ne 'Microsoft-Windows-ReFS' -or $record.Id -ne 135 -or $drive -notmatch '^[A-Z]:$') { return $false }
+    try {
+        $data = ([xml]$record.ToXml()).Event.EventData.Data
+        $volume = @($data | Where-Object { $_.GetAttribute('Name') -ceq 'VolumeId' })
+        $reason = @($data | Where-Object { $_.GetAttribute('Name') -ceq 'FailureReason' })
+        if ($volume.Count -ne 1 -or $volume[0].InnerText -ne $drive -or
+            $reason.Count -ne 1 -or $reason[0].InnerText -ne '0xc000000e') { return $false }
+        $when = $record.TimeCreated.ToUniversalTime()
+        $matchesFound = 0
+        foreach ($cycle in $mounts) {
+            if (!$cycle.started_utc -or !$cycle.offline_utc -or !$cycle.online_utc) { return $false }
+            $start = ([datetimeoffset]$cycle.started_utc).UtcDateTime
+            $offline = ([datetimeoffset]$cycle.offline_utc).UtcDateTime
+            $end = ([datetimeoffset]$cycle.online_utc).UtcDateTime
+            if ($start -gt $offline -or $offline -gt $end) { return $false }
+            if ($when -ge $start -and $when -le $end) { $matchesFound++ }
+        }
+        return $matchesFound -eq 1
+    } catch { return $false }
+}
+$mounts = New-Object System.Collections.Generic.List[object]
 Step 'mount again' {
-    $number = (Get-Partition -DriveLetter $letter).DiskNumber
+    $part = Get-Partition -DriveLetter $letter
+    $number = $part.DiskNumber
+    $original = Get-Disk -Number $number
     foreach ($round in 1..$Remounts) {
-        Set-Disk -Number $number -IsOffline $true; Set-Disk -Number $number -IsOffline $false
+        $disk = Get-Disk -Number $number
+        Assert-UseDisk $original $disk $round
+        $currentPart = Get-Partition -DriveLetter $letter -ErrorAction Stop
+        Assert-UsePartition $part $currentPart $round
+        if ($disk.IsOffline) { throw "disk $number was already offline before remount $round" }
+        # Finish pending writes before requesting removal. Errors during
+        # this flush precede the deliberate offline window and stay fatal.
+        Sync-UseVolumes $currentPart $volume $WritableSiblingGuid $round
+        $transition = [ordered]@{ round=$round; disk=$number; partition=$part.PartitionNumber; guid=$part.Guid
+            flushed_utc=[datetime]::UtcNow.ToString('o'); flushed_sibling=$WritableSiblingGuid
+            locked_and_dismounted=$false; started_utc=$null; offline_utc=$null; online_utc=$null }
+        $mounts.Add($transition)
+        Set-UseDiskOffline $disk $currentPart $volume $FixtureImage $transition
+        try {
+            # A returned Set-Disk alone cannot show that the drive disappeared.
+            # Check the mount namespace without opening the volume mid-transition.
+            $limit = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                $current = Get-Disk -Number $number
+                Assert-UseDisk $original $current $round
+                if ($current.IsOffline -and "$drive\" -notin [IO.Directory]::GetLogicalDrives()) { break }
+                if ($limit.Elapsed.TotalSeconds -ge 60) { throw "remount $round never observed disk $number offline and $drive absent" }
+                Start-Sleep -Milliseconds 100
+            }
+            $transition.offline_utc = [datetime]::UtcNow.ToString('o')
+        } finally {
+            $held = Get-Disk -Number $number
+            Assert-UseDisk $original $held $round
+            if ($held.IsOffline) { Set-Disk -InputObject $held -IsOffline $false }
+            else { throw "disk $number returned online unexpectedly during remount $round" }
+        }
         $deadline = (Get-Date).AddSeconds(60)
         do { Start-Sleep -Milliseconds 500; $v = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue } until (($v -and $v.FileSystem -eq 'ReFS') -or (Get-Date) -gt $deadline)
         if (-not $v -or $v.FileSystem -ne 'ReFS') { throw "after remount $round the volume is not ReFS" }
         if ("$($v.HealthStatus)" -ne 'Healthy') { throw "after remount $round the volume is $($v.HealthStatus)" }
+        $back = Get-Disk -Number $number
+        Assert-UseDisk $original $back $round
+        Assert-UsePartition $part (Get-Partition -DriveLetter $letter) $round
+        if ($back.IsOffline -or $v.UniqueId -ne $volume.UniqueId) { throw "after remount $round disk $number did not return the original $drive volume" }
+        $transition.online_utc = [datetime]::UtcNow.ToString('o')
         foreach ($path in @($made.Keys | Sort-Object | Select-Object -First 40)) { if ((Hash $path) -ne $made[$path]) { throw "after remount $round a new file reads differently: $path" } }
     }
     "taken offline and brought back $Remounts times; Healthy each time"
@@ -220,21 +359,32 @@ Step 'converted files are as they were left' {
     foreach ($path in $digests.Keys) { if ((Hash $path) -ne $digests[$path]) { throw "a converted file reads differently at the end: $path" }; $checked++ }
     "$checked converted files read again"
 }
+$storageEvents = New-Object System.Collections.Generic.List[object]
 Step 'ReFS events' {
     try {
         $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $started } -ErrorAction Stop |
-            Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk' -and ($_.Level -le 3 -or $_.Id -in 131, 134) })
+            Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk' -and ($_.Level -le 3 -or $_.Id -in 131, 134, 135) })
     } catch {
         if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
         $events = @()
     }
-    # Taking a disk offline while its ReFS volume is mounted makes ReFS log
-    # event 135 ("unable to mount it ... a device which does not exist"): the
-    # 'mount again' step does that on purpose, and a volume Windows formatted
-    # itself logs the same (the control run shows it). Anything else is an error.
-    $offline = @($events | Where-Object { $_.ProviderName -match 'ReFS' -and $_.Id -eq 135 -and $_.Message -match 'device which does not exist' })
-    $serious = @($events | Where-Object { $_.ProviderName -match 'ReFS' -and ($_.Level -le 2 -or $_.Id -in 131, 134) -and $_ -notin $offline })
-    if ($serious) { throw "ReFS logged $($serious.Count) error(s): $($serious[0].Id) $((($serious[0].Message -split "`n")[0]).Trim())" }
-    "no ReFS error; $($offline.Count) of event 135 from taking the disk offline; $($events.Count - $offline.Count) storage warning(s) or error(s) of other providers"
+    # Keep exactly what this step judged. A later event query can span
+    # different records and might not be available after a guest reset.
+    $offline = @(foreach ($event in $events) {
+        $planned = Test-PlannedReFSRemoval $event $drive $mounts
+        $storageEvents.Add([ordered]@{
+            provider=$event.ProviderName; id=$event.Id; level=$event.Level; record=$event.RecordId
+            time_utc=$event.TimeCreated.ToUniversalTime().ToString('o')
+            planned_removal=$planned; xml=$event.ToXml()
+        })
+        if ($planned) { $event }
+    })
+    $serious = @($events | Where-Object { $_.ProviderName -match 'ReFS' -and ($_.Level -le 2 -or $_.Id -in 131, 134, 135) -and $_ -notin $offline })
+    if ($serious) {
+        $first = $serious[0]
+        throw "ReFS logged $($serious.Count) error(s) during use of $drive, event $($first.Id) at $($first.TimeCreated.ToUniversalTime().ToString('o')). $($first.Message)"
+    }
+    "no ReFS error; $($offline.Count) of event 135 from taking the disk offline; $($events.Count - $offline.Count) other storage warning(s) or error(s)"
 }
-[pscustomobject]@{ root = $drive; file_system = $volume.FileSystem; passed = -not ($steps | Where-Object { $_.ok -eq $false }); steps = $steps } | ConvertTo-Json -Depth 4 -Compress
+[pscustomobject]@{ root = $drive; file_system = $volume.FileSystem; passed = -not ($steps | Where-Object { $_.ok -eq $false })
+    steps = $steps; mounts = $mounts; storage_events = $storageEvents } | ConvertTo-Json -Depth 4 -Compress

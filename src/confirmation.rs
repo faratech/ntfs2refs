@@ -29,7 +29,10 @@ pub(crate) fn answer() -> io::Result<bool> {
     }
     io::stdout().flush()?;
     let mut answer = String::new();
-    io::stdin().lock().take(65).read_line(&mut answer)?;
+    {
+        let _waiting = n2r_win32::perf::scope(n2r_win32::perf::Point::UserInput);
+        io::stdin().lock().take(65).read_line(&mut answer)?;
+    }
     Ok(affirmative(&answer))
 }
 

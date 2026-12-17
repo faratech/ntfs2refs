@@ -2954,6 +2954,50 @@ impl ResourceSourceContext {
         );
         Ok(())
     }
+    /// Check the live target against this exact frozen source. Both drive
+    /// preparation and independent images need these facts. This function
+    /// cannot create an activation ticket.
+    pub(crate) fn require_target_observation(
+        &self,
+        target: &crate::general_composite_target::paged::ProtectedPagedTargetSelection,
+        expected: &crate::shadow_tree::PagedExpectedTree,
+    ) -> Result<()> {
+        let arena = self
+            .arena
+            .as_ref()
+            .context("target observation lacks the source arena")?;
+        expected.require_resource_owner(self.admission)?;
+        expected.require_rebind_source(self.source_owner_identity())?;
+        expected.require_shared_memory(arena)?;
+        let scope = target.scope();
+        let native = target.native();
+        // The opaque native observation can be issued only by the complete
+        // same-tree metadata/namespace/security/time/map validator. Residual
+        // contents and the source-backed required selection close its payload
+        // obligation; no free-space or whole-image equality is inferred.
+        ensure!(
+            scope.matches_source_owner(self.source_owner_identity())
+                && scope.pair().source == *self.source.binding()
+                && scope.source_inspection_sha256() == self.inspection_sha
+                && scope.expected_tree_sha256() == expected.semantic_sha256()
+                && target.captured().is_for_scope(scope)
+                && native.report().pair() == scope.pair()
+                && native.before() == native.after()
+                && native.before().disk_attributes == 3
+                && native.observed_readonly().disk_attributes == 2
+                && native.report().residual_contents_verified()
+                && native.report().paged_residuals().is_some()
+                && native.report().native().retained_rows_ram_accounted()
+                && native.report().native().resource_profile
+                    == Some(n2r_win32::attestation::ResourceProfile::ResourceBoundedV4(
+                        Some(self.admission)
+                    ))
+                && native.report().native().objects.len() == expected.len(),
+            "actual target preservation does not close this original source's obligations"
+        );
+        scope.revalidate()
+    }
+
     /// Close the deferred target/resource obligations against real owners,
     /// instead of rewriting the diagnostic assessment's false gate flags.
     /// The resulting one-shot proof is usable only with this same frozen
@@ -2986,36 +3030,8 @@ impl ResourceSourceContext {
             "source admission and exhaustive prepared closure differ"
         );
         closure.revalidate()?;
-        expected.require_resource_owner(self.admission)?;
-        expected.require_rebind_source(self.source_owner_identity())?;
-        expected.require_shared_memory(arena)?;
+        self.require_target_observation(target, expected)?;
         let scope = target.scope();
-        let native = target.native();
-        // The opaque native observation can be issued only by the complete
-        // same-tree metadata/namespace/security/time/map validator. Residual
-        // contents and the source-backed required selection close its payload
-        // obligation; no free-space or whole-image equality is inferred.
-        ensure!(
-            scope.matches_source_owner(self.source_owner_identity())
-                && scope.pair().source == *self.source.binding()
-                && scope.source_inspection_sha256() == self.inspection_sha
-                && scope.expected_tree_sha256() == expected.semantic_sha256()
-                && target.captured().is_for_scope(scope)
-                && native.report().pair() == scope.pair()
-                && native.before() == native.after()
-                && native.before().disk_attributes == 3
-                && native.observed_readonly().disk_attributes == 2
-                && native.report().residual_contents_verified()
-                && native.report().paged_residuals().is_some()
-                && native.report().native().retained_rows_ram_accounted()
-                && native.report().native().resource_profile
-                    == Some(n2r_win32::attestation::ResourceProfile::ResourceBoundedV4(
-                        Some(self.admission)
-                    ))
-                && native.report().native().objects.len() == expected.len(),
-            "actual target preservation does not close this original source's obligations"
-        );
-        scope.revalidate()?;
         let source = self
             .source_seal
             .as_ref()

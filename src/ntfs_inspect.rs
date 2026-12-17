@@ -3293,6 +3293,7 @@ impl PlainStreamRangeSession {
             stream_name_utf16,
             max_bytes,
             false,
+            None,
         )
     }
 
@@ -3311,17 +3312,19 @@ impl PlainStreamRangeSession {
             stream_name_utf16,
             max_bytes,
             true,
+            None,
         )
     }
 
     #[cfg(windows)]
-    fn open_domain_policy<R: Read + Seek>(
+    pub(crate) fn open_domain_policy<R: Read + Seek>(
         reader: &mut R,
         raw: &PagedInspection,
         record_number: u64,
         stream_name_utf16: &[u16],
         max_bytes: u64,
         allow_sparse: bool,
+        held: Option<&paged_inspection::PayloadRecord<'_>>,
     ) -> Result<Self> {
         ensure!(
             stream_name_utf16.len() <= 255,
@@ -3334,6 +3337,7 @@ impl PlainStreamRangeSession {
             stream_name_utf16,
             max_bytes,
             allow_sparse,
+            held,
         )?;
         let compression = compression_reader(&owned.0, &raw.header().geometry)?;
         let (attribute, expected, ram, assembly_ram) = owned;
@@ -3695,6 +3699,7 @@ impl PlainStreamRangeSession {
             &self.stream_name_utf16,
             self.stream_length(),
             self.allow_sparse,
+            None,
         )?;
         ensure!(
             after.1 == self.expected

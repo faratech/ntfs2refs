@@ -88,8 +88,12 @@ impl ConsoleProgress {
             }
             state
                 .recent_rate
-                .filter(|rate| rate.is_finite() && *rate > 0.0)
-                .map(|rate| ((total - update.completed) as f64 / rate).ceil() as u64)
+                .and_then(|rate| {
+                    update
+                        .unit
+                        .seconds_left_at_rate(update.completed, total, rate)
+                })
+                .map(|seconds| seconds.ceil() as u64)
         });
         let display = Display {
             kind: "conversion-progress-v1",

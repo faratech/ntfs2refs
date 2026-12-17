@@ -684,7 +684,7 @@ impl PrivateTree {
             ));
         }
         let backing_guard = self.backing_guard.clone();
-        self.files.for_each_mut(|_, file| {
+        self.files.for_each_prefix_mut(|_, file| {
             let prefix = crate::target_cluster::floor(file.logical_length());
             if prefix > 0 && !file.revalidate_recovered_prefix(prefix)? {
                 if let Some(guard) = &backing_guard {
@@ -1613,7 +1613,7 @@ impl PrivateTree {
         let _working = self
             .memory
             .as_ref()
-            .map(|m| m.materialization(bytes.len(), 0))
+            .map(|m| m.materialization(bytes.len(), components, name))
             .transpose()?;
         let key = StreamKey::named(object_index, name);
         self.require_source_excluded()?;
@@ -1640,7 +1640,9 @@ impl PrivateTree {
                     );
                     m.working(
                         (count as u64)
-                            .checked_mul(1024)
+                            // The per-island JSON proof and its copy in
+                            // the combined sparse write receipt.
+                            .checked_mul(4096)
                             .ok_or_else(|| invalid("private island RAM overflow"))?,
                     )
                 })
@@ -2874,16 +2876,19 @@ fn allocate_domain_with_memory(
     let mut system_directory_indices = Vec::new();
     // Directories and ordinary files made ahead (`parallel`), taken here in
     // index order. Off without a payer, or switched off.
-    let create_payer = memory
-        .as_ref()
-        .map(|m| m.payer())
-        .zip(parallel::create_helpers());
-    let mut ahead = parallel::Ahead::default();
     (|| -> io::Result<()> {
+        // Only this loop's object workspaces compete with pending creates.
+        // A sort or scan that has already finished can have required much
+        // more than any one row here. Start after the tree-wide reservations.
+        let create = memory
+            .as_ref()
+            .zip(parallel::create_helpers())
+            .map(|(owner, helpers)| (owner, helpers, owner.payer().begin_batching_pass(0)));
+        let mut ahead = parallel::Ahead::default();
         for index in 0..input.len() {
             failing_object.set(index);
             allocation_progress(1, index as u64);
-            if let Some((payer, helpers)) = &create_payer
+            if let Some((owner, helpers, pass)) = &create
                 && ahead.wants_look_at(index)
             {
                 ahead = parallel::look_ahead(
@@ -2891,7 +2896,8 @@ fn allocate_domain_with_memory(
                     input,
                     &root,
                     pair.shadow.identity.partition_bytes,
-                    payer.as_ref(),
+                    owner,
+                    pass,
                     *helpers,
                     files.round_limit(),
                     |at| {

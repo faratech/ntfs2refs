@@ -2059,6 +2059,18 @@ fn observe_and_select_scoped(
             == 0,
         "in-place omission escapes actual required selection"
     );
+    // These are coverages of checked interval sets. The allocation,
+    // anchors and raw reads can overlap. Only the union is additive with
+    // respect to the in-place and comparison partitions.
+    n2r_win32::perf::print_line(&format!(
+        "capture-selection: partition_bytes={image} allocated_bytes={} anchor_bytes={} raw_read_coverage_bytes={} required_bytes={} in_place_bytes={} compare_bytes={}",
+        closing_allocation.bytes,
+        closing_anchors.bytes,
+        closing_reads.bytes,
+        required.bytes,
+        in_place.bytes,
+        compared.bytes,
+    ));
     // Charge the small Arc control block, both live Arc values and the token
     // before allocation. Its identity never enters a serialized receipt.
     let identity_ram = scratch.lease_ram(128)?;

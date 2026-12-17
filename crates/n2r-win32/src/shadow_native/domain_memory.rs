@@ -191,10 +191,9 @@ pub(super) fn expected_vector_bytes(
     objects: usize,
     pair: &GeneralSourceShadowBinding,
 ) -> io::Result<u64> {
-    let mut bytes = mul(
-        objects as u64,
-        2 * (mem::size_of::<Option<String>>() as u64 + 64),
-    )?;
+    // The vector is allocated to its checked final length. Digests are
+    // stored inline, so no per-stream string or vector growth is retained.
+    let mut bytes = mul(objects as u64, mem::size_of::<LayoutDigest>() as u64)?;
     for binding in [&pair.source, &pair.shadow] {
         bytes = add(
             bytes,

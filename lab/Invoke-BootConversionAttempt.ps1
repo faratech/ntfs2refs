@@ -93,12 +93,10 @@ param(
     # such a cut leaves, made by hand once the converter's process has ended.
     # Recovery has to settle the marker before it can read the journal, and
     # has to say that it did. With -InterruptAt apply-handoff-durable (a run
-    # with --verify thorough, whose apply step writes the handoff with the
-    # disk offline and writable) the whole marker is there and is torn; with
-    # -InterruptAt verify-passed (--verify fast, the default, whose finalizer
-    # writes the handoff after the verification with the disk sealed offline
-    # and read-only) it is not written yet, and the torn image of the marker
-    # that would be written next is made from the apply intent beside it.
+    # using the legacy thorough protocol) the whole marker is already there.
+    # At -InterruptAt verify-passed new runs in both modes still have the
+    # disk sealed offline and read-only. The finalizer writes the handoff
+    # next, so the test constructs that marker from the adjacent apply intent.
     [ValidateSet('handoff')][string]$TearMarker,
     # The converter's --verify: fast (its default) or thorough. Not with
     # -RecoverFrom: a recovery takes the mode its run recorded.
@@ -129,6 +127,8 @@ param(
     [string]$VmId = '8f7fc646-8c9f-41d0-b65a-ecfadccfc36a'
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+. "$PSScriptRoot/WindowsAcceptance.ps1"
+. "$PSScriptRoot/BootObservation.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
 if ($NoInstallMedia -and $Acceptance) { throw '-Acceptance requires installation media' }
@@ -404,6 +404,48 @@ function Save-Verdict {
     $script:verdict | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $case 'verdict.json') -Encoding UTF8
 }
 function Get-LabVm { Get-VM -Id $vmId }
+
+function Clear-LabInstallationMedia($Checkpoint) {
+    # The first live view after restore can still show the previous
+    # attempt's empty drive. Bind the slots to the requested checkpoint,
+    # issue the clear even for an apparently empty slot, then read back.
+    $slots = @(Get-VMDvdDrive -VMSnapshot $Checkpoint -ErrorAction Stop)
+    $requested = $false
+    $last = 'the virtual DVD slots did not settle'
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        if ($attempt) { Start-Sleep -Milliseconds 500 }
+        $live = Get-LabVm
+        if ($live.State -ne 'Off' -or $live.Id -ne $Checkpoint.VMId -or $live.ParentSnapshotId -ne $Checkpoint.Id) {
+            throw "Unexpected VM or checkpoint while clearing installation media for $($Checkpoint.Name)"
+        }
+        $drives = @(Get-VMDvdDrive -VM $live -ErrorAction Stop)
+        if ($drives.Count -ne $slots.Count) { continue }
+        $matching = @($slots | Where-Object {
+            $slot = $_
+            @($drives | Where-Object { $_.VMId -eq $live.Id -and $_.ControllerType -eq $slot.ControllerType -and
+                $_.ControllerNumber -eq $slot.ControllerNumber -and $_.ControllerLocation -eq $slot.ControllerLocation }).Count -eq 1
+        })
+        if ($matching.Count -ne $slots.Count) { continue }
+        $loaded = @($drives | Where-Object Path)
+        if ($requested -and !$loaded.Count) {
+            Say "confirmed $($drives.Count) empty virtual DVD drive(s) before startup"
+            return $live
+        }
+        try {
+            foreach ($drive in $drives) {
+                if (!$requested -or $drive.Path) {
+                    Set-VMDvdDrive -VMDvdDrive $drive -Path $null -ErrorAction Stop
+                }
+            }
+            $requested = $true
+            $last = if ($loaded.Count) { "media still attached at $(($loaded | ForEach-Object Path) -join ', ')" }
+                else { 'waiting to confirm the empty drive slots' }
+        } catch {
+            $last = $_.Exception.Message
+        }
+    }
+    throw "Could not confirm an empty virtual DVD on $($Checkpoint.VMName) after restoring $($Checkpoint.Name). $last"
+}
 function Get-HostFreeBytes { [long](Get-Volume -FilePath $case).SizeRemaining }
 function Remove-Scratch {
     # A dynamic scratch disk grows to several GB per run; left behind, they fill
@@ -505,8 +547,8 @@ function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
 }
 # Shuts the control OS down, detaches every disk but disk0 and boots it alone,
 # Secure Boot on. Answers what the Windows that came up says of itself and
-# whether its desktop was reached; $null when no usable Windows came up (the
-# verdict's boot record then says how far it got).
+# whether its desktop was reached. A missing guest session leaves both
+# unverified, even when the console shows Windows at its lock screen.
 function Start-Disk0Alone {
     if ($BootScreensOnly) {
         $verdict.preboot = Invoke-Command -Session $script:session -ArgumentList $verdict.mounted.letter -ScriptBlock {
@@ -540,8 +582,15 @@ function Start-Disk0Alone {
     $others | Remove-VMHardDiskDrive
     # The installation media goes too, and comes back for the use test,
     # whose Setup scan reads it (#113).
-    $installationMedia = @(Get-VMDvdDrive -VM $vm | Where-Object Path | ForEach-Object Path) | Select-Object -First 1
     Get-VMDvdDrive -VM $vm | Remove-VMDvdDrive
+    if ($Acceptance) {
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            if ($attempt) { Start-Sleep -Milliseconds 500 }
+            $remaining = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
+            if (!$remaining.Count) { break }
+        }
+        if ($remaining.Count) { throw "DVD still present on $($vm.Name) before booting disk0 alone" }
+    }
     $disk0 = Get-VMHardDiskDrive -VM $vm
     if (@($disk0).Count -ne 1) { throw 'Expected exactly disk0 to remain attached' }
     Set-VMFirmware -VM $vm -FirstBootDevice $disk0
@@ -569,7 +618,7 @@ function Start-Disk0Alone {
     }
     $null = Save-VmScreen (Join-Path $case 'boot-final.png')
     if (-not $booted) {
-        $verdict.boot = @{ reached_windows = $false; vm_state = (Get-LabVm).State.ToString()
+        $verdict.boot = @{ reached_windows = $null; vm_state = (Get-LabVm).State.ToString()
             stopped_at = 'guest-session'; guest_connection_error = $script:lastGuestError; desktop_checked = $false
             heartbeat = (Get-VMIntegrationService -VM (Get-LabVm) -Name 'Heartbeat').PrimaryStatusDescription }
         return $null
@@ -588,7 +637,8 @@ function Start-Disk0Alone {
         }
         [pscustomobject]@{
             boot_utc = $os.LastBootUpTime.ToUniversalTime().ToString('o'); newer_than_control_boot = $os.LastBootUpTime.ToUniversalTime() -gt [DateTime]::Parse($controlBoot).ToUniversalTime()
-            windows_directory = $os.WindowsDirectory; build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
+            system_drive = $env:SystemDrive; windows_directory = $os.WindowsDirectory
+            build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
             windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
             disk = $partition.DiskNumber; partition = $partition.PartitionNumber
             partition_guid = $partition.Guid; filesystem = [string]$volume.FileSystem; cluster_bytes = $volume.AllocationUnitSize
@@ -613,11 +663,12 @@ function Invoke-WindowsUseTest([string]$Expected) {
     try {
         # (As text: the guest's execution policy does not run files, and nothing has to be copied.)
         $script = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedWindowsUse.ps1')
-        $json = Invoke-Command -Session $guestSession -ArgumentList $script -ScriptBlock { param($script) & ([scriptblock]::Create($script)) }
+        $json = Invoke-Command -Session $guestSession -ArgumentList $script -ScriptBlock { param($script) & ([scriptblock]::Create($script)) -RequireInstallationMedia }
         $use = ($json | Select-Object -Last 1) | ConvertFrom-Json
         [IO.File]::WriteAllText((Join-Path $case 'acceptance.json'), "$($json | Select-Object -Last 1)", [Text.UTF8Encoding]::new($false))
     } finally { Remove-PSSession $guestSession -ErrorAction SilentlyContinue }
     $result.steps = @($use.steps)
+    if ($use.PSObject.Properties['setup_exit']) { $result.setup_exit = $use.setup_exit }
     foreach ($step in $use.steps) { Say ("use: {0}: {1} ({2} s): {3}" -f $step.step, $(if ($null -eq $step.ok) { 'skipped' } elseif ($step.ok) { 'ok' } else { 'FAILED' }), $step.seconds, $step.detail) }
     $restartsOk = $true
     foreach ($round in 1, 2) {
@@ -631,7 +682,7 @@ function Invoke-WindowsUseTest([string]$Expected) {
         if ($state -ne "$Expected Healthy") { $restartsOk = $false }
     }
     Say "use: shut down and started again twice: $($result.restarts -join '; ')"
-    $result.passed = [bool]$use.passed -and $restartsOk
+    $result.passed = $use.passed -is [bool] -and $use.passed -and $restartsOk
     [pscustomobject]$result
 }
 function Save-VmScreen([string]$Path) {
@@ -660,7 +711,7 @@ function Enter-Desktop {
     # desktop. Sign in at the console as the lab account, through the VM's
     # keyboard, and wait for that account's shell.
     $credential = Get-GuestCredential
-    $result = [ordered]@{ shell = $false; user = $null; seconds = $null }
+    $result = [ordered]@{ shell = $false; user = $null; seconds = $null; error = $null }
     try {
         $ns = 'root\virtualization\v2'
         $system = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "Name='$($vmId.ToUpperInvariant())'"
@@ -674,17 +725,21 @@ function Enter-Desktop {
         $deadline = (Get-Date).AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 10
-            $owner = Invoke-Command -VMId $vmId -Credential $credential -ErrorAction Stop -ScriptBlock {
-                $explorer = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'")
-                if ($explorer) { (Invoke-CimMethod -InputObject $explorer[0] -MethodName GetOwner).User }
+            $owner = Invoke-Command -VMId $vmId -Credential $credential -ArgumentList $credential.UserName -ErrorAction Stop -ScriptBlock {
+                param($account)
+                foreach ($shell in Get-CimInstance Win32_Process -Filter "Name='explorer.exe'") {
+                    $user = (Invoke-CimMethod -InputObject $shell -MethodName GetOwner).User
+                    if ($user -eq $account) { return $user }
+                }
             }
-            if ($owner) {
+            if ($owner -eq $credential.UserName) {
                 $result.shell = $true; $result.user = [string]$owner
                 $result.seconds = [math]::Round(((Get-Date) - $started).TotalSeconds)
                 Start-Sleep -Seconds 15   # let the desktop draw before its picture is taken
                 break
             }
         }
+        if (!$result.shell) { $result.error = 'The lab account did not report an Explorer desktop within three minutes' }
     } catch { $result.error = $_.Exception.Message }
     $result
 }
@@ -784,12 +839,7 @@ try {
     # VM does not start ("Access is denied"). Attaching it again grants it.
     # For some five seconds after a drive is emptied the Hyper-V cmdlets still
     # hold its old state and refuse the new image ("object was not found").
-    foreach ($dvd in @(Get-VMDvdDrive -VM $vm | Where-Object Path)) {
-        if ($NoInstallMedia) {
-            Say 'leaving the virtual DVD empty for this attempt'
-            $dvd | Set-VMDvdDrive -Path $null
-            continue
-        }
+    foreach ($dvd in @(Get-VMDvdDrive -VM $vm | Where-Object { !$NoInstallMedia -and $_.Path })) {
         $image = $dvd.Path; $number = $dvd.ControllerNumber; $location = $dvd.ControllerLocation
         if ((& icacls $image 2>$null) -match [regex]::Escape($vmId)) { continue }
         Say "giving the VM back its access to $image"
@@ -802,6 +852,9 @@ try {
             } catch { if ($try -ge 60) { throw }; Start-Sleep -Milliseconds 500 }
         }
         $vm = Get-LabVm
+    }
+    if ($Acceptance) {
+        $acceptanceMedia = Get-WindowsAcceptanceMedia $vm @(Get-VMDvdDrive -VMSnapshot $snapshots[0] -ErrorAction Stop)
     }
     if (-not $Recover) {
         if ($scratchHost) {
@@ -823,6 +876,7 @@ try {
     Phase 'restore'
 
     # ---- control OS up, scratch disk ready --------------------------------------
+    if ($NoInstallMedia) { $vm = Clear-LabInstallationMedia $snapshots[0] }
     Start-VM -VM $vm
     $session = Wait-Guest 15 $null
     if (-not $session) { throw 'Control OS did not accept a PowerShell Direct session within 15 minutes' }
@@ -912,11 +966,10 @@ try {
         # Nothing is converted: what the use test finds here is what this
         # Windows does anyway.
         $started = Start-Disk0Alone | Select-Object -Last 1
-        if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'control-boot-failed'; Phase 'boot'; return }
-        $verdict.boot = @{ reached_windows = $true; observed = $started.observed; desktop = $started.desktop }
+        if (!(Confirm-Disk0Boot $verdict $started $guest 'control')) { Phase 'boot'; return }
         Say "disk0 booted unconverted: $($started.observed.filesystem), health $($started.observed.health)"
         Phase 'boot'
-        $use = Invoke-WindowsUseTest 'NTFS' | Select-Object -Last 1
+        $use = Invoke-WindowsAcceptance 'NTFS' $acceptanceMedia
         $verdict.acceptance = $use
         $verdict.outcome = if ($use.passed) { 'control-passed' } else { 'control-use-failed' }
         Phase 'use'; return
@@ -1112,7 +1165,7 @@ try {
                     $null = $stream.Seek($offset, 'Begin')
                     if ($stream.Read($granule, 0, 4096) -ne 4096) { throw "short read of the $marker marker in $journal" }
                     if ($point -eq 'verify-passed') {
-                        # --verify fast: the finalizer writes the handoff after
+                        # In both modes the finalizer writes the handoff after
                         # this point, so its granule is still clear. The marker
                         # it would write carries the apply intent's digests (the
                         # journal's immutable digest and the new selected digest,
@@ -1145,7 +1198,7 @@ try {
             }
             $verdict.torn_marker = [ordered]@{ marker = $torn.marker; journal = $torn.journal; journal_offset = $torn.offset
                 image = 'first 512-byte sector written, last sector clear'; whole_sha256 = $torn.whole_sha256; torn_sha256 = $torn.torn_sha256
-                whole_marker = $(if ($InterruptAt -eq 'verify-passed') { 'not yet written by the run (--verify fast): made from the apply intent beside it' } else { 'written by the run' })
+                whole_marker = $(if ($InterruptAt -eq 'verify-passed') { "constructed from the apply intent before handoff (--verify $($verdict.verify))" } else { 'written by the run' })
                 evidence_kind = 'marker image made by hand after the process ended; not a power loss'; settled_by_recovery = $false }
             Say "left the $($torn.marker) marker of $($torn.journal) partly written (last sector cleared)"
         }
@@ -1212,13 +1265,10 @@ try {
             if ($NoBoot -or $listing -ne 'identical') { Remove-PSSession $session; return }
             # The installation that was rolled back has to start as it did before.
             $started = Start-Disk0Alone | Select-Object -Last 1
-            if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'rolled-back-but-boot-failed'; Say "after the rollback disk0 did not reach a usable Windows within $BootTimeoutMinutes minutes; see boot-*.png"; Phase 'boot'; return }
+            if (!(Confirm-Disk0Boot $verdict $started $guest 'rollback')) { Phase 'boot'; return }
             $observed = $started.observed; $desktop = $started.desktop
-            $ok = $observed.filesystem -eq 'NTFS' -and $observed.partition -eq $guest.source_partition -and $observed.partition_guid -eq $guest.source_guid -and
-                @($observed.disks).Count -eq 1 -and $observed.secure_boot -eq $true -and $observed.newer_than_control_boot -and $observed.health -eq 'Healthy'
-            $verdict.boot = @{ reached_windows = $true; observed = $observed; desktop = $desktop }
-            $verdict.outcome = if (-not $ok) { 'rolled-back-booted-but-checks-failed' } elseif (-not $desktop.shell) { 'rolled-back-booted-without-desktop' } else { 'ROLLED-BACK-BOOTED-ON-NTFS' }
-            Say "disk0 booted after the rollback: $($observed.filesystem), partition $($observed.partition), health $($observed.health); desktop $(if ($desktop.shell) { "reached as $($desktop.user) in $($desktop.seconds) s" } else { "not reached: $($desktop.error)" }) => $($verdict.outcome)"
+            $verdict.outcome = 'ROLLED-BACK-BOOTED-ON-NTFS'
+            Say "disk0 booted after the rollback: $($observed.filesystem), partition $($observed.partition), health $($observed.health); desktop reached as $($desktop.user) in $($desktop.seconds) s"
             Phase 'boot'; return
         }
         # A resumed conversion is held to everything a completed one is.
@@ -1269,7 +1319,7 @@ try {
         }
         $verdict.outcome = if (-not $sourceIntact) { 'diagnose-changed-source' }
             elseif ($listing -eq 'differs') { 'diagnose-source-listing-differs' }
-            elseif ($listing -in 'not-compared', 'tool-failed') { 'diagnose-source-not-compared' }
+            elseif ($listing -ne 'identical') { 'diagnose-source-not-compared' }
             elseif (-not $diagnosis) { 'diagnose-result-missing' }
             elseif ($exit -eq 0 -and $diagnosis.failures -eq 0 -and $diagnosis.examined_all_objects) { 'diagnose-clean' }
             elseif ($exit -eq 3 -and ($diagnosis.failures -gt 0 -or -not $diagnosis.examined_all_objects)) { 'diagnose-found-failures' }
@@ -1310,18 +1360,14 @@ try {
             $spoken = @((Join-Path $case 'stdout.log'), $(if ($RecoverFrom) { Join-Path $workspace ".lab\hyperv\attempts\$RecoverFrom\stdout.log" })) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
             $marksLeft = [bool]($spoken | Where-Object { Select-String -LiteralPath $_ -SimpleMatch -Pattern 'The converter does not set the mark on the new volume' -Quiet } | Select-Object -First 1)
             $listing = Compare-Listing $manifestExe $mounted.letter $guestRoot -CaseMarksNotCarried:$marksLeft
-            # A listing that differs is a failed conversion, but whether the result
-            # boots is separate evidence worth having from the same run.
-            if ($listing -ne 'identical' -and ($NoBoot -or $Diagnose)) {
-                $verdict.outcome = switch ($listing) {
-                    'not-compared' { 'converted-not-compared' } 'differs' { 'converted-but-listing-differs' } default { 'converted-listing-tool-failed' } }
-                Remove-PSSession $session; return
-            }
         }
     }
     # A conversion finished by a recovery, in this attempt or from an earlier one, is named as one.
     $resumed = [bool]$InterruptAt -or $Recover
-    if ($NoBoot) { $verdict.outcome = if ($resumed) { 'RESUMED-NOT-BOOTED' } else { 'converted-not-booted' }; Remove-PSSession $session; return }
+    if ($NoBoot) {
+        $verdict.outcome = Get-WindowsConversionOutcome $listing $resumed
+        Remove-PSSession $session; return
+    }
 
     # ---- boot disk0 alone ------------------------------------------------------
     $started = Start-Disk0Alone | Select-Object -Last 1
@@ -1331,26 +1377,15 @@ try {
         Phase 'boot'
         return
     }
-    if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'boot-failed'; Say "disk0 did not reach a usable Windows within $BootTimeoutMinutes minutes; see boot-*.png"; Phase 'boot'; return }
+    $route = if ($resumed) { 'resume' } else { 'conversion' }
+    if (!(Confirm-Disk0Boot $verdict $started $guest $route)) { Phase 'boot'; return }
     $observed = $started.observed; $desktop = $started.desktop
-    $ok = $observed.filesystem -eq 'ReFS' -and $observed.refs_version -eq '3.14' -and $observed.cluster_bytes -eq 4096 -and
-        $observed.partition -eq $guest.source_partition -and $observed.partition_guid -eq $guest.source_guid -and @($observed.disks).Count -eq 1 -and
-        $observed.secure_boot -eq $true -and $observed.newer_than_control_boot -and $observed.health -eq 'Healthy' -and
-        -not (@($observed.signatures) | Where-Object status -NE 'Valid')
-    $verdict.boot = @{ reached_windows = $true; observed = $observed; desktop = $desktop }
-    # Only an identical listing (or one the operator switched off) can end as BOOTED-ON-REFS.
-    $verdict.outcome = if (-not $ok) { 'booted-but-checks-failed' } elseif (-not $desktop.shell) { 'booted-without-desktop' }
-        elseif ($listing -eq 'differs') { 'booted-but-listing-differs' } elseif ($listing -eq 'not-compared') { 'booted-not-compared' }
-        elseif ($listing -eq 'tool-failed') { 'booted-listing-tool-failed' } elseif ($resumed) { 'RESUMED-BOOTED-ON-REFS' } else { 'BOOTED-ON-REFS' }
-    Say "disk0 booted: $($observed.filesystem) $($observed.refs_version), cluster $($observed.cluster_bytes), partition $($observed.partition), health $($observed.health); desktop $(if ($desktop.shell) { "reached as $($desktop.user) in $($desktop.seconds) s" } else { "not reached: $($desktop.error)" }) => $($verdict.outcome)"
+    $verdict.outcome = Get-WindowsConversionOutcome $listing $resumed -Booted
+    Say "disk0 booted: $($observed.filesystem) $($observed.refs_version), cluster $($observed.cluster_bytes), partition $($observed.partition), health $($observed.health); desktop reached as $($desktop.user) in $($desktop.seconds) s => $($verdict.outcome)"
     Phase 'boot'
-    if ($Acceptance -and $verdict.outcome -in 'BOOTED-ON-REFS', 'RESUMED-BOOTED-ON-REFS') {
+    if ($Acceptance -and ($listing -eq 'identical' -or ($NoManifest -and $listing -eq 'not-run'))) {
         # Reaching the desktop is not the same as going on being used and serviced.
-        if ($installationMedia) {
-            try { Add-VMDvdDrive -VM (Get-LabVm) -Path $installationMedia; Say "installation media attached again for the use test: $installationMedia" }
-            catch { Say "the installation media could not be attached again: $($_.Exception.Message)" }
-        }
-        $use = Invoke-WindowsUseTest 'ReFS' | Select-Object -Last 1
+        $use = Invoke-WindowsAcceptance 'ReFS' $acceptanceMedia
         $verdict.acceptance = $use
         if (-not $use.passed) { $verdict.result = $verdict.outcome; $verdict.outcome = "$($verdict.outcome)-BUT-USE-FAILED" }
         Phase 'use'

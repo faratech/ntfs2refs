@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot\WindowsAcceptance.ps1"
+. "$PSScriptRoot\BootObservation.ps1"
 
 function Read-LabScript([string]$Path) {
     $errors = $null
@@ -146,4 +147,78 @@ foreach ($scriptTree in $boot, $running) {
     }
 }
 
-'Windows acceptance media checks passed.'
+# A connected guest must prove the identity of the running Windows. The
+# original payload and a lock screen alone cannot prove a desktop boot.
+& {
+    function Say($Text) {}
+    $source = [pscustomobject]@{ source_partition=3; source_guid=[guid]::NewGuid().ToString('B') }
+    $timeout = @($boot.FindAll({ param($n)
+        $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $n.Left.Extent.Text -eq '$verdict.boot' -and $n.Right.Extent.Text.Contains('guest_connection_error')
+    }, $true))
+    if ($timeout.Count -ne 1) { throw 'Missing guest timeout record' }
+    function Get-LabVm { [pscustomobject]@{ State='Running' } }
+    function Get-VMIntegrationService($VM, $Name) { [pscustomobject]@{ PrimaryStatusDescription='OK' } }
+    $script:lastGuestError = 'connection timed out'
+    function New-BootObservation {
+        $files = foreach ($name in 'System32\winload.efi','System32\drivers\refs.sys') {
+            [pscustomobject]@{ file=$name; status='Valid'; signer='CN=Microsoft Windows, O=Microsoft Corporation, C=US'
+                sha256=('a' * 64) }
+        }
+        [pscustomobject]@{
+            observed=[pscustomobject]@{ disks=@([pscustomobject]@{ Number=0 }); disk=0; system_drive='C:'
+                windows_directory='C:\Windows'; partition=3; partition_guid=$source.source_guid; secure_boot=$true
+                newer_than_control_boot=$true; health='Healthy'; filesystem='ReFS'; refs_version='3.14'
+                cluster_bytes=4096; signatures=$files }
+            desktop=[ordered]@{ shell=$true; user='LabAdmin' }
+        }
+    }
+    foreach ($route in 'control','rollback','conversion','resume') {
+        $verdict = [ordered]@{ boot=$null }
+        . ([scriptblock]::Create($timeout[0].Extent.Text))
+        if ((Confirm-Disk0Boot $verdict $null $source $route) -or $verdict.outcome -ne "$route-guest-session-timeout" -or
+            $null -ne $verdict.boot.reached_windows -or $verdict.boot.desktop_checked -or
+            $verdict.boot.guest_connection_error -ne 'connection timed out') { throw "Lost transport failure on $route" }
+        $started = New-BootObservation
+        if ($route -in 'control','rollback') { $started.observed.filesystem = 'NTFS' }
+        if (!(Confirm-Disk0Boot $verdict $started $source $route)) { throw "Refused complete $route evidence" }
+        $started.desktop.shell = $false
+        if ((Confirm-Disk0Boot $verdict $started $source $route) -or $verdict.outcome -notlike '*-without-desktop' -or
+            !$verdict.boot.reached_windows -or !$verdict.boot.desktop_checked) { throw "Lost desktop failure on $route" }
+        $started.desktop.shell = $true; $started.desktop.user = 'other'
+        if (Confirm-Disk0Boot $verdict $started $source $route) { throw "Accepted another desktop on $route" }
+    }
+    foreach ($change in 'none-signed','missing-driver','duplicate','extra','invalid','bad-hash','other-signer',
+            'drive','directory','disk','disk-list','extra-disk','partition','guid','boot','old-boot','health',
+            'filesystem','cluster','version','incomplete') {
+        $started = New-BootObservation
+        $os = $started.observed
+        switch ($change) {
+            'none-signed'    { $os.signatures = @() }
+            'missing-driver' { $os.signatures = @($os.signatures[0]) }
+            'duplicate'      { $os.signatures[1] = $os.signatures[0] }
+            'extra'          { $os.signatures += $os.signatures[1] }
+            'invalid'        { $os.signatures[0].status = 'NotSigned' }
+            'bad-hash'       { $os.signatures[1].sha256 = 'short' }
+            'other-signer'   { $os.signatures[1].signer = 'CN=Other, O=Other' }
+            'drive'          { $os.system_drive = 'D:' }
+            'directory'      { $os.windows_directory = 'D:\Windows' }
+            'disk'           { $os.disk = 2 }
+            'disk-list'      { $os.disks[0].Number = 1 }
+            'extra-disk'     { $os.disks += [pscustomobject]@{ Number=1 } }
+            'partition'      { $os.partition = 4 }
+            'guid'           { $os.partition_guid = [guid]::Empty }
+            'boot'           { $os.secure_boot = 'false' }
+            'old-boot'       { $os.newer_than_control_boot = $false }
+            'health'         { $os.health = 'Warning' }
+            'filesystem'     { $os.filesystem = 'NTFS' }
+            'cluster'        { $os.cluster_bytes = 65536 }
+            'version'        { $os.refs_version = '3.13' }
+            'incomplete'     { $os.PSObject.Properties.Remove('signatures') }
+        }
+        if ((Confirm-Disk0Boot $verdict $started $source conversion) -or $verdict.outcome -ne 'booted-but-checks-failed' -or
+            !$verdict.boot.check_failures.Count) { throw "Accepted $change or lost the boot failure reason" }
+    }
+}
+
+'Windows acceptance media and boot observation checks passed.'

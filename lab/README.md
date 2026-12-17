@@ -101,8 +101,18 @@ otherwise the harness uses `target/release`. `-VmId` selects the second lab VM.
 `-NoInstallMedia` leaves the VM's DVD drive empty after restoring the
 checkpoint. Use it when the host cannot open the installer ISO. The image
 and the checkpoint stay intact. `-Acceptance` needs the media. If the
-booted guest times out before the desktop probe, the verdict records the
-last PowerShell Direct error and the stage reached.
+guest session times out before the desktop probe, the outcome ends in
+`-guest-session-timeout`. The boot record retains the last PowerShell
+Direct error and leaves `reached_windows` unknown. A session that
+connects without a desktop has a separate `-without-desktop` outcome.
+Neither passes.
+
+For a verified boot the guest must report C: on the original partition,
+only disk0, Secure Boot and a healthy filesystem after a fresh start.
+ReFS must report version 3.14 with 4 KiB clusters. The record must include
+one valid Microsoft signature and SHA-256 for each of `winload.efi` and
+`refs.sys`. A successful listing and the lab account's Explorer desktop
+are still required. See `boot.check_failures` for missing boot evidence.
 
 For Windows acceptance, the harness records the installer from the
 checkpoint before removing the DVD. After Windows boots on disk0 alone,

@@ -1,0 +1,76 @@
+# Decide from the booted OS's observations, independently of whether the
+# guest transport connected or the console reached the lab account's desktop.
+function Get-Disk0BootFailures($Observed, $Source, [ValidateSet('ReFS','NTFS')][string]$Expected) {
+    Set-StrictMode -Version Latest
+    try {
+        $disks = @($Observed.disks)
+        if ($disks.Count -ne 1 -or [string]$disks[0].Number -cne '0' -or [string]$Observed.disk -cne '0' -or
+            $Observed.system_drive -isnot [string] -or $Observed.system_drive -ine 'C:' -or
+            $Observed.windows_directory -isnot [string] -or $Observed.windows_directory -notmatch '^C:\\') {
+            'Windows must be on C: on disk0 with only disk0 attached'
+        }
+        $expectedId = [guid]$Source.source_guid
+        if ($expectedId -eq [guid]::Empty -or [guid]$Observed.partition_guid -ne $expectedId -or
+            $Source.source_partition -le 0 -or $Observed.partition -ne $Source.source_partition) {
+            "C: does not identify the original partition $($Source.source_partition) $expectedId"
+        }
+        if ($Observed.secure_boot -isnot [bool] -or !$Observed.secure_boot) { 'Secure Boot was not confirmed' }
+        if ($Observed.newer_than_control_boot -isnot [bool] -or !$Observed.newer_than_control_boot) {
+            'Windows did not report a new boot after the control OS'
+        }
+        if ($Observed.filesystem -ne $Expected -or $Observed.health -ne 'Healthy') {
+            "Expected healthy $Expected on C:"
+        }
+        if ($Expected -eq 'ReFS') {
+            if ($Observed.refs_version -ne '3.14' -or $Observed.cluster_bytes -ne 4096) {
+                'Expected ReFS 3.14 with 4096-byte clusters on C:'
+            }
+            $signatures = @($Observed.signatures)
+            if ($signatures.Count -ne 2) { 'Expected exactly two boot file signatures' }
+            foreach ($file in 'System32\winload.efi','System32\drivers\refs.sys') {
+                $entries = @($signatures | Where-Object file -eq $file)
+                if ($entries.Count -ne 1 -or $entries[0].file -isnot [string] -or
+                    $entries[0].status -isnot [string] -or $entries[0].status -ne 'Valid' -or
+                    $entries[0].sha256 -isnot [string] -or $entries[0].sha256 -notmatch '^[0-9a-f]{64}$' -or
+                    $entries[0].signer -isnot [string] -or
+                    $entries[0].signer -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
+                    "Expected one valid Microsoft signature and SHA-256 for $($Observed.windows_directory)\$file"
+                }
+            }
+        }
+    } catch {
+        "Incomplete $Expected disk0 boot evidence. $($_.Exception.Message)"
+    }
+}
+
+function Confirm-Disk0Boot([Collections.IDictionary]$Verdict, $Started, $Source,
+        [ValidateSet('control','rollback','conversion','resume')][string]$Route) {
+    $prefix = switch ($Route) { 'control' { 'control-' } 'rollback' { 'rolled-back-' } default { '' } }
+    if (!$Started -or !$Started.PSObject.Properties['observed']) {
+        if (!$Verdict.boot -or $Verdict.boot.stopped_at -ne 'guest-session') {
+            throw "No disk0 boot observation for $Route"
+        }
+        # Absence of a PowerShell Direct session leaves boot unknown.
+        $Verdict.outcome = "$Route-guest-session-timeout"
+        Say "PowerShell Direct timed out on disk0 after $Route. Windows and the desktop are unverified. $($Verdict.boot.guest_connection_error)"
+        return $false
+    }
+    $expected = if ($Route -in 'control','rollback') { 'NTFS' } else { 'ReFS' }
+    $failures = @(Get-Disk0BootFailures $Started.observed $Source $expected)
+    $desktop = [pscustomobject]$Started.desktop
+    $Verdict.boot = [ordered]@{ reached_windows=$true; observed=$Started.observed; desktop=$desktop
+        desktop_checked=($null -ne $desktop); check_failures=$failures }
+    if ($failures.Count) {
+        $Verdict.outcome = "$($prefix)booted-but-checks-failed"
+        Say "Disk0 boot verification failed after $Route. $($failures -join '. ')"
+        return $false
+    }
+    if (!$desktop -or !$desktop.PSObject.Properties['shell'] -or $desktop.shell -isnot [bool] -or !$desktop.shell -or
+        !$desktop.PSObject.Properties['user'] -or $desktop.user -isnot [string] -or $desktop.user -ine 'LabAdmin') {
+        $Verdict.boot.stopped_at = 'desktop'
+        $Verdict.outcome = "$($prefix)booted-without-desktop"
+        Say "Windows answered after $Route but the LabAdmin desktop was not confirmed. See boot-desktop.png."
+        return $false
+    }
+    $true
+}

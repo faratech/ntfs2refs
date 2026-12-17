@@ -128,6 +128,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 . "$PSScriptRoot/WindowsAcceptance.ps1"
+. "$PSScriptRoot/BootObservation.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
 if ($NoInstallMedia -and $Acceptance) { throw '-Acceptance requires installation media' }
@@ -546,8 +547,8 @@ function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
 }
 # Shuts the control OS down, detaches every disk but disk0 and boots it alone,
 # Secure Boot on. Answers what the Windows that came up says of itself and
-# whether its desktop was reached; $null when no usable Windows came up (the
-# verdict's boot record then says how far it got).
+# whether its desktop was reached. A missing guest session leaves both
+# unverified, even when the console shows Windows at its lock screen.
 function Start-Disk0Alone {
     if ($BootScreensOnly) {
         $verdict.preboot = Invoke-Command -Session $script:session -ArgumentList $verdict.mounted.letter -ScriptBlock {
@@ -617,7 +618,7 @@ function Start-Disk0Alone {
     }
     $null = Save-VmScreen (Join-Path $case 'boot-final.png')
     if (-not $booted) {
-        $verdict.boot = @{ reached_windows = $false; vm_state = (Get-LabVm).State.ToString()
+        $verdict.boot = @{ reached_windows = $null; vm_state = (Get-LabVm).State.ToString()
             stopped_at = 'guest-session'; guest_connection_error = $script:lastGuestError; desktop_checked = $false
             heartbeat = (Get-VMIntegrationService -VM (Get-LabVm) -Name 'Heartbeat').PrimaryStatusDescription }
         return $null
@@ -636,7 +637,8 @@ function Start-Disk0Alone {
         }
         [pscustomobject]@{
             boot_utc = $os.LastBootUpTime.ToUniversalTime().ToString('o'); newer_than_control_boot = $os.LastBootUpTime.ToUniversalTime() -gt [DateTime]::Parse($controlBoot).ToUniversalTime()
-            windows_directory = $os.WindowsDirectory; build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
+            system_drive = $env:SystemDrive; windows_directory = $os.WindowsDirectory
+            build = $os.BuildNumber; windows_edition = $os.OperatingSystemSKU
             windows_revision = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
             disk = $partition.DiskNumber; partition = $partition.PartitionNumber
             partition_guid = $partition.Guid; filesystem = [string]$volume.FileSystem; cluster_bytes = $volume.AllocationUnitSize
@@ -709,7 +711,7 @@ function Enter-Desktop {
     # desktop. Sign in at the console as the lab account, through the VM's
     # keyboard, and wait for that account's shell.
     $credential = Get-GuestCredential
-    $result = [ordered]@{ shell = $false; user = $null; seconds = $null }
+    $result = [ordered]@{ shell = $false; user = $null; seconds = $null; error = $null }
     try {
         $ns = 'root\virtualization\v2'
         $system = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "Name='$($vmId.ToUpperInvariant())'"
@@ -723,17 +725,21 @@ function Enter-Desktop {
         $deadline = (Get-Date).AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 10
-            $owner = Invoke-Command -VMId $vmId -Credential $credential -ErrorAction Stop -ScriptBlock {
-                $explorer = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'")
-                if ($explorer) { (Invoke-CimMethod -InputObject $explorer[0] -MethodName GetOwner).User }
+            $owner = Invoke-Command -VMId $vmId -Credential $credential -ArgumentList $credential.UserName -ErrorAction Stop -ScriptBlock {
+                param($account)
+                foreach ($shell in Get-CimInstance Win32_Process -Filter "Name='explorer.exe'") {
+                    $user = (Invoke-CimMethod -InputObject $shell -MethodName GetOwner).User
+                    if ($user -eq $account) { return $user }
+                }
             }
-            if ($owner) {
+            if ($owner -eq $credential.UserName) {
                 $result.shell = $true; $result.user = [string]$owner
                 $result.seconds = [math]::Round(((Get-Date) - $started).TotalSeconds)
                 Start-Sleep -Seconds 15   # let the desktop draw before its picture is taken
                 break
             }
         }
+        if (!$result.shell) { $result.error = 'The lab account did not report an Explorer desktop within three minutes' }
     } catch { $result.error = $_.Exception.Message }
     $result
 }
@@ -960,8 +966,7 @@ try {
         # Nothing is converted: what the use test finds here is what this
         # Windows does anyway.
         $started = Start-Disk0Alone | Select-Object -Last 1
-        if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'control-boot-failed'; Phase 'boot'; return }
-        $verdict.boot = @{ reached_windows = $true; observed = $started.observed; desktop = $started.desktop }
+        if (!(Confirm-Disk0Boot $verdict $started $guest 'control')) { Phase 'boot'; return }
         Say "disk0 booted unconverted: $($started.observed.filesystem), health $($started.observed.health)"
         Phase 'boot'
         $use = Invoke-WindowsAcceptance 'NTFS' $acceptanceMedia
@@ -1260,13 +1265,10 @@ try {
             if ($NoBoot -or $listing -ne 'identical') { Remove-PSSession $session; return }
             # The installation that was rolled back has to start as it did before.
             $started = Start-Disk0Alone | Select-Object -Last 1
-            if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'rolled-back-but-boot-failed'; Say "after the rollback disk0 did not reach a usable Windows within $BootTimeoutMinutes minutes; see boot-*.png"; Phase 'boot'; return }
+            if (!(Confirm-Disk0Boot $verdict $started $guest 'rollback')) { Phase 'boot'; return }
             $observed = $started.observed; $desktop = $started.desktop
-            $ok = $observed.filesystem -eq 'NTFS' -and $observed.partition -eq $guest.source_partition -and $observed.partition_guid -eq $guest.source_guid -and
-                @($observed.disks).Count -eq 1 -and $observed.secure_boot -eq $true -and $observed.newer_than_control_boot -and $observed.health -eq 'Healthy'
-            $verdict.boot = @{ reached_windows = $true; observed = $observed; desktop = $desktop }
-            $verdict.outcome = if (-not $ok) { 'rolled-back-booted-but-checks-failed' } elseif (-not $desktop.shell) { 'rolled-back-booted-without-desktop' } else { 'ROLLED-BACK-BOOTED-ON-NTFS' }
-            Say "disk0 booted after the rollback: $($observed.filesystem), partition $($observed.partition), health $($observed.health); desktop $(if ($desktop.shell) { "reached as $($desktop.user) in $($desktop.seconds) s" } else { "not reached: $($desktop.error)" }) => $($verdict.outcome)"
+            $verdict.outcome = 'ROLLED-BACK-BOOTED-ON-NTFS'
+            Say "disk0 booted after the rollback: $($observed.filesystem), partition $($observed.partition), health $($observed.health); desktop reached as $($desktop.user) in $($desktop.seconds) s"
             Phase 'boot'; return
         }
         # A resumed conversion is held to everything a completed one is.
@@ -1379,18 +1381,14 @@ try {
         Phase 'boot'
         return
     }
-    if (-not $started -or -not $started.PSObject.Properties['observed']) { $verdict.outcome = 'boot-failed'; Say "disk0 did not reach a usable Windows within $BootTimeoutMinutes minutes; see boot-*.png"; Phase 'boot'; return }
+    $route = if ($resumed) { 'resume' } else { 'conversion' }
+    if (!(Confirm-Disk0Boot $verdict $started $guest $route)) { Phase 'boot'; return }
     $observed = $started.observed; $desktop = $started.desktop
-    $ok = $observed.filesystem -eq 'ReFS' -and $observed.refs_version -eq '3.14' -and $observed.cluster_bytes -eq 4096 -and
-        $observed.partition -eq $guest.source_partition -and $observed.partition_guid -eq $guest.source_guid -and @($observed.disks).Count -eq 1 -and
-        $observed.secure_boot -eq $true -and $observed.newer_than_control_boot -and $observed.health -eq 'Healthy' -and
-        -not (@($observed.signatures) | Where-Object status -NE 'Valid')
-    $verdict.boot = @{ reached_windows = $true; observed = $observed; desktop = $desktop }
-    # Only an identical listing (or one the operator switched off) can end as BOOTED-ON-REFS.
-    $verdict.outcome = if (-not $ok) { 'booted-but-checks-failed' } elseif (-not $desktop.shell) { 'booted-without-desktop' }
-        elseif ($listing -eq 'differs') { 'booted-but-listing-differs' } elseif ($listing -eq 'not-compared') { 'booted-not-compared' }
-        elseif ($listing -eq 'tool-failed') { 'booted-listing-tool-failed' } elseif ($resumed) { 'RESUMED-BOOTED-ON-REFS' } else { 'BOOTED-ON-REFS' }
-    Say "disk0 booted: $($observed.filesystem) $($observed.refs_version), cluster $($observed.cluster_bytes), partition $($observed.partition), health $($observed.health); desktop $(if ($desktop.shell) { "reached as $($desktop.user) in $($desktop.seconds) s" } else { "not reached: $($desktop.error)" }) => $($verdict.outcome)"
+    $verdict.outcome = if ($listing -eq 'differs') { 'booted-but-listing-differs' }
+        elseif ($listing -eq 'not-compared') { 'booted-not-compared' }
+        elseif ($listing -ne 'identical') { 'booted-listing-tool-failed' }
+        elseif ($resumed) { 'RESUMED-BOOTED-ON-REFS' } else { 'BOOTED-ON-REFS' }
+    Say "disk0 booted: $($observed.filesystem) $($observed.refs_version), cluster $($observed.cluster_bytes), partition $($observed.partition), health $($observed.health); desktop reached as $($desktop.user) in $($desktop.seconds) s => $($verdict.outcome)"
     Phase 'boot'
     if ($Acceptance -and $verdict.outcome -in 'BOOTED-ON-REFS', 'RESUMED-BOOTED-ON-REFS') {
         # Reaching the desktop is not the same as going on being used and serviced.

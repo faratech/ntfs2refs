@@ -127,6 +127,7 @@ param(
     [string]$VmId = '8f7fc646-8c9f-41d0-b65a-ecfadccfc36a'
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+. "$PSScriptRoot/WindowsAcceptance.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
 if ($NoInstallMedia -and $Acceptance) { throw '-Acceptance requires installation media' }
@@ -580,8 +581,15 @@ function Start-Disk0Alone {
     $others | Remove-VMHardDiskDrive
     # The installation media goes too, and comes back for the use test,
     # whose Setup scan reads it (#113).
-    $installationMedia = @(Get-VMDvdDrive -VM $vm | Where-Object Path | ForEach-Object Path) | Select-Object -First 1
     Get-VMDvdDrive -VM $vm | Remove-VMDvdDrive
+    if ($Acceptance) {
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            if ($attempt) { Start-Sleep -Milliseconds 500 }
+            $remaining = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop)
+            if (!$remaining.Count) { break }
+        }
+        if ($remaining.Count) { throw "DVD still present on $($vm.Name) before booting disk0 alone" }
+    }
     $disk0 = Get-VMHardDiskDrive -VM $vm
     if (@($disk0).Count -ne 1) { throw 'Expected exactly disk0 to remain attached' }
     Set-VMFirmware -VM $vm -FirstBootDevice $disk0
@@ -653,11 +661,12 @@ function Invoke-WindowsUseTest([string]$Expected) {
     try {
         # (As text: the guest's execution policy does not run files, and nothing has to be copied.)
         $script = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedWindowsUse.ps1')
-        $json = Invoke-Command -Session $guestSession -ArgumentList $script -ScriptBlock { param($script) & ([scriptblock]::Create($script)) }
+        $json = Invoke-Command -Session $guestSession -ArgumentList $script -ScriptBlock { param($script) & ([scriptblock]::Create($script)) -RequireInstallationMedia }
         $use = ($json | Select-Object -Last 1) | ConvertFrom-Json
         [IO.File]::WriteAllText((Join-Path $case 'acceptance.json'), "$($json | Select-Object -Last 1)", [Text.UTF8Encoding]::new($false))
     } finally { Remove-PSSession $guestSession -ErrorAction SilentlyContinue }
     $result.steps = @($use.steps)
+    if ($use.PSObject.Properties['setup_exit']) { $result.setup_exit = $use.setup_exit }
     foreach ($step in $use.steps) { Say ("use: {0}: {1} ({2} s): {3}" -f $step.step, $(if ($null -eq $step.ok) { 'skipped' } elseif ($step.ok) { 'ok' } else { 'FAILED' }), $step.seconds, $step.detail) }
     $restartsOk = $true
     foreach ($round in 1, 2) {
@@ -671,7 +680,7 @@ function Invoke-WindowsUseTest([string]$Expected) {
         if ($state -ne "$Expected Healthy") { $restartsOk = $false }
     }
     Say "use: shut down and started again twice: $($result.restarts -join '; ')"
-    $result.passed = [bool]$use.passed -and $restartsOk
+    $result.passed = $use.passed -is [bool] -and $use.passed -and $restartsOk
     [pscustomobject]$result
 }
 function Save-VmScreen([string]$Path) {
@@ -838,6 +847,9 @@ try {
         }
         $vm = Get-LabVm
     }
+    if ($Acceptance) {
+        $acceptanceMedia = Get-WindowsAcceptanceMedia $vm @(Get-VMDvdDrive -VMSnapshot $snapshots[0] -ErrorAction Stop)
+    }
     if (-not $Recover) {
         if ($scratchHost) {
             $scratchVolume = Get-Volume -FilePath $scratchHost.FullName -ErrorAction Stop
@@ -952,7 +964,7 @@ try {
         $verdict.boot = @{ reached_windows = $true; observed = $started.observed; desktop = $started.desktop }
         Say "disk0 booted unconverted: $($started.observed.filesystem), health $($started.observed.health)"
         Phase 'boot'
-        $use = Invoke-WindowsUseTest 'NTFS' | Select-Object -Last 1
+        $use = Invoke-WindowsAcceptance 'NTFS' $acceptanceMedia
         $verdict.acceptance = $use
         $verdict.outcome = if ($use.passed) { 'control-passed' } else { 'control-use-failed' }
         Phase 'use'; return
@@ -1382,11 +1394,7 @@ try {
     Phase 'boot'
     if ($Acceptance -and $verdict.outcome -in 'BOOTED-ON-REFS', 'RESUMED-BOOTED-ON-REFS') {
         # Reaching the desktop is not the same as going on being used and serviced.
-        if ($installationMedia) {
-            try { Add-VMDvdDrive -VM (Get-LabVm) -Path $installationMedia; Say "installation media attached again for the use test: $installationMedia" }
-            catch { Say "the installation media could not be attached again: $($_.Exception.Message)" }
-        }
-        $use = Invoke-WindowsUseTest 'ReFS' | Select-Object -Last 1
+        $use = Invoke-WindowsAcceptance 'ReFS' $acceptanceMedia
         $verdict.acceptance = $use
         if (-not $use.passed) { $verdict.result = $verdict.outcome; $verdict.outcome = "$($verdict.outcome)-BUT-USE-FAILED" }
         Phase 'use'

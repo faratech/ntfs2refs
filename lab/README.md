@@ -104,6 +104,16 @@ and the checkpoint stay intact. `-Acceptance` needs the media. If the
 booted guest times out before the desktop probe, the verdict records the
 last PowerShell Direct error and the stage reached.
 
+For Windows acceptance, the harness records the installer from the
+checkpoint before removing the DVD. After Windows boots on disk0 alone,
+both the unconverted NTFS control and the ReFS run reattach that image
+and verify its path and VM identity. The running-Windows harness checks
+its installer the same way. The guest records the Setup compatibility
+scan's exit code in `setup_exit`. A compatibility block is an observation.
+Missing media, a failed attachment or a missing scan cannot pass acceptance.
+Run `lab\Test-WindowsAcceptance.ps1` to check these paths with simulated
+devices and no guest login.
+
 `-BootScreensOnly -BootTimeoutMinutes 3` is for a disk0 installation
 without a usable lab login. The control OS records the converted
 partition and the two boot files' hashes and signatures. The harness starts

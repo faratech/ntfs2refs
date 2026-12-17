@@ -123,6 +123,14 @@ matrix checks alongside the existing CI checks in the main branch rules.
 
 ### Private Hyper-V runner setup
 
+When private evidence is supplied, the full-system row must identify C: on
+disk0 partition 3, the original partition, a fresh Secure Boot, a healthy
+ReFS volume and the verified lab desktop. The report includes the two signed
+boot file observations. It keeps the account name, Windows directory and
+partition GUID private. The running-Windows servicing row includes both the
+Setup scan step and its exit code. A reported upgrade block is a completed
+observation. A skipped scan leaves the proof incomplete.
+
 - Register the Windows runner only in a private qualification repository.
   Give it the `ntfs2refs-qualification` label, PowerShell 7, `gh`, Hyper-V
   access, and the VM fixtures described in `AGENTS.md`. Run it under the lab

@@ -305,7 +305,11 @@ if ($runningUse.passed -isnot [bool] -or -not $runningUse.passed -or @($runningU
     $runningUse.restarts[0] -cne 'start 1: ReFS Healthy' -or $runningUse.restarts[1] -cne 'start 2: ReFS Healthy') {
     throw 'Incomplete running-Windows servicing or reboot evidence for c-convert'
 }
-foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature', 'ReFS events') {
+if ($runningUse.setup_exit -isnot [string] -or $runningUse.setup_exit -cnotmatch '^0x[0-9A-F]{8}$') {
+    throw 'Incomplete Windows Setup observation for c-convert'
+}
+foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature',
+        'Setup compatibility scan from installation media, observed', 'ReFS events') {
     $stepResults = @($runningUse.steps | Where-Object step -CEQ $step)
     if ($stepResults.Count -ne 1 -or $stepResults[0].ok -isnot [bool] -or -not $stepResults[0].ok) {
         throw "Incomplete running-Windows servicing step for c-convert: $step"
@@ -440,12 +444,22 @@ if ($indexed['restart-refs-refusal'].working_filesystem -cne 'ReFS' -or $indexed
 }
 $boot = $indexed['full-system']
 if ($boot.manifest -cne 'identical' -or $boot.outcome -notmatch 'BOOTED-ON-REFS$' -or $boot.refs -ne '3.14' -or
-    $boot.boot.filesystem -ne 'ReFS' -or $boot.boot.disk -ne 0 -or @($boot.boot.disks).Count -ne 1 -or $boot.boot.partition -ne 3 -or $boot.boot.cluster_bytes -ne 4096 -or -not $boot.boot.secure_boot) { throw 'Full Windows boot proof is incomplete' }
+    $boot.boot.filesystem -ne 'ReFS' -or $boot.boot.health -cne 'Healthy' -or
+    $boot.boot.system_drive -isnot [string] -or $boot.boot.system_drive -ine 'C:' -or
+    [string]$boot.boot.disk -cne '0' -or $boot.boot.disks -isnot [array] -or $boot.boot.disks.Count -ne 1 -or
+    [string]$boot.boot.disks[0].Number -cne '0' -or $boot.boot.partition -ne 3 -or $boot.boot.cluster_bytes -ne 4096 -or
+    $boot.boot.signatures -isnot [array] -or $boot.boot.signatures.Count -ne 2) { throw 'Full Windows boot proof is incomplete' }
+foreach ($field in 'secure_boot','newer_than_control_boot','original_partition','desktop_verified') {
+    if ($boot.boot[$field] -isnot [bool] -or !$boot.boot[$field]) {
+        throw "Full Windows boot proof is incomplete for $field"
+    }
+}
 $bootComponents = [ordered]@{ 'System32\winload.efi' = 'winload_efi_sha256'; 'System32\drivers\refs.sys' = 'refs_sys_sha256' }
 $bootFiles = [ordered]@{}
 foreach ($file in $bootComponents.Keys) {
     $items = @($boot.boot.signatures | Where-Object file -CEQ $file)
-    if ($items.Count -ne 1 -or $items[0].status -cne 'Valid' -or
+    if ($items.Count -ne 1 -or $items[0].file -isnot [string] -or $items[0].status -isnot [string] -or
+        $items[0].status -cne 'Valid' -or $items[0].signer -isnot [string] -or $items[0].sha256 -isnot [string] -or
         $items[0].signer -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)' -or $items[0].sha256 -cnotmatch '^[a-f0-9]{64}$') {
         throw "Full Windows boot proof is incomplete for $file"
     }

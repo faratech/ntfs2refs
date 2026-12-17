@@ -8,6 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
+. "$PSScriptRoot/BootObservation.ps1"
 . "$PSScriptRoot/GateRoundCases.ps1"
 . "$PSScriptRoot/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/IntegrityEvidence.ps1"
@@ -105,11 +106,11 @@ function Add-Case([string]$Name, [string]$Route, [string]$Expected, $Verdict, [b
         observed_target_sectors = $Verdict.boot.observed.sector_bytes ?? $Verdict.volume_after.refs_bytes_per_sector ?? $restartProfile.sector_bytes ?? $runningProfile.sector_bytes
         source_fixture_geometry = if ($Route -eq 'data') { $Verdict.source.observed }
         source_clusters = $Verdict.source.cluster_bytes; target_clusters = $Verdict.target.cluster_bytes_requested; sector_bytes = $Verdict.source.sector_bytes
-        boot = if ($Verdict.boot) { $Verdict.boot.observed | Select-Object -Property filesystem, cluster_bytes, sector_bytes, disk, disks, partition, secure_boot, signatures, build, windows_edition, windows_revision, refs_version }
+        boot = if ($Verdict.boot) { Get-Disk0QualificationRecord $Verdict }
             elseif ($Route -eq 'running' -and $Verdict.after.boot_utc) { @{ filesystem = $Verdict.after.filesystem; health = $Verdict.after.health; cluster_bytes = $Verdict.after.cluster_bytes; boot_utc = $Verdict.after.boot_utc } }
             elseif ($Route -eq 'restart') { $Verdict.after.control_boot }
         running_use = if ($Route -eq 'running' -and $Verdict.acceptance) {
-            @{ passed = $Verdict.acceptance.passed; restarts = @($Verdict.acceptance.restarts)
+            @{ passed = $Verdict.acceptance.passed; restarts = @($Verdict.acceptance.restarts); setup_exit = $Verdict.acceptance.setup_exit
                 steps = @($Verdict.acceptance.steps | ForEach-Object { @{ step = $_.step; ok = $_.ok } }) }
         }
         restart_fixture = $Verdict.restart_fixture

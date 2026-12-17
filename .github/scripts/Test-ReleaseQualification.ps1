@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/../../lab/Test-WindowsAcceptance.ps1"
 . "$PSScriptRoot\NativeRegressionCases.ps1"
 . "$PSScriptRoot/../../lab/QualificationInterruption.ps1"
+. "$PSScriptRoot/../../lab/BootObservation.ps1"
 . "$PSScriptRoot/SeededSoakPlan.ps1"
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/../../lab/ReleaseArchiveDocuments.ps1"
@@ -308,12 +309,24 @@ try {
     $boot.outcome = 'BOOTED-ON-REFS'; $boot.expected = $boot.outcome; $boot.manifest = 'identical'; $boot.refs = '3.14'
     $boot.route = 'boot'; $boot.windows = '26300'; $boot.windows_edition = 48; $boot.windows_revision = 9457
     $boot.observed_target_format = 'dev-drive'; $boot.observed_target_clusters = 4096; $boot.observed_target_sectors = 512
-    $boot.boot = @{ filesystem = 'ReFS'; disk = 0; disks = @(@{ Number = 0 }); partition = 3; cluster_bytes = 4096; secure_boot = $true
+    $partitionId = [guid]::NewGuid().ToString('B')
+    $booted = @{ filesystem = 'ReFS'; disk = 0; disks = @(@{ Number = 0 }); partition = 3; cluster_bytes = 4096; secure_boot = $true
+        system_drive = 'C:'; health = 'Healthy'; newer_than_control_boot = $true; partition_guid = $partitionId; windows_directory = 'C:\Windows'
         build = '26300'; windows_edition = 48; windows_revision = 9457; refs_version = '3.14'; sector_bytes = 512
         signatures = @(
             @{ file = 'System32\winload.efi'; status = 'Valid'; signer = 'CN=Microsoft Windows, O=Microsoft Corporation'; sha256 = '1' * 64 },
             @{ file = 'System32\drivers\refs.sys'; status = 'Valid'; signer = 'CN=Microsoft Windows, O=Microsoft Corporation'; sha256 = '2' * 64 }
         ) }
+    $originalBoot = @{ guest = @{ source_partition=3; source_guid=$partitionId }
+        boot = @{ observed=$booted; desktop_checked=$true; reached_windows=$true; desktop=@{ shell=$true; user='LabAdmin' } } }
+    $boot.boot = Get-Disk0QualificationRecord $originalBoot
+    $export = $boot.boot | ConvertTo-Json -Depth 8
+    if (!$boot.boot.original_partition -or !$boot.boot.desktop_verified -or $export -match 'LabAdmin|windows_directory' -or
+        $export.Contains($partitionId)) { throw 'Incorrect public projection of the private boot observation' }
+    $originalBoot.guest.source_guid = [guid]::NewGuid()
+    $originalBoot.boot.desktop_checked = $false
+    $mismatchBoot = Get-Disk0QualificationRecord $originalBoot
+    if ($mismatchBoot.original_partition -or $mismatchBoot.desktop_verified) { throw 'Exported an unproven boot' }
     $data = $cases | Where-Object { $_.case_id -eq 'lived-in' }
     $data.route = 'data'; $data.windows = '26300'; $data.windows_edition = 48; $data.refs = '3.14'
     $data.observed_target_format = 'dev-drive'; $data.observed_target_clusters = 4096
@@ -472,7 +485,9 @@ try {
     $runningConvert = $cases | Where-Object case_id -CEQ 'c-convert'
     $runningConvert.running_use = @{
         passed = $true; restarts = @('start 1: ReFS Healthy', 'start 2: ReFS Healthy')
-        steps = @(foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature', 'ReFS events') { @{ step = $step; ok = $true } })
+        setup_exit = '0xC1900208'
+        steps = @(foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'component store (DISM ScanHealth)', 'servicing: enable and disable a feature',
+            'Setup compatibility scan from installation media, observed', 'ReFS events') { @{ step = $step; ok = $true } })
     }
     $runningPreparation = $cases | Where-Object case_id -CEQ 'c-cut-preparation'
     $runningPreparation.interruption = 'vm-turned-off'; $runningPreparation.recovery = 'rollback'
@@ -540,6 +555,18 @@ try {
         $row.converter_sha256 = $hashes['ntfs2refs.exe']
         if ($row.route -ne 'running') { $row.listing_tool_sha256 = $hashes['lab-volume-manifest.exe'] }
         if ($row.route -eq 'restart') { $row.recovery_sha256 = $hashes['ntfs2refs-recovery.exe'] }
+    }
+    # The public release runs before any private receipts are present.
+    # Its report must neither require nor claim a private Windows boot.
+    $hostedOnly = Join-Path $root 'without-lab'
+    $gateArguments = @{ Candidate=$candidate; Evidence=$evidence; Output=$hostedOnly
+        Commit=$identity.commit; Request=$identity.request; Tag=$identity.tag }
+    & "$PSScriptRoot\Confirm-ReleaseQualification.ps1" @gateArguments -WithoutLab
+    $public = Get-Content -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.json') -Raw | ConvertFrom-Json -AsHashtable
+    if (!$public.deterministic.Count -or !$public.soak.Count -or @($public.hyper_v).Count -or
+        @($public.recovery).Count -or @($public.profiles).Count -or
+        !(Select-String -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.md') -Quiet -Pattern 'private Hyper-V lab qualification.+was not run')) {
+        throw 'Incorrect hosted-only qualification evidence'
     }
     $labPath = Join-Path $evidence 'release-lab/lab.json'
     $lab = @{ identity = $identity.Clone(); cases = $cases }
@@ -948,6 +975,15 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'missing-running-windows-reboot' 'Incomplete running-Windows servicing or reboot evidence for c-convert'
     $runningConvert.running_use.restarts = @('start 1: ReFS Healthy', 'start 2: ReFS Healthy')
+    $runningConvert.running_use.setup_exit = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'missing-setup-exit' 'Incomplete Windows Setup observation'
+    $runningConvert.running_use.setup_exit = '0xC1900208'
+    $setupStep = $runningConvert.running_use.steps | Where-Object step -like 'Setup compatibility*'
+    $setupStep.ok = $null
+    Save-Json $lab $labPath
+    Invoke-Gate 'skipped-setup-step' 'Incomplete running-Windows servicing step'
+    $setupStep.ok = $true
     $runningVerify.reached_hold = $false
     Save-Json $lab $labPath
     Invoke-Gate 'missing-running-windows-verify-hold' 'Incomplete running-Windows recovery evidence for c-cut-verify'
@@ -1105,6 +1141,21 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'ambiguous-boot-loader-hash' 'Full Windows boot proof is incomplete'
     $boot.boot.signatures = $signatures
+    foreach ($change in @(
+        @{ field = 'secure_boot'; value = 'false' },
+        @{ field = 'newer_than_control_boot'; value = $false },
+        @{ field = 'desktop_verified'; value = $null },
+        @{ field = 'original_partition'; value = $false },
+        @{ field = 'system_drive'; value = 'E:' },
+        @{ field = 'health'; value = 'Warning' },
+        @{ field = 'disks'; value = @(@{ Number = 1 }) }
+    )) {
+        $prior = $boot.boot[$change.field]
+        $boot.boot[$change.field] = $change.value
+        Save-Json $lab $labPath
+        Invoke-Gate "incomplete-boot-$($change.field)" 'Full Windows boot proof is incomplete'
+        $boot.boot[$change.field] = $prior
+    }
 
     foreach ($mismatch in @(
         @{ field = 'windows'; value = '26100' },

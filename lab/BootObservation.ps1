@@ -89,3 +89,27 @@ function Get-WindowsConversionOutcome([string]$Listing, [bool]$Resumed, [switch]
     if ($Resumed) { return 'RESUMED-NOT-BOOTED' }
     'converted-not-booted'
 }
+
+# Private qualification exports the observations needed to check the boot,
+# without publishing the account, Windows directory or partition GUID.
+function Get-Disk0QualificationRecord([Collections.IDictionary]$Verdict) {
+    $boot = $Verdict.boot
+    $os = $boot.observed
+    if (!$os) { return }
+    $row = [ordered]@{}
+    foreach ($field in 'filesystem','health','cluster_bytes','sector_bytes','disk','disks','partition',
+        'system_drive','secure_boot','newer_than_control_boot','signatures','build','windows_edition',
+        'windows_revision','refs_version') {
+        $row[$field] = $os[$field]
+    }
+    $expected = [guid]::Empty
+    $observed = [guid]::Empty
+    $row.original_partition = [guid]::TryParse([string]$Verdict.guest.source_guid, [ref]$expected) -and
+        $expected -ne [guid]::Empty -and [guid]::TryParse([string]$os.partition_guid, [ref]$observed) -and
+        $expected -eq $observed -and $os.partition -eq $Verdict.guest.source_partition
+    $row.desktop_verified = $boot.reached_windows -is [bool] -and $boot.reached_windows -and
+        $boot.desktop_checked -is [bool] -and $boot.desktop_checked -and
+        $boot.desktop.shell -is [bool] -and $boot.desktop.shell -and
+        $boot.desktop.user -is [string] -and $boot.desktop.user -ieq 'LabAdmin'
+    $row
+}

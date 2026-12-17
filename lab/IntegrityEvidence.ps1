@@ -201,7 +201,7 @@ function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, 
             if ($Detach -and $time -ge [datetimeoffset]$Detach.started_utc) { $phase = 'fixture-detach' }
         }
         @{ provider = $event.provider; id = $event.id; time = $event.time; time_utc = $event.time_utc; record = $event.record
-            storage_device = if ($devices.Count -eq 1) { $devices[0] }
+            storage_device = $(if ($devices.Count -eq 1) { $devices[0] })
             attribution = $attribution.attribution; volume = $attribution.volume; phase = $phase }
     })
     $data | Add-Member -NotePropertyName mounted -NotePropertyValue $Mounted

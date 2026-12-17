@@ -353,11 +353,18 @@ param(
     # "...-but-own-listing-disagreed".
     [switch]$CompareListing,
     [switch]$KeepVolume,
+    # Release an offline guest VHDX by restarting the isolated control
+    # OS after the use test. Do not retry an unsuccessful direct detach.
+    [switch]$RestartForDetach,
     # Private evidence root for an isolated 4 KiB acceptance experiment.
     [string]$IntegrityRecords
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $workspace = Split-Path -Parent $PSScriptRoot
+if ($RestartForDetach -and ((!$Acceptance -and !$NativeRefsControl) -or $KeepVolume -or $IntegrityRecords -or
+    $SectorBytes -ne 512 -or $ClusterBytes -lt 4096 -or $SourceMbr -or $WorkingMbr -or $Diagnose -or $CheckOnly)) {
+    throw '-RestartForDetach requires an ordinary use test of a GPT VHDX in the isolated control OS'
+}
 if (-not $Binary) { $Binary = Join-Path $workspace 'target\release\ntfs2refs.exe' }
 if (-not $ManifestBinary) { $ManifestBinary = Join-Path $workspace 'target\release\lab-volume-manifest.exe' }
 # The lab's Cloud Files API provider, for -Features cloud and cloud-down.
@@ -582,6 +589,7 @@ function Measure-IntegrityGuestClock {
 # Runs guest\Test-ConvertedVolumeUse.ps1 on V:, records every step and answers its result.
 function Invoke-UseTest([string]$Root) {
     $verdict.use_started = $true
+    if ($RestartForDetach) { $verdict.pre_use_system_record = Get-FixtureLogAnchor $session }
     Copy-Item -ToSession $session -LiteralPath (Join-Path $PSScriptRoot 'guest\Test-ConvertedVolumeUse.ps1') -Destination "$Root\use.ps1" -Force
     $clockBefore = if ($IntegrityRecords) { Measure-IntegrityGuestClock }
     $peerGuid = if ($Siblings) { [string]$fixturePeers.w } else { '' }
@@ -663,6 +671,12 @@ $script:cloudServe = $null
 $script:projfsServe = $null
 $script:cloudStopOnDownloads = $null
 $session = New-PSSession -VMId $VmId -Credential $credential
+if ($RestartForDetach) {
+    . "$PSScriptRoot\IntegrityEvidence.ps1"
+    . "$PSScriptRoot\RestartFixtureDetach.ps1"
+    try { Assert-FixtureRestartGuest $session $VmId }
+    catch { Remove-PSSession $session -ErrorAction SilentlyContinue; throw }
+}
 # The control OS's scheduled drive optimisation holds up writes to its ReFS
 # volumes for minutes when Windows' automatic maintenance starts it (issue
 # 132); an attempt then measures that. It is switched off unless asked for.
@@ -3804,13 +3818,39 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
                 $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
                 if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
-                $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
+                $restart = $RestartForDetach -and $afterUse
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart
+                try {
+                    if ($restart) {
+                        $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-offline.json') -Encoding utf8
+                        Assert-AcceptanceOffline $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse
+                        if ($record.awaiting_restart -isnot [bool] -or !$record.awaiting_restart -or !$record.disk_id -or
+                            $record.device_absent -or $record.verified_detached -or !$verdict.pre_use_system_record.record) {
+                            throw "Missing offline or pre-use evidence for $Name"
+                        }
+                        Assert-FixtureRestartGuest $session $VmId
+                        $before = Get-FixtureRestartState $session $record
+                        $record.restart = @{ before=$before; anchor=$verdict.pre_use_system_record }
+                        Say "Restarting the isolated control OS to release offline image $($record.image) on disk $sourceDisk."
+                        $timer = [Diagnostics.Stopwatch]::StartNew()
+                        $session = Restart-IntegrityGuest $session $VmId $credential $before.boot
+                        $record.restart.elapsed_ms = $timer.ElapsedMilliseconds
+                        Assert-FixtureRestartGuest $session $VmId
+                        $record.restart.log = Read-FixtureRestartLog $session $verdict.pre_use_system_record
+                        $record.restart.after = Get-FixtureRestartState $session $record -After
+                        Confirm-FixtureRestart $record $verdict.acceptance
+                    }
+                } finally {
+                    $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
+                }
                 Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
-                Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json."
+                if ($restart) {
+                    $verdict.acceptance_detach.guest_restart_ms = $record.restart.elapsed_ms
+                    Say "Verified removal of $Name after guest restart. Storage events saved in acceptance-detach.json."
+                } else { Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json." }
             } catch {
                 $verdict.acceptance_detach = @{ verified = $false; error = "$_" }
                 $verdict.outcome = 'acceptance-detach-failed'
@@ -3818,20 +3858,27 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 Say "fixture detach failed, keeping the backing file: $_"
             }
         }
-        if ($ordinaryUse -and $verdict.outcome -in 'converted','resumed','control-passed') {
+        # A second problem during detach must not suppress a delayed 131
+        # or 134. Preserve the original failure alongside this window.
+        if ($ordinaryUse -and $verdict['acceptance']) {
+            $useSucceeded = $verdict.outcome -in 'converted','resumed','control-passed'
             try {
                 $window = Read-FixtureIntegrityWindow $session $verdict.acceptance.started_utc
                 $verdict.use_integrity_window = $window
                 if ($window.events.Count) {
-                    $verdict.result = $verdict.outcome
-                    $verdict.outcome = 'use-integrity-event'
+                    if ($useSucceeded) {
+                        $verdict.result = $verdict.outcome
+                        $verdict.outcome = 'use-integrity-event'
+                    }
                     $KeepVolume = $true
                     Say "ReFS event $($window.events[0].id) after use of V: in $Name. See use_integrity_window in verdict.json."
                 }
             } catch {
                 $KeepVolume = $true
-                $verdict.result = $verdict.outcome
-                $verdict.outcome = 'use-observation-incomplete'
+                if ($useSucceeded) {
+                    $verdict.result = $verdict.outcome
+                    $verdict.outcome = 'use-observation-incomplete'
+                }
                 $verdict.use_integrity_error = "Checking ReFS integrity events after use of V: in $Name failed. $($_.Exception.Message)"
                 Say $verdict.use_integrity_error
             }

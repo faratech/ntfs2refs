@@ -58,7 +58,7 @@ function Read-FixtureScript([string]$Leaf) {
     $hostDisk = $null; $container = 'vhdx'; $privateScratch = 'work'; $attemptGuestRoot = 'records'
     $ordinaryUse = $true
     foreach ($mode in 'empty','lost','denied','malformed','late131','late134','failure','missing',
-            'original131','original134','missing-step','invalid-pass','bad-events','control-failed','resume-failed') {
+            'original131','original134','missing-step','invalid-pass','bad-events','control-failed','resume-failed','detach-failed') {
         $state.mode=$mode; $state.reads=0
         $state.event=if ($mode -like '*134') { 134 } else { 131 }
         $KeepVolume = $false
@@ -69,6 +69,7 @@ function Read-FixtureScript([string]$Leaf) {
             'failure' { $verdict.outcome='converted-but-use-failed'; $use.passed=$false }
             'control-failed' { $verdict.outcome='control-use-failed'; $use.passed=$false }
             'resume-failed' { $verdict.outcome='resumed-but-use-failed'; $use.passed=$false }
+            'detach-failed' { $verdict.outcome='acceptance-detach-failed' }
             'missing' { $verdict.Remove('acceptance') }
             'missing-step' { $step.step='unrelated' }
             'invalid-pass' { $use.passed='false' }
@@ -85,6 +86,8 @@ function Read-FixtureScript([string]$Leaf) {
         if ($mode -like 'late*' -and ($verdict.outcome -ne 'use-integrity-event' -or
             $verdict.use_integrity_window.events[0].id -ne $state.event -or
             $verdict.use_integrity_window.events[0].xml -ne '<Event>retained</Event>')) { throw "Lost $mode evidence" }
+        if ($mode -eq 'detach-failed' -and ($verdict.outcome -ne 'acceptance-detach-failed' -or
+            $verdict.use_integrity_window.events[0].id -ne 131)) { throw 'Lost a late integrity event or the detach failure' }
     }
 }
 

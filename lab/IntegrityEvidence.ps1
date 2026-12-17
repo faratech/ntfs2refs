@@ -1,4 +1,5 @@
 . "$PSScriptRoot/../.github/scripts/HostedRoundResult.ps1"
+. "$PSScriptRoot/IntegrityWorkEvidence.ps1"
 
 function Save-IntegritySource($Session, [string]$Name, [string]$Output) {
     $image = "S:\datalab\$Name.vhdx"
@@ -285,11 +286,5 @@ function Save-IntegrityFailure($Session, [string]$Name, [string]$GuestRoot, [str
     }
     Copy-Item -FromSession $Session -LiteralPath $image -Destination (Join-Path $Output 'after.vhdx')
     Copy-Item -FromSession $Session -LiteralPath $GuestRoot -Destination (Join-Path $Output 'guest') -Recurse
-    $runs = Invoke-Command -Session $Session -ArgumentList $WorkingDirectory -ScriptBlock {
-        param($work)
-        Get-ChildItem -LiteralPath $work -Directory -ErrorAction Stop | Select-Object -ExpandProperty FullName
-    }
-    $destination = Join-Path $Output 'runs'
-    $null = New-Item -ItemType Directory -Path $destination
-    foreach ($run in $runs) { Copy-Item -FromSession $Session -LiteralPath $run -Destination $destination -Recurse }
+    Save-IntegrityWorkEvidence $Session $WorkingDirectory $Output
 }

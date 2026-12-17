@@ -3697,6 +3697,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         }
     }
     if ($IntegrityRecords) {
+        $verdict.outcome_before_integrity = $verdict.outcome
         try {
             if ($verdict.outcome -in 'converted', 'control-passed' -and -not $verdict['reboot_use']) {
                 $verdict.outcome = 'integrity-reboot-incomplete'
@@ -3751,6 +3752,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
         } catch {
             $verdict.integrity_error = "$_"
+            $verdict.outcome_before_capture_failure = $verdict.outcome
             $verdict.outcome = 'integrity-capture-failed'
             # Keep the backing files when observation or evidence copying fails.
             $KeepVolume = $true

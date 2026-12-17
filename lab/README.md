@@ -934,6 +934,19 @@ records identified by `retained_fixture`. Preserve them before restoring a
 checkpoint. The matrix requires a positive cleanup receipt for that VM
 and attempt before reuse. The private `-IntegrityRecords` suite has its
 own preconversion snapshot, failure capture and post-reboot checks.
+On failure, `outcome_before_integrity` keeps the original verdict. A capture
+error leaves the VM held and also records `outcome_before_capture_failure`.
+The private `working-evidence.json` inventory records each working file's
+size, SHA-256 and copy status. An attached VHDX is identified by its file
+ID, scratch volume and disk ID where available. The harness leaves it in
+place and continues copying and checking the other files.
+
+Keep a partial capture separate from any later copy. If an authorized
+orderly shutdown of an idle, isolated control guest releases the image,
+check the same scratch volume, file ID and all prior digests before using
+the later copy. Windows can change the VHDX while closing it. Never treat
+the later copy as a snapshot of the attachment at failure.
+
 The cause of the original [event 131](https://github.com/faratech/ntfs2refs/issues/253)
 is still unknown. Run `lab\Test-FixtureRetention.ps1` to exercise the
 retention and assignment checks without a VM.

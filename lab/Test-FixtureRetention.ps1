@@ -91,6 +91,86 @@ function Read-FixtureScript([string]$Leaf) {
     }
 }
 
+# Replay a partial capture on the host. The first VHDX stays held. A
+# damaged copy, unsafe path or duplicate must not cost the later records.
+& {
+    . "$PSScriptRoot/IntegrityWorkEvidence.ps1"
+    $ast = Read-FixtureScript 'Invoke-DataVolumeAttempt.ps1'
+    $capture = @($ast.FindAll({param($n)
+        $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$IntegrityRecords' -and
+            $n.Extent.Text.Contains('$verdict.outcome_before_integrity')
+    }, $true))
+    if ($capture.Count -ne 1) { throw 'Missing the integrity capture decision' }
+    $decision = [scriptblock]::Create($capture[0].Extent.Text)
+    $work = 'S:\datalab\runs\job-' + ('a' * 32)
+    $bytes = [byte[]](1,2,3)
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    $active = @{ mode='partial'; calls=0 }
+    function New-EvidenceRow($path) {
+        @{ relative=$path; bytes=3; sha256=$hash; file_id=$null; attachment=$null; error=$null; copied=$false }
+    }
+    function Invoke-Command {
+        [CmdletBinding()]param($Session,$ArgumentList,$ScriptBlock)
+        if ($ArgumentList -ne $work) { throw 'Unexpected evidence source' }
+        $image = New-EvidenceRow 'run\shadow.vhdx'
+        $image.file_id = 'b' * 32
+        $files = @($image)
+        if ($active.mode -eq 'partial') {
+            $image.attachment = @{ number=6; disk_id='held' }
+            $image.error = 'Image still held'
+            $image.sha256 = $null
+            $files += New-EvidenceRow 'run\bad'
+            $files += New-EvidenceRow '..\escaped'
+        }
+        $files += New-EvidenceRow 'run\resource-intent.json'
+        if ($active.mode -eq 'partial') { $files += New-EvidenceRow 'run\RESOURCE-INTENT.json' }
+        $files += New-EvidenceRow 'last'
+        @{directory=$work; volume='scratch'; boot_utc='2026-12-17T00:00:00Z'; files=$files} | ConvertTo-Json -Depth 5
+    }
+    function Copy-Item {
+        [CmdletBinding()]param($FromSession,$LiteralPath,$Destination,[switch]$Force)
+        $active.calls++
+        if (!$LiteralPath.StartsWith($work+'\')) { throw 'Unexpected working file' }
+        if ($LiteralPath.EndsWith('\bad')) { [IO.File]::WriteAllBytes($Destination,[byte[]](1,2,4)) }
+        else { [IO.File]::WriteAllBytes($Destination,$bytes) }
+    }
+    function Save-IntegrityHostCrashes {}
+    function Get-IntegrityMountedVolume {}
+    function Save-IntegrityEvents { @{ serious_count=0; event_scope=@{completed=$true} } }
+    function Save-IntegrityFailure { Save-IntegrityWorkEvidence $session $work $integrityStorage }
+    $Name = 'synthetic'; $VmId = [guid]::NewGuid(); $integrityStarted = [datetime]::UtcNow
+    $session = @{ State='Opened' }; $IntegrityRecords = $true
+    $guestRoot = $attemptGuestRoot = 'records'; $privateScratch = $work; $integrityBeforeVolumes = $null
+    $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    $path = Join-Path $parent ('n2r-evidence-' + [guid]::NewGuid().ToString('N'))
+    $root = New-Item -ItemType Directory -Path $path
+    try {
+        foreach ($mode in 'partial','complete') {
+            $active.mode=$mode; $active.calls=0; $KeepVolume=$false
+            $integrityStorage = (New-Item -ItemType Directory -Path (Join-Path $path $mode)).FullName
+            $verdict = [ordered]@{outcome='refused-source-unchanged'}
+            . $decision
+            $inventory = Get-Content -LiteralPath "$integrityStorage\working-evidence.json" -Raw | ConvertFrom-Json
+            $saved = @($inventory.files | Where-Object copied)
+            if ($active.calls -ne 3 -or $verdict.outcome_before_integrity -ne 'refused-source-unchanged' -or
+                $saved[-1].relative -ne 'last' -or (Test-Path -LiteralPath "$integrityStorage\escaped")) { throw "Invalid $mode capture" }
+            if ($mode -eq 'partial') {
+                if (!$KeepVolume -or $verdict.outcome -ne 'integrity-capture-failed' -or
+                    $verdict.outcome_before_capture_failure -ne 'refused-source-unchanged' -or
+                    $verdict.integrity_error -notlike '*4 of 6*Image still held*' -or
+                    $inventory.files[0].attachment.disk_id -ne 'held' -or $inventory.files[1].error -notlike '*SHA-256*' -or
+                    $saved.Count -ne 2 -or $saved[0].relative -ne 'run\resource-intent.json') { throw 'Lost partial capture' }
+            } elseif ($KeepVolume -or $verdict.outcome -ne 'refused-source-unchanged' -or
+                $saved.Count -ne 3 -or $saved[0].sha256 -ne $hash) { throw 'Lost complete capture' }
+        }
+    } finally {
+        $actual = Get-Item -LiteralPath $root.FullName -Force
+        if ($actual.FullName -cne $path -or $actual.Parent.FullName -ine $parent -or $actual.LinkType -or
+            $actual.Name -notmatch '^n2r-evidence-[a-f0-9]{32}$') { throw 'Unexpected temporary evidence directory' }
+        Remove-Item -LiteralPath $actual.FullName -Recurse -Force
+    }
+}
+
 # Exercise actual scheduling with fake jobs. A held VM must stay unavailable,
 # while an independently cleaned VM can continue draining the remaining queue.
 & {

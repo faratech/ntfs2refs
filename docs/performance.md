@@ -575,6 +575,27 @@ with one borrow per probe and 1,022 with one per search. Both searches
 reject an invalid intermediate record. The cold reader stays available
 after eviction.
 
+The payload route and NTFS allocation directories also support a search
+for the first start beyond a physical position. During capture on the
+earlier two-million-file fixture `dvq18two`, their readers decoded
+307.69 GiB and 170.53 GiB respectively across 431,588 page loads. Those
+figures include repeated decodes of the same pages. They cannot establish
+how much data reached the disk.
+
+These searches now use the resident directory, a recent page that covers
+both sides of the answer, or the block indicated by the sparse keys. A
+partial entry at the edge of a page cannot prove a boundary. If neither
+the page nor an index is available, the reader searches the full directory.
+The 4,099-record test removes both optional indexes and checks that
+lookups bracketed by complete entries on one previously loaded page
+require no new page decodes.
+
+The interrupted two-million-file conversion described below recorded 133
+route-directory loads (0.14 GiB decoded) and 2,090 allocation-directory
+loads (2.41 GiB) during protected capture. The counters cover directory
+pages only. Cache residency varies during a job, and these observations
+provide no elapsed-time comparison.
+
 The `WINAIDX1` data reader uses both of its paid chunk slots. A short-name
 lookup usually alternates between a FILE record and its parent. With all
 optional caches evicted, a test alternating between two such records 64
@@ -608,7 +629,93 @@ can miss temporary files, so use `--check` to size working storage for a
 new job. This run used a virtual disk and gives no physical-disk throughput
 estimate.
 
+The same layout also passed an interruption test with the x64 build
+from `fcf1a7b8` (`dv27largeresume`). The lab stopped the worker at
+`apply-mid-ranges` and resumed from the journal in a separate process.
+The read-only check predicted that most file data could stay in place,
+which the supply records confirmed. The independent listings matched
+all 80 objects and 128,928,645,798 logical bytes, with no unreadable
+entries. The volume stayed healthy through five remounts and the final
+detach check reported no storage warnings. The external process samples
+recorded up to 289.8 MiB of private memory during conversion and 19.6 MiB
+during recovery.
+
 ### Memory use with millions of files
+
+On a **2 GiB Windows 11 guest**, the x64 build from `d7b76bb1` converted
+a 50 GiB virtual NTFS volume to Dev Drive ReFS 3.14 in fast mode. Both
+filesystems used 4 KiB clusters. The fixture `dvq25two` contained two
+million generated files in 2,000 directories. Both listings contained
+2,002,026 objects and 4,724,987,376 logical bytes, all readable. Their
+SHA-256 digests matched. A separate `compare --exact` check also found
+zero differences with no allowances. The disk detached cleanly.
+
+| Resource | Observed peak |
+|---|---:|
+| Process working set | 598.1 MiB |
+| Process private memory | 741.7 MiB |
+| Required RAM reservations | 616.3 MiB |
+| RAM reservations including reclaimable caches | 1,311 MiB |
+| Sampled working files, by logical length | 33.75 GiB |
+| Open handles in the external worker samples | 60,274 |
+
+The figures measure different resources and need not peak together.
+The program sampled 8,084 handles at its own observation points. The
+external trace caught a higher count during construction. Neither
+sampler can bound a peak between observations. The capture and final
+verification walks each moved 7,890 report blocks to working storage,
+using 0.22 GiB and 0.33 GiB respectively. The working-file peak belongs
+to this grouped, small-file layout. The planning estimate was 99.9 GiB
+for 2,002,176 NTFS file records plus two copies of the data that had to
+move. Use `--check` on the intended volume before sizing working storage.
+
+A second **2 GiB** guest run (`dv27twocut`, x64 `fcf1a7b8`) exercised
+recovery on a fresh copy of that layout. The lab stopped the fast-mode
+converter at `apply-seal-recorded`, after the source writes and before
+verification. A separate process resumed from the journal. It verified
+2,002,026 file and directory mappings, completed the handoff and restored
+the label and mount paths. Windows mounted the result as healthy ReFS
+3.14 with 4 KiB clusters. Both independent listings were byte-identical.
+An additional `compare --exact` passed with no allowances.
+
+| Resource | Interrupted converter | Recovery process |
+|---|---:|---:|
+| Windows peak working set | 698.8 MiB | 438.5 MiB |
+| Peak sampled private memory | 738.3 MiB | 471.5 MiB |
+| Peak sampled handles | 63,420 | 200 |
+| Peak sampled logical working files | 33.38 GiB | 33.38 GiB |
+
+Recovery reused the existing working files, so the two storage figures
+overlap. The external trace contained 5,932 conversion samples and 1,146
+recovery samples. The interrupted worker never printed its final memory
+summary. The recovery ledger reported 244 MiB of required reservations
+and 1,033 MiB including reclaimable caches. Capture spilled 7,890 report
+blocks (0.22 GiB) and the resumed verification spilled 7,890 (0.32 GiB).
+Neither run establishes a memory ceiling for other directory layouts.
+
+The wide-directory test `dv29widerollback` placed **500,000 files in one
+directory** on the same 2 GiB profile. The harness stopped a fast
+`--review` conversion halfway through the writes to the source. A new
+process rolled the volume back, verified its original fingerprint and
+returned healthy NTFS. The exact comparison covered 500,006 objects
+and 1,181,362,268 logical bytes. There were no unreadable entries or
+allowances. The Windows peak working sets were 595.6 MiB for conversion
+and 55.1 MiB for rollback. The largest sampled working file total was
+8.73 GiB. The two processes reached 17,995 and 151 sampled handles.
+
+An earlier rollback on this layout stopped before replay. The writer
+had used 1,138,713-byte pages and the recovery process chose a
+1,087,983-byte page limit for new files. The reader now checks each
+fingerprint store against the page width in the authenticated publication.
+Larger original pages still have to fit the recovery process's current
+memory budget. The ordinary readers keep their own limits.
+
+The lab repeated that interruption on a fresh volume, this time passing
+`--memory-limit 320` only to recovery (`dv29widecapped`). It verified the
+original fingerprint and again restored all 500,006 objects exactly.
+Recovery reported 85 MiB of required reservations, 94 MiB including caches
+and a Windows peak working set of 54.3 MiB. These figures cover rollback
+after the interruption. The initial conversion used the automatic budget.
 
 The [earlier interrupted conversion](completion-plan.md#payload-and-resource-evidence)
 on a 22 GiB guest reached the apply seal, then resumed in a new process.
@@ -617,6 +724,33 @@ logical bytes. There were no differences or unreadable entries. The
 original worker peaked at 2,003,422 handles, 15,900 MiB of private memory
 and 50.8 GiB of logical working files. These figures describe the older
 constructor in `scale-compact-constructor-1128-1836-2m-resume`.
+
+The fresh constructor now keeps ordinary file handles in a window. When
+transferring them to metadata completion in object order, it chooses the
+smaller RAM reservation for the identity index where working storage is
+available. A presence bitmap with a count before each 64 objects locates
+the corresponding record. Each record carries the object number, the full
+volume serial and the 128-bit file ID. The run reserves the file before
+transferring any handle and verifies each page against the digest held in
+memory when it loads that page. Reopening a handle still verifies the ID
+and volume. A parent-first metadata recovery keeps its sorted RAM index.
+
+For 2,000,001 file handles among 2,002,026 objects on x64, the resident
+index takes a 56,065,564-byte reservation. The paged alternative charges
+1,314,304 bytes of RAM for the window, presence map, page digests and
+overhead, plus 56,000,028 bytes of working file data. These figures cover
+the identity index alone. Open handles, pinned reparse points and query
+workspaces have separate leases. The constructor also grows its registry
+of leases as it fills, so several files sharing one allocation no longer
+require bookkeeping proportional to the projected file count.
+
+The constructor empties its temporary record stores after their last
+use. At the first check of a closed working file, the hash buffer follows
+the length observed on the held handle, up to 4 MiB. An emptied file
+needs no data buffer, even if it once held millions of records. Its
+digest and identity still have to match, and a change in length during
+verification still stops the run. If a file fails to close, a later
+request to register a file in that group names the first unfinished file.
 
 During shadow allocation, earlier jobs could retry a speculative batch
 for nearly every file. One 2 GiB run cut 1,973,348 batches in this step

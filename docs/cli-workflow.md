@@ -763,11 +763,18 @@ as NTFS allows and a sparse file as many islands as it has; one stream may be
 in as many separate extents as a sixty-fourth of the memory budget can
 describe (about 200,000 with 13 GB available), and never fewer than 65,536.
 
-The lab has converted a 100 GiB virtual volume containing a fully
-allocated 60 GiB file and a separate 60 GiB sparse file with only 2 MiB
-allocated. A different test on a 22 GiB Windows guest resumed an
-interrupted conversion and matched all 2,002,026 objects. The tests
-exercise different limits. All lab disks were virtual. See the
+The lab converted a 100 GiB virtual volume containing a fully allocated
+60 GiB file and a separate 60 GiB sparse file with only 2 MiB allocated.
+A fresh run on that layout resumed after interruption halfway through
+source writes.
+
+On a 2 GiB Windows guest, a 50 GiB virtual disk with two million small
+files in 2,000 directories passed both an uninterrupted conversion and
+a separate recovery test. In the latter, the converter stopped after
+writing the source and another process finished verification and handoff.
+Both runs matched all 2,002,026 objects exactly. The highest sampled
+working file total was 33.75 GiB. Use `--check` to size storage for your
+own layout. All lab disks were virtual. See the
 [volume and memory measurements](performance.md#data-volume-size-and-allocation).
 
 **Object count still affects memory and handle use.** The native walks spill
@@ -819,6 +826,12 @@ shadow. Recovery accepts the option too. The automatic recovery of a running
 Windows conversion uses the conversion's configured ceiling. Older staged
 sessions retain their recorded recovery behavior, including an automatic
 retry under the default budget.
+
+If rollback needs the original NTFS fingerprint, it reads the stored
+pages at the size recorded by the conversion. Recovery may choose a
+different page size for new files. Both use the current memory budget.
+If the original pages cannot be read and verified, rollback stops before
+replay. Keep the working files and leave the source offline.
 
 Every phase samples available physical memory and commit, including when
 a memory ceiling is set. Under `--memory-limit`, preparation, finalization,

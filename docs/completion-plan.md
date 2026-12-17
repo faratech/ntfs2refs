@@ -33,7 +33,7 @@ The next signed candidate requires its own soak evidence.
 | Transformation acceptance | The combined draft carries extra recovery checks for WOF, EFS, Cloud Files, ProjFS, SVI and Deduplication. [PR #338](https://github.com/faratech/ntfs2refs/pull/338) is still a draft. | Run the combined gate on fresh fixtures, including genuine provider and legacy environments where required. |
 | Lifecycle completion | Native Windows 11 development runs covered pre-handoff resume and rollback, torn handoff, durable-handoff recovery, and rollback after forced verification failure in both modes. The current WinRE runner completed a v1 conversion and resumed or rolled back interrupted v1 applies. The public shared-disk route requires WinRE. Direct live apply is refused before source writes. | Complete the exact-candidate native matrix, including an automated fast durable-handoff rerun. Complete late handoff and native tests before exposing direct live apply. |
 | Integrity controls | The retained loaded native and converted controls each proved two load windows and reported zero scoped serious events. | Complete the candidate's matched controls and retain any crash dumps. The cause of [event 131](https://github.com/faratech/ntfs2refs/issues/253) and the [native remount crashes](https://github.com/faratech/ntfs2refs/issues/324) remains open. |
-| Bounded resources | Conversion and separate-process resume matched 2,002,026 objects on the 22 GiB profile. The 2 GiB guest passed 23,137-object resume and rollback with a 5 GiB scratch disk and 320 MiB converter ceiling. | Bound the remaining count-dependent allocations and working files. Qualify larger counts and wider layouts at the low-resource settings with exact resume and rollback comparisons. |
+| Bounded resources | [Grouped conversion and separate-process resume on 2 GiB](performance.md#memory-use-with-millions-of-files) each matched 2,002,026 objects exactly. A separate test with 500,000 files in one directory passed mid-write rollback and source fingerprint verification. | Track rollback at the larger grouped count and distinguish it from a single directory containing two million entries. |
 | Platform and physical storage | The combined verifier checks the observed Windows revision, allocation units, sectors and file records for required profiles. The 100 GiB and 500 GiB virtual payload cases are prepared. | Run the profiles and payload cases on exact candidate bytes. Qualify a designated disposable physical disk after it is supplied. |
 | Product and release | Local guide changes describe preparation effects, consent, the verified handoff and resource admission. | Generate candidate-specific matrices from native verdicts and verify an unpublished signed archive. |
 
@@ -424,8 +424,8 @@ returned to its original 12 GiB startup setting.
 
 The converter's independent Windows process-lifetime counters also placed
 the revised worker below 2 GiB. This pair records one grouped resume at
-each build. A hard process limit on other workloads, constrained conversion,
-and native qualification through two million files remain open.
+each build. A hard process limit on other workloads, constrained conversion
+and native qualification through two million files were still open at that point.
 `native-1128-105049/grouped-500k-shared-2048-1128-105049/` in the build
 records contains `verified-capped-recovery.json` and
 `measured-recovery-comparison.json`.
@@ -1309,7 +1309,7 @@ directory handle supplies the complete restart-to-EOF pass, with metadata
 readback on both sides. Namespace and formatter-cache validation replay the
 stored entries in order. The complete report continues to serialize the
 original name array. Validation indexes and constructor handles still grow
-with object count. The 2 GiB, 2-million-file profile remains open.
+with object count. This build had yet to demonstrate two million files on 2 GiB.
 
 The Rust 1.100.1 development build in
 `.lab/builds/refs-directory-pages-1128-041435/` has converter SHA-256
@@ -1774,13 +1774,19 @@ Per-file memory, toward two million files on a 2 GiB machine:
 - `--check` estimates 192 bytes an object and 64 a stream beside a fixed
   256 MiB: about 1.2 GiB of free memory for two million files.
 
-None of this has run in the lab. The first round has to show reopening by
-file ID on ReFS, the spilled checks, and two million files on 2 GiB.
+The [later grouped runs](performance.md#memory-use-with-millions-of-files)
+on 2 GiB completed capture and final verification using working storage.
+One ran through to completion and the other resumed in a new process
+after the apply seal. Both exact comparisons included all 2,002,026
+objects. These results cover 2,000 directories of generated files. A
+single directory with two million entries needs separate qualification.
 
-Still held per object in RAM: the constructor's placeholder index (16
+The earlier per-object RAM estimate included the constructor's placeholder index (16
 bytes a stream), compact coordinate and tail indexes, the metadata handle
 window's 24 bytes a file, completion's restoration order (5 bytes an
 object) and, on read-back runs, its mappings (about 48 bytes a file).
+The fresh metadata handle index can now use checked pages and a presence
+bitmap when they require a smaller reservation.
 Recovered metadata completion checks its namespace through a sorted,
 paged index, and partition finalization's walk spills to a small arena of
 its own beside the run's output. Several spilled checks may now report a

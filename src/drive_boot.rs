@@ -608,25 +608,49 @@ fn boot_component_hashes(root: &Path) -> Result<(String, String)> {
 pub(super) fn running_windows_build(
     root: &Path,
     build: [u32; 3],
-) -> Result<crate::boot_profile::RunningWindowsBuild> {
-    require_qualified_profile(root, KnownBuild::Running(build))?;
-    let (winload_efi_sha256, refs_sys_sha256) = boot_component_hashes(root)?;
-    Ok(crate::boot_profile::RunningWindowsBuild {
-        windows_build: build,
-        winload_efi_sha256,
-        refs_sys_sha256,
-    })
+) -> Result<(
+    &'static crate::boot_profile::BootProfile,
+    crate::boot_profile::RunningWindowsBuild,
+)> {
+    let (profile, winload_efi_sha256, refs_sys_sha256) =
+        require_qualified_profile(root, KnownBuild::Running(build))?;
+    // Bind the restart record to exactly the pair that passed admission.
+    Ok((
+        profile,
+        crate::boot_profile::RunningWindowsBuild {
+            windows_build: build,
+            winload_efi_sha256,
+            refs_sys_sha256,
+        },
+    ))
+}
+
+fn exact_profile(
+    known: KnownBuild<'_>,
+    winload: &str,
+    refs: &str,
+) -> Option<&'static crate::boot_profile::BootProfile> {
+    let profile = crate::boot_profile::matching(winload, refs)?;
+    let build = match known {
+        KnownBuild::Unknown => return Some(profile),
+        KnownBuild::Running(build) => build,
+        KnownBuild::Recorded(record) => record.build_of(winload, refs)?,
+    };
+    // A file pair can be shared by different Windows releases. An exact
+    // match must not override a known build or a changed restart binding.
+    let (major, minor, number) = profile.windows_build;
+    (build == [u32::from(major), u32::from(minor), u32::from(number)]).then_some(profile)
 }
 
 /// Read the installed loader and ReFS driver before admitting a boot profile.
 /// Conversion still validates the offline installation and its control OS.
-pub(super) fn require_qualified_profile(
+fn require_qualified_profile(
     root: &Path,
     known: KnownBuild<'_>,
-) -> Result<&'static crate::boot_profile::BootProfile> {
+) -> Result<(&'static crate::boot_profile::BootProfile, String, String)> {
     let (winload, refs) = boot_component_hashes(root)?;
-    if let Some(profile) = crate::boot_profile::matching(&winload, &refs) {
-        return Ok(profile);
+    if let Some(profile) = exact_profile(known, &winload, &refs) {
+        return Ok((profile, winload, refs));
     }
     let windows = match known {
         KnownBuild::Running(build) => Some(build),
@@ -647,7 +671,7 @@ pub(super) fn require_qualified_profile(
         && let Some(profile) =
             crate::boot_profile::matching_build(windows, winload_stamp, refs_stamp)
     {
-        return Ok(profile);
+        return Ok((profile, winload, refs));
     }
     let shown = |stamp: Option<(u16, u16, u16)>| {
         stamp.map_or_else(
@@ -672,6 +696,53 @@ pub(super) fn require_qualified_profile(
         shown(refs_stamp),
         crate::boot_profile::qualified_ids()
     )
+}
+
+pub(super) fn admit_boot_geometry(
+    profile: &crate::boot_profile::BootProfile,
+    root: &str,
+    logical_sector_bytes: u32,
+    cluster_bytes: u64,
+    format: n2r_win32::managed_shadow::TargetFormatProfile,
+) -> Result<()> {
+    ensure!(
+        logical_sector_bytes == profile.logical_sector_bytes
+            && cluster_bytes == u64::from(profile.cluster_bytes)
+            && format.to_string() == profile.target_format,
+        "Windows boot profile {} requires {} with {}-byte logical sectors and {}-byte ReFS clusters. \
+         The target for {root} would use {format}, {logical_sector_bytes}-byte sectors and {cluster_bytes}-byte clusters.",
+        profile.id,
+        profile.target_format,
+        profile.logical_sector_bytes,
+        profile.cluster_bytes
+    );
+    Ok(())
+}
+
+/// Only the freshly formatted shadow establishes the target ReFS version.
+/// A data volume can use later 3.x drivers. Boot requires the exact version
+/// qualified with this loader and driver, before any geometry adjustment.
+pub(super) fn admit_boot_version(
+    profile: &crate::boot_profile::BootProfile,
+    shadow: &Path,
+    version: (u32, u32),
+) -> Result<()> {
+    ensure!(
+        version
+            == (
+                profile.refs_major_version.into(),
+                profile.refs_minor_version.into()
+            ),
+        "Windows formatted the working volume {} as ReFS {}.{}. Boot profile {} requires ReFS {}.{}. \
+         Stopping before adjusting the source partition or applying the journal.",
+        shadow.display(),
+        version.0,
+        version.1,
+        profile.id,
+        profile.refs_major_version,
+        profile.refs_minor_version
+    );
+    Ok(())
 }
 
 /// `running` is the record the running-Windows route made of this Windows
@@ -706,7 +777,7 @@ pub(super) fn validate(
     // the running Windows' record, for the files that record names; without
     // one the loader and driver must match a profile exactly.
     let known = running.map_or(KnownBuild::Unknown, KnownBuild::Recorded);
-    let profile = require_qualified_profile(&root, known)?;
+    let (profile, _, _) = require_qualified_profile(&root, known)?;
     ensure!(
         profile.geometry_unit_bytes == REFS_GEOMETRY_UNIT,
         "boot profile {} expects a different ReFS geometry unit",
@@ -906,6 +977,81 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("matched by its checksums alone"), "{error}");
+    }
+
+    #[test]
+    fn exact_loader_and_driver_cannot_override_the_running_windows_identity() {
+        let profile = &crate::boot_profile::QUALIFIED[0];
+        let loader = profile.winload_efi_sha256;
+        let driver = profile.refs_sys_sha256;
+        let record = crate::boot_profile::RunningWindowsBuild {
+            windows_build: [10, 0, 26300],
+            winload_efi_sha256: loader.into(),
+            refs_sys_sha256: driver.into(),
+        };
+        for known in [
+            KnownBuild::Unknown,
+            KnownBuild::Running(record.windows_build),
+            KnownBuild::Recorded(&record),
+        ] {
+            assert_eq!(exact_profile(known, loader, driver), Some(profile));
+        }
+        assert!(exact_profile(KnownBuild::Running([10, 0, 26100]), loader, driver).is_none());
+        let mut changed = record.clone();
+        changed.windows_build[2] = 26100;
+        assert!(exact_profile(KnownBuild::Recorded(&changed), loader, driver).is_none());
+        changed = record.clone();
+        changed.winload_efi_sha256 = "a".repeat(64);
+        assert!(exact_profile(KnownBuild::Recorded(&changed), loader, driver).is_none());
+        changed = record;
+        changed.refs_sys_sha256 = "b".repeat(64);
+        assert!(exact_profile(KnownBuild::Recorded(&changed), loader, driver).is_none());
+    }
+
+    #[test]
+    fn boot_requires_the_advertised_target_before_preparation() {
+        use n2r_win32::managed_shadow::TargetFormatProfile::{DevDrive, StandardReFs};
+        let profile = &crate::boot_profile::QUALIFIED[0];
+        admit_boot_geometry(profile, "C:\\", 512, 4096, DevDrive).unwrap();
+        for (sectors, clusters, format) in [
+            (4096, 4096, DevDrive),
+            (512, 65536, DevDrive),
+            (512, 4096, StandardReFs),
+        ] {
+            let error = admit_boot_geometry(profile, "C:\\", sectors, clusters, format)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(profile.id) && error.contains("C:\\"),
+                "{error}"
+            );
+            assert!(
+                error.contains("512-byte") && error.contains("4096-byte"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_rejects_even_a_newer_version_accepted_for_data() {
+        let profile = &crate::boot_profile::QUALIFIED[0];
+        let image = Path::new(r"S:\working\shadow.vhdx");
+        admit_boot_version(profile, image, (3, 14)).unwrap();
+        assert!(n2r_win32::target_refs_version::supported(3, 15));
+        for version in [(3, 13), (3, 15), (4, 14), (3, 270)] {
+            let error = admit_boot_version(profile, image, version)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(profile.id) && error.contains("shadow.vhdx"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("ReFS {}.{}", version.0, version.1)),
+                "{error}"
+            );
+            assert!(error.contains("requires ReFS 3.14"), "{error}");
+        }
     }
 
     #[test]

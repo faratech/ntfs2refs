@@ -105,25 +105,27 @@ Dispatch a fresh run to retry qualification after a failure.
    nightly soak keeps 240 minutes and is not a gate.
 5. It checks the candidate commit and executable hashes against the native
    verdicts. It packages and attests the ZIP and executables and checks the
-   executable hashes again inside the ZIP. `QUALIFICATION.json` carries the
-   per-case evidence and `QUALIFICATION.md` carries the recovery and platform
-   matrices. `capabilities` and `--check` report platform evidence from the
-   adjacent `QUALIFICATION.json` when its schema, version and converter hash
-   match. The profile table records the observed Windows build and edition
-   (OS SKU), ReFS format, version and allocation unit for each listed case.
+   executable hashes again inside the ZIP. Both architectures run the gate
+   with `-WithoutLab`. Each ZIP contains `QUALIFICATION.json` with the
+   per-case evidence and `QUALIFICATION.md` with a summary. The hosted
+   report leaves the private lab, recovery and platform arrays empty.
+   The separate x64 download assets use the same filenames. The ARM64
+   download assets are `QUALIFICATION-arm64.json` and `QUALIFICATION-arm64.md`.
 6. A read-only job downloads the uploaded package and verifies both ZIP
    attestations, the Windows ZIP checksum, and the separate report files
    against their ZIP entries. It also runs during an unpublished rehearsal.
 7. With `publish` enabled, it publishes using the classification in
    `.github/release-channel.txt`. The stabilization candidate uses `prerelease`.
 
-Restrict the `release` and `lab-qualification` environments to main. The
-signing credentials remain in `release`. Require the `native` workflow's
+Restrict the `release` environment to main and keep the signing credentials
+there. Require the `native` workflow's
 matrix checks alongside the existing CI checks in the main branch rules.
 
 ### Private Hyper-V runner setup
 
-When private evidence is supplied, the full-system row must identify C: on
+Private qualification is a separate exercise. Restrict its
+`lab-qualification` environment to main. When private evidence is
+supplied, the full-system row must identify C: on
 disk0 partition 3, the original partition, a fresh Secure Boot, a healthy
 ReFS volume and the verified lab desktop. The report includes the two signed
 boot file observations. It keeps the account name, Windows directory and

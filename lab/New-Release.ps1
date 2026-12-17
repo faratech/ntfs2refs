@@ -250,7 +250,7 @@ try {
     $notes.Add('')
     if ($Qualification) {
         $assetBase = if ($tagged -and $env:GITHUB_REPOSITORY) { "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$version/" } else { '' }
-        $notes.Add("The release candidate platform and recovery matrices are in [QUALIFICATION.md](${assetBase}QUALIFICATION.md). [QUALIFICATION.json](${assetBase}QUALIFICATION.json) carries the observed Windows and ReFS profiles, per-case results, and the executable hashes.")
+        $notes.Add((Get-ReleaseQualificationNote $report $Architecture $assetBase))
     } else {
         $notes.Add('Candidate qualification evidence is unavailable for this package.')
     }

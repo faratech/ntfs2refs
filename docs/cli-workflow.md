@@ -235,7 +235,11 @@ seconds on one of 23,000 files. It prints:
   target. The release evidence comes from the adjacent `QUALIFICATION.json`
   when its version and converter hash match. `ntfs2refs capabilities` lists
   the exercised profiles and the geometry and platform ranges the converter
-  admits.
+  admits. A package qualified only on hosted runners has no private
+  Windows platform entries. Use the report inside the ZIP for your
+  architecture. The separately published ARM64 report has the suffix
+  `-arm64` on the release page. Inside the ZIP its name is
+  `QUALIFICATION.json` on both architectures.
 
 The lab's Windows 11 Pro build 26300.9457 refused standard ReFS formatting.
 On that exact edition and update, `--list` reports the formatter result and

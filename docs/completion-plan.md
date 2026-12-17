@@ -1,18 +1,38 @@
 # Completion tracker
 
-The finish line is the owner's functional goal in [#148](https://github.com/faratech/ntfs2refs/issues/148). The first release milestone is a signed, unpublished evaluation package with complete evidence. Publication, licensing and expansion of supported profiles are owner decisions.
+The functional priorities come from [#148](https://github.com/faratech/ntfs2refs/issues/148).
+Publication, licensing and expansion of supported profiles are owner decisions.
 
-## Reconciled baseline
+## What each check establishes
+
+- A [release rehearsal](../.github/CI.md#the-release) qualifies the signed
+  x64 and ARM64 packages separately. Each architecture runs its deterministic
+  native cases and five seeded soak profiles. The workflow verifies both ZIPs
+  and their provenance before publication. Leave `publish` off for a rehearsal.
+- The hosted release reports contain no private Hyper-V cases, platform
+  profiles or recovery matrices. Those require [separate lab evidence](../.github/CI.md#private-hyper-v-runner-setup).
+  A lock screen alone cannot establish a Windows desktop boot. A skipped
+  listing cannot establish file preservation.
+- The [end-to-end speed target](performance.md#end-to-end-optimization-criteria)
+  in [#441](https://github.com/faratech/ntfs2refs/issues/441) requires matched
+  successful jobs for each route. A passing release or a reduction in page
+  reads cannot establish the elapsed-time improvement.
+
+## Historical baseline
 
 `8249357cf492676204980bd82a95a25310fa9930` is the audited commit and the commit behind the existing `0.0.5` tag. The [main CI](https://github.com/faratech/ntfs2refs/actions/runs/45898738526) passed 16 jobs, including 13 deterministic native cases. That evidence applies to its own binaries.
 
-[Hosted CI for the integration checkpoint](https://github.com/faratech/ntfs2refs/actions/runs/46152084695) passed all 17 jobs at `3184dcf602cab4f68655431927578590323c9dd1`, including 13 deterministic native cases and both x64 and ARM64 builds. The subsequent built-in listing change has its own development receipts below. The private and signed qualification gates are still open.
+[Hosted CI for the integration checkpoint](https://github.com/faratech/ntfs2refs/actions/runs/46152084695) passed all 17 jobs at `3184dcf602cab4f68655431927578590323c9dd1`, including 13 deterministic native cases and both x64 and ARM64 builds. The subsequent built-in listing change has its own development receipts below.
 
 The [signed rehearsal](https://github.com/faratech/ntfs2refs/actions/runs/45937912198) passed signing, all deterministic native cases, and all five soak profiles. The public coordinator dispatched the [private job](https://github.com/faratech/ntfs2refs-qualification/actions/runs/45939700725) before failing on an unquoted JSON field list. The private job separately stopped because `reference-b` was running. These failures prevented packaging. Verify the new candidate's tag, commit and executable hashes throughout a fresh rehearsal.
 
-The substantive work from #287, #288 and #291 is already on the audited `main`. Adapt the remaining integrity sampling change from [#301](https://github.com/faratech/ntfs2refs/pull/301) by its current diff. Keep the deterministic thorough-resume regression for seed `934383016`. Both ordinary verification modes already verify before handoff, and both major native walk reports already spill.
+The audited revision included the substantive work from #287, #288 and #291.
+The integrity sampling proposal in [#301](https://github.com/faratech/ntfs2refs/pull/301)
+closed without merging. The current [integrity window checks](../lab/IntegrityWindowProof.ps1)
+verify that CPU load overlapped the operations under investigation.
+Keep the deterministic thorough-resume regression for seed `934383016`.
 
-The plumbing change passed the workflow and private-coordinator checks, the existing release-evidence validator tests, and all locked workspace tests. Standing runs `rpl0036-fixture10` and `rpl0036-admin-fixture40` used the unchanged signed executables from rehearsal `45929856792-1` and matched their listings. A complete signed rehearsal still needs a new candidate and a reserved lab.
+The plumbing change passed the workflow and private-coordinator checks, the existing release-evidence validator tests, and all locked workspace tests. Standing runs `rpl0036-fixture10` and `rpl0036-admin-fixture40` used the unchanged signed executables from rehearsal `45929856792-1` and matched their listings.
 
 The hosted-verdict change shares its pass policy across the runner and consumers. The archive checks the four-hour campaign receipt and all 111 ordinary Hyper-V gate cases. In disposable Server run `hosted-verdict-005012`, the clean signed-binary round matched its listing and passed with a completed event query. The deliberate event-query failure exited 1 after an identical listing, with before/after manifests and verified private failure material retained by the runner. The public release evidence tests exercise event and cleanup failures, missing gate cases, and incomplete or modified soak logs. Both standing fixtures in `hrv0100` matched their listings using the shared case inventory and signed executables from `45929856792-1`.
 
@@ -27,15 +47,15 @@ The next signed candidate requires its own soak evidence.
 | Package | Evidence reviewed | Remaining acceptance |
 | --- | --- | --- |
 | Baseline and scope | [Main CI](https://github.com/faratech/ntfs2refs/actions/runs/46011065393) passed 17 jobs at `cff8dcc8`. Review notes below retain earlier conversion and release identities. | Reconcile any newer main or lab data before a promotion decision. |
-| Release plumbing | Action pins and private request matching are repaired. The package pipeline verifies archive hashes and provenance. | Run the full unpublished signed rehearsal with a reserved idle lab. The earlier 0.0.5 package job was skipped. |
-| Test verdicts and retention | The runner and verifier share integrity and cleanup checks. The audited unsigned soak covered 776 rounds from its own build. | Verify the latest signed candidate's hosted and private records together. |
+| Release plumbing | The package pipeline verifies archive hashes and provenance for both architectures. | Verify each signed candidate through packaging before enabling publication. |
+| Test verdicts and retention | The runner and verifier share integrity and cleanup checks. The audited unsigned soak covered 776 rounds from its own build. | Bind each report to its executable hashes. Keep private test results separate unless the binaries match. |
 | Transformation recovery facts | Main pins immutable dispositions. Separate-process development attempts covered damaged optional reports, damaged authoritative facts, legacy ordinary resume, and legacy SVI rollback. | Complete exact-candidate native recovery across each claimed transformation. |
-| Transformation acceptance | The combined draft carries extra recovery checks for WOF, EFS, Cloud Files, ProjFS, SVI and Deduplication. [PR #338](https://github.com/faratech/ntfs2refs/pull/338) is still a draft. | Run the combined gate on fresh fixtures, including genuine provider and legacy environments where required. |
+| Transformation acceptance | [PR #338](https://github.com/faratech/ntfs2refs/pull/338) closed without merging. The current [lab cases](../lab/GateRoundCases.ps1) cover recovery for WOF, EFS, Cloud Files, ProjFS, SVI and Deduplication. | Verify these cases on fresh fixtures, including genuine provider and legacy environments where required. |
 | Lifecycle completion | Native Windows 11 development runs covered pre-handoff resume and rollback, torn handoff, durable-handoff recovery, and rollback after forced verification failure in both modes. The current WinRE runner completed a v1 conversion and resumed or rolled back interrupted v1 applies. The public shared-disk route requires WinRE. Direct live apply is refused before source writes. | Complete the exact-candidate native matrix, including an automated fast durable-handoff rerun. Complete late handoff and native tests before exposing direct live apply. |
-| Integrity controls | The retained loaded native and converted controls each proved two load windows and reported zero scoped serious events. | Complete the candidate's matched controls and retain any crash dumps. The cause of [event 131](https://github.com/faratech/ntfs2refs/issues/253) and the [native remount crashes](https://github.com/faratech/ntfs2refs/issues/324) remains open. |
+| Integrity controls | The retained loaded native and converted controls each proved two load windows and reported zero scoped serious events. The [native remount crashes](https://github.com/faratech/ntfs2refs/issues/324) occurred before conversion on a Windows-formatted volume. | Keep the matching native controls and retain any crash dumps for [event 131](https://github.com/faratech/ntfs2refs/issues/253), which remains unexplained. |
 | Bounded resources | [Grouped conversion and separate-process resume on 2 GiB](performance.md#memory-use-with-millions-of-files) each matched 2,002,026 objects exactly. A separate test with 500,000 files in one directory passed mid-write rollback and source fingerprint verification. | Track rollback at the larger grouped count and distinguish it from a single directory containing two million entries. |
 | Platform and physical storage | The combined verifier checks the observed Windows revision, allocation units, sectors and file records for required profiles. The 100 GiB and 500 GiB virtual payload cases are prepared. | Run the profiles and payload cases on exact candidate bytes. Qualify a designated disposable physical disk after it is supplied. |
-| Product and release | Local guide changes describe preparation effects, consent, the verified handoff and resource admission. | Generate candidate-specific matrices from native verdicts and verify an unpublished signed archive. |
+| Product and release | The guide describes preparation effects, consent, the verified handoff and resource admission. | Verify the two signed archives against their own reports. Claim private profiles only when their evidence is present. |
 
 The local release-mode build receipt is under
 `.lab/builds/completion-boundaries-1127-120629/`. Its source patch SHA-256 is
@@ -1801,4 +1821,4 @@ and message is unchanged.
 - For each case record the commit and executable hashes, route and platform, verification mode, requested and reached hold, recovered result, manifest and integrity outcomes, cleanup result and retained evidence. Keep pre-preparation state, authorized preparation changes and the frozen rollback baseline distinct.
 - Run locked workspace tests and the standing fixture gates before commits, and CI on the PR head before merging. Exercise native interruption boundaries on affected paths. Keep failed workload and resource observations, including admission refusals.
 - Protect the lab's shared disk chains and checkpoints. Get approval for removal under `.lab` and for destructive physical tests on a designated device. Keep credentials in the established environments.
-- A passing rehearsal requires the exact signed candidate to pass deterministic native checks, five full hosted soak profiles, private Hyper-V qualification, archive verification and provenance. Leave publication disabled for that milestone. Document remaining unqualified profiles and preserve historical evidence under its original build and mode.
+- The release soak allows five minutes per profile to start rounds. The separate nightly soak allows four hours. Document remaining unqualified profiles and preserve historical evidence under its original build and mode.

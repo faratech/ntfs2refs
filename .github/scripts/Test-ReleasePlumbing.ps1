@@ -3,6 +3,35 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $root = Split-Path (Split-Path -Parent $PSScriptRoot) -Parent
+. "$root/lab/ReleaseArchiveDocuments.ps1"
+
+# A ZIP always carries the two unsuffixed files. Only links to the public
+# assets need an architecture suffix, and only the private run has matrices.
+& {
+    $hosted = '{"hyper_v":[],"profiles":[],"recovery":[]}' | ConvertFrom-Json
+    $private = '{"hyper_v":[{}],"profiles":[{}],"recovery":[{}]}' | ConvertFrom-Json
+    $releaseUrl = 'https://github.com/example/example/releases/download/1.2.3/'
+    foreach ($architecture in 'x64','arm64') {
+        foreach ($base in '',$releaseUrl) {
+            $stem = if ($base -and $architecture -eq 'arm64') { 'QUALIFICATION-arm64' } else { 'QUALIFICATION' }
+            $publicNote = Get-ReleaseQualificationNote $hosted $architecture $base
+            $privateNote = Get-ReleaseQualificationNote $private $architecture $base
+            foreach ($note in $publicNote,$privateNote) {
+                if (!$note.Contains("[$stem.md]($base$stem.md)") -or !$note.Contains("[$stem.json]($base$stem.json)") -or
+                    [regex]::Matches($note, '\]\(').Count -ne 2) { throw "Incorrect $architecture evidence links for '$base'" }
+            }
+            if ($publicNote -match 'matrices' -or $publicNote -notmatch 'hosted checks only' -or
+                $privateNote -notmatch 'platform and recovery matrices' -or $privateNote -match 'hosted checks only') {
+                throw "Incorrect $architecture qualification coverage"
+            }
+        }
+    }
+    $private.recovery = @()
+    if ((Get-ReleaseQualificationNote $private 'x64' '') -match 'matrices|hosted checks only') {
+        throw 'Overstated a partial qualification record'
+    }
+}
+
 function Assert-WorkflowReferences([string]$Yaml, [string]$Name) {
     foreach ($match in [regex]::Matches($Yaml, '(?m)^\s*(?:-\s+)?uses:[ \t]+([^\s#]+)')) {
         $reference = $match.Groups[1].Value.Trim('"', "'")

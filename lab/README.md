@@ -1361,11 +1361,19 @@ incomplete.
 Run `lab\Compare-ConversionJobs.ps1 -Samples samples.json -Report result.json`.
 Each pair names two different trial folders. Set the three flags only for
 an undisturbed pair with matched fixture, hardware, options and no manual
-wait. The calculator rejects a reused folder, a sampled run and a mismatch
-in listing tool, before or after object counts, source and target geometry,
-or Windows checkpoint. For images it compares the original file hashes
-and target cluster sizes. Check the remaining fixture and host details
-before marking the pair matched. It uses
+wait. The calculator checks each listing tool against its own build. It
+rejects reused folders, sampled runs, malformed clocks, and differences
+in object counts, disk geometry, Windows checkpoint or listing options.
+Keep the converter argument arrays with drive verdicts. The reader checks
+the memory limit, scratch minimization, rechecking and short-name options.
+For images it matches the input hashes and target cluster sizes within
+each pair. New trials record both working volume IDs and whether they used
+`--recheck-everything`. For older pairs keep `stdout.log` and `convert.out`
+to establish the listing options. Confirm the recheck setting separately
+when neither side recorded it.
+Use separate scenarios for different workloads, even if both halves of
+each individual pair match. Check the remaining fixture and host details
+before marking the pair matched. The calculator uses
 the harness's wall time for the reference drive and the full file job's
 active time for the image reference. Candidate runs must have a successful
 `timing-job:` record, and both builds must pass the listing comparison.

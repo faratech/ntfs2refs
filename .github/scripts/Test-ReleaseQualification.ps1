@@ -2,6 +2,9 @@
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/Test-SoakFixture.ps1"
 & "$PSScriptRoot/../../lab/Test-WindowsAcceptance.ps1"
+& "$PSScriptRoot/../../lab/Test-FixtureRetention.ps1"
+& "$PSScriptRoot/../../lab/Test-AcceptanceDetach.ps1"
+& "$PSScriptRoot/../../lab/Test-ConversionJobComparison.ps1"
 . "$PSScriptRoot\NativeRegressionCases.ps1"
 . "$PSScriptRoot/../../lab/QualificationInterruption.ps1"
 . "$PSScriptRoot/../../lab/BootObservation.ps1"
@@ -582,7 +585,8 @@ try {
     $public = Get-Content -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.json') -Raw | ConvertFrom-Json -AsHashtable
     if (!$public.deterministic.Count -or !$public.soak.Count -or @($public.hyper_v).Count -or
         @($public.recovery).Count -or @($public.profiles).Count -or
-        !(Select-String -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.md') -Quiet -Pattern 'private Hyper-V lab qualification.+was not run')) {
+        !(Select-String -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.md') -Quiet -Pattern 'private Hyper-V lab qualification.+was not run') -or
+        !(Select-String -LiteralPath (Join-Path $hostedOnly 'QUALIFICATION.md') -Quiet -Pattern 'ReFS event 131.+unresolved.+issues/253')) {
         throw 'Incorrect hosted-only qualification evidence'
     }
     $labPath = Join-Path $evidence 'release-lab/lab.json'
@@ -1311,7 +1315,11 @@ try {
         # Exercise the real matrix planner and reader without starting a VM
         # or handing its worker script to the job scheduler.
         . "$PSScriptRoot\..\..\lab\ScaleHostStorage.ps1"
-        function Get-VM($Id) { [pscustomobject]@{ Name = 'scale selection test'; State = 'Running' } }
+        $testVm = [guid]::NewGuid().ToString('D')
+        function Get-VM($Id) {
+            if ($Id -ne $testVm) { throw 'Unexpected scale selection VM' }
+            [pscustomobject]@{ Id=[guid]$Id; Name = 'scale selection test'; State = 'Running' }
+        }
         function Start-Job($ScriptBlock, $ArgumentList) {
             $case = ConvertFrom-Json -AsHashtable -InputObject $ArgumentList[4]
             $recoveryOnly = $case.Name -match '-recovery-limited-(resume|rollback)$'
@@ -1353,7 +1361,7 @@ try {
             $hostSamples | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress -Depth 4 } |
                 Set-Content -LiteralPath (Join-Path $directory 'host-storage.jsonl') -Encoding utf8
             $outcome = if ($rollback) { 'rolled-back' } elseif ($interrupted) { 'resumed' } else { 'converted' }
-            $verdict = @{ outcome = $outcome; cleanup_ok = $true; manifest = @{result = 'identical'; differences = 0; exact = $rollback}
+            $verdict = @{ name=$case.Name; vm_id=$ArgumentList[3]; outcome = $outcome; cleanup_ok = $true; manifest = @{result = 'identical'; differences = 0; exact = $rollback}
                 converter_sha256 = (Get-FileHash -LiteralPath $case.Binary).Hash.ToLowerInvariant()
                 listing_tool_sha256 = (Get-FileHash -LiteralPath $case.ManifestBinary).Hash.ToLowerInvariant()
                 converter_arguments = @('--drive', 'V')
@@ -1380,14 +1388,14 @@ try {
             if ($case.Name.StartsWith('missing-conversion-')) { $verdict.Remove('converter_arguments') }
             Save-Json $verdict (Join-Path $directory 'verdict.json')
             [pscustomobject]@{ State = 'Completed'; Result = [pscustomobject]@{
-                name = $case.Name; vm = $ArgumentList[3]; outcome = $outcome; seconds = 1; detail = 'synthetic'
+                name = $case.Name; vm = $ArgumentList[3]; outcome = $outcome; seconds = 1; detail = 'synthetic'; cleanup_ok = $verdict.cleanup_ok
             } }
         }
         function Receive-Job($Job, $ErrorAction) { $Job.Result }
         function Remove-Job($Job, [switch]$Force) {}
         $scaleRecords = Join-Path $root 'scale selection records'
         $null = New-Item -ItemType Directory -Path $scaleRecords
-        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" -Prefix 'scope' -VmId 'test-vm' -ScaleFileCounts 2000000 `
+        & "$PSScriptRoot\..\..\lab\Invoke-DataVolumeMatrix.ps1" -Prefix 'scope' -VmId $testVm -ScaleFileCounts 2000000 `
             -ScaleModes default,default-resume -ScaleTimeoutMinutes 60 -ScaleTargetFormat dev-drive -ScaleGuestRecordsOnScratch `
             -Binary (Join-Path $bin 'ntfs2refs.exe') -ManifestBinary (Join-Path $bin 'lab-volume-manifest.exe') `
             -RecordsDirectory $scaleRecords -LogDirectory $scaleRecords 6>$null | Out-Null
@@ -1407,7 +1415,7 @@ try {
         }
         $recoveryModes = @('recovery-limited-resume', 'recovery-limited-rollback')
         $matrix = @{
-            VmId = 'test-vm'; ScaleFileCounts = 2000000; ScaleModes = $recoveryModes
+            VmId = $testVm; ScaleFileCounts = 2000000; ScaleModes = $recoveryModes
             ScaleTimeoutMinutes = 60; ScaleTargetFormat = 'dev-drive'; ScaleGuestRecordsOnScratch = $true
             Binary = (Join-Path $bin 'ntfs2refs.exe'); ManifestBinary = (Join-Path $bin 'lab-volume-manifest.exe')
             RecordsDirectory = $scaleRecords; LogDirectory = $scaleRecords

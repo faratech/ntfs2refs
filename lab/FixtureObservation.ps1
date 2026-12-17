@@ -60,6 +60,68 @@ function Confirm-FixtureWorkerExit([hashtable]$State, [string]$Root, $Observatio
     $State.pending = $null
 }
 
+# Once the use workload has started, losing the guest or the response is
+# just as important as a reported failure. Keep the disk and working files
+# until the failure has been investigated. The dedicated integrity suite
+# has its own before/after image capture.
+function Test-CompletedFixtureUse([Collections.IDictionary]$Verdict) {
+    $use = $Verdict['acceptance']
+    if ($Verdict.outcome -notin 'converted','resumed','control-passed' -or !$use -or
+        !$use.PSObject.Properties['passed'] -or $use.passed -isnot [bool] -or !$use.passed -or
+        !$use.PSObject.Properties['steps'] -or $use.steps -isnot [Collections.IList] -or !$use.steps.Count -or
+        !$use.PSObject.Properties['storage_events'] -or $use.storage_events -isnot [Collections.IList]) { return $false }
+    $observation = @($use.steps | Where-Object step -eq 'ReFS events')
+    if ($observation.Count -ne 1 -or !$observation[0].PSObject.Properties['ok'] -or
+        $observation[0].ok -isnot [bool] -or !$observation[0].ok) { return $false }
+    foreach ($event in $use.storage_events) {
+        if (!$event -or !$event.PSObject.Properties['provider'] -or !$event.provider -or
+            !$event.PSObject.Properties['id'] -or !$event.id -or
+            ($event.provider -match 'ReFS' -and $event.id -in 131,134)) { return $false }
+    }
+    $true
+}
+
+# A record queued before removal can appear after the use script's final
+# read. Its timestamp can predate the start of the detach window.
+function Read-FixtureIntegrityWindow($Session, [datetimeoffset]$Start) {
+    if ($Start -eq [datetimeoffset]::MinValue) { throw 'Missing guest start time for the use test' }
+    $result = Invoke-Command -Session $Session -ArgumentList $Start.UtcDateTime.ToString('o') -ErrorAction Stop -ScriptBlock {
+        param($since)
+        $start = ([datetimeoffset]$since).LocalDateTime
+        $end = Get-Date
+        if ($end -lt $start) { throw 'The guest clock moved back before the start of the use test' }
+        try {
+            $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=131,134; StartTime=$start; EndTime=$end} -ErrorAction Stop |
+                Where-Object { $_.ProviderName -match 'ReFS' } | ForEach-Object {
+                    @{ provider=$_.ProviderName; id=$_.Id; record=$_.RecordId
+                        time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml() }
+                })
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+            $events = @()
+        }
+        @{ started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
+            events=$events } | ConvertTo-Json -Depth 4 -Compress
+    }
+    $window = $result | ConvertFrom-Json -ErrorAction Stop
+    if (!$window -or $window -is [array] -or $window.events -isnot [Collections.IList] -or
+        [datetimeoffset]$window.started_utc -ne $Start -or [datetimeoffset]$window.finished_utc -lt $Start) {
+        throw 'Incomplete ReFS integrity observation after use'
+    }
+    $window
+}
+
+# The matrix owns a VM from dispatch through a positive cleanup receipt.
+# A lost worker, mismatched verdict or retained volume must not let the
+# scheduler reuse the letters or the enclosing round delete the scratch disk.
+function Complete-FixtureAssignment([hashtable]$Holds, [string]$VmId, [string]$Name, $Result) {
+    if ($Holds[$VmId] -cne $Name -or !$Result -or !$Result.PSObject.Properties['name'] -or
+        $Result.name -cne $Name -or !$Result.PSObject.Properties['vm'] -or
+        $Result.vm -ine $VmId -or !$Result.PSObject.Properties['cleanup_ok'] -or
+        $Result.cleanup_ok -isnot [bool] -or !$Result.cleanup_ok) { return }
+    $Holds.Remove($VmId)
+}
+
 # Only a completed cancellation with its exact NTFS comparison can identify
 # the private working image that was open during a VM power cut.
 function Get-CancelledFixtureShadow([Collections.IDictionary]$Verdict, [string]$Scratch, [guid]$Partition) {

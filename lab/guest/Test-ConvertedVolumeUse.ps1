@@ -387,4 +387,5 @@ Step 'ReFS events' {
     "no ReFS error; $($offline.Count) of event 135 from taking the disk offline; $($events.Count - $offline.Count) other storage warning(s) or error(s)"
 }
 [pscustomobject]@{ root = $drive; file_system = $volume.FileSystem; passed = -not ($steps | Where-Object { $_.ok -eq $false })
+    started_utc = $started.ToUniversalTime().ToString('o')
     steps = $steps; mounts = $mounts; storage_events = $storageEvents } | ConvertTo-Json -Depth 4 -Compress

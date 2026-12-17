@@ -358,4 +358,4 @@ pub fn binding_from_evidence(
 #[path = "discovery_native.rs"]
 mod native;
 #[cfg(windows)]
-pub use native::{discover, observe_volume_space};
+pub use native::{discover, observe_volume_geometry, observe_volume_space};

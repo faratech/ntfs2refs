@@ -264,7 +264,10 @@ if ($selection.partition_bytes -ne $targetBytes -or $selection.required_bytes -g
     converter_sha256 = (Get-FileHash -LiteralPath $converter).Hash
     listing_tool_sha256 = (Get-FileHash -LiteralPath $manifest).Hash
     verify = $Verify
-    host_filesystem = (Get-Volume -DriveLetter $OutputDirectory[0]).FileSystem
+    host_filesystem = (Get-Volume -FilePath $output).FileSystem
+    work_volume = (Get-Volume -FilePath $Records).UniqueId
+    compare_listing = [bool]$CompareListing
+    recheck_everything = [bool]$RecheckEverything
     input_sha256 = $original
     sparse_host_file = [bool]$SparseHostFile
     capture_selection = $selection

@@ -2,11 +2,12 @@
 # reattached disks after reboot. The full integrity window is checked separately.
 function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int]$DiskNumber,
     [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
-    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse, [switch]$LeaveOffline) {
     $locks = if ($AfterUse) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
     if ($AfterUse -and (!$locks -or $ExpectedFileSystem -ne 'ReFS')) { throw "Cannot lock the used ReFS fixture $Name" }
-    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings, $Container, $locks -ErrorAction Stop -ScriptBlock {
-        param($name, $partitionGuid, $diskNumber, $expected, $peers, $container, $locks)
+    if ($LeaveOffline -and (!$AfterUse -or $Container -ne 'vhdx')) { throw 'Only an accepted guest VHDX may wait for restart' }
+    Invoke-Command -Session $Session -ArgumentList $Name, $Partition, $DiskNumber, $ExpectedFileSystem, $Siblings, $Container, $locks, ([bool]$LeaveOffline) -ErrorAction Stop -ScriptBlock {
+        param($name, $partitionGuid, $diskNumber, $expected, $peers, $container, $locks, $leaveOffline)
         $ErrorActionPreference = 'Stop'
         $base = Get-Item -LiteralPath 'S:\datalab'
         $file = Get-Item -LiteralPath "S:\datalab\$name.$container"
@@ -152,38 +153,43 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             }
             $phase = 'waiting for the fixture volumes to disappear'
             $offlineObservations = Wait-AcceptanceOffline $target $letters $ids { [IO.Directory]::GetLogicalDrives() }
-            $phase = 'detaching'
             $beforeDetach = $timer.ElapsedMilliseconds
-            Dismount-DiskImage -ImagePath $file.FullName | Out-Null
-            $timer.Stop()
-            $phase = 'verifying detach'
-            if ((Get-DiskImage -ImagePath $file.FullName).Attached -or !(Test-Path -LiteralPath $file.FullName -PathType Leaf)) {
-                throw 'Image still attached or backing file missing'
+            if (!$leaveOffline) {
+                $phase = 'detaching'
+                Dismount-DiskImage -ImagePath $file.FullName | Out-Null
+                $timer.Stop()
+                $phase = 'verifying detach'
+                if ((Get-DiskImage -ImagePath $file.FullName).Attached -or !(Test-Path -LiteralPath $file.FullName -PathType Leaf)) {
+                    throw 'Image still attached or backing file missing'
+                }
+                if (Get-Partition -ErrorAction Stop | Where-Object { $_.DriveLetter -in $letters }) { throw 'A fixture drive letter remains' }
+                $after = @(Get-Disk -ErrorAction Stop)
+                if (!$after.Count) { throw 'Windows reported no disks while verifying detach' }
+                if ($after | Where-Object { $_.Number -eq $diskNumber -or $_.UniqueId -ceq $target.UniqueId }) {
+                    throw 'The device is still enumerated'
+                }
+                # A different disk number excludes the fixture only when its
+                # identity remained stable on both sides of removal.
+                $otherNumbers = @(foreach ($disk in $after) {
+                    if ($disk.UniqueId -and $otherBefore[[int]$disk.Number] -ceq $disk.UniqueId) { [int]$disk.Number }
+                })
+                $absent = $true
             }
-            if (Get-Partition -ErrorAction Stop | Where-Object { $_.DriveLetter -in $letters }) { throw 'A fixture drive letter remains' }
-            $after = @(Get-Disk -ErrorAction Stop)
-            if (!$after.Count) { throw 'Windows reported no disks while verifying detach' }
-            if ($after | Where-Object { $_.Number -eq $diskNumber -or $_.UniqueId -ceq $target.UniqueId }) {
-                throw 'The device is still enumerated'
-            }
-            # A different disk number excludes the fixture only when its
-            # identity remained stable on both sides of removal.
-            $otherNumbers = @(foreach ($disk in $after) {
-                if ($disk.UniqueId -and $otherBefore[[int]$disk.Number] -ceq $disk.UniqueId) { [int]$disk.Number }
-            })
-            $absent = $true
         } catch {
             $failure = "$phase failed for $($file.FullName) on disk $diskNumber. $($_.Exception.Message)"
         } finally {
             $timer.Stop()
         }
+        $detachMs = $null
+        if (!$leaveOffline -and $null -ne $beforeDetach) { $detachMs = $timer.ElapsedMilliseconds - $beforeDetach }
         $log = Read-AcceptanceEvents $start
         @{image=$file.FullName; disk=$diskNumber; partition=([guid]$partitionGuid).ToString(); filesystem=$volume.FileSystem; siblings=$observed
             schema=1; disk_number=$diskNumber; other_disk_numbers=$otherNumbers
             locked_and_dismounted=$last.locked_and_dismounted
             offline_observations=$offlineObservations; offline_volumes=$ids
             started_utc=$start.ToUniversalTime().ToString('o'); finished_utc=$log.ended.ToUniversalTime().ToString('o')
-            unmount_ms=$beforeDetach; detach_ms=$(if ($null -ne $beforeDetach) { $timer.ElapsedMilliseconds - $beforeDetach })
+            disk_id=$target.UniqueId; awaiting_restart=($leaveOffline -and !$failure -and $null -ne $beforeDetach)
+            unmount_ms=$beforeDetach; detach_ms=$detachMs
             device_absent=$absent; failure=$failure; event_error=$log.error; event_reads=$log.reads
             verified_detached=($absent -and !$failure); events=$log.events}
     }
@@ -191,7 +197,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
 
 # Save the guest XML before judging the result or retiring the image. In
 # this isolated test a warning of uncertain origin needs investigation too.
-function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
+function Assert-AcceptanceOffline($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
     [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
     [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
     $from = [datetimeoffset]::MinValue
@@ -199,8 +205,7 @@ function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]
     if ($Record.failure -or $Record.event_error) {
         throw "Detach observation failed for $Name on disk $DiskNumber. $($Record.failure) $($Record.event_error) See acceptance-detach.json."
     }
-    if ($Record.verified_detached -isnot [bool] -or !$Record.verified_detached -or $Record.image -ine "S:\datalab\$Name.$Container" -or
-        $Record.device_absent -isnot [bool] -or !$Record.device_absent -or
+    if ($Record.image -ine "S:\datalab\$Name.$Container" -or
         [guid]$Record.partition -ne $Partition -or $Partition -eq [guid]::Empty -or $Record.disk -ne $DiskNumber -or
         $Record.filesystem -ine $ExpectedFileSystem -or
         ![datetimeoffset]::TryParse($Record.started_utc, [ref]$from) -or
@@ -237,5 +242,15 @@ function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]
             ($event.provider -match 'ReFS' -and $event.id -in 131, 134, 135)) {
             throw "$($event.provider) event $($event.id) (level $($event.level)) during detach of $($Record.image) on disk $DiskNumber. See acceptance-detach.json."
         }
+    }
+}
+
+function Assert-AcceptanceDetach($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,
+    [ValidateSet('ReFS','NTFS')][string]$ExpectedFileSystem = 'ReFS', $Siblings = $null,
+    [ValidateSet('vhd','vhdx')][string]$Container = 'vhdx', [switch]$AfterUse) {
+    Assert-AcceptanceOffline @PSBoundParameters
+    if ($Record.verified_detached -isnot [bool] -or !$Record.verified_detached -or
+        $Record.device_absent -isnot [bool] -or !$Record.device_absent) {
+        throw "Missing proof of device removal for $Name on disk $DiskNumber. See acceptance-detach.json."
     }
 }

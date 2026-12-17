@@ -16,6 +16,34 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Read (bytes per logical sector, sectors per cluster) without opening a
+/// raw disk. This also works on the running Windows before a WinRE restart.
+pub fn observe_volume_geometry(root: &str) -> io::Result<(u32, u32)> {
+    validate_root(root)?;
+    volume_geometry(&wide(root))
+}
+
+fn volume_geometry(root: &[u16]) -> io::Result<(u32, u32)> {
+    require(root.last() == Some(&0), "unterminated volume root")?;
+    let (mut sectors, mut bytes, mut free, mut total) = (0, 0, 0, 0);
+    // SAFETY: the root ends in a NUL. Each output is an
+    // initialized DWORD that lives until the synchronous call returns.
+    if unsafe {
+        GetDiskFreeSpaceW(
+            root.as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    require(bytes > 0 && sectors > 0, "empty filesystem geometry")?;
+    Ok((bytes, sectors))
+}
+
 /// Query a local volume's current space without changing storage state. The
 /// caller must treat this as an observation, not a reservation or admission.
 pub fn observe_volume_space(root: &str) -> io::Result<VolumeSpaceObservation> {
@@ -162,10 +190,6 @@ pub fn discover(root: &str, role: Role) -> io::Result<VolumeDiscovery> {
     let mut serial = 0;
     let mut component = 0;
     let mut flags = 0;
-    let mut sectors_per_cluster = 0;
-    let mut bytes_per_sector = 0;
-    let mut free = 0;
-    let mut total = 0;
     let volume_root = wide(&guid_path);
     // SAFETY: initialized bounded SDK outputs and valid NUL-terminated root.
     unsafe {
@@ -182,17 +206,8 @@ pub fn discover(root: &str, role: Role) -> io::Result<VolumeDiscovery> {
         {
             return Err(io::Error::last_os_error());
         }
-        if GetDiskFreeSpaceW(
-            volume_root.as_ptr(),
-            &mut sectors_per_cluster,
-            &mut bytes_per_sector,
-            &mut free,
-            &mut total,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
     }
+    let (bytes_per_sector, sectors_per_cluster) = volume_geometry(&volume_root)?;
     require(
         bytes_per_sector == binding.identity.logical_sector_bytes
             && sectors_per_cluster > 0

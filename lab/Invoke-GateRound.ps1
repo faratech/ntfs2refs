@@ -37,8 +37,9 @@ attempt is named <Prefix>-<case> and keeps its records under
 .lab\hyperv\attempts as any attempt does; this script's own output goes to
 <Build>\gate-<Prefix>.
 
-The round starts with every lab VM off and leaves them off, with the scratch
-disks it made deleted. It ends with a table of every case, what it was
+The round starts with every lab VM off. A VM with unconfirmed data fixture
+cleanup is left intact for inspection. Other VMs stop and their temporary
+scratch disks are removed. The round reports every case, what it was
 expected to end as and what it ended as, and exits 1 if any differs.
 
 The VMs' memory comes from what the host has free at the moment. Where that
@@ -175,14 +176,21 @@ $runningChain = {
     }
 }
 
+$fixtureHolds = @{}
 function Stop-RoundVm([string]$name) {
-    $vm = Get-VM -Name $name
+    $id = $vms[$name].Id.Guid
+    if ($fixtureHolds.ContainsKey($id)) {
+        Say "Leaving $name and its scratch disk intact for $($fixtureHolds[$id]). Inspect the attempt before reusing the VM."
+        return
+    }
+    $vm = Get-VM -Id $id -ErrorAction Stop
+    if ($vm.Name -ne $name) { throw "VM $id is no longer named $name" }
     if ($vm.State -ne 'Off') { $vm | Stop-VM -Force -Confirm:$false }
     # The scratch disk of a control OS that was kept up for the data set, or
     # of an attempt of this round that was cut off.
     # (And the boot partition's disk a running-Windows attempt made beside
     # its working disk.)
-    foreach ($drive in @(Get-VMHardDiskDrive -VMName $name | Where-Object { $_.Path -like (Join-Path $attempts "$Prefix-*\scratch.vhdx") -or $_.Path -like (Join-Path $attempts "$Prefix-*\boot.vhdx") })) {
+    foreach ($drive in @(Get-VMHardDiskDrive -VM $vm | Where-Object { $_.Path -like (Join-Path $attempts "$Prefix-*\scratch.vhdx") -or $_.Path -like (Join-Path $attempts "$Prefix-*\boot.vhdx") })) {
         $path = $drive.Path
         Remove-VMHardDiskDrive -VMHardDiskDrive $drive
         Remove-Item -LiteralPath $path -Force
@@ -261,7 +269,8 @@ try {
             }
         }
         Say "$($dataCases.Count) data-volume cases on $($used -join ', ')"
-        & $matrix -Prefix $Prefix -Cases $dataCases -VmId @($used | ForEach-Object { $vms[$_].Id.Guid }) -Binary $binary -ManifestBinary $manifest -LogDirectory $logs *> (Join-Path $logs 'matrix-data.log')
+        & $matrix -Prefix $Prefix -Cases $dataCases -VmId @($used | ForEach-Object { $vms[$_].Id.Guid }) -Binary $binary -ManifestBinary $manifest -LogDirectory $logs -FixtureHolds $fixtureHolds *> (Join-Path $logs 'matrix-data.log')
+        if ($fixtureHolds.Count) { throw "Unconfirmed data cleanup for $($fixtureHolds.Values -join ', ')" }
         foreach ($name in $used) { Stop-RoundVm $name }
     }
     if ($fixtureJob) {
@@ -284,7 +293,8 @@ try {
             try { $up = (Invoke-Command -VMName $ServerVm -Credential $credential -ScriptBlock { $true } -ErrorAction Stop) } catch { }
         } until ($up -or (Get-Date) -gt $deadline)
         if (-not $up) { throw "$ServerVm did not answer PowerShell Direct within ten minutes" }
-        & $matrix -Prefix $Prefix -Cases $serverCases -VmId $vms[$ServerVm].Id.Guid -Binary $binary -ManifestBinary $manifest -CredentialPath $ServerCredentialPath -LogDirectory $logs *> (Join-Path $logs 'matrix-server.log')
+        & $matrix -Prefix $Prefix -Cases $serverCases -VmId $vms[$ServerVm].Id.Guid -Binary $binary -ManifestBinary $manifest -CredentialPath $ServerCredentialPath -LogDirectory $logs -FixtureHolds $fixtureHolds *> (Join-Path $logs 'matrix-server.log')
+        if ($fixtureHolds.Count) { throw "Unconfirmed server cleanup for $($fixtureHolds.Values -join ', ')" }
     }
     if ($Sets -contains 'running') {
         # The host to itself, as for the full Windows volume: each case

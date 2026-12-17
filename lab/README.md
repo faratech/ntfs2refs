@@ -33,9 +33,11 @@ full Windows volume, converted and booted, with the host to itself; then the
 Windows Server cases; then the Windows each of the other Windows 11 VMs runs
 from, converted through its own recovery environment (below), again with the
 host to itself. `-Sets` picks among `fixtures`, `data`, `full`, `server` and
-`running`; all five are the default. It starts with the lab VMs off and
-leaves them off with its scratch disks deleted (and the boot-partition disks
-of the running set), prints one row a case (what it was to end as, what it
+`running`. All five are the default. The round starts with the VMs off.
+Normally it shuts them down and removes its temporary disks. A data VM
+whose cleanup is unconfirmed stays intact for inspection. The matrix
+stops assigning cases to it, and the round stops before restoring another
+checkpoint on it. A complete round prints one row a case (what it was to end as, what it
 ended as, whether the listing is identical, the converter's seconds) and
 exits 1 if a case ended otherwise. Its own output is in
 `<Build>\gate-<Prefix>`; each case keeps its records under
@@ -909,6 +911,22 @@ ReFS and the same use test runs without conversion (`control-passed`,
 control creates the same files with their expanded bytes and skips the
 NTFS compression commands.
 
+After ordinary acceptance the harness checks the guest System log again
+for ReFS 131 and 134 from the start of use, including errors delivered
+during disk removal. The `use_integrity_window` in `verdict.json` keeps
+the guest times and original event XML. A late event gives
+`use-integrity-event`. A failed observation gives `use-observation-incomplete`.
+Neither changes the independent listing result.
+
+A failed or incomplete use test keeps the image, working files and guest
+records identified by `retained_fixture`. Preserve them before restoring a
+checkpoint. The matrix requires a positive cleanup receipt for that VM
+and attempt before reuse. The private `-IntegrityRecords` suite has its
+own preconversion snapshot, failure capture and post-reboot checks.
+The cause of the original [event 131](https://github.com/faratech/ntfs2refs/issues/253)
+is still unknown. Run `lab\Test-FixtureRetention.ps1` to exercise the
+retention and assignment checks without a VM.
+
 For a shared GPT disk, run both the conversion and the native control
 with `-Siblings -Content mixed -Acceptance`. Each records the neighboring
 partitions and checks their contents and the protection on X:. For both
@@ -973,9 +991,34 @@ the same removal procedure runs after reboot. The harness combines both
 detach observations with the full event window in `storage-events.json`.
 It checks disk identities before and after removal to distinguish warnings
 on other devices.
-Both a Windows-formatted control and a converted volume have taken about
-three minutes to detach after the use workload without rebooting (#452).
-This cleanup is outside the converter's job clock.
+On Windows 11 build 26300.9457 a direct detach can take three minutes,
+including on a Windows-formatted control. A trace with no lost events
+placed the wait in `FsDepends!DependentFSDismountForUnsurface` under
+`VHDMP!VhdmpiDismountDependenciesForUnsurface`. An expired kernel timer
+woke the waiting thread. Changing the scratch filesystem from NTFS to
+ReFS did not prevent the wait. This is evidence about removal of the
+disposable image after the job ends. It does not explain the earlier
+ReFS event 131 or make a Disk 51 warning acceptable.
+
+The Windows `lived-in` and `shared` gate cases select `-RestartForDetach`
+in advance. Use this switch with `-Acceptance` or `-NativeRefsControl`
+for a GPT VHDX inside the isolated Secure Boot control VM. After all five
+remounts and the normal locked dismount the harness saves
+`acceptance-offline.json`. An offline disk may still expose its GPT. Only
+the original disk may expose the unlettered target partition. The harness
+verifies that no other guest image is attached, then restarts that guest
+to release the attachment. The host stays up. After startup it verifies the
+same control volume, scratch volume and backing file ID and requires the
+image, device, partition and drive letters to be absent from the mounted
+inventory. It reads the System log twice from a record saved before use.
+Both reads must reach that record. A missing shutdown or startup event,
+unexpected reboot, lost evidence or storage error retains the fixture.
+See `acceptance-detach.json` for the restart evidence and event XML.
+
+The default data attempt still exercises direct removal. A direct failure
+never triggers a restart. `-KeepVolume` and `-IntegrityRecords` use their own
+paths and cannot be combined with `-RestartForDetach`. Guest restart and
+fixture removal are outside the converter's job clock.
 
 To exercise cleanup of a shadow after an unpublished preparation, build
 the test with `cargo test --locked -p n2r-win32 --test unpublished_shadow --no-run`.
@@ -1318,11 +1361,19 @@ incomplete.
 Run `lab\Compare-ConversionJobs.ps1 -Samples samples.json -Report result.json`.
 Each pair names two different trial folders. Set the three flags only for
 an undisturbed pair with matched fixture, hardware, options and no manual
-wait. The calculator rejects a reused folder, a sampled run and a mismatch
-in listing tool, before or after object counts, source and target geometry,
-or Windows checkpoint. For images it compares the original file hashes
-and target cluster sizes. Check the remaining fixture and host details
-before marking the pair matched. It uses
+wait. The calculator checks each listing tool against its own build. It
+rejects reused folders, sampled runs, malformed clocks, and differences
+in object counts, disk geometry, Windows checkpoint or listing options.
+Keep the converter argument arrays with drive verdicts. The reader checks
+the memory limit, scratch minimization, rechecking and short-name options.
+For images it matches the input hashes and target cluster sizes within
+each pair. New trials record both working volume IDs and whether they used
+`--recheck-everything`. For older pairs keep `stdout.log` and `convert.out`
+to establish the listing options. Confirm the recheck setting separately
+when neither side recorded it.
+Use separate scenarios for different workloads, even if both halves of
+each individual pair match. Check the remaining fixture and host details
+before marking the pair matched. The calculator uses
 the harness's wall time for the reference drive and the full file job's
 active time for the image reference. Candidate runs must have a successful
 `timing-job:` record, and both builds must pass the listing comparison.

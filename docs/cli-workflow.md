@@ -464,9 +464,11 @@ when:
 - **Cluster size.** 4 KiB by default, or 64 KiB with
   `--target-cluster-bytes 65536`. A Windows boot volume is converted to 4 KiB
   only.
-- **ReFS version.** Whatever the running Windows formats: 3.14 on every build
-  this was run on. The run records it and requires the volume to stay that
-  version.
+- **ReFS version.** A data conversion accepts ReFS 3.14 or a later 3.x
+  version. The lab has exercised 3.14 only. The read-only check does not
+  format a volume, so it cannot predict that version. The run reads the
+  actual version after formatting its working volume and requires the
+  converted volume to keep it. Windows boot profiles require an exact match.
 - **Dev Drive or standard.** `--target-format dev-drive|standard` says how
   Windows formats the new file system. A run that names neither gets a Dev
   Drive, and on Windows Server an ordinary ("standard") ReFS volume; a
@@ -1095,11 +1097,17 @@ checksums. After later monthly updates the running Windows on build 26300
 stamp, build 26100 (Windows reports its major.minor as 10.0 or as 6.2,
 which is not compared): build 26300 stamps its system files with that build, as
 Windows 11 24H2 and Server 2025 do, so the Windows build itself is what
-tells them apart. An offline installation (`--windows-boot-volume`) has to
-match the checksums. The converting Windows must have an identical kernel or a ReFS
-driver from the same Windows build. The target is a Dev Drive with 4 KiB
-clusters. Any other installation is refused before
-anything is written. In the lab that installation was converted, started from
+tells them apart. When Windows reports its build, even an exact checksum
+match must agree with that build. WinRE checks both files against the pair
+recorded before restart. An offline installation (`--windows-boot-volume`) has
+to match the listed checksums. The converting Windows must have an identical
+kernel or a ReFS driver from the same Windows build.
+
+This profile requires a Dev Drive with 512-byte logical sectors, 4 KiB
+clusters and ReFS 3.14. The running Windows checks the requested format and
+geometry before restart preparation. The converter checks the ReFS version
+Windows actually formatted on the working volume before shrinking the source
+partition or applying any journal ranges. In the lab that installation was converted, started from
 its own disk with no other disk attached and Secure Boot on, reached the
 desktop, and was then used: `sfc /scannow` and a DISM component-store scan
 found nothing, a Windows feature was enabled and disabled by the servicing

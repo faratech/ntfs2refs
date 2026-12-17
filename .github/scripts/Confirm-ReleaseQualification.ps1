@@ -102,6 +102,7 @@ if ($WithoutLab) {
         "Candidate ``$Tag`` from ``$Commit`` passed $($native.Count) deterministic native cases and $($soak.Count) seeded soak rounds on hosted runners.", '',
         'The three executable hashes and the per-case results are in `QUALIFICATION.json`.', '',
         'The private Hyper-V lab qualification (installed Windows volumes, restarts, platform and recovery matrices) was not run for this release.', '',
+        'An earlier private test recorded ReFS event 131 during use of a converted volume. The cause remains unresolved in [#253](https://github.com/faratech/ntfs2refs/issues/253).', '',
         'Physical disks and actual storage-power loss are unqualified.'
     ) | Set-Content -LiteralPath (Join-Path $Output 'QUALIFICATION.md') -Encoding utf8
     return

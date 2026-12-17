@@ -1156,11 +1156,25 @@ mod windows {
         } else {
             let build = n2r_win32::run_environment::windows_version()
                 .context("The running Windows boot profile check failed. Nothing was changed.")?;
-            Some(
-                super::boot::running_windows_build(&windows, build).context(
-                    "The running Windows boot profile check failed. Nothing was changed.",
-                )?,
-            )
+            let (profile, record) = super::boot::running_windows_build(&windows, build)
+                .context("The running Windows boot profile check failed. Nothing was changed.")?;
+            // Reject a target WinRE cannot use before offering to prepare
+            // this Windows, including a requested standard ReFS format.
+            let root = format!("{letter}:\\");
+            let (sector, _) = discovery::observe_volume_geometry(&root).with_context(|| {
+                format!("reading logical sector size for {root} before WinRE preparation")
+            })?;
+            super::boot::admit_boot_geometry(
+                profile,
+                &root,
+                sector,
+                n2r_win32::target_cluster::bytes(),
+                args.target_format
+                    .as_deref()
+                    .unwrap_or("dev-drive")
+                    .parse()?,
+            )?;
+            Some(record)
         };
         // Cloud placeholders are refused on a Windows volume; found here,
         // before a restart, not in the recovery environment after one.
@@ -2193,18 +2207,25 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // is: a partition that is not a multiple is first shrunk to one. A
         // diagnosis never shrinks: of a Windows boot volume it is refused
         // here, and of a data volume it is the read-only check below alone.
-        let boot_geometry = {
-            let partition_bytes = before.binding.identity.partition_bytes;
-            let decision = super::boot::geometry_decision(partition_bytes)?;
-            if args.windows_boot_volume {
-                super::boot::admit_geometry(decision, partition_bytes, mode)?;
-                let profile =
-                    super::boot::validate(&before.binding, args.running_windows_build.as_ref())?;
-                if mode == crate::execution_mode::ExecutionMode::Diagnose {
-                    print_boot_qualification(profile);
-                }
+        let partition_bytes = before.binding.identity.partition_bytes;
+        let geometry = super::boot::geometry_decision(partition_bytes)?;
+        let boot_profile = if args.windows_boot_volume {
+            super::boot::admit_geometry(geometry, partition_bytes, mode)?;
+            let profile =
+                super::boot::validate(&before.binding, args.running_windows_build.as_ref())?;
+            super::boot::admit_boot_geometry(
+                profile,
+                &before.volume_guid_path,
+                before.binding.identity.logical_sector_bytes,
+                target_cluster,
+                target_format,
+            )?;
+            if mode == crate::execution_mode::ExecutionMode::Diagnose {
+                print_boot_qualification(profile);
             }
-            Some(decision)
+            Some(profile)
+        } else {
+            None
         };
         let resources = crate::ntfs_admission::ResourceProfile::ResourceBoundedV4(None);
         let mut events = Vec::new();
@@ -2224,9 +2245,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             )?;
         let mut boot = [0u8; 512];
         reader.read_exact(&mut boot)?;
-        let geometry = crate::ntfs_inspect::inspect_boot_sector(&boot, reader.byte_len())?;
+        let ntfs_geometry = crate::ntfs_inspect::inspect_boot_sector(&boot, reader.byte_len())?;
         ensure!(
-            resources.supports_source_geometry(&geometry),
+            resources.supports_source_geometry(&ntfs_geometry),
             "selected NTFS geometry is not supported by this conversion profile"
         );
         // NTFS 1.2, 3.0 and 3.1 are read as they are; any other version is
@@ -2299,9 +2320,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
             }
         }
-        if let Some(decision) = boot_geometry {
-            super::boot::describe_geometry(decision);
-        }
+        super::boot::describe_geometry(geometry);
         for line in beside
             .iter()
             .flatten()
@@ -2335,9 +2354,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // A partition is not shrunk, and a disk not taken offline, for a
         // volume that would be refused. (A Windows boot volume is examined
         // when it is frozen, as before.)
-        let shrink = match boot_geometry {
-            Some(super::boot::GeometryDecision::Shrink { shrink_bytes, .. }) => Some(shrink_bytes),
-            _ => None,
+        let shrink = match geometry {
+            super::boot::GeometryDecision::Shrink { shrink_bytes, .. } => Some(shrink_bytes),
+            super::boot::GeometryDecision::Aligned => None,
         };
         let mut hints = super::resource::PreflightHints {
             private_image: work.is_some(),
@@ -2505,9 +2524,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             selected,
             verification_policy,
             args.minimize_scratch,
-            target_format,
+            ConversionTarget {
+                format: target_format,
+                geometry,
+                boot_profile,
+            },
             mode,
-            boot_geometry,
             listing_root,
             hints,
             defender,
@@ -3044,6 +3066,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             target_cluster,
             before.binding.identity.logical_sector_bytes,
         );
+        println!(
+            "The read-only check cannot determine which ReFS version Windows will format. Data volumes accept ReFS 3.14 and later 3.x versions. The lab has exercised 3.14 only."
+        );
         if let super::boot::GeometryDecision::Shrink {
             target_bytes,
             shrink_bytes,
@@ -3127,15 +3152,20 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
     }
 
+    struct ConversionTarget {
+        format: n2r_win32::managed_shadow::TargetFormatProfile,
+        geometry: super::boot::GeometryDecision,
+        boot_profile: Option<&'static crate::boot_profile::BootProfile>,
+    }
+
     fn convert_selected(
         scratch: Option<PathBuf>,
         before: discovery::VolumeDiscovery,
         selected: drive_inventory::PartitionSelection,
         verification_policy: crate::verification_policy::VerificationPolicy,
         minimize_scratch: bool,
-        target_format: n2r_win32::managed_shadow::TargetFormatProfile,
+        target: ConversionTarget,
         mode: crate::execution_mode::ExecutionMode,
-        boot_geometry: Option<super::boot::GeometryDecision>,
         // The drive root to list before and after, for --compare-listing.
         compare_listing: Option<String>,
         hints: super::resource::PreflightHints,
@@ -3147,6 +3177,18 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         winre: Option<crate::running_windows::RecoveryDelivery>,
         work: Option<&image::Work<'_>>,
     ) -> Result<u8> {
+        let ConversionTarget {
+            format: target_format,
+            geometry,
+            boot_profile,
+        } = target;
+        ensure!(
+            boot_profile.is_some()
+                == (before.binding.layout_profile
+                    == n2r_win32::general_layout::GeneralDiskLayoutProfile::OfflineWindows),
+            "the selected Windows boot profile and source layout disagree for {}",
+            before.volume_guid_path
+        );
         // Room on the volume for the new file system itself, before anything
         // is made: a volume short of it was found out only while the new
         // file system was built (lab ns4-data-written: 64 GB, 1.0 GiB free,
@@ -3237,16 +3279,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             &run.join("native-shadow-creation-admission.json"),
             &native_creation_admission.observe()?,
         )?;
-        ensure!(
-            boot_geometry.is_some(),
-            "the partition's ReFS geometry was not decided"
-        );
         // The length the partition has when it is converted. The working
         // volume is formatted at that length first: Windows refusing to
         // format it is found out while the partition is still as it was.
-        let converted_partition_bytes = match boot_geometry {
-            Some(super::boot::GeometryDecision::Shrink { target_bytes, .. }) => target_bytes,
-            _ => before.binding.identity.partition_bytes,
+        let converted_partition_bytes = match geometry {
+            super::boot::GeometryDecision::Shrink { target_bytes, .. } => target_bytes,
+            super::boot::GeometryDecision::Aligned => before.binding.identity.partition_bytes,
         };
         let lifetime = if hints.private_image {
             println!(
@@ -3282,11 +3320,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // that stops in between detaches and removes it (#201).
         let prepared = (|| -> Result<_> {
             native_creation_admission.check()?;
-            // The version is whatever this Windows formatted. One the lab
-            // never converted is accepted, and the run says that it is the
-            // first.
+            // Data admission is broader than boot qualification. Check the
+            // actual format while an unpublished shadow can still be retired.
             let refs_version = n2r_win32::target_refs_version::get();
-            if refs_version != n2r_win32::target_refs_version::DEFAULT {
+            if let Some(profile) = boot_profile {
+                super::boot::admit_boot_version(profile, &shadow_path, refs_version)?;
+            } else if refs_version != n2r_win32::target_refs_version::DEFAULT {
                 println!(
                     "Note: Windows formatted the working ReFS as version {}.{}. Conversions have been run in the lab to ReFS {}.{} only; this version is accepted and has not been tried.",
                     refs_version.0,
@@ -3297,7 +3336,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             }
             // Only now, with a working volume that Windows did format, is the
             // partition shrunk to the length that volume has.
-            let before = if let Some(super::boot::GeometryDecision::Shrink { .. }) = boot_geometry {
+            let before = if let super::boot::GeometryDecision::Shrink { .. } = geometry {
                 let authority = mode.source_change_authority(
                     "the Windows NTFS driver shrink that prepares ReFS geometry",
                 )?;

@@ -477,4 +477,110 @@ foreach ($change in @(
     try { Assert-AcceptanceDetach $trial example $partition 5 } catch { $failed = $true }
     if (!$failed) { throw "Unverified detach accepted with changed $($change.Keys)" }
 }
+& {
+    . "$PSScriptRoot\RestartFixtureDetach.ps1"
+    $mockVm = [pscustomobject]@{ Id=[guid]::NewGuid(); State='Running'; Generation=2; isolated=$true; secure='On' }
+    $direct = [pscustomobject]@{ VMId=$mockVm.Id; State='Opened' }
+    function Get-VM { [CmdletBinding()]param($Id) $mockVm }
+    function Get-VMNetworkAdapter { [CmdletBinding()]param($VM) if (!$VM.isolated) { 'adapter' } }
+    function Get-VMFirmware { [CmdletBinding()]param($VM) @{ SecureBoot=$VM.secure } }
+    Assert-FixtureRestartGuest $direct $mockVm.Id
+    foreach ($fault in 'adapter','insecure','unrelated') {
+        $mockVm.isolated=$fault -ne 'adapter'
+        $mockVm.secure=if ($fault -eq 'insecure') { 'Off' } else { 'On' }
+        $direct.VMId=if ($fault -eq 'unrelated') { [guid]::NewGuid() } else { $mockVm.Id }
+        $rejected=$false
+        try { Assert-FixtureRestartGuest $direct $mockVm.Id } catch { $rejected=$true }
+        if (!$rejected) { throw "Unexpected restart permitted for $fault" }
+    }
+    $partitionGuard = (Get-Command Get-FixtureRestartState).ScriptBlock.Ast.Find({
+        param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-DepartingPartitions'
+    }, $true)
+    . ([scriptblock]::Create($partitionGuard.Extent.Text))
+    $offlineGpt = @{ DiskNumber=5; Guid=$partition.ToString('B'); DriveLetter=$null }
+    $os = @{ DiskNumber=1; Guid=[guid]::NewGuid(); DriveLetter='C' }
+    Assert-DepartingPartitions $ok @($os,$offlineGpt) 'V' $false
+    Assert-DepartingPartitions $ok @($os) 'V' $false
+    Assert-DepartingPartitions $ok @($os) 'V' $true
+    foreach ($scenario in 'after','other','duplicate','letter','remapped','empty') {
+        $test = $offlineGpt.Clone()
+        $parts = @($os,$test)
+        switch ($scenario) {
+            'other' { $test.DiskNumber=7 }
+            'duplicate' { $parts+=$test }
+            'letter' { $test.DriveLetter='V' }
+            'remapped' { $test.DriveLetter='Y' }
+            'empty' { $parts=@() }
+        }
+        $rejected = $false
+        try { Assert-DepartingPartitions $ok $parts 'V' ($scenario -eq 'after') } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted unsafe partition inventory for $scenario" }
+    }
+    $anchor = @{ record=140; provider='example'; id=9; time_utc=$now.AddMinutes(-1).ToString('o') }
+    $state = @{ pass=0; test='' }
+    function Start-Sleep($Seconds) { if ($Seconds -ne 2) { throw 'Missing delayed read' } }
+    function Invoke-Command {
+        [CmdletBinding()]param($Session, $ArgumentList, $ScriptBlock)
+        if ($Session -ne 'synthetic') { throw 'Unexpected guest' }
+        & $ScriptBlock $ArgumentList
+    }
+    function New-EventSample($provider, $id, $record, $created) {
+        $entry = [pscustomobject]@{ ProviderName=$provider; Id=$id; RecordId=$record; Level=3; TimeCreated=$created }
+        $entry | Add-Member ScriptMethod ToXml { "<Event>$($this.RecordId)</Event>" }
+        $entry
+    }
+    function Get-WinEvent {
+        [CmdletBinding()]param($LogName, $FilterXPath)
+        $state.pass++
+        if ($LogName -ne 'System' -or $FilterXPath -ne '*[System[EventRecordID >= 140]]') { throw 'Lost pre-use record' }
+        if ($state.pass -eq 2 -and $state.test -eq 'denied') { throw 'Event log unavailable' }
+        if ($state.pass -eq 1 -and $state.test -in 'early','denied') { New-EventSample disk 51 146 $now }
+        if ($state.pass -eq 2 -and $state.test -eq 'late') { New-EventSample disk 51 147 $now }
+        if ($state.test -eq 'crash') { New-EventSample Microsoft-Windows-Kernel-Power 41 145 $now }
+        if ($state.test -ne 'missing-start') { New-EventSample Microsoft-Windows-Kernel-General 12 144 $now }
+        New-EventSample Microsoft-Windows-Kernel-General 13 143 $now
+        New-EventSample Microsoft-Windows-ReFS 135 142 ($now.AddSeconds(-1))
+        if ($state.test -ne 'rolled') {
+            $provider = if ($state.test -eq 'cleared') { 'different' } else { 'example' }
+            New-EventSample $provider 9 140 ($now.AddMinutes(-1))
+        }
+    }
+    foreach ($fault in 'clean','early','late','denied','crash','missing-start','rolled','cleared','file','scratch','system',
+            'still-attached','same-boot','wrong-xml','unplanned','lost-lock','before-restart') {
+        $state.pass=0; $state.test=$fault
+        $log = Read-FixtureRestartLog synthetic $anchor
+        if ($fault -eq 'denied' -and ($log.reads -ne 1 -or $log.events.Count -ne 2 -or !$log.failure)) {
+            throw 'Lost immediate events on second query failure'
+        }
+        $before = @{ system='os'; scratch='storage'; file_id=('a' * 32); boot=$now.AddMinutes(-5); attached=$true }
+        $after = $before.Clone()
+        $after.boot=$now; $after.attached=$false
+        $cycle = @{ record=142; id=135; provider='Microsoft-Windows-ReFS'; planned_removal=$true; xml='<Event>142</Event>' }
+        $receipt = $postUse.Clone()
+        $receipt.verified_detached=$false; $receipt.device_absent=$false; $receipt.awaiting_restart=$true; $receipt.disk_id='device'
+        $receipt.restart = @{ anchor=$anchor; before=$before; after=$after; log=$log }
+        switch ($fault) {
+            'file' { $after.file_id='b' * 32 }
+            'scratch' { $after.scratch='different' }
+            'system' { $after.system='other' }
+            'still-attached' { $after.attached=$true }
+            'same-boot' { $after.boot=$before.boot }
+            'wrong-xml' { $cycle.xml='<Event>141</Event>' }
+            'unplanned' { $cycle.planned_removal=$false }
+            'lost-lock' { $receipt.locked_and_dismounted=$false }
+        }
+        $reason = $null
+        try {
+            Assert-AcceptanceOffline $receipt example $partition 5 -AfterUse
+            if ($fault -ne 'before-restart') { Confirm-FixtureRestart $receipt @{storage_events=@($cycle)} }
+            Assert-AcceptanceDetach $receipt example $partition 5 -AfterUse
+        } catch { $reason=$_.Exception.Message }
+        if ($fault -eq 'clean') {
+            if ($reason -or $state.pass -ne 2 -or $receipt.events.Count -or $log.events.Count -ne 1) {
+                throw "Clean restart was rejected or lost evidence. $reason"
+            }
+        } elseif (!$reason) { throw "Accepted an incomplete restart with $fault" }
+        if ($fault -in 'early','late' -and $reason -notmatch 'disk event 51') { throw "Lost $fault disk warning. $reason" }
+    }
+}
 "Acceptance detach receipt checks passed."

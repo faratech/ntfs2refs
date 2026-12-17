@@ -54,7 +54,9 @@ $dataCases = @(
     'plain|-Check'
     'standard-win11-refused|-Content minimal -PartitionMB 8192 -TargetFormat standard -TargetClusterBytes 4096 -Check -ExpectRefusal format'
     'standard-win11-64k-refused|-Content minimal -PartitionMB 8192 -TargetFormat standard -TargetClusterBytes 65536 -Check -ExpectRefusal format'
-    "lived-in|$lived -Check -Acceptance"
+    # These two Windows control VM cases have hit the timed FsDepends
+    # wait on direct detach. Plan an orderly restart before the use test.
+    "lived-in|$lived -Check -Acceptance -RestartForDetach"
     '512-to-4k|-ClusterBytes 512 -Check -Acceptance'
     '512-to-64k|-ClusterBytes 512 -TargetClusterBytes 65536 -Check'
     '4kn-4k|-SectorBytes 4096 -Check'
@@ -86,7 +88,7 @@ $dataCases = @(
     # own metadata allocations (#345).
     'files-50k-8g|-Content minimal -Features manyfiles -FileCount 50000 -PartitionMB 8192 -Check'
     '4k-admin|-RunAs administrator -Check'
-    'shared|-Siblings -Check -Acceptance'
+    'shared|-Siblings -Check -Acceptance -RestartForDetach'
     "shared-lived-in|-Siblings $lived -Check"
     "lived-in-apply-mid-resume|$lived -InterruptAt apply-mid-ranges -Check"
     "lived-in-apply-mid-rollback|$lived -InterruptAt apply-mid-ranges -RecoverMode rollback -Check"

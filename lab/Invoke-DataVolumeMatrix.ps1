@@ -12,7 +12,8 @@
 
   One line is printed for every attempt as it ends, and at the end how the
   attempts ended and how long the whole took. The script's result is one
-  object per attempt (name, vm, outcome, seconds, detail).
+  object per attempt (name, vm, outcome, seconds, detail, cleanup_ok).
+  A VM is available for another case only after a matching cleanup receipt.
 
   Every VM must have its control OS up and a scratch volume S: before this is
   started:
@@ -70,15 +71,19 @@ param(
     [string]$CredentialPath,
     # Where each attempt's console output goes, as <Prefix>-<name>.log.
     # By default beside the binary, or in the attempts folder.
-    [string]$LogDirectory
+    [string]$LogDirectory,
+    # Shared with the invoking gate so its finalizer can protect scratch
+    # even when this matrix ends before it can return a result.
+    [hashtable]$FixtureHolds = @{}
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+. "$PSScriptRoot/FixtureObservation.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 $attempt = Join-Path $PSScriptRoot 'Invoke-DataVolumeAttempt.ps1'
 $attempts = if ($RecordsDirectory) { (Get-Item -LiteralPath $RecordsDirectory -ErrorAction Stop).FullName } else { Join-Path $workspace '.lab\hyperv\attempts' }
 if (-not $LogDirectory) { $LogDirectory = if ($Binary) { Split-Path -Parent $Binary } else { $attempts } }
 $null = New-Item -ItemType Directory -Path $LogDirectory -Force
-$VmId = @($VmId | Select-Object -Unique)
+$VmId = @($VmId | ForEach-Object { ([guid]$_).ToString('D') } | Select-Object -Unique)
 if ($PSCmdlet.ParameterSetName -eq 'Scale') {
     if ($PSVersionTable.PSVersion -lt [version]'7.2') { throw 'The matched scale series requires PowerShell 7.2 or later' }
     if ($VmId.Count -ne 1) { throw 'The matched scale series requires one VM' }
@@ -170,17 +175,20 @@ $worker = {
     try { & $attempt @arguments *> (Join-Path $logs "$name.log") } catch { $threw = "$($_.Exception.Message)" }
     $outcome = if ($threw) { 'harness-threw' } else { 'no verdict' }
     $detail = $threw
+    $cleaned = $false
     $file = Join-Path $attempts "$name\verdict.json"
     if (-not $threw -and (Test-Path -LiteralPath $file)) {
         $verdict = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
         $has = { param($property) [bool]$verdict.PSObject.Properties[$property] }
+        $cleaned = $verdict.name -ceq $name -and $verdict.vm_id -ieq $vm -and
+            (& $has 'cleanup_ok') -and $verdict.cleanup_ok -is [bool] -and $verdict.cleanup_ok
         $outcome = "$($verdict.outcome)"
         $detail = if ((& $has 'converter') -and $verdict.converter -and $verdict.converter.error) { "$($verdict.converter.error)" }
             elseif ((& $has 'error') -and $verdict.error) { "harness: $($verdict.error)" }
             elseif ((& $has 'manifest') -and $verdict.manifest) { "listing $($verdict.manifest.result)" }
             else { $threw }
     }
-    [pscustomobject]@{ name = $name; vm = $vm; outcome = $outcome; seconds = [Math]::Round($clock.Elapsed.TotalSeconds); detail = $detail }
+    [pscustomobject]@{ name = $name; vm = $vm; outcome = $outcome; seconds = [Math]::Round($clock.Elapsed.TotalSeconds); detail = $detail; cleanup_ok = $cleaned }
 }
 
 $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -189,25 +197,34 @@ $busy = @{}
 try {
     while ($queue.Count -or $busy.Count) {
         foreach ($id in $VmId) {
-            if ($busy.ContainsKey($id) -and $busy[$id].job.State -ne 'Running') {
+            if ($busy.ContainsKey($id) -and $busy[$id].job.State -notin 'NotStarted','Running') {
                 $job = $busy[$id].job
                 $result = @(Receive-Job -Job $job -ErrorAction SilentlyContinue | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties['outcome'] }) | Select-Object -Last 1
                 if (-not $result) {
                     $reason = if ($job.ChildJobs[0].JobStateInfo.Reason) { "$($job.ChildJobs[0].JobStateInfo.Reason.Message)" } else { 'its process ended without a result' }
                     $result = [pscustomobject]@{ name = $busy[$id].name; vm = $id; outcome = 'no verdict'; seconds = 0; detail = $reason }
                 }
+                $completed = $job.State -eq 'Completed'
                 Remove-Job -Job $job -Force
+                if ($completed) { Complete-FixtureAssignment $FixtureHolds $id $busy[$id].name $result }
+                if ($FixtureHolds.ContainsKey($id)) {
+                    Write-Warning "Cleanup unconfirmed for $($FixtureHolds[$id]). Preserving $($vmNames[$id]) and its working disk."
+                }
                 $busy.Remove($id)
                 $results.Add($result)
                 $shown = if ($result.detail) { "$($result.detail)" } else { '' }
                 if ($shown.Length -gt 160) { $shown = $shown.Substring(0, 160) }
                 Write-Host ('{0} {1} on {2} => {3} ({4} s){5}' -f (Get-Date -Format 'HH:mm:ss'), $result.name, $vmNames[$id], $result.outcome, $result.seconds, $(if ($shown) { " | $shown" }))
             }
-            if (-not $busy.ContainsKey($id) -and $queue.Count) {
+            if (!$busy.ContainsKey($id) -and !$FixtureHolds.ContainsKey($id) -and $queue.Count) {
                 $arguments = $queue.Dequeue()
                 $caseJson = ConvertTo-Json -InputObject $arguments -Depth 3 -Compress
+                $FixtureHolds[$id] = $arguments.Name
                 $busy[$id] = @{ name = $arguments.Name; job = (Start-Job -ScriptBlock $worker -ArgumentList $attempt, $attempts, $LogDirectory, $id, $caseJson) }
             }
+        }
+        if ($queue.Count -and !$busy.Count) {
+            throw "No VM is safe to reuse. Preserve the fixtures for $($FixtureHolds.Values -join ', ')."
         }
         Start-Sleep -Milliseconds 500
     }

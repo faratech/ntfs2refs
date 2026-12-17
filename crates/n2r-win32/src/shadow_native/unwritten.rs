@@ -1266,7 +1266,7 @@ impl PrivatePlaceholder {
             return Err(invalid("carrier identity changed before retirement"));
         }
         let disposition =
-            windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO { DeleteFile: true };
+            windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
             SetFileInformationByHandle(
                 self.file.as_raw_handle(),
@@ -2534,7 +2534,7 @@ mod reopen_route_tests {
     }
 
     fn delete(file: &File) -> io::Result<()> {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: a live handle and an initialized FILE_DISPOSITION_INFO.
         if unsafe {
             SetFileInformationByHandle(

@@ -381,7 +381,7 @@ pub(super) fn replace(
                         identity(&old, Kind::Wim, "metadata-owner-pre-disposition")? == before,
                         "actual WIM owner changed before disposition",
                     )?;
-                    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+                    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
                     // SAFETY: exact SDK disposition, same DELETE-authorized
                     // no-follow object validated as current owned WIM target.
                     // Generic ordinary-file deletion guards remain unchanged.

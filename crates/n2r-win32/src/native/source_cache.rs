@@ -97,13 +97,34 @@ unsafe extern "system" {
         returned: *mut u32,
     ) -> i32;
 }
-// Documented object identity comparison, independent of handle value/access:
-// https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles
-// Generate this single import directly: current Windows SDK installations do
-// not necessarily ship Kernelbase.lib, although the system DLL exports it.
-#[link(name = "kernelbase", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn CompareObjectHandles(first: HANDLE, second: HANDLE) -> i32;
+
+// A raw import can resolve through the windows-sys API set instead of
+// KernelBase. Keep that dependency out of WinRE startup. An unavailable
+// comparison can never establish continuity of the frozen FileObject.
+mod file_object {
+    use std::{fs::File, io, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    crate::system_dll::optional_imports! {
+        "kernelbase.dll";
+        fn CompareObjectHandles(first: HANDLE, second: HANDLE) -> i32, missing 0;
+    }
+
+    pub(super) fn same(left: &File, right: &File) -> io::Result<bool> {
+        available()?;
+        // SAFETY: both files retain live handles throughout the comparison.
+        Ok(unsafe { CompareObjectHandles(left.as_raw_handle(), right.as_raw_handle()) } != 0)
+    }
+
+    #[test]
+    fn only_a_duplicate_retains_the_same_file_object() {
+        let original = tempfile::NamedTempFile::new().unwrap();
+        let file = original.as_file();
+        let duplicate = file.try_clone().unwrap();
+        let reopened = original.reopen().unwrap();
+        assert!(same(file, &duplicate).unwrap());
+        assert!(!same(file, &reopened).unwrap());
+    }
 }
 
 fn query_access(file: &File) -> io::Result<()> {
@@ -169,9 +190,7 @@ impl SourceCacheContinuity {
             || source.binding != self.binding
             || inspection != self.inspection
             || origin != self.origin
-            || unsafe {
-                CompareObjectHandles(self.file.as_raw_handle(), source.file.as_raw_handle())
-            } == 0
+            || !file_object::same(&self.file, &source.file)?
             || source.state(events)? != self.expected
             || self.expected.disk_attributes != 3
         {
@@ -300,7 +319,7 @@ impl GeneralFrozenPartition {
         }
         let file = unsafe { File::from_raw_handle(raw) };
         query_access(&file)?;
-        if unsafe { CompareObjectHandles(file.as_raw_handle(), self.file.as_raw_handle()) } == 0 {
+        if !file_object::same(&file, &self.file)? {
             return Err(invalid(
                 "source cache duplicate is not the original FileObject",
             ));

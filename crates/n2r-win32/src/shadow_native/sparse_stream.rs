@@ -121,7 +121,7 @@ impl CarrierDirectory {
                 "sparse carrier directory identity or contents changed",
             ));
         }
-        let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
             SetFileInformationByHandle(
                 self.file.as_raw_handle(),

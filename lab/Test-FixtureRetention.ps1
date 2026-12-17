@@ -335,6 +335,93 @@ function Read-FixtureScript([string]$Leaf) {
     }
 }
 
+# Exercise the real connection and boot checks with mock sessions. A
+# connection to the previous boot is not evidence of a restart.
+& {
+    . "$PSScriptRoot/IntegrityEvidence.ps1"
+    $id = [guid]::NewGuid()
+    $before = [datetime]::UtcNow.AddMinutes(-5)
+    function New-PSSession {
+        [CmdletBinding()]param($VMId, $Credential)
+        if ($mode -eq 'transport') { throw 'Guest connection failed' }
+        if ($mode -eq 'absent') { return }
+        @{VMId=$(if ($mode -eq 'wrong') {[guid]::NewGuid()} else {$VMId}); State='Opened'}
+    }
+    function Invoke-Command {
+        [CmdletBinding()]param($Session, $ScriptBlock)
+        if ($mode -eq 'query') { throw 'Guest CIM query failed' }
+        if ($mode -eq 'stale') { return $before }
+        if ($mode -eq 'missing') { return }
+        $before.AddMinutes(1)
+    }
+    function Remove-PSSession {
+        [CmdletBinding()]param($Session)
+        if (!$Session) { throw 'Closed a null session' }
+        $calls.closed++
+    }
+    foreach ($mode in 'absent','transport','wrong','query','missing','stale','fresh') {
+        $calls = @{closed=0}; $observed = [ordered]@{}; $caught = $null
+        try { $session = Wait-IntegrityGuestSession $id $null 0 $before $observed }
+        catch { $caught = $_.Exception.Message }
+        if ($mode -eq 'fresh') {
+            if ($caught -or !$session -or !$observed.verified -or $calls.closed) { throw "Lost a usable boot. $caught" }
+            continue
+        }
+        $phase = if ($mode -in 'absent','transport','wrong') { 'opening PowerShell Direct' }
+            elseif ($mode -eq 'stale') { 'confirming a new boot' } else { 'querying the guest boot time' }
+        if (!$caught -or $observed.verified -or $observed.attempts -ne 1 -or !$observed.finished_utc -or
+            !$observed.last_error_id -or !$observed.last_error -or !$caught.Contains($observed.last_error) -or
+            $observed.last_phase -ne $phase -or $calls.closed -ne [int]($mode -notin 'absent','transport')) {
+            throw "Lost $mode failure evidence. $caught"
+        }
+    }
+}
+
+# Replay both failed connections through the capture, retention and save
+# decisions. Closing a missing session must not suppress the first failure.
+& {
+    $ast = Read-FixtureScript 'Invoke-DataVolumeAttempt.ps1'
+    $capture = @($ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$IntegrityRecords' -and
+            $n.Extent.Text.Contains('$verdict.outcome_before_integrity')
+    }, $true))
+    $keep = @($ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$KeepVolume' -and
+            $n.Extent.Text.Contains('$verdict.retained_fixture')
+    }, $true))
+    $save = @($ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.TryStatementAst] -and $n.Finally -and
+            $n.Body.Extent.Text.Trim() -eq '{ Save-Verdict }' -and $n.Finally.Extent.Text.Contains('Remove-PSSession')
+    }, $true))
+    if ($capture.Count -ne 1 -or $keep.Count -ne 1 -or $save.Count -ne 1) { throw 'Missing held verdict handling' }
+    function Say($Message) {}
+    function Save-IntegrityHostCrashes {}
+    function Wait-IntegrityGuestSession { throw 'Failed capture connection' }
+    function Save-Verdict { $calls.saved++ }
+    function Remove-PSSession { $calls.closed++; throw 'Unexpected session close' }
+    $calls = @{saved=0;closed=0}
+    $Name='held'; $VmId=[guid]::NewGuid(); $session=$null; $credential=$null
+    $IntegrityRecords=$true; $integrityStarted=[datetime]::UtcNow; $integrityStorage='private'
+    $hostDisk=$null; $container='vhdx'; $privateScratch='work'; $attemptGuestRoot='guest'
+    $KeepVolume=$false
+    $verdict = [ordered]@{outcome='integrity-reboot-incomplete'; error='Original reboot failure'; reboot_use=$false}
+    foreach ($statement in $capture[0],$keep[0],$save[0]) { . ([scriptblock]::Create($statement.Extent.Text)) }
+    if (!$KeepVolume -or $calls.closed -or $calls.saved -ne 1 -or $verdict.error -ne 'Original reboot failure' -or
+        $verdict.outcome -ne 'integrity-capture-failed' -or $verdict.outcome_before_capture_failure -ne 'integrity-reboot-incomplete' -or
+        $verdict.integrity_error -ne 'Failed capture connection' -or $verdict.retained_fixture.image -ne 'S:\datalab\held.vhdx') {
+        throw 'Lost original error, cleanup failure or retained paths after a guest timeout'
+    }
+    $release = Read-FixtureScript 'Invoke-ReleaseQualification.ps1'
+    $shutdown = @($release.FindAll({param($n)
+        $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$integrityHeld'
+    }, $true))
+    if ($shutdown.Count -ne 1) { throw 'Missing integrity guest hold' }
+    function Get-VM { throw 'Touched a retained VM' }
+    function Stop-VM { throw 'Stopped a retained VM' }
+    $integrityHeld=$true
+    . ([scriptblock]::Create($shutdown[0].Extent.Text)) 3>$null
+}
+
 # Exercise actual scheduling with fake jobs. A held VM must stay unavailable,
 # while an independently cleaned VM can continue draining the remaining queue.
 & {

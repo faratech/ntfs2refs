@@ -228,6 +228,7 @@ try {
     }
 
     $vmId = (Get-VM -Name ntfs2refs-reference-isolated).Id
+    $integrityHeld = $false
     try {
         $setup = "$prefix-integrity-init"
         & $boot @binaryArgs -Name $setup -NoConvert -KeepScratch -VmId $vmId
@@ -261,6 +262,7 @@ try {
             }
             $heartbeat = if ($loaded) { Join-Path $privateEvidence "$case-cpu.jsonl" }
             $load = if ($loaded) { Start-IntegrityCpuLoad $workers $heartbeat }
+            $integrityHeld = $true
             try {
                 & $data @binaryArgs -Name $name -VmId $vmId -ClusterBytes 4096 -TargetClusterBytes 4096 -TargetFormat dev-drive `
                     -Acceptance -NativeRefsControl:$native -Content $(if ($livedIn) { 'lived-in' } else { 'minimal' }) -IntegrityRecords $privateEvidence @fixtureArgs
@@ -268,6 +270,10 @@ try {
                 foreach ($job in @($monitor, $load) | Where-Object { $_ }) { Stop-Job $job; Remove-Job $job -Force }
             }
             $v = Read-Verdict $name
+            if ($v['name'] -cne $name -or $v['vm_id'] -ine $vmId -or $v['cleanup_ok'] -isnot [bool] -or !$v.cleanup_ok) {
+                throw "Unconfirmed cleanup for $name on VM $vmId. Preserve the guest and $privateEvidence. $($v['error']) $($v['integrity_error'])"
+            }
+            $integrityHeld = $false
             $want = if ($native) { 'control-passed' } else { 'converted' }
             $measurements = @(Get-Content -LiteralPath $samples -ErrorAction SilentlyContinue | ConvertFrom-Json)
             $v.host_load = @{ loaded = $loaded; samples = $measurements.Count; cpu_percent_average = ($measurements | Measure-Object cpu_percent -Average).Average
@@ -293,8 +299,12 @@ try {
             if (-not $ok) { throw "$name failed. Evidence is retained on the private host at $privateEvidence" }
         }
     } finally {
-        $vm = Get-VM -Id $vmId
-        if ($vm.State -eq 'Running') { Stop-VM -VM $vm -Force -Confirm:$false }
+        if ($integrityHeld) {
+            Write-Warning "Keeping VM $vmId and its working disk for $name. Capture the retained files before any restore."
+        } else {
+            $vm = Get-VM -Id $vmId
+            if ($vm.State -eq 'Running') { Stop-VM -VM $vm -Force -Confirm:$false }
+        }
     }
 } catch {
     $failure = $_.Exception.Message

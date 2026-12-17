@@ -959,6 +959,15 @@ check the same scratch volume, file ID and all prior digests before using
 the later copy. Windows can change the VHDX while closing it. Never treat
 the later copy as a snapshot of the attachment at failure.
 
+For an acceptance reboot, `integrity_restart` records the connection
+attempts, observed boot time and any last failing operation and Windows
+error. An open session still reporting the old boot cannot pass this
+check. A separate `retention_connection` records a later attempt to save
+evidence. That connection cannot qualify the reboot. The harness saves
+the failure and `retained_fixture` even if no session is available to
+close. Private qualification leaves the guest and working disk in place
+when it cannot confirm cleanup.
+
 The cause of the original [event 131](https://github.com/faratech/ntfs2refs/issues/253)
 is still unknown. Run `lab\Test-FixtureRetention.ps1` to exercise the
 retention and assignment checks without a VM.

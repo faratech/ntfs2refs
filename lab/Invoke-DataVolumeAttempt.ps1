@@ -642,7 +642,16 @@ function Invoke-UseTest([string]$Root) {
     }
     foreach ($step in $use.steps) { Say ("use: {0}: {1} ({2} s): {3}" -f $step.step, $(if ($null -eq $step.ok) { 'skipped' } elseif ($step.ok) { 'ok' } else { 'FAILED' }), $step.seconds, $step.detail) }
     if ($IntegrityRecords -and $use.passed) {
-        $script:session = Invoke-IntegrityReboot -Session $session -VmId $VmId -Credential $credential -Name $Name
+        $verdict.reboot_use = $false
+        $verdict.integrity_restart = [ordered]@{}
+        try {
+            $script:session = Invoke-IntegrityReboot -Session $session -VmId $VmId -Credential $credential -Name $Name -Observation $verdict.integrity_restart
+        } catch {
+            $verdict.outcome = 'integrity-reboot-incomplete'
+            $verdict.integrity_restart.error = $_.Exception.Message
+            $script:KeepVolume = $true
+            throw
+        }
         $verdict.reboot_use = $true
     }
     $use
@@ -3729,9 +3738,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 $verdict.outcome = 'integrity-guest-bugcheck'
             }
             if (!$session -or $session.State -ne 'Opened') {
-                if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue }
-                $session = Wait-IntegrityGuestSession $VmId $credential 2
-                if (!$session) { throw 'PowerShell Direct could not reconnect for integrity evidence retention' }
+                if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }
+                $session = $null
+                $verdict.retention_connection = [ordered]@{}
+                $session = Wait-IntegrityGuestSession $VmId $credential 2 -Observation $verdict.retention_connection
                 $verdict.integrity_reconnected_for_retention = $true
             }
             if ($crashes.Count) {
@@ -4076,8 +4086,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             Say "cleanup failed: $($_.Exception.Message)"
         }
     }
-    Remove-PSSession $session -ErrorAction SilentlyContinue
-    Save-Verdict
+    # A failed connection can leave no session. Save the original failure
+    # and retained fixture paths even when closing the transport would fail.
+    try { Save-Verdict }
+    finally { if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue } }
     Say "outcome: $($verdict.outcome). Records: $records"
 }
 $verdict.outcome

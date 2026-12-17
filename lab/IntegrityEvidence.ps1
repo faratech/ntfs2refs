@@ -2,25 +2,47 @@
 . "$PSScriptRoot/IntegrityWorkEvidence.ps1"
 . "$PSScriptRoot/IntegritySourceSnapshot.ps1"
 
-function Wait-IntegrityGuestSession([guid]$VmId, [pscredential]$Credential, [int]$Minutes, [datetime]$PreviousBoot = [datetime]::MinValue) {
+function Wait-IntegrityGuestSession([guid]$VmId, [pscredential]$Credential, [int]$Minutes,
+    [datetime]$PreviousBoot = [datetime]::MinValue, [Collections.IDictionary]$Observation = @{}) {
     $deadline = (Get-Date).AddMinutes($Minutes)
+    $Observation.started_utc = [datetime]::UtcNow.ToString('o')
+    $Observation.attempts = 0
+    $Observation.verified = $false
+    if ($PreviousBoot -ne [datetime]::MinValue) { $Observation.previous_boot_utc = $PreviousBoot.ToUniversalTime().ToString('o') }
     do {
-        $next = New-PSSession -VMId $VmId -Credential $Credential -ErrorAction SilentlyContinue
-        if ($next) {
-            if ($PreviousBoot -eq [datetime]::MinValue) { return $next }
-            try {
-                $boot = Invoke-Command -Session $next -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } -ErrorAction Stop
-                if ($boot -gt $PreviousBoot) { return $next }
-            } catch {
-                # The guest can disconnect while the previous boot is ending.
+        $Observation.attempts++
+        $next = $null
+        $phase = 'opening PowerShell Direct'
+        try {
+            $next = New-PSSession -VMId $VmId -Credential $Credential -ErrorAction Stop
+            if (!$next -or $next.State -ne 'Opened' -or $next.VMId -ne $VmId) { throw 'No open session for the expected VM' }
+            $phase = 'querying the guest boot time'
+            $boot = Invoke-Command -Session $next -ScriptBlock {
+                (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+            } -ErrorAction Stop
+            if ($boot -isnot [datetime]) { throw 'Windows returned no usable boot time' }
+            $Observation.observed_boot_utc = $boot.ToUniversalTime().ToString('o')
+            if ($PreviousBoot -ne [datetime]::MinValue -and $boot.ToUniversalTime() -le $PreviousBoot.ToUniversalTime()) {
+                $phase = 'confirming a new boot'
+                throw "Observed $($Observation.observed_boot_utc), expected a boot after $($Observation.previous_boot_utc)"
             }
-            Remove-PSSession $next -ErrorAction SilentlyContinue
+            $Observation.verified = $true
+            $Observation.finished_utc = [datetime]::UtcNow.ToString('o')
+            return $next
+        } catch {
+            $Observation.last_phase = $phase
+            $Observation.last_error = $_.Exception.Message
+            $Observation.last_error_id = $_.FullyQualifiedErrorId
+            if ($next) { Remove-PSSession -Session $next -ErrorAction SilentlyContinue }
         }
-        Start-Sleep -Seconds 2
+        if ((Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
     } while ((Get-Date) -lt $deadline)
+    $Observation.finished_utc = [datetime]::UtcNow.ToString('o')
+    throw "PowerShell Direct timed out for VM $VmId after $($Observation.attempts) attempts. Last failure while $($Observation.last_phase) ($($Observation.last_error_id)). $($Observation.last_error)"
 }
 
-function Restart-IntegrityGuest($Session, [guid]$VmId, [pscredential]$Credential, [datetime]$PreviousBoot) {
+function Restart-IntegrityGuest($Session, [guid]$VmId, [pscredential]$Credential, [datetime]$PreviousBoot,
+    [Collections.IDictionary]$Observation = @{}) {
     Invoke-Command -Session $Session -ScriptBlock {
         shutdown.exe /r /t 2 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not restart the acceptance VM' }
@@ -28,9 +50,7 @@ function Restart-IntegrityGuest($Session, [guid]$VmId, [pscredential]$Credential
     # Release the old PowerShell Direct connection before opening a new one.
     Remove-PSSession $Session
     Start-Sleep -Seconds 5
-    $next = Wait-IntegrityGuestSession $VmId $Credential 5 $PreviousBoot
-    if (!$next) { throw 'PowerShell Direct could not verify a new boot of the acceptance guest' }
-    $next
+    Wait-IntegrityGuestSession $VmId $Credential 5 $PreviousBoot -Observation $Observation
 }
 
 function Initialize-IntegrityCrashCapture([guid]$VmId, [pscredential]$Credential, [string]$Output) {
@@ -60,13 +80,14 @@ function Initialize-IntegrityCrashCapture([guid]$VmId, [pscredential]$Credential
     } finally { if ($session) { Remove-PSSession $session } }
 }
 
-function Invoke-IntegrityReboot($Session, [guid]$VmId, [pscredential]$Credential, [string]$Name) {
+function Invoke-IntegrityReboot($Session, [guid]$VmId, [pscredential]$Credential, [string]$Name,
+    [Collections.IDictionary]$Observation = @{}) {
     $saved = Invoke-Command -Session $Session -ScriptBlock {
         $path = 'V:\qualification-across-reboot.txt'
         [IO.File]::WriteAllText($path, 'ntfs2refs acceptance across reboot')
         [pscustomobject]@{ boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime; hash = (Get-FileHash -LiteralPath $path).Hash }
     }
-    $next = Restart-IntegrityGuest $Session $VmId $Credential $saved.boot
+    $next = Restart-IntegrityGuest $Session $VmId $Credential $saved.boot -Observation $Observation
     try {
         Invoke-Command -Session $next -ArgumentList $Name, $saved.hash -ScriptBlock {
             param($name, $hash)

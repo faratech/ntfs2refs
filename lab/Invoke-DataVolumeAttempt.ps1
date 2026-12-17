@@ -904,8 +904,9 @@ try {
         $working = $fresh
     }
     $verdict.working_directory = $working
-    $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes, $markRoot -ScriptBlock {
-        param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters, $markRoot)
+    $siblingLocks = if ($Siblings) { Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop }
+    $made = Invoke-Command -Session $session -ArgumentList $guestRoot, $Name, $sizeMB, $PartitionMB, $SectorBytes, $unit, ([bool]$LargeRecords), @($ready), $container, ([bool]$NativeRefsControl), $TargetFormat, ([bool]$Siblings), $style, ([bool]$MbrBeside), $TargetClusterBytes, $markRoot, $siblingLocks -ScriptBlock {
+        param($root, $name, $sizeMB, $partitionMB, $sectorBytes, $unit, $largeRecords, $known, $container, $native, $targetFormat, $siblings, $style, $mbrBeside, $targetClusters, $markRoot, $siblingLocks)
         if ($sectorBytes -eq 4096) {
             $deadline = (Get-Date).AddSeconds(60)
             do { Start-Sleep -Milliseconds 500; $new = @(Get-Disk | Where-Object { $_.Number -notin $known -and $_.LogicalSectorSize -eq 4096 }) } until ($new.Count -eq 1 -or (Get-Date) -gt $deadline)
@@ -1005,20 +1006,18 @@ try {
             foreach ($letter in 'W', 'X') {
                 $peer = Get-Partition -DriveLetter $letter -ErrorAction Stop
                 $expected = if ($letter -eq 'W') { 'SIBLING-A' } else { 'SIBLING-B' }
-                if ($peer.DiskNumber -ne $created[0].Number -or $peer.IsBoot -or $peer.IsSystem -or
+                if ($peer.DiskNumber -ne $created[0].Number -or $peer.IsBoot -or $peer.IsSystem -or $peer.IsReadOnly -or
                     !$peer.Guid -or ($peer | Get-Volume).FileSystemLabel -ne $expected) {
                     throw "Unexpected partition $letter before populating $file"
                 }
+                if ($letter -eq 'X') { $newSibling = $peer }
                 $null = New-Item -ItemType Directory -Path "${letter}:\kept\inner" -Force
                 [IO.File]::WriteAllBytes("${letter}:\kept\a.bin", $content); [IO.File]::WriteAllBytes("${letter}:\kept\inner\b.bin", $content[0..99999])
                 Set-Content -LiteralPath "${letter}:\kept\note.txt" -Value "sibling $letter" -Encoding ASCII
             }
-            # (Written out first: what is still in the cache when the
-            # partition becomes write-protected never reaches it.)
-            Write-VolumeCache -DriveLetter W; Write-VolumeCache -DriveLetter X
-            Set-Content -LiteralPath "$root\protect.txt" -Value "select volume X`r`ngpt attributes=0x1000000000000000" -Encoding ASCII
-            $protect = & diskpart.exe /s "$root\protect.txt" 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "diskpart could not write-protect X:`n$protect" }
+            Write-VolumeCache -DriveLetter W -ErrorAction Stop
+            . ([scriptblock]::Create($siblingLocks))
+            $protection = Protect-NewFixtureSibling $file $created[0] $newSibling
         }
         $volume = Get-Volume -DriveLetter V
         $wanted = if ($native) { 'ReFS' } else { 'NTFS' }
@@ -1030,7 +1029,7 @@ try {
         # non-null empty object. Only capture siblings the fixture made.
         $peers = $null
         if ($siblings) {
-            $peers = @{ w=(Get-Partition -DriveLetter W).Guid; x=(Get-Partition -DriveLetter X).Guid
+            $peers = @{ w=(Get-Partition -DriveLetter W).Guid; x=$protection.partition; protection=$protection
                 image=$file; disk=$created[0].Number; unique_id=$created[0].UniqueId }
         }
         $source = Get-Disk -Number $partition.DiskNumber -ErrorAction Stop
@@ -1071,7 +1070,10 @@ try {
         guid=$made.partition_guid; offset=$made.offset; bytes=$made.bytes
         sibling=$(if ($Siblings) { [string]$made.sibling_ids.w } else { '' }) }
     $fixturePeers = $null
-    if ($Siblings) { $fixturePeers = $made.sibling_ids }
+    if ($Siblings) {
+        $fixturePeers = $made.sibling_ids
+        $verdict.source.sibling_protection = $fixturePeers.protection
+    }
     $field = { param($label) if ($made.ntfsinfo -match "(?m)^\s*$label\s*:\s*([0-9,]+)") { [int64]($Matches[1] -replace ',') } else { $null } }
     $verdict.source.observed = [ordered]@{ bytes_per_sector = & $field 'Bytes Per Sector'; bytes_per_cluster = & $field 'Bytes Per Cluster'
         ntfs_version = $(if ($made.ntfsinfo -match '(?m)^\s*NTFS Version\s*:\s*(\d+\.\d+)\b') { $Matches[1] })
@@ -1727,6 +1729,16 @@ public static class SiblingRaw {
         $verdict.siblings = [ordered]@{ before = $siblingsBefore }
         if ($siblingsBefore.a_listed) {
             Copy-Item -FromSession $session -LiteralPath "$siblingRoot\sibling-a-before.jsonl" -Destination $records -ErrorAction Stop
+        }
+        $warnings = @(Invoke-Command -Session $session -ArgumentList $siblingLocks, $fixturePeers.protection.started_utc -ErrorAction Stop -ScriptBlock {
+            param($locks, $start)
+            . ([scriptblock]::Create($locks))
+            Read-SiblingSetupEvents $start
+        })
+        $verdict.source.sibling_protection.events = $warnings
+        if ($warnings | Where-Object on_sibling) {
+            $verdict.outcome = 'siblings-not-made'
+            throw "NTFS reported a write failure on X: in $($fixturePeers.image) during setup. See source.sibling_protection.events in verdict.json."
         }
         if ($siblingsBefore.a_listed -and !$siblingsBefore.a_settled) {
             $verdict.outcome = 'siblings-not-made'

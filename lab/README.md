@@ -454,6 +454,16 @@ write-protected in the partition table) and a partition of another operating
 system (no file system Windows knows). Before the run and after it, or after
 its recovery, `W:` is listed and compared exactly, the other three are hashed
 through the disk, and `W:` and `X:` have to be back under their letters.
+
+To prepare `X:`, the harness hashes the three test files, flushes NTFS and
+removes the letter. It checks the volume handle's disk extent before
+locking and dismounting the file system. Windows can reject a partition
+attribute change while that lock is held, so the harness closes the handle,
+checks the unlettered partition again and sets its GPT read-only flag.
+It verifies protection before restoring `X:` and reads all three files
+back. The verdict keeps the result and NTFS setup events in
+`source.sibling_protection`. A write failure naming `X:` stops the test.
+
 Before the run the fixture verifies the disk and partition identities and
 requires two matching listings of the Windows files on `W:`, including a
 populated `WPSettings.dat` and, with Windows Search, `IndexerVolumeGuid`.

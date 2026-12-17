@@ -161,6 +161,115 @@ if ([N2RUseVolumeLock]::SameExtent($extent,32,7,1MB,6GB)) { throw 'Multi-extent 
         }
     }
 }
+# The protection change is restricted to the newly populated X: partition.
+# Simulate a changed attachment, a failed lock and damage on readback.
+& {
+    function Get-Item {
+        [CmdletBinding()]param($LiteralPath)
+        [pscustomobject]@{FullName=$LiteralPath; Directory=@{FullName='S:\datalab'; Attributes=0}
+            Attributes=0; PSIsContainer=$false; Extension='.vhdx'}
+    }
+    function Get-DiskImage {
+        [CmdletBinding()]param($ImagePath)
+        [pscustomobject]@{Attached=$true}
+    }
+    function Get-Disk {
+        [CmdletBinding()]param([Parameter(ValueFromPipeline)]$InputObject)
+        process { $state.disk }
+    }
+    function Get-Partition {
+        [CmdletBinding()]param($DriveLetter,$DiskNumber,$PartitionNumber)
+        if ($DriveLetter -ne 'X' -and ($DiskNumber -ne 7 -or $PartitionNumber -ne 5)) { throw 'Unexpected partition' }
+        $state.current.Clone()
+    }
+    function Get-Volume {
+        [CmdletBinding()]param($Partition)
+        @{FileSystem='NTFS'; FileSystemLabel='SIBLING-B'; UniqueId='sibling'}
+    }
+    function Get-FileHash {
+        [CmdletBinding()]param($LiteralPath,$Algorithm)
+        if (!$LiteralPath.StartsWith('X:\kept\')) { throw "Unexpected test file $LiteralPath" }
+        @{Hash=if($state.error -eq 'damage' -and $state.current.IsReadOnly){'different'}else{$LiteralPath}}
+    }
+    function Write-VolumeCache {
+        [CmdletBinding()]param($InputObject)
+        if ($InputObject.UniqueId -ne 'sibling') { throw 'Wrong volume' }
+        $state.calls += 'flush'
+    }
+    function Open-UseVolumeLock($disk,$part,$volume,[switch]$NewSibling) {
+        $state.calls += 'lock'
+        if (!$NewSibling -or $state.error -eq 'busy') { throw 'Could not lock the newly created sibling' }
+        $state.held = $true
+        $handle = [pscustomobject]@{ IsInvalid=$false; IsClosed=$false }
+        $handle|Add-Member ScriptMethod Dispose { $state.calls += 'release'; $state.held = $false }
+        $handle
+    }
+    function Remove-PartitionAccessPath {
+        [CmdletBinding()]param($InputObject,$AccessPath)
+        if ($InputObject.Guid -ne $peer.Guid -or $AccessPath -ne 'X:\') { throw 'Unexpected access path' }
+        $state.calls += 'unmount'
+        $state.current.DriveLetter = [char]0
+    }
+    function Set-Partition {
+        [CmdletBinding()]param($InputObject,$IsReadOnly)
+        if ($state.held -or $InputObject.Guid -ne $peer.Guid -or !$IsReadOnly -or $InputObject.DriveLetter -ne [char]0) { throw 'Unexpected protection request' }
+        $state.calls += 'protect'
+        if ($state.error -eq 'refused') { throw 'Protection refused' }
+        if ($state.error -ne 'unchanged') { $state.current.IsReadOnly=$true }
+    }
+    function Add-PartitionAccessPath {
+        [CmdletBinding()]param($InputObject,$AccessPath)
+        if (!$InputObject.IsReadOnly -or $InputObject.Guid -ne $peer.Guid -or $AccessPath -ne 'X:\') { throw 'Unexpected letter restoration' }
+        $state.calls += 'mount'
+        $state.current.DriveLetter = 'X'
+    }
+    foreach ($name in 'Get-Partition','Get-Disk','Get-DiskImage','Get-FileHash','Get-Volume','Write-VolumeCache','Set-Partition',
+                      'Remove-PartitionAccessPath','Add-PartitionAccessPath','Open-UseVolumeLock') {
+        if ((Get-Command $name).CommandType -ne 'Function') { throw "Missing mock $name" }
+    }
+    $disk = @{Number=7; UniqueId='disk'; IsSystem=$false; IsBoot=$false; IsOffline=$false
+        IsReadOnly=$false; PartitionStyle='GPT'; BusType='File Backed Virtual'}
+    $peer = @{Guid=[guid]::NewGuid(); Offset=2GB; Size=1GB; PartitionNumber=5; DiskNumber=7; DriveLetter='X'
+        IsReadOnly=$false; IsBoot=$false; IsSystem=$false}
+    foreach ($fault in 'none','other','physical','protected','identity','busy','refused','unchanged','damage') {
+        $state = @{disk=$disk.Clone(); current=$peer.Clone(); held=$false; error=$fault; calls=@()}
+        switch ($fault) {
+            'physical' { $state.disk.BusType = 'SAS' }
+            'other' { $state.disk.UniqueId = 'other' }
+            'protected' { $state.current.IsReadOnly = $true }
+            'identity' { $state.current.Guid = [guid]::NewGuid() }
+        }
+        $failed = $false
+        try { $answer = Protect-NewFixtureSibling 'S:\datalab\new.vhdx' $disk $peer } catch { $failed = $true }
+        $order = if ($fault -in 'other','physical','protected','identity') { '' }
+            elseif ($fault -eq 'busy') { 'flush,unmount,lock' }
+            elseif ($fault -in 'refused','unchanged') { 'flush,unmount,lock,release,protect' }
+            else { 'flush,unmount,lock,release,protect,mount' }
+        if ($failed -ne ($fault -ne 'none') -or ($state.calls -join ',') -ne $order -or $state.held -or
+            (!$failed -and (!$answer.protected -or !$answer.locked_and_dismounted -or $answer.files_verified -ne 3))) {
+            throw "Unexpected sibling protection result for $fault. $($state.calls)"
+        }
+    }
+}
+& {
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable)
+        if ($FilterHashtable.LogName -ne 'System' -or 140 -notin $FilterHashtable.Id -or 50 -notin $FilterHashtable.Id) {
+            throw 'Unexpected setup event query'
+        }
+        foreach ($letter in 'X:', 'C:', '') {
+            $event = [pscustomobject]@{ Id=if($letter){140}else{50}; RecordId=7; TimeCreated=Get-Date
+                ProviderName='Microsoft-Windows-Ntfs'; Letter=$letter }
+            $event | Add-Member ScriptMethod ToXml {
+                '<Event><EventData><Data Name="VolumeId">' + $this.Letter + '</Data></EventData></Event>'
+            }
+            $event
+        }
+    }
+    $events = @(Read-SiblingSetupEvents ([datetimeoffset]::Now.AddMinutes(-1)))
+    if ($events.Count -ne 3 -or !$events[0].on_sibling -or $events[1].on_sibling -or
+        $events[2].on_sibling -or !$events[2].xml) { throw 'Incorrect sibling event attribution' }
+}
 $identity = @{UniqueId='disk-id'; Number=7; IsSystem=$false; IsBoot=$false}
 Assert-UseDisk $identity $identity 1
 foreach ($change in @(@{Number=3}, @{UniqueId='other'}, @{IsBoot=$true}, @{IsSystem=$true})) {

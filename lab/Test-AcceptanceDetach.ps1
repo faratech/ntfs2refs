@@ -503,6 +503,68 @@ foreach ($invalidLock in $false, 'true', $null) {
 }
 $postUse.locked_and_dismounted = $true
 Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
+
+# A disk number and an empty partition GUID cannot establish MBR ownership.
+# Exercise both guest checks with synthetic devices, then check the receipt.
+& {
+    foreach ($fn in 'Get-AcceptanceDisk','Assert-MbrFixturePartition') {
+        $definition = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
+            param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn
+        }, $true))
+        if ($definition.Count -ne 1) { throw "Missing guest check $fn" }
+        . ([scriptblock]::Create($definition[0].Extent.Text))
+    }
+    $file = @{FullName=$postUse.image}
+    $diskNumber = 5
+    $mbr = @{style='mbr'; id='original'; disk=5; signature=1234; volume='target'; partition=1
+        offset=1MB; bytes=2GB; beside=$null}
+    $expected = @{Number=5; UniqueId='original'; Signature=1234; PartitionStyle='MBR'; IsSystem=$false
+        IsBoot=$false; IsReadOnly=$false; BusType='File Backed Virtual'}
+    function Get-DiskImage($ImagePath) { @{Attached=$true} }
+    function Get-Disk { $current }
+    $current = $expected
+    $null = Get-AcceptanceDisk
+    foreach ($change in @(@{UniqueId='changed'},@{Number=4},@{Signature=4321},@{PartitionStyle='GPT'},
+            @{IsBoot=$true},@{IsSystem=$true},@{IsReadOnly=$true},@{BusType='SAS'})) {
+        $current=$expected.Clone()
+        foreach ($key in $change.Keys) { $current[$key]=$change[$key] }
+        $rejected=$false
+        try { $null=Get-AcceptanceDisk } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted MBR disk change $($change.Keys)" }
+    }
+    $target = @{DiskNumber=5; PartitionNumber=1; Offset=1MB; Size=2GB; MbrType=7; DriveLetter='V'
+        IsSystem=$false; IsBoot=$false; IsReadOnly=$false}
+    $v = @{UniqueId='target'}
+    Assert-MbrFixturePartition $target $v $mbr 'V'
+    foreach ($change in @(@{DiskNumber=6},@{PartitionNumber=2},@{Offset=2MB},@{Size=3GB},@{MbrType=6},
+            @{IsSystem=$true},@{IsBoot=$true},@{IsReadOnly=$true},@{DriveLetter='W'})) {
+        $wrong=$target.Clone()
+        foreach ($key in $change.Keys) { $wrong[$key]=$change[$key] }
+        $rejected=$false
+        try { Assert-MbrFixturePartition $wrong $v $mbr 'V' } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted MBR partition change $($change.Keys)" }
+    }
+    $record = $postUse.Clone()
+    $record.partition=1; $record.disk_id='original'; $record.signature=1234
+    $record.partition_offset=1MB; $record.partition_bytes=2GB
+    Assert-AcceptanceDetach $record example ([guid]::Empty) 5 -AfterUse -MbrBinding $mbr
+    foreach ($change in @(@{partition=2},@{signature=4321},@{disk_id='changed'},@{partition_bytes=3GB},
+            @{partition_offset=2MB},@{locked_and_dismounted=$false},@{offline_volumes=@('foreign')})) {
+        $bad=$record.Clone()
+        foreach ($key in $change.Keys) { $bad[$key]=$change[$key] }
+        $rejected=$false
+        try { Assert-AcceptanceDetach $bad example ([guid]::Empty) 5 -MbrBinding $mbr } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted MBR receipt change $($change.Keys)" }
+    }
+    $mbr.beside=@{volume='second'}
+    $record.filesystem='NTFS'
+    $record.offline_volumes=@('target','second')
+    Assert-AcceptanceDetach $record example ([guid]::Empty) 5 NTFS -MbrBinding $mbr
+    $record.offline_volumes=@('target','wrong')
+    $rejected=$false
+    try { Assert-AcceptanceDetach $record example ([guid]::Empty) 5 NTFS -MbrBinding $mbr } catch { $rejected=$true }
+    if (!$rejected) { throw 'Accepted a changed MBR neighbor' }
+}
 $small = $ok.Clone()
 $small.image = 'S:\datalab\example.vhd'
 Assert-AcceptanceDetach $small example $partition 5 -Container vhd

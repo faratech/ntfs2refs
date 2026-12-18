@@ -409,7 +409,7 @@ outcome gets `-without-naming-what-is-left`.
 
 After either process cancellation, the harness verifies the exact NTFS
 comparison and the healthy, writable return of V: before removing a
-guest GPT fixture with GPT working storage. It flushes the volume, takes
+guest MBR fixture or a GPT fixture with GPT working storage. It flushes the volume, takes
 the disk offline and records both System log reads in `acceptance-detach.json`.
 For a single VHDX it also checks the original disk and partition geometry
 and locks and dismounts NTFS. An attached shadow left by cancellation
@@ -1045,14 +1045,20 @@ the same driver source line and then mounted with a clean last shutdown.
 That status still fails the test. A later successful mount cannot clear
 an earlier corruption error, and event 131 requires its own investigation.
 
-After a successful conversion, use check, resume or rollback on a GPT
-VHD or VHDX in the guest, the harness verifies the original partition identity
+After a successful conversion, use check, resume or rollback on a guest
+MBR image or a guest GPT image with GPT working storage, the harness
+verifies the original partition identity
 and the resulting filesystem (NTFS for rollback), flushes the volume,
 removes its test drive letter and takes the disk offline. Before requesting
 detach it checks that Windows no longer lists the fixture's volumes or
 drive letters and that the same disk remains offline. This includes the
 read-only sibling, whose letter stays assigned until the disk goes offline.
 It then confirms that both the attachment and the device have disappeared.
+For an MBR image the binding includes the original virtual disk ID,
+disk signature, partition number, offset, length and volume ID. With
+`-MbrBeside`, the harness also checks the original NTFS partition on
+W: and its label. It holds both locks through the offline request.
+
 It reads the System log immediately and again two seconds later to catch
 events queued during removal. It saves the volume identities, both reads'
 distinct event records and any cleanup error in `acceptance-detach.json`

@@ -1083,6 +1083,7 @@ try {
         # PowerShell Direct. Send explicit nulls for the unused identity.
         $partitionGuid = $null
         $signature = $null
+        $mbrIdentity = $null
         if ($style -eq 'gpt') {
             $parsed = [guid]::Empty
             if (![guid]::TryParse([string]$partition.Guid, [ref]$parsed) -or $parsed -eq [guid]::Empty) {
@@ -1091,11 +1092,20 @@ try {
             $partitionGuid = $partition.Guid
         } elseif ($style -eq 'mbr' -and $source.Signature) {
             $signature = $source.Signature
+            $mbrIdentity = @{ volume=($partition | Get-Volume -ErrorAction Stop).UniqueId; beside=$null }
+            if ($mbrBeside) {
+                $other = Get-Partition -DriveLetter W -ErrorAction Stop
+                if ($other.DiskNumber -ne $source.Number -or $other.PartitionNumber -eq $partition.PartitionNumber) {
+                    throw "Cannot identify W: beside the MBR fixture $name on disk $($source.Number)"
+                }
+                $mbrIdentity.beside = @{ partition=$other.PartitionNumber; offset=$other.Offset; bytes=$other.Size
+                    volume=($other | Get-Volume -ErrorAction Stop).UniqueId }
+            }
         } else {
             throw "Missing MBR signature for V:\ disk $($source.Number) partition $($partition.PartitionNumber) before listing"
         }
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
-            disk_id = $source.UniqueId; disk_signature = $signature
+            disk_id = $source.UniqueId; disk_signature = $signature; mbr_identity = $mbrIdentity
             sibling_ids = $peers
             partition_guid = $partitionGuid
             bytes = $partition.Size; offset = $partition.Offset; logical_sector = $source.LogicalSectorSize
@@ -1112,6 +1122,10 @@ try {
     $captureBinding = @{ disk=$made.disk; id=$made.disk_id; partition=$made.partition; style=$style; signature=$made.disk_signature
         guid=$made.partition_guid; offset=$made.offset; bytes=$made.bytes
         sibling=$(if ($Siblings) { [string]$made.sibling_ids.w } else { '' }) }
+    if ($SourceMbr) {
+        $captureBinding.volume = $made.mbr_identity.volume
+        $captureBinding.beside = $made.mbr_identity.beside
+    }
     $fixturePeers = $null
     if ($Siblings) {
         $fixturePeers = $made.sibling_ids
@@ -3873,7 +3887,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
         }
         # A successful conversion or recovery ends with the disk attached.
-        # On a guest GPT disk close the tested partition and keep the
+        # On a guest image close the tested partition and keep the
         # detach evidence before allowing deletion. The integrity gate
         # already verified its own detach after reboot.
         $restartRelease = $null
@@ -3888,23 +3902,31 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $verdict.outcome -in 'preparation-cancelled','restart-refused-then-cancelled'
         $afterSiblings = $Siblings -and ($afterCancellation -or $verdict.outcome -in 'converted','resumed','rolled-back','control-passed') -and
             $verdict['siblings'].kept -and ($NativeRefsControl -or $verdict['manifest'].result -eq 'identical')
-        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
-            !$WorkingMbr -and ($afterConversion -or $afterUse -or $afterRecovery -or $afterCancellation -or $afterSiblings)) {
+        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and (!$WorkingMbr -or $SourceMbr) -and
+            ($afterConversion -or $afterUse -or $afterRecovery -or $afterCancellation -or $afterSiblings)) {
             try {
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
                 $fs = if ($afterCancellation -or $verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
                 if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
                 $guard = @{}
+                $detachPartition = $fixturePartition
+                if ($SourceMbr) {
+                    if (!$captureBinding -or !$captureBinding.volume -or [bool]$captureBinding.beside -ne [bool]$MbrBeside) {
+                        throw "Missing MBR volume identity before removing $Name on disk $sourceDisk"
+                    }
+                    $guard.MbrBinding = $captureBinding
+                    $detachPartition = [guid]::Empty
+                }
                 if ($afterCancellation) {
                     Assert-CancelledFixtureReturn $verdict
-                    if (!$Siblings -and $container -eq 'vhdx') {
+                    if (!$Siblings -and !$SourceMbr -and $container -eq 'vhdx') {
                         # Use the same bound NTFS lock as before an image copy.
                         if (!$captureBinding -or !$captureBinding.id) { throw "Missing NTFS binding for $Name" }
                         $guard.NtfsSnapshot = $captureBinding
                     }
                 }
                 $restart = $RestartForDetach -and $afterUse
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart @guard
+                $record = Invoke-AcceptanceDetach $session $Name $detachPartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart @guard
                 try {
                     if ($restart) {
                         $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-offline.json') -Encoding utf8
@@ -3928,7 +3950,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 } finally {
                     $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
                 }
-                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
+                Assert-AcceptanceDetach $record $Name $detachPartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -MbrBinding $guard['MbrBinding']
                 if ($guard['NtfsSnapshot'] -and ($record.locked_and_dismounted -isnot [bool] -or
                     !$record.locked_and_dismounted -or !$record.snapshot_file_id -or $record.disk_id -cne $captureBinding.id)) {
                     throw "Missing NTFS lock or disk identity while detaching $Name on disk $sourceDisk"

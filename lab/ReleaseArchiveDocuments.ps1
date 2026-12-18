@@ -12,6 +12,25 @@ function Get-ReleaseArchiveSourceDocuments([string]$Source) {
     if (Test-Path -LiteralPath (Join-Path $Source 'LICENSE') -PathType Leaf) { 'LICENSE' }
 }
 
+function Get-ReleaseChanges([string]$Version, [string]$Changelog) {
+    # The same section goes into both Windows archives and the GitHub release.
+    # Match a complete version heading, retaining any subsections below it.
+    $pattern = '(?ms)^## ' + [regex]::Escape($Version) + '[ \t]*\r?\n(.*?)(?=^## |\z)'
+    $sections = [regex]::Matches($Changelog, $pattern)
+    if ($sections.Count -gt 1) { throw "Multiple changelog entries for $Version" }
+    if ($sections.Count -eq 1) { $sections[0].Groups[1].Value.Trim() }
+}
+
+function Get-ReleaseConversionRoutes($Capabilities) {
+    # Use the packaged executable's own public routes, including builds
+    # that predate the standalone image command.
+    foreach ($route in $Capabilities.conversion_routes) {
+        if ($route.in_help) {
+            '- `{0}` {1}' -f $route.option, $route.status
+        }
+    }
+}
+
 function Get-ReleaseQualificationNote($Report, [ValidateSet('x64', 'arm64')][string]$Architecture, [string]$AssetBase) {
     # Both archives use the same local filenames. Only the separately
     # published ARM64 assets receive the suffix to distinguish them on GitHub.

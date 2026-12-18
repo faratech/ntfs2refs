@@ -1092,6 +1092,16 @@ Both reads must reach that record. A missing shutdown or startup event,
 unexpected reboot, lost evidence or storage error retains the fixture.
 See `acceptance-detach.json` for the restart evidence and event XML.
 
+After restart and again before cleanup, the guest opens the original
+backing file for exclusive reading and checks its file ID on the same
+scratch volume. The virtual disk provider must report an empty attachment
+list and Windows must report no file-backed disks. If `Get-DiskImage`
+returns `0x80070005` after restart, the harness saves that error and
+requires these independent checks. Any other query error, a busy file
+or a change of identity stops cleanup. The initial attachment must
+always be confirmed before restarting. The final check is recorded in
+`acceptance_detach.final_release` in the verdict.
+
 The default data attempt still exercises direct removal. A direct failure
 never triggers a restart. `-KeepVolume` and `-IntegrityRecords` use their own
 paths and cannot be combined with `-RestartForDetach`. Guest restart and

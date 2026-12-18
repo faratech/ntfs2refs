@@ -3876,6 +3876,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         # On a guest GPT disk close the tested partition and keep the
         # detach evidence before allowing deletion. The integrity gate
         # already verified its own detach after reboot.
+        $restartRelease = $null
         $afterUse = ($Acceptance -or $NativeRefsControl) -and $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and
             $verdict['acceptance'].passed
         $afterConversion = $verdict.outcome -eq 'converted' -and $verdict['manifest'].result -eq 'identical'
@@ -3936,7 +3937,13 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
                 if ($restart) {
+                    $restartRelease = @{ image=$record.image; disk=$record.disk; id=$record.disk_id
+                        file_id=$before.file_id; scratch=$before.scratch
+                        check=(Get-Content -Raw -LiteralPath "$PSScriptRoot\guest\Confirm-RestartImage.ps1" -ErrorAction Stop) }
                     $verdict.acceptance_detach.guest_restart_ms = $record.restart.elapsed_ms
+                    if ($record.restart.after.release.query_error) {
+                        Say "Verified the held image and empty provider list after $($record.restart.after.release.query_error)"
+                    }
                     Say "Verified removal of $Name after guest restart. Storage events saved in acceptance-detach.json."
                 } else { Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json." }
             } catch {
@@ -3984,8 +3991,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $cancelled = if ($PowerOffDuringPreparation -and $guestContainer -eq 'vhdx' -and !$WorkingMbr -and !$SourceMbr) {
                 Get-CancelledFixtureShadow $verdict $privateScratch $fixturePartition
             }
-            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled, $afterCancellation -ErrorAction Stop -ScriptBlock {
-                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled, $afterCancellation)
+            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled, $afterCancellation, $restartRelease -ErrorAction Stop -ScriptBlock {
+                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled, $afterCancellation, $restartRelease)
                 if (Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) {
                     throw "A converter is running. Refusing to clean up $name."
                 }
@@ -4013,6 +4020,15 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     if ((Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                         throw "Redirected fixture image $file"
                     }
+                    if ($alreadyDetached -and $restartRelease) {
+                        if ($file -ine $restartRelease.image) { throw "Unexpected restart fixture $file" }
+                        # No detach retry. Recheck the original file, provider
+                        # and disk inventory immediately before removal.
+                        $final = & ([scriptblock]::Create($restartRelease.check)) $file $restartRelease.file_id $restartRelease.scratch $restartRelease.disk $restartRelease.id
+                        if (!$final -or !$final.exclusive_read -or !$final.provider_empty -or $final.attached -or
+                            $final.file_id -ine $restartRelease.file_id) { throw "Incomplete final restart check for $file" }
+                        return $final
+                    }
                     $phase = 'querying the attachment'
                     try {
                         if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) {
@@ -4037,6 +4053,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     if ((Split-Path -Parent ([IO.Path]::GetFullPath($file))) -ine 'S:\datalab' -or
                         (Get-Item -LiteralPath 'S:\datalab' -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                         throw "Unexpected fixture image path $file"
+                    }
+                    if ($restartRelease -and $alreadyDetached -and !(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {
+                        throw "Missing restart fixture $file before cleanup"
                     }
                     if (Test-Path -LiteralPath $file) {
                         Close-DataFixtureFile $file $alreadyDetached
@@ -4064,7 +4083,12 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 if ($container -in 'vhdx','vhd') { Remove-DataFixtureFile "$name.$container" $integrityDetached }
                 if ($workingMbr) { Remove-DataFixtureFile "$name-work.vhdx" $false }
             }
-            if ($cleanupEvidence) {
+            if ($restartRelease) {
+                if (!$cleanupEvidence -or !$cleanupEvidence.exclusive_read -or !$cleanupEvidence.provider_empty) {
+                    throw "No final attachment check recorded for $($restartRelease.image)"
+                }
+                $verdict.acceptance_detach.final_release = $cleanupEvidence
+            } elseif ($cleanupEvidence) {
                 $verdict.cancelled_shadow_detach = $cleanupEvidence | Select-Object image,query_error,exclusive_read,only_attached_image,disk,partition
                 Say "$($cleanupEvidence.query_error) Verified the cancelled working image by exclusive read and disk inventory."
             }

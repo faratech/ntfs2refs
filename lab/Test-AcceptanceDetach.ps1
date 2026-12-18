@@ -636,7 +636,8 @@ foreach ($change in @(
         }
     }
     foreach ($fault in 'clean','early','late','denied','crash','missing-start','rolled','cleared','file','scratch','system',
-            'still-attached','same-boot','wrong-xml','unplanned','lost-lock','before-restart') {
+            'still-attached','same-boot','wrong-xml','unplanned','lost-lock','before-restart','query-denied',
+            'wrong-error','no-proof','other-file','other-path','other-volume','busy','provider','remounted') {
         $state.pass=0; $state.test=$fault
         $log = Read-FixtureRestartLog synthetic $anchor
         if ($fault -eq 'denied' -and ($log.reads -ne 1 -or $log.events.Count -ne 2 -or !$log.failure)) {
@@ -645,6 +646,8 @@ foreach ($change in @(
         $before = @{ system='os'; scratch='storage'; file_id=('a' * 32); boot=$now.AddMinutes(-5); attached=$true }
         $after = $before.Clone()
         $after.boot=$now; $after.attached=$false
+        $after.release = @{ attached=$false; file_id=$before.file_id; scratch=$before.scratch; image=$postUse.image
+            provider_empty=$true; exclusive_read=$true; query_error=$null }
         $cycle = @{ record=142; id=135; provider='Microsoft-Windows-ReFS'; planned_removal=$true; xml='<Event>142</Event>' }
         $receipt = $postUse.Clone()
         $receipt.verified_detached=$false; $receipt.device_absent=$false; $receipt.awaiting_restart=$true; $receipt.disk_id='device'
@@ -658,6 +661,15 @@ foreach ($change in @(
             'wrong-xml' { $cycle.xml='<Event>141</Event>' }
             'unplanned' { $cycle.planned_removal=$false }
             'lost-lock' { $receipt.locked_and_dismounted=$false }
+            'query-denied' { $after.release.query_error='HRESULT 0x80070005,Get-DiskImage Access is denied.' }
+            'wrong-error' { $after.release.query_error='HRESULT 0x80070002,Get-DiskImage File missing' }
+            'no-proof' { $after.release=$null }
+            'other-file' { $after.release.file_id='c' * 32 }
+            'other-path' { $after.release.image='S:\datalab\other.vhdx' }
+            'other-volume' { $after.release.scratch='other' }
+            'busy' { $after.release.exclusive_read=$false }
+            'provider' { $after.release.provider_empty='true' }
+            'remounted' { $after.release.attached=$true }
         }
         $reason = $null
         try {
@@ -665,7 +677,7 @@ foreach ($change in @(
             if ($fault -ne 'before-restart') { Confirm-FixtureRestart $receipt @{storage_events=@($cycle)} }
             Assert-AcceptanceDetach $receipt example $partition 5 -AfterUse
         } catch { $reason=$_.Exception.Message }
-        if ($fault -eq 'clean') {
+        if ($fault -in 'clean','query-denied') {
             if ($reason -or $state.pass -ne 2 -or $receipt.events.Count -or $log.events.Count -ne 1) {
                 throw "Clean restart was rejected or lost evidence. $reason"
             }

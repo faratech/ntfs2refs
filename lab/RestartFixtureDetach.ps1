@@ -24,8 +24,9 @@ function Get-FixtureLogAnchor($Session) {
 # already locked, dismounted and taken offline. Refuse substitutions even
 # if Windows assigns the same drive letters or disk number after startup.
 function Get-FixtureRestartState($Session, $Record, [switch]$After) {
-    Invoke-Command -Session $Session -ArgumentList $Record, ([bool]$After) -ErrorAction Stop -ScriptBlock {
-        param($receipt, $after)
+    $checkImage = if ($After) { Get-Content -Raw -LiteralPath "$PSScriptRoot\guest\Confirm-RestartImage.ps1" -ErrorAction Stop }
+    Invoke-Command -Session $Session -ArgumentList $Record, ([bool]$After), $checkImage -ErrorAction Stop -ScriptBlock {
+        param($receipt, $after, $checkImage)
         $ErrorActionPreference = 'Stop'
         function Assert-DepartingPartitions($binding, $partitions, $letters, [bool]$afterRestart) {
             if (!$partitions.Count) { throw 'Windows returned no partitions during restart verification' }
@@ -60,7 +61,14 @@ function Get-FixtureRestartState($Session, $Record, [switch]$After) {
             throw "Querying the file ID of $path failed ($LASTEXITCODE). $text"
         }
         $id = $Matches[1]
-        $image = Get-DiskImage -ImagePath $path
+        $phase = if ($after) { 'after restart' } else { 'before restart' }
+        try {
+            $image = if ($after) {
+                & ([scriptblock]::Create($checkImage)) $path $id $scratch.UniqueId $receipt.disk $receipt.disk_id
+            } else { Get-DiskImage -ImagePath $path -ErrorAction Stop }
+        } catch {
+            throw "Checking attachment of $path on disk $($receipt.disk) $phase failed. $($_.FullyQualifiedErrorId) $($_.Exception.Message)"
+        }
         $disks = @(Get-Disk)
         $virtual = @($disks | Where-Object BusType -eq 'File Backed Virtual')
         $letters = if ($receipt.siblings) { 'V','W','X' } else { 'V' }
@@ -86,8 +94,10 @@ function Get-FixtureRestartState($Session, $Record, [switch]$After) {
                 throw "Expected only offline image $path on disk $($receipt.disk) before restarting"
             }
         }
-        @{ boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; system=$system.UniqueId
+        $state = @{ boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; system=$system.UniqueId
             scratch=$scratch.UniqueId; file_id=$id; attached=$image.Attached }
+        if ($after) { $state.release = $image }
+        $state
     }
 }
 
@@ -119,7 +129,7 @@ function Read-FixtureRestartLog($Session, $Anchor) {
                             $boots[[string]$_.RecordId] = @{ provider=$_.ProviderName; id=$_.Id; record=$_.RecordId
                                 time_utc=$when; xml=$_.ToXml() }
                         } elseif ($_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' -and
-                            ($_.Level -le 3 -or $_.Id -in 51,131,134,135)) {
+                            ($_.Level -le 3 -or $_.Id -in 50,51,131,134,135)) {
                             $seen[[string]$_.RecordId] = @{ provider=$_.ProviderName; id=$_.Id; level=$_.Level
                                 record=$_.RecordId; time_utc=$when; xml=$_.ToXml() }
                         }
@@ -151,6 +161,14 @@ function Confirm-FixtureRestart($Record, $Use) {
         $last.boot.ToUniversalTime() -lt ([datetimeoffset]$Record.started_utc).UtcDateTime -or
         $last.boot.ToUniversalTime() -gt ([datetimeoffset]$log.finished_utc).UtcDateTime) {
         throw "Incomplete restart or changed backing file for $($Record.image)"
+    }
+    $proof = $last.release
+    if (!$proof -or $proof.image -ine $Record.image -or $proof.file_id -ine $first.file_id -or
+        $proof.scratch -ine $first.scratch -or $proof.attached -isnot [bool] -or $proof.attached -or
+        $proof.provider_empty -isnot [bool] -or !$proof.provider_empty -or
+        $proof.exclusive_read -isnot [bool] -or !$proof.exclusive_read -or
+        ($proof.query_error -and $proof.query_error -cnotlike 'HRESULT 0x80070005,Get-DiskImage *')) {
+        throw "Missing held-file or provider proof for $($Record.image) after restart"
     }
     if ($log.failure -or $log.reads -isnot [int] -or $log.reads -ne 2 -or
         $log.events -isnot [Collections.IList] -or $log.boots -isnot [Collections.IList] -or $log.boots.Count -ne 2) {

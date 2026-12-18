@@ -934,14 +934,19 @@ physical machine and recovery after interrupted apply still need qualification.
 
 ## Convert an installed Windows
 
-An installed Windows is converted while it is not running, from a second
-Windows on another disk (a second installation, or the same disk attached to
-another machine).
+You can start from [the Windows installation you are using](#the-windows-this-machine-runs)
+or run the converter [from a second Windows installation](#from-a-second-windows-installation).
+In both cases, the target Windows installation is offline when the converter
+applies the new file system.
 
 ### The Windows this machine runs
 
-`C:` of the running Windows converts through its own Windows Recovery
-Environment (WinRE), with one command and a restart:
+Start the conversion from the Windows installation you are using. The PC
+restarts into Windows Recovery Environment (WinRE) to convert C: and then
+boots the same installation on ReFS. You can [use space on the Windows
+disk](#with-no-second-disk) or supply a separate working disk.
+
+#### With a separate working disk
 
 ```powershell
 .\ntfs2refs.exe --drive C --scratch-directory E:\runs --boot-partition B
@@ -1081,6 +1086,12 @@ run itself at the next start, back to NTFS or on to ReFS.
 Shown in the lab on a Windows 11 build 26300 VM (`runc-convert3`: C: ReFS and
 healthy afterwards, `sfc` and DISM clean; `runc-convert1`: power cut during
 preparation, recovered back to NTFS).
+
+### From a second Windows installation
+
+Boot a second Windows installation or attach the target disk to another
+Windows machine. Use the drive letter assigned there to the installation
+you want to convert.
 
 ```powershell
 .\ntfs2refs.exe --list

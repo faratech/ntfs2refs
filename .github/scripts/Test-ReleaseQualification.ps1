@@ -271,10 +271,14 @@ try {
                 if (Test-SoakRollbackProof $proof $row.event_observation.target) { throw "Accepted invalid rollback evidence for $($bad[0])" }
             }
         }
-        if ($case -eq 'abandoned-shadow') {
+        if ($case -in 'abandoned-shadow','cancel','cancel-preparation') {
             $image = 'C:/test/0123456789abcdef0123456789abcdef/shadow.vhdx'
-            $row.attached_before_cleanup = @($image)
-            $row.working_image_probe = @{ image=$image; disk_number=6; disk_id='working-six'; exit=0; remained_attached=$true }
+            if ($case -eq 'abandoned-shadow') {
+                $row.attached_before_cleanup = @($image)
+                $row.working_image_probe = @{ image=$image; disk_number=6; disk_id='working-six'; exit=0; remained_attached=$true }
+            } else {
+                $row.attached_before_recovery = @($image)
+            }
             $row.event_observation = $hosted.event_observation + @{
                 working_detach=@{ schema=1; image=$image; disk_number=6; disk_id='working-six'; other_disk_numbers=@(0,1)
                     started_utc='2026-11-26T00:00:53.000Z'; finished_utc='2026-11-26T00:00:55.200Z'; verified_detached=$true }
@@ -294,6 +298,10 @@ try {
     $soakRows = @{}
     foreach ($case in 'convert', 'many', 'resume', 'rollback', 'cancel') {
         $round = $nativeRows[$case].Clone()
+        if ($case -eq 'cancel') {
+            $null = $round.Remove('attached_before_recovery')
+            $round.event_observation = $hosted.event_observation
+        }
         $plan = Get-SeededSoakPlan $round.seed $case
         $round.verify = $plan.verify
         $round.hold_at = $plan.hold_at
@@ -1134,6 +1142,10 @@ try {
         @('thorough-resume', 'hold_at', 'finalize-source-readonly', 'missed its interruption'),
         @('cancel', 'terminated', $false, 'missed its interruption'),
         @('cancel', 'end_after_seconds', 24.8, 'missed its interruption'),
+        @('cancel', 'attached_before_recovery', @(), 'cancellation lacks proof'),
+        @('cancel-preparation', 'attached_before_cleanup', @('shadow.vhdx'), 'cancellation lacks proof'),
+        @('cancel', 'events', @(@{provider='disk'; id=51; time_utc='2026-11-26T00:00:54Z'; storage_device='\Device\Harddisk6\DR3'}), 'during working image detach'),
+        @('cancel-preparation', 'events', @(@{provider='ReFS'; id=50; phase='manifest comparison'; attribution='unresolved'; time_utc='2026-11-26T00:00:55.240Z'}), 'Unattributed ReFS event 50'),
         @('handled-preparation', 'attached_before_cleanup', @('shadow.vhdx'), 'shadow detached before cleanup'),
         @('abandoned-shadow', 'attached_before_cleanup', @(), 'working image detach is missing'),
         @('abandoned-shadow', 'working_image_probe', $null, 'diagnosis did not preserve'),

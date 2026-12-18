@@ -69,8 +69,11 @@ waits for its drive letter and volume ID to disappear before detaching the
 disk. An uncertain exit or detach leaves the files in place.
 
 When an interrupted preparation leaves a working VHDX attached, the
-runner records that image and its own disk identity before calling
-`--list`. The working image has a separate removal interval. A Disk 51
+runner records that image and its disk identity before cancellation
+or, for an abandoned image, before calling `--list`. Both cases held
+at `preparation-shadow-built` must show that recovery detached the
+original working disk and left its file in place. The working image
+has a separate removal interval. A Disk 51
 or Filter Manager 3 on that device, or an unknown device during removal,
 fails the round even if the NTFS listing matched and the later fixture
 detach was clean. The `abandoned-shadow` case stops just after formatting
@@ -82,8 +85,9 @@ a warning can reach the log after the disk has gone. It keeps the original
 XML for each distinct storage event. The runner and the release check both
 reject incomplete removal records. Disk event 51 and Filter Manager event 3
 during removal fail the round unless the device belongs to another disk
-whose identity stayed the same. These checks apply even when the listings
-matched.
+whose identity stayed the same. A ReFS event 50 (delayed write failure)
+on the test volume or without a proven unrelated volume also fails the
+round. These checks apply even when the listings matched.
 
 A failed round stops its runner and keeps its records (the converter's
 output, the listings' comparison) as the run's artifact. It is made again on

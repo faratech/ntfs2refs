@@ -1086,11 +1086,13 @@ pub(super) fn recover_preparation_in_workspace(
         "Preparation cancellation completed. Records: {}",
         output.display()
     );
-    // The run that was cut off built a volume in its working directory,
-    // and nothing uses it any more.
+    // NTFS is back, but the run may have been stopped while Windows
+    // was still writing the mounted shadow, before its freeze.
     if let Some(run) = directory.parent() {
         let (files, bytes, disks) = left_behind(run);
-        let disks = detach_working_volumes(disks);
+        let disks = detach_working_volumes(run, disks, |disk| {
+            n2r_win32::managed_shadow::detach_unpublished(disk, &pair.shadow)
+        });
         for line in left_behind_lines(run, files, bytes, &disks) {
             println!("{line}");
         }
@@ -1098,31 +1100,30 @@ pub(super) fn recover_preparation_in_workspace(
     Ok(0)
 }
 
-/// Detaches the working volume of a run that was cut off, once a recovery or
-/// cancellation has completed and nothing needs it: Windows keeps it
-/// attached, offline and read-only, until it is detached, and the working
-/// directory cannot be deleted before. Returns the disks still to be
-/// detached by hand (those that could not be); each detach is said.
-pub(super) fn detach_working_volumes(disks: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut left = Vec::new();
-    for disk in disks {
-        if disk.file_name().and_then(|name| name.to_str()) != Some("shadow.vhdx") {
-            left.push(disk);
-            continue;
-        }
-        match n2r_win32::managed_shadow::detach_left_behind(&disk) {
-            Ok(true) => println!("Detached the volume the run built: {}", disk.display()),
-            Ok(false) => (),
-            Err(error) => {
-                eprintln!(
-                    "Note: the volume the run built could not be detached ({error}): {}",
-                    disk.display()
-                );
-                left.push(disk);
+/// File accounting is recursive. Only the run's own adjacent image is
+/// eligible for cleanup. Never retry a failed guarded dismount with the
+/// provider-only detach used after publication.
+fn detach_working_volumes(
+    run: &Path,
+    mut disks: Vec<PathBuf>,
+    detach: impl FnOnce(&Path) -> io::Result<bool>,
+) -> Vec<PathBuf> {
+    let shadow = run.join("shadow.vhdx");
+    if let Some(index) = disks.iter().position(|disk| disk == &shadow) {
+        match detach(&shadow) {
+            Ok(detached) => {
+                disks.remove(index);
+                if detached {
+                    println!("Detached the volume the run built: {}", shadow.display());
+                }
             }
+            Err(error) => eprintln!(
+                "Note: the volume the run built could not be detached ({error}): {}",
+                shadow.display()
+            ),
         }
     }
-    left
+    disks
 }
 
 /// What a run left in its working directory: the number of its files, their
@@ -1173,24 +1174,19 @@ pub(super) fn left_behind_lines(
         return Vec::new();
     }
     let mut lines = vec![format!(
-        "The run that was cut off left its working files, which nothing needs any more: {} ({files} file(s), {:.1} GiB).",
+        "The run that was cut off left its working files in {} ({files} file(s), {:.1} GiB).",
         run.display(),
         bytes as f64 / 1_073_741_824.0
     )];
     match disks {
         [] => lines.push("The folder can be deleted.".to_owned()),
         disks => {
-            lines.push(format!(
-                "Windows may still have the volume the run built attached. Detach it, then delete the folder: in diskpart, {}.",
-                disks
-                    .iter()
-                    .map(|disk| format!(
-                        "`select vdisk file=\"{}\"` and `detach vdisk`",
-                        disk.display()
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", then ")
-            ));
+            for disk in disks {
+                lines.push(format!(
+                    "Keep the folder. Verify the owner of {} and close open files before taking the volume offline and detaching the image.",
+                    disk.display()
+                ));
+            }
         }
     }
     lines
@@ -1481,9 +1477,11 @@ pub(crate) fn recover(directory: &Path, sha: &str, rollback: bool) -> Result<u8>
 fn detach_after_completed_recovery(directory: &Path) {
     if let Some(run) = directory.parent() {
         let (_, _, disks) = left_behind(run);
-        for disk in detach_working_volumes(disks) {
+        for disk in
+            detach_working_volumes(run, disks, n2r_win32::managed_shadow::detach_left_behind)
+        {
             println!(
-                "Windows may still have the volume the run built attached: in diskpart, `select vdisk file=\"{}\"` and `detach vdisk`.",
+                "Keep the working directory and check the attachment of {} before removing it.",
                 disk.display()
             );
         }
@@ -1649,6 +1647,29 @@ mod left_behind_tests {
     use super::*;
 
     #[test]
+    fn cleanup_targets_only_the_runs_shadow_and_retains_it_on_failure() {
+        let run = Path::new(r"S:\test");
+        let own = run.join("shadow.vhdx");
+        let nested = run.join(r"nested\shadow.vhdx");
+        let other = run.join("other.vhdx");
+        let disks = vec![own.clone(), nested.clone(), other.clone()];
+        let left = detach_working_volumes(run, disks.clone(), |path| {
+            assert_eq!(path, own);
+            Err(io::Error::other("volume busy"))
+        });
+        assert_eq!(left, disks);
+        let left = detach_working_volumes(run, disks, |path| {
+            assert_eq!(path, own);
+            Ok(true)
+        });
+        assert_eq!(left, [nested, other]);
+        assert_eq!(
+            detach_working_volumes(run, left.clone(), |_| panic!("foreign image")),
+            left
+        );
+    }
+
+    #[test]
     fn a_cancellation_says_what_the_run_left_and_how_to_remove_it() {
         let work = tempfile::tempdir().unwrap();
         let run = work.path().join("0123456789abcdef");
@@ -1671,14 +1692,9 @@ mod left_behind_tests {
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains(&run.display().to_string()), "{said:?}");
         assert!(said[0].contains("3 file(s), 0.0 GiB"), "{said:?}");
-        // The working volume has to be detached before the folder can go.
-        assert!(
-            said[1].contains(&format!(
-                "`select vdisk file=\"{}\"` and `detach vdisk`",
-                run.join("shadow.vhdx").display()
-            )),
-            "{said:?}"
-        );
+        assert!(said[1].contains("Keep the folder"), "{said:?}");
+        assert!(said[1].contains(&run.join("shadow.vhdx").display().to_string()));
+        assert!(!said[1].contains("detach vdisk"));
         // A run that left no virtual disk needs no detaching, and one that
         // left nothing is not spoken of.
         fs::remove_file(run.join("shadow.vhdx")).unwrap();

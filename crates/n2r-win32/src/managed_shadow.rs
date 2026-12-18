@@ -54,7 +54,8 @@ const STAGE_PUBLICATION_SECONDS: u64 = 15;
 pub mod image;
 mod recovery;
 pub use recovery::{
-    ReattachedShadow, attached_image_paths, detach_abandoned, detach_left_behind, reattach_existing,
+    ReattachedShadow, attached_image_paths, detach_abandoned, detach_left_behind,
+    detach_unpublished, reattach_existing,
 };
 mod backing_resources;
 mod retirement;

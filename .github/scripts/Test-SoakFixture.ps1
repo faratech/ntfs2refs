@@ -146,6 +146,65 @@ foreach ($state in 'exited', 'hold', 'timeout', 'read-error', 'exit-race', 'deni
     if ((Get-WorkingImageDetachFailures $row) -notmatch 'FilterManager event 3') { throw 'Missed a delayed filter error' }
     $event.time_utc=$scope.detach.started_utc
     if (Get-WorkingImageDetachFailures $row) { throw 'Included the source removal interval twice' }
+
+    $row.hold_at = 'preparation-shadow-built'
+    $row.recovery_mode = 'rollback'
+    $row.outcome = 'ntfs-as-before'
+    $row.attached_before_cleanup = @()
+    $row.events = @()
+    $null = $scope.Remove('working_detach')
+    if (!(Get-WorkingImageDetachFailures $row)) { throw 'Accepted a cancellation without a working disk observation' }
+    $row.attached_before_recovery = @('')
+    if (!(Get-WorkingImageDetachFailures $row)) { throw 'An empty attachment name bypassed the cancellation check' }
+    $row.attached_before_recovery = @($image)
+    $scope.working_detach = $expected
+    if (Get-WorkingImageDetachFailures $row) { throw 'Rejected a verified cancellation' }
+    $event.provider = 'disk'; $event.id = 51
+    $event.time_utc = '2026-12-17T10:09:03.100Z'
+    $row.events = @($event)
+    if ((Get-WorkingImageDetachFailures $row) -notmatch 'Disk event 51') { throw 'Missed a cancellation write warning' }
+    $row.hold_at = ''
+    if ((Get-WorkingImageDetachFailures $row) -notmatch 'Disk event 51') { throw 'Missed a seeded cancellation warning' }
+    $row.events = @()
+    $row.attached_before_cleanup = @($image)
+    if (!(Get-WorkingImageDetachFailures $row)) { throw 'Accepted a shadow left for the listing command' }
+}
+
+# Independently check that the pre-recovery disk went away. The converter
+# reporting success cannot replace this observation.
+& {
+    function Get-SoakWorkingDisk { @{ Number=3; UniqueId='working' } }
+    function Get-Disk {
+        [CmdletBinding()]param()
+        @{ Number=0; UniqueId='host' }
+        @{ Number=1; UniqueId=$state.peer }
+        @{ Number=2; UniqueId='source' }
+        if ($state.visible) { @{ Number=$state.number; UniqueId=$state.id } }
+    }
+    function Get-DiskImage { [CmdletBinding()]param($ImagePath) @{Attached=$state.attached} }
+    function Test-Path { [CmdletBinding()]param($LiteralPath,$PathType) $state.present }
+    foreach ($fault in 'ok','attachment','backing','same-number','same-id') {
+        $scope = @{target=@{ disk_number=2;disk_id='source' }}
+        $row = @{event_observation=$scope}
+        $state = @{peer='other'; number=3; id='working'; visible=$true; attached=$true; present=$true}
+        $others = Start-SoakWorkingDetach $row 'S:\runs' 'S:\runs\work\shadow.vhdx'
+        $state.peer = 'replaced'
+        $state.visible = $fault -in 'same-number','same-id'
+        if ($fault -eq 'same-number') { $state.id = 'new-id' }
+        if ($fault -eq 'same-id') { $state.number = 4 }
+        $state.attached = $fault -eq 'attachment'
+        $state.present = $fault -ne 'backing'
+        $failed = $false
+        try { Complete-SoakWorkingDetach $row $others } catch { $failed = $true }
+        $proof = $scope.working_detach
+        if ($failed -ne ($fault -ne 'ok') -or !$proof.finished_utc -or $failed -eq $proof.verified_detached -or
+            (!$failed -and ($proof.other_disk_numbers.Count -ne 1 -or $proof.other_disk_numbers[0] -ne 0))) {
+            throw "Incorrect removal evidence for $fault"
+        }
+        $failed = $false
+        try { $null = Start-SoakWorkingDetach $row 'S:\runs' 'S:\runs\work\shadow.vhdx' } catch { $failed = $true }
+        if (!$failed) { throw 'A later cleanup could overwrite the cancellation receipt' }
+    }
 }
 
 # Fixture-only stand-ins. A changed volume or disk must prevent writes,

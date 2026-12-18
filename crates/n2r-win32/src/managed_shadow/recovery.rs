@@ -353,9 +353,9 @@ pub fn reattach_existing(
 /// Detaches the working volume a run built (`shadow.vhdx` in its working
 /// directory) when Windows still has it attached, which it does after the run
 /// was cut off: the run attached it for the lifetime of the machine, and
-/// nothing detached it. Called only after a recovery or a cancellation has
-/// completed, when nothing needs that volume any more; the file is not
-/// deleted. Returns whether a detach was done.
+/// nothing detached it. Used after published recovery, when the shadow is
+/// already frozen. A cancelled preparation may still have a mounted writable
+/// volume and must use `detach_unpublished` instead. The file is not deleted.
 ///
 /// Whether it is attached is read from Windows' list of the images it has
 /// attached, which opens nothing (#182): a forward recovery in the recovery
@@ -376,13 +376,29 @@ pub fn reattach_existing(
 /// access, which Windows documents for a handle to a permanently attached
 /// virtual disk. A failure names each step tried.
 pub fn detach_left_behind(path: &Path) -> io::Result<bool> {
-    detach_existing(path, false)
+    detach_existing(path, Detach::Published)
+}
+
+/// After cancellation or a handled failure, the authenticated intent or
+/// live staging owner pins the only shadow that may be taken offline.
+pub fn detach_unpublished(path: &Path, shadow: &GeneralDiskBinding) -> io::Result<bool> {
+    detach_existing(path, Detach::Unpublished(shadow)).map_err(|error| {
+        operation_error(
+            &format!(
+                "retiring unpublished working image {} on disk {} partition {}",
+                path.display(),
+                shadow.disk_number,
+                shadow.identity.partition_number
+            ),
+            error,
+        )
+    })
 }
 
 /// Only for an ended run with no recovery record. Its shadow may still
 /// have a mounted writable filesystem. Never run this on recovery media.
 pub fn detach_abandoned(path: &Path) -> io::Result<bool> {
-    detach_existing(path, true).map_err(|error| {
+    detach_existing(path, Detach::Abandoned).map_err(|error| {
         operation_error(
             &format!("retiring abandoned working image {}", path.display()),
             error,
@@ -390,7 +406,13 @@ pub fn detach_abandoned(path: &Path) -> io::Result<bool> {
     })
 }
 
-fn detach_existing(path: &Path, abandoned: bool) -> io::Result<bool> {
+enum Detach<'a> {
+    Published,
+    Abandoned,
+    Unpublished(&'a GeneralDiskBinding),
+}
+
+fn detach_existing(path: &Path, mode: Detach<'_>) -> io::Result<bool> {
     let name = left_behind_name(path)?;
     let mut privileges = Privileges::enable_for(&["SeManageVolumePrivilege"])
         .map_err(|e| operation_error("enable SeManageVolumePrivilege to detach", e))?;
@@ -401,9 +423,15 @@ fn detach_existing(path: &Path, abandoned: bool) -> io::Result<bool> {
     }
     // Deny replacement through both provider opens. A failed cleanup
     // never falls back to detaching an unverified or busy volume.
-    let backing = abandoned
-        .then(|| abandoned::WorkingImage::prepare(path, &name))
-        .transpose()?;
+    let backing = match mode {
+        Detach::Published => None,
+        Detach::Abandoned => Some(abandoned::WorkingImage::prepare(path, &name, None)?),
+        Detach::Unpublished(expected) => Some(abandoned::WorkingImage::prepare(
+            path,
+            &name,
+            Some(expected),
+        )?),
+    };
     detach_through(&name, LeftBehindOpen::ReadOnly, backing.as_ref()).or_else(|first| {
         detach_through(&name, LeftBehindOpen::Detach, backing.as_ref())
             .map_err(|second| io::Error::new(second.kind(), format!("{first}; then {second}")))

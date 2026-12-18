@@ -636,6 +636,19 @@ for ($round = 1; ; $round++) {
             elseif ($hold) { throw "the run was held at $hold but had printed no `"To recover:`" line" }
             else { $expect = 'NTFS' }
             if ($recovery) {
+                # A successful cancellation can detach the mounted shadow
+                # long before the normal cleanup walk sees the workspace.
+                $others = $null
+                if ($cancel.Success -and !$recover.Success) {
+                    $image = Join-Path (Split-Path -Parent $cancel.Groups[1].Value) 'shadow.vhdx'
+                    if ((Test-Path -LiteralPath $image -PathType Leaf) -and
+                        (Get-DiskImage -ImagePath $image -ErrorAction Stop).Attached) {
+                        $result.attached_before_recovery = @($image)
+                        $others = Start-SoakWorkingDetach $result $work $image
+                    } elseif ($hold -eq 'preparation-shadow-built') {
+                        throw "Expected an attached working disk at $image before cancellation"
+                    }
+                }
                 $phases.Add(@{ name = 'recovery'; at = Get-Date })
                 $result.recovery_mode = if ($recovery -contains '--rollback') { 'rollback' } else { 'resume' }
                 $result.recovery = $recovery -join ' '
@@ -657,6 +670,12 @@ for ($round = 1; ; $round++) {
                     }
                 }
                 if ($again.exit -ne 0) { throw "the recovery ended with exit $($again.exit): $(($again.stderr -split "`n" | Where-Object { $_ -match '^error' } | Select-Object -Last 1))" }
+                if ($null -ne $others) {
+                    if (!$again.said.Contains("Detached the volume the run built: $image")) {
+                        throw "Recovery did not confirm removal of the working disk at $image"
+                    }
+                    Complete-SoakWorkingDetach $result $others
+                }
                 if ($kind -eq 'rollback') {
                     $receipt = Get-SoakRollbackResultPath $again.said $work
                     $result.rollback_proof = Get-SoakRollbackProof (Get-Content -LiteralPath $receipt -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable)

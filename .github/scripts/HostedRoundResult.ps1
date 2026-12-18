@@ -93,8 +93,8 @@ function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeC
     if ($Row.retention -eq 'failed') { 'failure evidence retention failed' }
 }
 
-# Windows can log a disk warning when --list removes an abandoned working
-# image before the source fixture's own removal interval begins.
+# Recovery can remove a recorded shadow. Only a run stopped before its
+# guard was written relies on --list to remove the abandoned image.
 function Get-WorkingImageDetachFailures([Collections.IDictionary]$Row) {
     $observation = $Row.event_observation
     $images = $Row['attached_before_cleanup']
@@ -104,8 +104,18 @@ function Get-WorkingImageDetachFailures([Collections.IDictionary]$Row) {
         return
     }
     $expected = $Row['scenario'] -eq 'abandoned-shadow'
-    if (!$expected -and !$working -and !$images -and
-        (!$Row.Contains('attached_before_cleanup') -or $images -is [Collections.IList])) { return }
+    $cancelled = $Row['hold_at'] -eq 'preparation-shadow-built' -or $Row.Contains('attached_before_recovery')
+    if ($cancelled) {
+        if ($expected -or $images -isnot [Collections.IList] -or $images.Count -or
+            $Row['recovery_mode'] -ne 'rollback' -or $Row['outcome'] -ne 'ntfs-as-before' -or
+            $Row['attached_before_recovery'] -isnot [Collections.IList] -or $Row.attached_before_recovery.Count -ne 1) {
+            'cancellation lacks proof that recovery removed its working image'
+            return
+        }
+        $images = $Row.attached_before_recovery
+    }
+    if (!$expected -and !$cancelled -and !$working -and
+        (!$Row.Contains('attached_before_cleanup') -or ($images -is [Collections.IList] -and !$images.Count))) { return }
     $start = ConvertTo-StorageEventTime $observation['started_utc']
     $end = ConvertTo-StorageEventTime $observation['ended_utc']
     $sourceStart = ConvertTo-StorageEventTime $observation.detach['started_utc']
@@ -152,7 +162,9 @@ function Get-RefsIntegrityFailures($Events, [string[]]$Aliases, [string[]]$Other
             'storage event observation contains an invalid event record'
             continue
         }
-        if ($event.provider -match 'ReFS' -and $event.id -in 131, 134) {
+        # A delayed write failure may name only a relative file path and
+        # arrive after recovery has detached the working image.
+        if ($event.provider -match 'ReFS' -and $event.id -in 50, 131, 134) {
             $observed = Get-HostedEventAttribution @($event.volume) $Aliases $OtherAliases
             if ($event.attribution -ceq 'other' -and $observed.attribution -ceq 'other' -and $event.phase) { continue }
             if ($event.attribution -ceq 'target' -and $observed.attribution -ceq 'target' -and $event.phase) {

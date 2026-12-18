@@ -1,5 +1,6 @@
 //! Quiesce only the live, unlettered ReFS working volume of an ended run.
-//! No recovery record or arbitrary disk number authorizes this operation.
+//! A preparation pin further restricts which image may be closed. A record
+//! or a disk number alone never authorizes the operation.
 use super::*;
 use crate::drive_inventory::{self, DiskInventory, PartitionInventory};
 
@@ -79,12 +80,16 @@ fn identifier(handle: &RecoveryHandle) -> io::Result<[u8; 16]> {
 }
 
 impl WorkingImage {
-    pub(super) fn prepare(path: &Path, name: &[u16]) -> io::Result<Self> {
+    pub(super) fn prepare(
+        path: &Path,
+        name: &[u16],
+        expected: Option<&GeneralDiskBinding>,
+    ) -> io::Result<Self> {
         let backing = retirement::OwnedBacking::enroll(path)?;
         let handle = open_left_behind(name, LeftBehindOpen::Query)?;
         let number = handle.physical_number()?;
         let id = identifier(&handle)?;
-        let frozen = dismount(&handle, &backing, number, &id).map_err(|error| {
+        let frozen = dismount(&handle, &backing, number, &id, expected).map_err(|error| {
             operation_error(&format!("preparing disk {number} for detach"), error)
         })?;
         Ok(Self {
@@ -116,11 +121,29 @@ fn require_frozen(binding: &GeneralDiskBinding) -> io::Result<()> {
     Ok(())
 }
 
+fn check_preparation(
+    expected: &GeneralDiskBinding,
+    number: u32,
+    mounted: Option<&GeneralDiskBinding>,
+) -> io::Result<()> {
+    expected.validate()?;
+    if expected.disk_number != number
+        || expected.layout_profile != crate::general_layout::GeneralDiskLayoutProfile::DedicatedData
+        || mounted.is_some_and(|observed| observed != expected)
+    {
+        return Err(invalid(
+            "working image differs from the pinned preparation shadow",
+        ));
+    }
+    Ok(())
+}
+
 fn dismount(
     provider: &RecoveryHandle,
     backing: &retirement::OwnedBacking,
     number: u32,
     id: &[u8; 16],
+    expected: Option<&GeneralDiskBinding>,
 ) -> io::Result<Option<GeneralDiskBinding>> {
     backing.observe()?;
     let inventory = drive_inventory::inventory_drives_readonly()?;
@@ -141,12 +164,23 @@ fn dismount(
         {
             return Err(invalid("working disk changed or still exposes a volume"));
         }
+        if let Some(pin) = expected {
+            // An intent is published only after formatting. A RAW or
+            // partly created disk cannot belong to this cancellation.
+            check_preparation(pin, number, None)?;
+            verify(provider, id, pin)?;
+            require_frozen(pin)?;
+            return Ok(Some(pin.clone()));
+        }
         return Ok(None);
     };
     let root = &part.volume_guid_paths[0];
     let observed = discovery::discover(root, discovery::Role::Shadow)
         .map_err(|e| operation_error(&format!("rediscover {root}"), e))?;
     let binding = &observed.binding;
+    if let Some(pin) = expected {
+        check_preparation(pin, number, Some(binding))?;
+    }
     if binding.disk_number != number
         || binding.identity.partition_number != part.partition_number
         || Some(&binding.identity.disk_guid) != disk.disk_guid.as_ref()
@@ -168,7 +202,7 @@ fn dismount(
     // before provider detach. Use the same guarded freeze as retirement
     // of a newly created shadow. No provider retry can skip this step.
     let frozen = native::GeneralFrozenPartition::isolate(binding.clone(), &mut Vec::new())
-        .map_err(|e| operation_error(&format!("freeze abandoned ReFS volume {root}"), e))?;
+        .map_err(|e| operation_error(&format!("freeze working ReFS volume {root}"), e))?;
     drop(frozen);
     let mut wait = native::PublicationWait::begin_for(STAGE_PUBLICATION_SECONDS);
     loop {
@@ -239,6 +273,44 @@ mod tests {
             partitions: vec![part],
             errors: vec![],
         }
+    }
+
+    #[test]
+    fn cancellation_requires_the_pinned_working_volume_before_lock() {
+        let pin = GeneralDiskBinding {
+            disk_number: 4,
+            volume_guid: "11111111-2222-3333-4444-555555555555".into(),
+            layout_profile: Default::default(),
+            identity: layout::PartitionIdentity {
+                disk_guid: "11111111-2222-3333-4444-666666666666".into(),
+                partition_guid: "11111111-2222-3333-4444-777777777777".into(),
+                partition_number: 2,
+                disk_bytes: (2 << 30) + MARGIN,
+                partition_bytes: 2 << 30,
+                partition_offset: OFFSET,
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 4096,
+            },
+        };
+        check_preparation(&pin, 4, Some(&pin)).unwrap();
+        check_preparation(&pin, 4, None).unwrap();
+        assert!(check_preparation(&pin, 3, None).is_err());
+        let changes: &[fn(&mut GeneralDiskBinding)] = &[
+            |b| b.disk_number += 1,
+            |b| b.volume_guid = b.identity.partition_guid.clone(),
+            |b| b.identity.partition_number += 1,
+            |b| b.identity.disk_guid = b.volume_guid.clone(),
+            |b| b.identity.partition_guid = b.volume_guid.clone(),
+            |b| b.identity.partition_bytes -= 4096,
+        ];
+        for change in changes {
+            let mut other = pin.clone();
+            change(&mut other);
+            assert!(check_preparation(&pin, 4, Some(&other)).is_err());
+        }
+        let mut shared = pin;
+        shared.layout_profile = crate::general_layout::GeneralDiskLayoutProfile::SharedData;
+        assert!(check_preparation(&shared, 4, Some(&shared)).is_err());
     }
 
     #[test]

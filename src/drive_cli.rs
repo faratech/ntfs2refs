@@ -60,8 +60,11 @@ pub struct DriveArgs {
     /// it can be converted and, if not, why.
     #[arg(long, conflicts_with_all = ["drive", "partition", "scratch_directory", "recover", "recovery_sha256", "rollback"])]
     pub list: bool,
-    /// The volume to convert: a drive letter, or a disk number with
-    /// --partition. Also accepts --drive D partition 2.
+    /// Select a drive letter or a disk number with --partition. Also accepts
+    /// --drive D partition 2. To convert the Windows installation you are
+    /// using, start --drive C in Windows. The PC restarts into Windows
+    /// Recovery Environment (WinRE) to convert C: offline, then boots the
+    /// same installation on ReFS. Check boot profiles with ntfs2refs capabilities.
     #[arg(long, num_args = 1..=3, value_name = "DRIVE", conflicts_with_all = ["list", "recover", "recovery_sha256", "rollback"])]
     pub drive: Option<Vec<String>>,
     /// Exact partition number. A letter must already identify that partition.
@@ -78,19 +81,18 @@ pub struct DriveArgs {
     /// its run by its checksum.
     #[arg(long, conflicts_with = "list")]
     pub yes: bool,
-    /// Working directory for the run's temporary virtual disk and recovery
-    /// files, on a different disk from the volume. Keep it until the
-    /// conversion has finished.
+    /// Directory on another disk for temporary files and recovery records.
+    /// Keep it until the conversion finishes. For --drive C, omit this
+    /// option to let the converter propose shrinking C: for a temporary
+    /// working partition. It asks before shrinking.
     #[arg(long, requires = "drive")]
     pub scratch_directory: Option<PathBuf>,
-    /// For a data partition on the disk of the running Windows, which cannot
-    /// be converted while Windows runs: Windows installation media of this
-    /// Windows' language (a mounted ISO, a DVD, a USB stick; its drive or
-    /// directory). The run prepares everything in Windows, restarts the
-    /// machine into a minimal Windows made from that media, converts the
-    /// partition there and returns to Windows. --scratch-directory has to be
-    /// on an NTFS volume of another disk, which stays connected until
-    /// Windows is back. Needs ntfs2refs-recovery.exe beside ntfs2refs.exe.
+    /// For a data partition on the Windows disk, supply the drive or directory
+    /// of matching Windows installation media (mounted ISO, DVD or USB).
+    /// This starts a minimal Windows after restart. It needs
+    /// ntfs2refs-recovery.exe and NTFS working storage on another disk.
+    /// Keep it connected until Windows returns. Without this option the
+    /// converter uses WinRE. Omit this option for the Windows installation itself.
     #[arg(
         long = "restart-media",
         alias = "offline-media",
@@ -98,16 +100,15 @@ pub struct DriveArgs {
         requires = "drive"
     )]
     pub offline_recovery_media: Option<PathBuf>,
-    /// For the Windows this machine runs (--drive C): the drive letter of a
-    /// FAT32 partition on another disk (a USB stick will do, 100 MB or more)
-    /// that the machine starts its recovery environment from. The disk a
-    /// machine starts from cannot be taken offline, and the conversion takes
-    /// the Windows disk offline. Keep it connected until Windows is back.
+    /// For --drive C with a separate working disk, select the letter of a
+    /// FAT32 partition of at least 100 MB to start WinRE. Keep the disk
+    /// connected until Windows returns. The single-disk route uses the
+    /// existing EFI partition.
     #[arg(long, requires = "drive", value_name = "LETTER", value_parser = n2r_win32::drive_inventory::parse_drive_letter)]
     pub boot_partition: Option<char>,
-    /// The volume is an installed Windows that is not running; the Windows
-    /// that runs the converter is on another disk and is never converted.
-    /// Admitted for the boot profiles `ntfs2refs capabilities` lists.
+    /// Convert an offline Windows installation from a second Windows
+    /// installation on another disk. For the running installation, use
+    /// --drive C without this flag. Both routes require a supported boot profile.
     #[arg(long, requires = "drive", conflicts_with = "offline_recovery_media")]
     pub windows_boot_volume: bool,
     /// Set by the running-Windows route in its recovery environment, where
@@ -297,8 +298,10 @@ pub struct DriveArgs {
     /// anything is published. ntfs2refs writes nothing to the source. Exit 0:
     /// no failures; 3: failures reported. Where a conversion would first
     /// shrink the partition, a data volume gets the read-only check of
-    /// --check alone and a Windows boot volume is refused. Not with
-    /// --minimize-scratch.
+    /// --check alone and a Windows boot volume is refused. For the running
+    /// Windows installation, provide existing working storage and a FAT32
+    /// boot partition. Required preparation is reported before restart.
+    /// Cannot be combined with --minimize-scratch.
     #[arg(long, requires = "drive", conflicts_with_all = [
         "list", "recover", "rollback", "minimize_scratch",
         "offline_recovery_media", "controlled_post_flush_pause_nonce",
@@ -772,10 +775,7 @@ mod windows {
                 // run would otherwise say only after it had started.
                 let conversion = drive_inventory::conversion_note(disk, part);
                 if part.contains_running_windows == Some(true) && conversion.is_none() {
-                    notes.push(
-                        "running Windows: converts through a restart into its recovery environment (--drive, --scratch-directory, --boot-partition)"
-                            .into(),
-                    );
+                    notes.push("running Windows".into());
                 }
                 if part.offline == Some(true) {
                     notes.push("offline".into());

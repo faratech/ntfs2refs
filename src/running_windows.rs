@@ -1,7 +1,8 @@
 //! Converting the Windows that is running: prepared here, converted in its own
 //! Windows Recovery Environment, which the machine restarts into.
 //!
-//! The running Windows cannot be converted from itself: its volume is in use.
+//! Start the command in the installation being converted. Its system volume
+//! must be offline for the file system changes, so those run after restart.
 //! The run stages the machine's own `winre.wim` on the working volume with a
 //! start script, makes it the boot default and restarts. In the recovery
 //! environment the converter runs on the offline Windows exactly as it does

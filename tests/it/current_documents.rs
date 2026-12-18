@@ -73,6 +73,29 @@ fn only_current_documents_and_history_are_under_docs() {
 }
 
 #[test]
+fn windows_routes_have_distinct_examples_in_the_readme_and_guide() {
+    let readme = fs::read_to_string(root().join("README.md")).unwrap();
+    let guide = fs::read_to_string(root().join("docs/cli-workflow.md")).unwrap();
+    let sources = readme
+        .split("## What it converts")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    for option in [
+        "--drive C",
+        "--drive D --windows-boot-volume",
+        "--restart-media",
+    ] {
+        assert!(sources.contains(option), "missing source example {option}");
+        assert!(guide.contains(option), "missing guide example {option}");
+    }
+    let separate = r"--drive C --scratch-directory E:\runs --boot-partition B";
+    assert!(readme.contains(separate) && guide.contains(separate));
+}
+
+#[test]
 fn the_readme_and_the_guide_name_the_version_the_executable_reports() {
     let version = env!("CARGO_PKG_VERSION");
     for document in ["README.md", "docs/cli-workflow.md"] {

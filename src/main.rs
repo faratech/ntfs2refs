@@ -156,9 +156,11 @@ fn run(started: std::time::Instant) -> Result<u8> {
                         {"route": "dedicated-data-volume", "option": "--drive", "in_help": true,
                          "status": "the default route; what the lab showed of it is in docs/feature-matrix.md and docs/recovery-matrix.md"},
                         {"route": "windows-boot-volume", "option": "--windows-boot-volume", "in_help": true,
-                         "status": "admitted for the listed boot profiles only; converted, booted and used in the lab"},
+                         "status": "Convert an offline Windows installation from a second Windows installation on another disk. Only the listed boot profiles qualify. Converted, booted and used in the lab."},
                         {"route": "restart", "option": "--restart-media", "in_help": true,
-                         "status": "A data partition on the GPT disk of the running Windows is prepared in Windows and converted by ntfs2refs-recovery.exe after a restart into a minimal Windows made from installation media. Working storage is on NTFS on another disk. Ordinary conversion passed in the lab on Windows Server 2025 and Windows 11 Pro 26300.9457. An encrypted running Windows volume is refused before preparation."},
+                         "status": "A data partition on the Windows disk can use WinRE. With --restart-media the converter prepares in Windows and uses ntfs2refs-recovery.exe in a minimal Windows made from installation media. The media route uses NTFS working storage on another disk. Ordinary conversion passed on Windows Server 2025 and Windows 11 Pro 26300.9457. An encrypted running Windows volume is refused before preparation."},
+                        {"route": "running-windows", "option": "--drive C", "in_help": true,
+                         "status": "Start in the running Windows installation. The PC restarts into WinRE to convert C: offline, then boots the same installation on ReFS. With sufficient space and approval, the converter can create a temporary working partition on the same disk. Tested on Windows 11 build 26300."},
                     ],
                     // The rows the boot-volume admission gate enforces.
                     "qualified_boot_profiles": ntfs2refs::boot_profile::QUALIFIED,
@@ -424,7 +426,7 @@ fn run(started: std::time::Instant) -> Result<u8> {
                         "grants_runtime_authority": false,
                         "not_shown": [
                             "a physical disk: every lab disk is virtual",
-                            "a volume holding more than 23 GB",
+                            "a volume holding several hundred GiB of fully allocated user data",
                             "a power cut to the storage itself: the lab ends the converter's process or turns the virtual machine off",
                             "a Windows build other than those in windows_builds.confirmed_builds, and a ReFS version other than 3.14",
                             "a conversion to standard ReFS on Windows 11 (the lab's does not format one), a Windows boot volume of Windows Server, and Windows 11 on build 26100",

@@ -375,18 +375,20 @@ pub fn conversion_note(disk: &DiskInventory, partition: &PartitionInventory) -> 
     } else {
         ""
     };
-    if partition.contains_running_windows == Some(true) {
-        return Some("not convertible: this is the running Windows (convert it from another Windows installation)".into());
-    }
     if let Some(reason) = &partition.unsupported_reason {
         return Some(format!("not convertible: {reason}"));
+    }
+    if partition.contains_running_windows == Some(true) {
+        return Some(format!(
+            "this is the running Windows installation. On a supported boot profile, --drive with this letter starts a conversion through a restart into WinRE{unchecked}"
+        ));
     }
     if disk.contains_running_windows == Some(true) {
         // Not while Windows runs: the route that restarts the machine
         // takes it, on a GPT disk.
         return Some(if disk.partition_style.as_deref() == Some("GPT") {
             format!(
-                "convertible through a restart (--restart-media): it shares its disk with the running Windows{unchecked}"
+                "convertible through a restart into WinRE or with --restart-media. This data volume shares its disk with the running Windows{unchecked}"
             )
         } else {
             "not convertible: it shares its disk with the running Windows, and that disk is not GPT"
@@ -678,15 +680,21 @@ mod tests {
         );
         running.contains_running_windows = Some(true);
         running.partitions[0].contains_running_windows = Some(true);
-        assert!(
-            note(&running, 1)
-                .unwrap()
-                .contains("this is the running Windows")
-        );
-        assert!(
-            note(&running, 2)
-                .unwrap()
-                .contains("shares its disk with the running Windows")
+        let system = note(&running, 1).unwrap();
+        assert!(system.contains("this is the running Windows"));
+        assert!(system.contains("--drive") && system.contains("WinRE"));
+        assert!(!system.contains("not convertible") && !system.contains("--restart-media"));
+        let peer = note(&running, 2).unwrap();
+        assert!(peer.contains("shares its disk with the running Windows"));
+        assert!(peer.contains("WinRE") && peer.contains("--restart-media"));
+        running.partitions[0].bitlocker = Some(true);
+        assert!(note(&running, 1).unwrap().starts_with("not convertible"));
+        running.partitions[0].bitlocker = None;
+        assert!(note(&running, 1).unwrap().contains("BitLocker not checked"));
+        running.partitions[0].unsupported_reason = Some("unsupported layout".into());
+        assert_eq!(
+            note(&running, 1).as_deref(),
+            Some("not convertible: unsupported layout")
         );
         let refs = disk("GPT", vec![partition(1, BASIC, Some("ReFS"))]);
         assert_eq!(note(&refs, 1), None);

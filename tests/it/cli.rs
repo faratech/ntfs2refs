@@ -326,8 +326,19 @@ fn capabilities_report_what_the_executable_enforces() {
         assert_eq!(announced["refs_sys_sha256"], enforced.refs_sys_sha256);
     }
 
-    // No route keeps fixed limits: the one that did went with 0.0.1.
+    // Starting in Windows, converting an offline installation and
+    // restarting for a neighboring data partition are distinct choices.
     let routes = capabilities["conversion_routes"].as_array().unwrap();
+    for (name, option, detail) in [
+        ("running-windows", "--drive C", "WinRE"),
+        ("windows-boot-volume", "--windows-boot-volume", "offline"),
+        ("restart", "--restart-media", "data partition"),
+    ] {
+        let route = routes.iter().find(|row| row["route"] == name).unwrap();
+        assert_eq!(route["option"], option);
+        assert!(route["status"].as_str().unwrap().contains(detail));
+    }
+    // No route keeps fixed limits: the one that did went with 0.0.1.
     assert!(routes.iter().all(|route| route["route"] != "whole-image"));
     for route in routes {
         assert!(route.get("fixed_limits").is_none(), "{route}");
@@ -385,6 +396,10 @@ fn help_lists_the_product_and_capabilities_names_what_it_leaves_out() {
     for option in [
         "--list",
         "--drive",
+        "--drive C",
+        "WinRE",
+        "--boot-partition",
+        "--windows-boot-volume",
         "--scratch-directory",
         "--diagnose",
         "--recover",

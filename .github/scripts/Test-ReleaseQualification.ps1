@@ -65,6 +65,21 @@ if ($neverMade.action -ne 'wait' -or $neverMadeAgain.action -ne 'ready' -or
     throw 'Hosted baseline requires two consistent initialized inventories, including slow captures'
 }
 
+foreach ($duration in 165, 254) {
+    $absent = @($svi, $database)
+    $slow = Get-SoakBaselineState $absent $true $duration $duration 1 $false $null $false
+    $again = Get-SoakBaselineState $absent $true 510 255 2 $false $null $false
+    $match = Get-SoakBaselineState $absent $true 765 510 2 $false $again.current $true
+    $different = Get-SoakBaselineState $readySvi $true 765 510 2 $false $again.current $true
+    $incomplete = Get-SoakBaselineState @($svi) $true 510 255 2 $false $null $false
+    $empty = Get-SoakBaselineState $emptySvi $true $duration $duration 1 $false $null $false
+    if ($slow.action -ne 'remount' -or $slow.initialized -or $again.action -ne 'confirm' -or
+        $match.action -ne 'ready' -or $different.action -ne 'timeout' -or
+        $incomplete.action -ne 'timeout' -or $empty.action -ne 'timeout') {
+        throw "Slow baseline at $duration seconds must remount once and confirm a stable inventory"
+    }
+}
+
 $decideListing = [scriptblock]::Create((Get-Content -LiteralPath "$PSScriptRoot/../../lab/guest/Get-FixtureListingState.ps1" -Raw))
 $requiredFiles = @('WPSettings.dat', 'IndexerVolumeGuid')
 $fixtureRows = @('{"path":"\\System Volume Information\\WPSettings.dat"}', '{"path":"\\System Volume Information\\IndexerVolumeGuid"}')

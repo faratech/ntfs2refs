@@ -310,12 +310,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Run the test harness from the same pinned workflow commit as the
+  # qualification gate. Both signed binary artifacts still come from the tag.
   native:
     needs: build
     uses: ./.github/workflows/native-regression.yml
     with:
       binaries: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
-      source: ${{ needs.build.outputs.sha }}
+      source: ${{ github.sha }}
 
   # Beside the native cases, not after them: both qualify the same signed
   # executables, and package waits for both.
@@ -324,7 +326,7 @@ jobs:
     uses: ./.github/workflows/soak.yml
     with:
       binaries: signed-binaries-${{ github.run_id }}-${{ github.run_attempt }}
-      source: ${{ needs.build.outputs.sha }}
+      source: ${{ github.sha }}
       minutes: '5'
 
   # The same cases and soak for the ARM64 executables, on Windows 11 on ARM64.
@@ -333,7 +335,7 @@ jobs:
     uses: ./.github/workflows/native-regression.yml
     with:
       binaries: signed-binaries-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-      source: ${{ needs.build.outputs.sha }}
+      source: ${{ github.sha }}
       runner: windows-11-arm
       evidence: arm64-native
 
@@ -342,7 +344,7 @@ jobs:
     uses: ./.github/workflows/soak.yml
     with:
       binaries: signed-binaries-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-      source: ${{ needs.build.outputs.sha }}
+      source: ${{ github.sha }}
       minutes: '5'
       runner: windows-11-arm
       evidence: arm64-soak-records

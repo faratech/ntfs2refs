@@ -26,10 +26,16 @@ withdraw it at any time.
 
 ## What "experimental" means here
 
-- **Every conversion so far was of a virtual disk** on Hyper-V, in the
-  project's laboratory, the largest holding 23 GB. None was of a physical
-  disk, of a disk behind a RAID or storage controller of a vendor's own, or
-  of a volume in daily use on someone's own machine.
+- **The project's controlled tests used virtual disks.** A [100 GiB virtual
+  volume](docs/performance.md#data-volume-size-and-allocation) held a fully
+  allocated 60 GiB file. Physical disks, hardware RAID controllers and
+  loss of power to real storage remain unqualified. The
+  [10 TB Windows conversion](docs/performance.md#the-10-tb-windows-conversion)
+  has a separate record.
+- **Windows boot support is limited to specific profiles.** The lab tested
+  Windows 11 build 26300 both from a second installation and by starting
+  the job in Windows and restarting into WinRE. The [Windows guide](docs/cli-workflow.md#convert-an-installed-windows)
+  explains when the single-disk route can shrink C: for working storage.
 - **What the laboratory showed, and what it did not**, is written down: the
   [feature matrix](docs/feature-matrix.md), the
   [recovery matrix](docs/recovery-matrix.md), and `ntfs2refs capabilities`,
@@ -49,8 +55,13 @@ withdraw it at any time.
 
 1. Back up everything on the volume to another disk.
 2. Restore something from that backup, to see that it can be restored.
-3. Read [the guide](docs/cli-workflow.md), and run `--check` and
-   `--diagnose` before a conversion.
+3. Read [the guide](docs/cli-workflow.md) and use the checks for your route.
+   The [0.0.7 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.7)
+   can change the source during diagnosis. With the
+   [0.0.8 diagnostic fixes](CHANGELOG.md#008), the running Windows
+   installation uses `--diagnose` with existing
+   working storage and a FAT32 boot partition. The online `--check` is
+   for eligible data volumes.
 4. Keep the recovery command a run prints, and its working directory, until
    you have looked at the converted volume.
 

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.0.7" src="https://img.shields.io/badge/version-0.0.7-0078D6">
+  <img alt="version 0.0.8" src="https://img.shields.io/badge/version-0.0.8-0078D6">
   <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
   <img alt="Windows 11 | Windows Server 2025" src="https://img.shields.io/badge/Windows-11%20%7C%20Server%202025-0078D6">
   <img alt="licence: evaluation only" src="https://img.shields.io/badge/licence-evaluation%20only-red">
@@ -25,44 +25,72 @@ ReFS can use it there, and only the file system around it is rebuilt. A
 drive conversion prints its recovery instructions. The file command keeps
 its input read-only and publishes a separate verified disk image.
 
+## Get 0.0.8
+
+[Download the 0.0.8 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.8)
+for **Windows x64 or ARM64**. Match the ZIP to your machine, verify its
+SHA-256 against the file beside it and extract the entire archive into
+a new folder. Keep the executables together. If you have 0.0.7 or
+earlier, upgrade this way. The `update` command starts with 0.0.8.
+See [what changed](CHANGELOG.md#008).
+
+In the extracted folder, open PowerShell as administrator. Check the
+version and the boot profiles before selecting a drive.
+
+```powershell
+.\ntfs2refs.exe --version
+.\ntfs2refs.exe capabilities
+.\ntfs2refs.exe --list
+```
+
+> [!IMPORTANT]
+> Use 0.0.8 for a [read-only rehearsal of C:](docs/cli-workflow.md#diagnose-before-conversion).
+> The published 0.0.7 build can change the source during `--diagnose`.
+
 ## What it converts
 
 | Source | Example arguments |
 |---|---|
-| **A data drive** on a separate GPT or MBR disk. Other partitions on that disk go offline during conversion. | `--drive E` |
-| **A data partition beside Windows** on the system disk, through a restart | [`--drive D --restart-media E:\`](docs/cli-workflow.md#a-partition-on-the-windows-disk) |
 | **The Windows installation you're running**, with a restart into Windows Recovery Environment (WinRE) | [`--drive C`](docs/cli-workflow.md#with-no-second-disk) |
 | **An offline Windows installation** mounted as D: from another Windows installation | [`--drive D --windows-boot-volume`](docs/cli-workflow.md#from-a-second-windows-installation) |
+| **A data drive** on a separate GPT or MBR disk. Other partitions on that disk go offline during conversion. | `--drive E` |
+| **A data partition beside Windows** on the system disk, through a restart into WinRE or matching installation media | [`--drive D`](docs/cli-workflow.md#using-the-installed-recovery-environment) or [`--drive D --restart-media E:\ --scratch-directory S:\runs`](docs/cli-workflow.md#using-installation-media) |
 | **A detached standalone VHDX** with a data or offline Windows partition | [`vhdx --input ... --output ... --partition 3`](docs/cli-workflow.md#convert-a-standalone-vhdx) |
 
 Data volumes can use a Dev Drive or standard ReFS (`--target-format`).
 For Windows boot volumes, check `ntfs2refs capabilities` for supported
 profiles. In the [single-disk lab test](docs/cli-workflow.md#with-no-second-disk),
 Windows 11 build 26300 restarted with a healthy ReFS C: drive. SFC and
-DISM reported no errors.
+DISM reported no errors. No second Windows installation or disk was needed.
+The [10 TB Windows conversion](docs/performance.md#the-10-tb-windows-conversion)
+and the controlled data-volume tests are recorded separately.
 
 ## Quick start
 
-From an elevated terminal, with working storage on another disk:
+To try a conversion on a disposable virtual disk, run the
+[included trial](docs/cli-workflow.md#try-it-on-a-virtual-disk-first).
+It creates the disk, converts it and compares every file.
 
 ```powershell
-ntfs2refs --list                                         # which drives convert, and why not
-ntfs2refs --drive E --scratch-directory S:\runs --check  # read-only: what it refuses and needs
-ntfs2refs --drive E --scratch-directory S:\runs          # convert
+.\Try-Ntfs2Refs.ps1
 ```
 
-To watch a whole conversion first with none of your drives in it, run
-`Try-Ntfs2Refs.ps1` from the release in an elevated PowerShell. It makes a
-virtual disk, converts it and compares every file:
-[try it on a virtual disk first](docs/cli-workflow.md#try-it-on-a-virtual-disk-first).
-
-For an existing standalone image, use a build that lists `vhdx` in its
-help. Shut the VM down and detach the input. Use absolute paths and a new
-output name. Add `--windows-boot-volume` for an installed Windows partition.
+For a data volume on a separate disk, check the drive letters first.
+Here E: holds the data and S: is on another disk. Review the check
+result before running the conversion.
 
 ```powershell
-ntfs2refs vhdx --input D:\Images\Data.vhdx --partition 2 --check
-ntfs2refs vhdx --input D:\Images\Data.vhdx --partition 2 --output E:\Images\Data-ReFS.vhdx --scratch-directory S:\runs
+.\ntfs2refs.exe --drive E --scratch-directory S:\runs --check
+.\ntfs2refs.exe --drive E --scratch-directory S:\runs
+```
+
+For an existing standalone image, shut the VM down and detach the input.
+Use absolute paths and a new output name. For an offline Windows
+partition in the image, see the [VHDX examples](docs/cli-workflow.md#convert-a-standalone-vhdx).
+
+```powershell
+.\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --check
+.\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --output E:\Images\Data-ReFS.vhdx --scratch-directory S:\runs
 ```
 
 Attach only one copy at a time. Both images have the same guest disk and
@@ -70,18 +98,21 @@ partition identities. If interrupted, start the file job again from the original
 
 ## Requirements
 
-- Windows 11 24H2 or Windows Server 2025 (build 26100 or later), as administrator, on x64 or ARM64: each release has an archive for each (`ntfs2refs-<version>-windows-x64.zip`, `-windows-arm64.zip`)
-- Working storage on another disk for data drives and offline Windows
-  installations. For the running Windows installation, the converter can
-  use free space on the same disk with your approval. A VHDX job can
-  share one local host volume for its files and scratch.
+- An administrator account on Windows 11 24H2 or Windows Server 2025
+  (build 26100 or later). Use a build for your architecture, x64 or ARM64.
+  Boot volumes must also match the [Windows boot requirements](docs/cli-workflow.md#windows-boot-requirements).
+- Working storage on another disk for a direct drive conversion. The
+  WinRE route can use free space on the Windows disk with your approval.
+  A standalone VHDX job can share one local host volume for its files and scratch.
 - A backup you have restored from
 
 ## Update
 
+Starting with 0.0.8, the updater checks for newer releases, including prereleases.
+
 ```powershell
-ntfs2refs update --check   # is a newer release published?
-ntfs2refs update           # install it in the folder this ntfs2refs is in
+.\ntfs2refs.exe update --check  # Check for a newer release
+.\ntfs2refs.exe update          # Install it in the same folder
 ```
 
 `update` installs only executables that carry a valid Authenticode signature
@@ -99,7 +130,7 @@ page. The guide has the details.
 
 - [Guide](docs/cli-workflow.md): every option, what is refused and why, recovery
 - [Feature matrix](docs/feature-matrix.md) and [recovery matrix](docs/recovery-matrix.md): what the lab has shown
-- [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Disclaimer](DISCLAIMER.md)
+- [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Disclaimer](DISCLAIMER.md) · [Security](SECURITY.md)
 
 ## Remaining qualification
 
@@ -127,6 +158,8 @@ elevated terminal. The converter prepares the job in Windows. The PC
 restarts into WinRE to convert C: while it is offline, then boots the
 same installation on ReFS.
 WinRE must be enabled (`reagentc /info`) and C: must be fully decrypted.
+Read [Diagnose before conversion](docs/cli-workflow.md#diagnose-before-conversion)
+before using `--diagnose` on C:.
 
 With enough space, the converter shows how much it needs to shrink C:
 and asks before creating a temporary working partition. To use a
@@ -141,7 +174,7 @@ and can refuse volumes that have them. See the [conversion guide](docs/cli-workf
 
 ## Tell us what happened
 
-If you ran the trial, a `--check` or a conversion,
+If you ran a trial, check, diagnosis, conversion or recovery,
 [report the result](https://github.com/faratech/ntfs2refs/issues/new?template=report.yml),
 including the Windows build and what happened. Keep credentials, disk
 images, recovery files and unredacted logs out of public issues. Questions go to
@@ -151,7 +184,7 @@ security flaw goes privately: see [SECURITY.md](SECURITY.md).
 ## Build
 
 ```powershell
-cargo build --locked --release --bin ntfs2refs --bin ntfs2refs-recovery
+cargo build --locked --release --bin ntfs2refs --bin ntfs2refs-recovery --bin lab-volume-manifest
 ```
 
 Build with Rust 1.100.1 and MSVC for Windows x64 or ARM64. Use
@@ -162,5 +195,5 @@ in the repository.
 
 ## Licence
 
-Version 0.0.7 · © 2026 Fara Technologies LLC · temporary evaluation licence,
+Version 0.0.8 · © 2026 Fara Technologies LLC · temporary evaluation licence,
 all rights reserved: see [LICENSE](LICENSE). Not affiliated with Microsoft.

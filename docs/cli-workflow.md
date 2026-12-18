@@ -1,31 +1,46 @@
 # Operating and recovery guide
 
-For ntfs2refs 0.0.7. **It is experimental software:** every run starts with
+This guide describes ntfs2refs 0.0.8. **The software is experimental.**
+Every run starts with
 a warning saying so, on the error stream, and [DISCLAIMER.md](../DISCLAIMER.md)
 says what that means. [The README](../README.md) says what the tool is;
 this guide says how to run it, what it refuses and why, and what to do if a
 run stops. What the lab has shown is in the [feature matrix](feature-matrix.md)
 and the [recovery matrix](recovery-matrix.md).
 
-For a detached image, see [Convert a standalone VHDX](#convert-a-standalone-vhdx).
-For a drive, keep the recovery command printed by the conversion.
+> [!IMPORTANT]
+> The [0.0.7 x64 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.7)
+> supports `--drive C` but predates the read-only diagnosis fixes. With
+> that binary, diagnosis can shrink a partition, expand compressed files
+> or disable hibernation. [Install 0.0.8](../README.md#get-008) before
+> following the diagnostic instructions here. The `vhdx` and `update`
+> commands are also [new in 0.0.8](../CHANGELOG.md#008).
+
+Choose the route by the volume you want to convert. Keep the recovery
+instructions printed by a drive conversion.
+
+| Target | Where to start |
+|---|---|
+| The Windows installation you are using | [Start in Windows and restart into WinRE](#the-windows-this-machine-runs). You can use the Windows disk or a separate working disk. |
+| An offline Windows installation | [Run from a second Windows installation](#from-a-second-windows-installation) with `--windows-boot-volume`. |
+| A data partition beside Windows | [Restart for that partition](#a-partition-on-the-windows-disk). Windows itself stays on its original file system. |
+| A data volume on another disk | [Check it while it stays online](#check-first---check). |
+| A detached image | [Convert a standalone VHDX](#convert-a-standalone-vhdx) to an independent output file. |
 
 ## Before you start
 
-1. **Have a backup you have restored from.** This is a beta, and every volume
-   it has converted was a virtual disk.
-2. **Windows build 26100 or later** (Windows 11 24H2, Windows Server 2025),
-   and an **elevated terminal**. Both are checked before a disk is opened; an
-   older build is refused by name. Conversions were run on builds 26100
-   (Windows Server 2025) and 26300 (Windows 11). On another build, or when
-   Windows formats a ReFS other than 3.14,
-   the run says before it starts that the lab has not tried that.
-3. **For an in-place conversion, working storage on another disk than the volume's.** Given with
-   `--scratch-directory`, or chosen by the run: the Windows volume where it
-   has room for what the run needs (which follows the volume's number of
-   files, not its bytes; `--check` says how much), else the volume of
-   another disk with the most room. For the Windows volume itself no second
-   disk is needed ([below](#the-windows-this-machine-runs)). The run builds
+1. **Have a backup you have restored from.** This software is experimental.
+   The project has qualified virtual disks only.
+2. **Use an elevated terminal on Windows build 26100 or later.** The lab
+   tested data volumes on Windows Server 2025 build 26100 and Windows 11
+   build 26300. Windows boot volumes have narrower requirements. Check
+   `ntfs2refs capabilities` for the profiles in your executable.
+3. **Plan the working storage.** For a direct conversion, supply
+   `--scratch-directory` on another disk. If you omit it, the converter
+   prefers the Windows volume when it has room, then the eligible volume
+   with the most free space. The [WinRE route](#with-no-second-disk)
+   can create a temporary partition on the Windows disk with your approval.
+   The run builds
    the new file system there, on a virtual disk as large as the volume that
    takes only the space its contents need, and gives that up as soon as what
    it holds has been captured (with `--verify fast`). It keeps there the old
@@ -34,10 +49,10 @@ For a drive, keep the recovery command printed by the conversion.
    which reduces its writes to working storage. The recovery journal is
    durable on the working disk. Leave it alone until the conversion has
    finished and you have looked at the result.
-4. **The volume's layout.** A data volume has to be on a disk that is not
-   the disk of the running Windows. The disk may be GPT or MBR (on MBR, a
-   primary partition) and may hold other partitions; they
-   [go offline with it](#a-disk-with-other-partitions) while the run lasts.
+4. **Check the disk layout.** Direct data conversion accepts GPT disks and
+   primary partitions on MBR disks. Other partitions on the same disk
+   [go offline with it](#a-disk-with-other-partitions). A data partition
+   on the Windows disk [requires a restart](#a-partition-on-the-windows-disk).
    The working directory may be on a GPT or an MBR disk.
 
 The lab's Windows volume, with 22.9 GB in use in 191,000 files and
@@ -47,11 +62,9 @@ bounds: see [how large a volume can be](#how-large-a-volume-can-be).
 
 ## Try it on a virtual disk first
 
-`Try-Ntfs2Refs.ps1`, beside the converter in the release, runs a whole
-conversion with none of your drives in it. An archive made before the script
-was added does not carry it: save it from the repository beside
-`ntfs2refs.exe`. From an elevated PowerShell, in the folder the release was
-unpacked to:
+`Try-Ntfs2Refs.ps1` runs a whole conversion on a virtual disk it creates.
+The 0.0.8 archive includes this script beside `ntfs2refs.exe`. Open an
+elevated PowerShell in the extracted folder and run
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\Try-Ntfs2Refs.ps1
@@ -116,7 +129,8 @@ link, a compressed or encrypted container, a redirected path and an existing
 destination. Keep both input and output detached during the job.
 
 - **Check or rehearse.** `--check` reports the NTFS serial and checks a data
-  partition. For an installed Windows use `--windows-boot-volume --diagnose`.
+  partition. For an offline Windows partition in the image, use
+  `--windows-boot-volume --diagnose`.
   Neither command needs an output. Windows mounts a disposable child during
   these operations. Both leave the original unchanged and publish no image.
   A diagnosis never shrinks a partition.
@@ -176,10 +190,11 @@ final name already exists, inspect it before choosing a new output name.
 .\ntfs2refs.exe --list
 ```
 
-It lists every disk and partition and says for each NTFS partition whether a
-conversion would take it and, if not, why: it is the running Windows, or
-shares its disk with it. For a volume on a disk with other partitions it says
-how many go offline with it. Each volume is shown with its serial number.
+The list shows disks, partitions and volume serial numbers. For NTFS it
+describes the available route or the reason for refusal. The current
+Windows installation and data partitions on the Windows disk need a
+restart. A route in the list still needs to pass the run's checks for
+the boot profile, layout, space and file contents.
 
 Windows reports a volume encrypted with BitLocker as NTFS. From an elevated
 terminal `--list` reads each partition's first sector and says where that is
@@ -190,6 +205,11 @@ either way, in its first second.
 could not be queried: the list it printed is then partial.
 
 ## Check first: `--check`
+
+Use this check for a data volume on a separate disk. To examine the
+Windows installation you are using, follow the [WinRE diagnosis
+instructions](#diagnose-before-conversion). That route uses
+`--diagnose` and needs existing working storage.
 
 ```powershell
 .\ntfs2refs.exe --drive E --scratch-directory S:\runs --check
@@ -311,16 +331,15 @@ use consumed about 30 GB of working storage.
 .\ntfs2refs.exe --drive E --scratch-directory S:\runs --diagnose
 ```
 
-A diagnose run does everything a conversion does up to the point where it
-would publish: it inspects the volume, builds the complete ReFS file system in
-the working directory, and reports every file it could not carry over instead
-of stopping at the first. ntfs2refs writes nothing to the volume, which is
-offline and read-only meanwhile and is returned as NTFS.
+On an eligible volume, `--diagnose` inspects the source, builds a temporary
+ReFS file system in the working directory and reports files it cannot
+carry over. The source stays read-only during the rehearsal and returns
+as NTFS. To rehearse on C:, follow the [WinRE instructions](#diagnose-before-conversion).
 
 | Exit code | Meaning |
 | ---: | --- |
 | 0 | Every object was examined and none failed |
-| 3 | Failures were reported, or the run stopped at its failure limit |
+| 3 | Failures were reported, the failure limit was reached, or the running Windows installation needs preparation before restart |
 | 1 | The diagnosis itself could not finish |
 
 The run stops after 500 failures, when it is rarely learning anything new.
@@ -333,13 +352,11 @@ A boot-volume diagnosis reports whether the release exercised the exact
 loader and ReFS driver profile and gives the case IDs in the adjacent
 `QUALIFICATION.json` when available.
 
-A diagnosis never shrinks a partition, and the ReFS file system has to be
-built at the length the partition has when it is converted. So where a
-conversion would first shrink the partition (see below), a diagnose run of a
-data volume makes the check of `--check` alone and says so; of a Windows boot
-volume it is refused before anything is started. It is also refused with
-`--minimize-scratch`. It does not exercise the journal, the writes to the
-volume or a boot.
+A diagnosis never shrinks a partition. If the partition needs to be
+smaller for ReFS, a direct data-volume diagnosis runs only the online
+check and says so. A boot-volume diagnosis stops before building the
+image. Diagnosis also refuses `--minimize-scratch`. It does not exercise
+journal application or a boot from the converted volume.
 
 ## Convert a data volume
 
@@ -769,6 +786,8 @@ as NTFS allows and a sparse file as many islands as it has; one stream may be
 in as many separate extents as a sixty-fourth of the memory budget can
 describe (about 200,000 with 13 GB available), and never fewer than 65,536.
 
+The [10 TB Windows conversion](performance.md#the-10-tb-windows-conversion)
+and the controlled data-volume tests cover different layouts.
 The lab converted a 100 GiB virtual volume containing a fully allocated
 60 GiB file and a separate 60 GiB sparse file with only 2 MiB allocated.
 A fresh run on that layout resumed after interruption halfway through
@@ -868,10 +887,25 @@ reports the shortage if the wait expires. Each wait is timed on the
 
 ## A partition on the Windows disk
 
-A data partition that shares its disk with the running Windows (a `D:` beside
-`C:`) cannot be converted while Windows runs: a conversion takes the disk
-offline. It is converted through a restart. `--list` says "convertible
-through a restart" of such a partition.
+For a data partition such as D: beside C:, the machine restarts so the
+converter can take the disk offline. Only D: changes file system. To
+convert Windows itself, [select C: instead](#the-windows-this-machine-runs).
+
+### Using the installed recovery environment
+
+Start `ntfs2refs --drive D` from the running Windows installation. Without
+`--restart-media`, the converter uses Windows Recovery Environment (WinRE).
+With no separate working disk it may propose shrinking **C:** to make
+temporary working space, even though D: is the conversion target. Review
+the proposed size before accepting. The running Windows volume and the
+data volume must both be fully decrypted.
+
+### Using installation media
+
+To prepare in Windows and use the separate recovery executable after
+restart, specify matching installation media and an NTFS working volume
+on another disk. The requirements and recovery steps below apply to this
+media route.
 
 ```
 ntfs2refs --drive D --restart-media E:\ --scratch-directory S:\runs
@@ -910,8 +944,8 @@ What happens:
    restarts.
 4. Windows starts with the partition as ReFS under its drive letter.
 
-**Ways back.** Until the conversion itself has started, nothing has been
-written to the partition, and it is given back as the NTFS volume it was:
+**Ways back.** Before the journal starts writing, cancellation returns the
+partition as NTFS. Any approved preparation changes can persist.
 
 - A run that fails in Windows after it marked the partition read-only gives
   it back by itself and says so with the error.
@@ -923,14 +957,16 @@ written to the partition, and it is given back as the NTFS volume it was:
   was recorded, for example), it puts the machine back by itself and Windows
   starts with the partition as NTFS.
 
-Once the conversion has started, the way is forward: if the machine is
-switched off or loses power meanwhile, it returns to the minimal Windows at
-the next start, which asks whether to go on (R) or to put NTFS back (B).
+If power fails during application, start the recovery environment again
+and follow its prompt. Before handoff you can resume (R) or roll back to
+NTFS (B). After handoff, recovery can only finish the conversion.
 
 The lab converted such a partition on Windows Server 2025 and on Windows 11
 Pro build 26300.9457 (`w11restart-1124-095639`). It also cancelled runs at
-these preparation points on Server 2025 with the listing unchanged. A
-physical machine and recovery after interrupted apply still need qualification.
+these preparation points on Server 2025 with the listing unchanged. Later
+Windows 11 development builds demonstrated resume and rollback at specific
+handoff points. See the [recovery matrix](recovery-matrix.md) for the
+scope of the recorded cases. Physical hardware remains unqualified.
 
 ## Convert an installed Windows
 
@@ -941,109 +977,16 @@ applies the new file system.
 
 ### The Windows this machine runs
 
-Start the conversion from the Windows installation you are using. The PC
-restarts into Windows Recovery Environment (WinRE) to convert C: and then
-boots the same installation on ReFS. You can [use space on the Windows
-disk](#with-no-second-disk) or supply a separate working disk.
+On a supported system, start in the Windows installation you want to
+convert. The PC restarts into Windows Recovery Environment (WinRE) to
+convert C: offline, then boots the same installation on ReFS.
+**You can do this with one disk and one Windows installation.**
 
-#### With a separate working disk
-
-```powershell
-.\ntfs2refs.exe --drive C --scratch-directory E:\runs --boot-partition B
-```
-
-Both live on another disk than Windows', which stays connected until Windows is
-back (one USB drive will do):
-
-- `E:` is an NTFS volume for the working files.
-- `B:` is a FAT32 partition of 100 MB or more. The machine starts the recovery
-  environment from it, because the disk a machine starts from cannot be taken
-  offline, and the conversion takes the Windows disk offline. If the working
-  directory's disk has exactly one FAT32 partition with a drive letter,
-  `--boot-partition` can be left out: that one is used.
-
-The run stages the machine's `winre.wim` (found by `reagentc /info`) with a
-start script under `E:\runs\n2r-running`, writes boot files and a boot store of
-their own to `B:` (`bcdboot`), and puts a firmware entry for `B:` first in the
-firmware's boot order. Windows' own boot files and store are not changed. It
-then restarts. In the environment the converter runs as it does for an
-installed Windows that is not running (below). When it ends, the firmware entry
-leaves the boot order and the machine starts the converted Windows.
-
-- **The conversion report** opens at the first logon afterwards. Its path
-  in this example is `E:\runs\n2r-running\session-result.txt`.
-- **Recovery records** stay on the working volume. The converter saves
-  `recover-command.json` before taking the source offline and replaces it
-  before applying the journal. Both writes are flushed and checked. Recovery
-  works even if the console cannot display the command.
-- **If the conversion fails**, the session runs the saved recovery command.
-  An interrupted preparation is cancelled. Once the journal is published
-  the session tries forward recovery. If that fails, or the saved command
-  cannot be read, keep the working storage and follow the instructions in
-  the recovery environment.
-- **If the converted volume does not pass its verification** (with `--verify
-  fast`, the default): nothing is committed. The recovery forward verifies
-  once more; if that does not pass either, the environment stops at its
-  command prompt, where the command it shows (with `--rollback`) puts NTFS
-  back. It does not roll back by itself.
-- **If the machine loses power:** the next start goes back into the
-  environment, which recovers the same way.
-- **If the volume needs a person:** the environment keeps its entry first and
-  stops at a command prompt that says so.
-- **The window while it runs:** a click in a Windows console selects text,
-  and a console holds its output for as long as text is selected in it. A
-  conversion once stood still for 17 hours behind such a click, its output
-  backed up through the pipes to the converter. The run now turns selection
-  by a click off for its length, and nothing it prints is written by the
-  thread that prints it: a window that takes no output (a selection begun
-  from its menu, Pause) holds no step of the run. When the window takes
-  output again it says how long it was held and how many lines it missed.
-  `status.json` carries `output_held_seconds` meanwhile.
-- **`--diagnose`** leaves the volume NTFS. Supply existing working storage
-  with `--scratch-directory` and an eligible FAT32 boot partition. Before
-  restart the command reports any required shrink, hibernation change or
-  expansion of WOF files and stops with exit code 3 if preparation is
-  needed. Even with `--yes` it never performs those changes, creates a
-  working partition or relocates source files. On a ready volume, WinRE
-  honors `--diagnose-limit`, restores NTFS access and keeps the report on
-  the working volume. Open the report there after Windows returns.
-- **Files WOF keeps compressed** (CompactOS, `compact /exe`, and some of
-  servicing's logs): ReFS has no WOF. Before it changes anything the run asks
-  WOF about every file of the volume (WOF hides its reparse point from
-  listings), says how many there are and what they take expanded, refuses a
-  volume without that room, and asks to expand them. With a yes it runs
-  `compact /compactos:never` where CompactOS is on, and expands each remaining
-  file as `compact /u /exe` does, with the backup and restore privileges.
-  They stay expanded whatever becomes of the conversion. Files it cannot
-  expand there (the Store's packages under `WindowsApps`, which a trust label
-  keeps from being written by any program but the Store's; files in use) it
-  names and asks to make plain in the conversion instead: in the recovery
-  environment each is read through WOF, which has to answer that it backs
-  the file (otherwise the run refuses: a volume WOF is not attached to shows
-  a placeholder), and the new volume holds it uncompressed, without its
-  WofCompressedData stream and reparse point. Only such files are made plain
-  on a Windows volume; anything else the frozen volume would make plain
-  refuses it.
-- **Files marked TEMPORARY** (Windows' telemetry marks its downloaded
-  settings so): ReFS does not keep that caching hint. The run names them and
-  asks to carry them over without it, their contents unchanged.
-- **App Control's SmartLocker records** (`$KERNEL.SMARTLOCKER.*`: its origin
-  claim, the hash kept with it, an installer's uninstall strings): why
-  Windows trusts a program, written only by the
-  kernel, so the new volume cannot have them; Windows asks again, by the
-  program's reputation, the next time each runs. The run says whether Smart
-  App Control is off, on or evaluating, warns where it or another App Control
-  policy enforces (a program trusted only because of how it was installed may
-  then be blocked until it is allowed or installed again), and asks to leave
-  them behind. Other `$Kernel` attributes than these and code integrity's
-  purge caches still refuse the volume.
-- **Hibernation:** a volume with a hibernation file (which Fast Startup keeps)
-  is not converted. Before it changes anything the run says so and asks to
-  turn hibernation off (`powercfg /hibernate off`, which deletes the file);
-  `powercfg /hibernate on` turns it on again afterwards.
-- **Refused:** a Windows Recovery Environment that is turned off, a BitLocker
-  volume, a working directory on the Windows volume, and a boot partition that
-  is not FAT32 or that is on the Windows disk.
+Use an elevated terminal. Check `ntfs2refs capabilities` for the
+[supported boot profile](#windows-boot-requirements), ensure C: is fully
+decrypted and confirm WinRE is enabled with `reagentc /info`. Review
+[preparation changes](#what-can-change-before-restart) before you approve
+them. Omit `--windows-boot-volume` and `--restart-media` for this route.
 
 #### With no second disk
 
@@ -1080,12 +1023,128 @@ confirmation. A diagnosis requires existing working storage.
   identity evidence, the task preserves the working partition. A run
   cancelled before staging can give the space back immediately.
 
-A power cut while it prepares, or while it writes `C:`, is recovered by the
-run itself at the next start, back to NTFS or on to ReFS.
+In the single-disk lab case `runc-convert3`, Windows 11 build 26300
+returned with a healthy ReFS C: drive. SFC and DISM found no errors.
+An earlier power cut during preparation (`runc-convert1`) recovered to
+NTFS. The [recovery matrix](recovery-matrix.md) separates tests of the
+running installation from the other Windows cases.
 
-Shown in the lab on a Windows 11 build 26300 VM (`runc-convert3`: C: ReFS and
-healthy afterwards, `sfc` and DISM clean; `runc-convert1`: power cut during
-preparation, recovered back to NTFS).
+#### With a separate working disk
+
+```powershell
+.\ntfs2refs.exe --drive C --scratch-directory E:\runs --boot-partition B
+```
+
+Keep the working disk connected until Windows returns. One USB disk
+can hold both of these partitions.
+
+- `E:` is an NTFS volume for the working files.
+- `B:` is a FAT32 partition of at least 100 MB for starting WinRE. If
+  the working disk has exactly one FAT32 partition with a drive letter,
+  the converter can select it automatically. In that case you can omit
+  `--boot-partition`.
+
+The converter stages the machine's `winre.wim` and a start script under
+`E:\runs\n2r-running`. It uses `bcdboot` to put the boot files and a
+separate boot store on B:, then places the B: firmware entry first in
+the boot order. This lets WinRE take the entire Windows disk offline.
+Windows' own boot files and store stay intact. When the session finishes,
+it removes the temporary boot selection and Windows starts again.
+
+#### Diagnose before conversion
+
+```powershell
+.\ntfs2refs.exe --drive C --scratch-directory E:\runs --boot-partition B --diagnose
+```
+
+Use 0.0.8 for the [read-only diagnosis fixes](../CHANGELOG.md#008).
+Use existing working storage and a FAT32 boot partition as described
+[above](#with-a-separate-working-disk). The online `--check` option
+cannot examine the running installation. If working space is missing or
+the job requires a partition shrink, a hibernation change or expansion
+of Windows Overlay Filter (WOF) files, `--diagnose` lists the prerequisites
+and exits with code 3 before restart. Even with `--yes`, it leaves those
+changes to you. It never creates a working partition or moves source files.
+
+On a ready system, diagnosis stages WinRE and restarts the PC. It builds
+a temporary ReFS image on the working volume, honors `--diagnose-limit`
+and returns C: as NTFS. Open the report at the path the command printed.
+The rehearsal tests preparation only. It cannot verify a boot from ReFS.
+
+#### What can change before restart
+
+A conversion asks before changing the source. Preparation changes such
+as WOF expansion and disabling hibernation can persist after cancellation
+or rollback. The temporary partition has its own cleanup checks described
+[above](#with-no-second-disk).
+
+- **Files WOF keeps compressed** (CompactOS, `compact /exe`, and some of
+  servicing's logs): ReFS has no WOF. Before it changes anything the run asks
+  WOF about every file of the volume (WOF hides its reparse point from
+  listings), says how many there are and what they take expanded, refuses a
+  volume without that room, and asks to expand them. With a yes it runs
+  `compact /compactos:never` where CompactOS is on, and expands each remaining
+  file as `compact /u /exe` does, with the backup and restore privileges.
+  They stay expanded whatever becomes of the conversion. Files it cannot
+  expand there (the Store's packages under `WindowsApps`, which a trust label
+  keeps from being written by any program but the Store's; files in use) it
+  names and asks to make plain in the conversion instead: in the recovery
+  environment each is read through WOF, which has to answer that it backs
+  the file (otherwise the run refuses: a volume WOF is not attached to shows
+  a placeholder), and the new volume holds it uncompressed, without its
+  WofCompressedData stream and reparse point. Only such files are made plain
+  on a Windows volume; anything else the frozen volume would make plain
+  refuses it.
+- **Files marked TEMPORARY** (Windows' telemetry marks its downloaded
+  settings so): ReFS does not keep that caching hint. The run names them and
+  asks to carry them over without it, their contents unchanged.
+- **App Control's SmartLocker records** (`$KERNEL.SMARTLOCKER.*`: its origin
+  claim, the hash kept with it, an installer's uninstall strings): why
+  Windows trusts a program, written only by the
+  kernel, so the new volume cannot have them; Windows asks again, by the
+  program's reputation, the next time each runs. The run says whether Smart
+  App Control is off, on or evaluating, warns where it or another App Control
+  policy enforces (a program trusted only because of how it was installed may
+  then be blocked until it is allowed or installed again), and asks to leave
+  them behind. Other `$Kernel` attributes than these and code integrity's
+  purge caches still refuse the volume.
+- **Hibernation:** a volume with a hibernation file (which Fast Startup keeps)
+  is not converted. Before it changes anything the run says so and asks to
+  turn hibernation off (`powercfg /hibernate off`, which deletes the file);
+  `powercfg /hibernate on` turns it on again afterwards.
+
+#### Reports and recovery in WinRE
+
+- **The conversion report** normally opens at the first sign-in. With
+  a separate disk, the example path is `E:\runs\n2r-running\session-result.txt`.
+  After single-disk cleanup, look under `C:\ProgramData\ntfs2refs\runs`.
+- **Recovery records** stay on the working volume. The converter saves
+  `recover-command.json` before taking the source offline and replaces it
+  before applying the journal. Both writes are flushed and checked. Recovery
+  works even if the console cannot display the command.
+- **If the conversion fails**, the session runs the saved recovery command.
+  An interrupted preparation is cancelled. Once the journal is published
+  the session tries forward recovery. If that fails, or the saved command
+  cannot be read, keep the working storage and follow the instructions in
+  the recovery environment.
+- **If the converted volume does not pass its verification** (with `--verify
+  fast`, the default): nothing is committed. The recovery forward verifies
+  once more; if that does not pass either, the environment stops at its
+  command prompt, where the command it shows (with `--rollback`) puts NTFS
+  back. It does not roll back by itself.
+- **If the machine loses power:** the next start goes back into the
+  environment, which recovers the same way.
+- **If the volume needs a person:** the environment keeps its entry first and
+  stops at a command prompt that says so.
+- **The window while it runs:** a click in a Windows console selects text,
+  and a console holds its output for as long as text is selected in it. A
+  conversion once stood still for 17 hours behind such a click, its output
+  backed up through the pipes to the converter. The run now turns selection
+  by a click off for its length, and nothing it prints is written by the
+  thread that prints it: a window that takes no output (a selection begun
+  from its menu, Pause) holds no step of the run. When the window takes
+  output again it says how long it was held and how many lines it missed.
+  `status.json` carries `output_held_seconds` meanwhile.
 
 ### From a second Windows installation
 
@@ -1098,21 +1157,23 @@ you want to convert.
 .\ntfs2refs.exe --drive D --windows-boot-volume --scratch-directory S:\runs
 ```
 
-Here `D:` is the Windows installation to convert, as the running Windows sees
-it, and `S:` is working storage on a third place.
+Here `D:` is the offline installation's drive letter in the second
+Windows installation. Put `S:\runs` on a different disk from D:.
 
-This is admitted for one profile, which `ntfs2refs capabilities` lists: the
-Windows 11 build 26300 whose `winload.efi` and `refs.sys` have the listed
-checksums. After later monthly updates the running Windows on build 26300
+### Windows boot requirements
+
+Both routes check the boot profile shown by `ntfs2refs capabilities`.
+The tested Windows 11 build is 26300. For an offline installation, the
+checksums of `winload.efi` and `refs.sys` must match the listed pair.
+After later monthly updates the running Windows on build 26300
 (`--drive C`) is admitted too where both files carry the profile's file
 stamp, build 26100 (Windows reports its major.minor as 10.0 or as 6.2,
 which is not compared): build 26300 stamps its system files with that build, as
 Windows 11 24H2 and Server 2025 do, so the Windows build itself is what
 tells them apart. When Windows reports its build, even an exact checksum
 match must agree with that build. WinRE checks both files against the pair
-recorded before restart. An offline installation (`--windows-boot-volume`) has
-to match the listed checksums. The converting Windows must have an identical
-kernel or a ReFS driver from the same Windows build.
+recorded before restart. For an offline installation the converting Windows
+must have an identical kernel or a ReFS driver from the same Windows build.
 
 This profile requires a Dev Drive with 512-byte logical sectors, 4 KiB
 clusters and ReFS 3.14. The running Windows checks the requested format and
@@ -1152,12 +1213,18 @@ any.
 
 ## If a run stops
 
-- **Before the recovery command is printed:** nothing has been written to the
-  volume. A run that ends by itself here, with a refusal or an error, gives
-  the volume back as NTFS: start again from the beginning. If the partition
-  was shrunk, it keeps its slightly smaller size. A run that is cut off here
-  is a case of its own, [below](#a-run-that-is-cut-off-while-it-prepares).
-- **After it:** keep the working storage, and run the command that was
+For a run started from the installed Windows, follow the
+[WinRE recovery instructions](#reports-and-recovery-in-winre). A data
+partition converted with [installation media](#using-installation-media)
+has its own recovery prompt. For a direct drive conversion, keep the
+commands printed for each stage.
+
+- **Before journal application**, a refusal or handled error normally
+  returns the volume as NTFS. The journal restores the NTFS state at
+  freeze. An earlier partition shrink, relocation or retrieval of cloud
+  files can persist. If the process was interrupted, see
+  [cancelling preparation](#a-run-that-is-cut-off-while-it-prepares).
+- **After the `To recover:` command appears**, keep the working storage and run the command that was
   printed. Do not start a new conversion over the unfinished one. The disk is
   offline meanwhile, and with it every other volume on it; do not bring it
   online by hand to reach them. Recovery returns them with the volume.
@@ -1202,7 +1269,7 @@ the storage itself.
 While a run prepares, it holds the volume offline and read-only. A run that
 is cut off then (its process is ended, the machine loses power) leaves the
 volume that way: its disk offline, and the volume without its drive letter.
-Nothing has been written to it. A new conversion cannot be started, because
+Journal application has not started. A new conversion cannot be started, because
 the volume is not there; the refusal says that the disk is offline and points
 here.
 
@@ -1213,7 +1280,7 @@ If this run is cut off while it prepares (before any "To recover:" line), the vo
 ```
 
 That command cancels the unfinished preparation and gives the volume back as
-NTFS, as it was. Then start again. Cancellation reports the location and
+NTFS. Review any preparation changes before starting again. Cancellation reports the location and
 size of the working files it leaves behind. A working VHDX can still be
 mounted when preparation stops. Before detaching it, the converter
 checks that the disk, partition and volume match the preparation record.
@@ -1249,6 +1316,21 @@ The lab ends the converter in two phases of preparation and runs exactly that
 command; the [recovery matrix](recovery-matrix.md#stopped-during-preparation)
 has the attempts. It ends the process. It has not turned the machine off
 during preparation.
+
+### Continue preparation on a different working volume
+
+If recovery accepts a saved preparation checkpoint and the original
+working volume is short of space, add `--resume-workspace <dir>` to the
+printed `--recover` command with its preparation checksum. Use a folder on
+a different, independent local working volume. Keep the original files
+and shadow available. The converter checks their identities and capacity
+before reusing them. A preparation can move to another working volume
+only once.
+
+This option cannot be combined with `--rollback`. It does not move a
+published journal. An interrupted `--review` preparation or a fast run
+without the required stream reads must be cancelled and started again.
+For these cases use the printed [cancellation command](#a-run-that-is-cut-off-while-it-prepares).
 
 ### What recovery checks before it writes
 
@@ -1298,6 +1380,9 @@ performs the comparison. The [lab guide on GitHub](https://github.com/faratech/n
 describes how to run it and which differences it accepts.
 
 ## Update
+
+If you have 0.0.7 or earlier, [install 0.0.8 manually](../README.md#get-008).
+Run the commands below from the folder containing the new executable.
 
 ```powershell
 .\ntfs2refs.exe update --check
@@ -1357,25 +1442,32 @@ and is refused by it: download that one from the releases page.
 
 | Option | What it does |
 |---|---|
+| `--version` | Prints the executable version. Use it to confirm the build after extraction or update. |
+| `--help` | Lists commands and drive options. Use `vhdx --help` or `update --help` for the subcommands. |
+| `capabilities` | Prints JSON describing the build's routes, boot profiles, qualifications and limits. |
+| `vhdx --input <file> --partition N` | Selects a partition in a [detached image](#convert-a-standalone-vhdx). Use `--output <new-file>` for conversion. |
 | `--list` | Lists disks and partitions, and whether each NTFS partition can be converted |
 | `update` `[--check]` `[--force]` | Installs the newest release in this executable's folder, once verified; see "Update" above |
-| `--drive <letter or disk>` `[--partition N]` | Selects the volume |
-| `--scratch-directory <dir>` | Working storage, on another disk |
+| `--drive <letter or disk>` `[--partition N]` | Selects the volume. Use `--drive C` from the Windows installation you want to convert through WinRE. |
+| `--scratch-directory <dir>` | Existing working storage on another disk. Omitting it on the WinRE route can prompt for a temporary partition on the Windows disk. |
 | `--memory-limit <MiB>` | Ceiling on tracked memory reservations |
-| `--check` | Reads the volume while it stays online: what would refuse it, and what a conversion takes |
+| `--check` | Reads an eligible data volume online and reports refusals and resource estimates. Use `--diagnose` for the running Windows installation. |
 | `--compare-listing` | Lists the volume before and after the conversion and compares the two |
-| `--diagnose` `[--diagnose-limit N]` | Goes through the whole preparation without converting |
+| `--diagnose` `[--diagnose-limit N]` | Rehearses without converting. For the running Windows installation, [check prerequisites before restart](#diagnose-before-conversion). |
 | `--target-cluster-bytes 4096\|65536` | ReFS cluster size |
 | `--target-format dev-drive\|standard` | How Windows formats the new file system; standard is the default on Windows Server, dev-drive elsewhere |
 | `--progress auto\|bar\|json\|text\|none` | `auto` uses a live bar at a console and JSON when redirected. `bar` starts with a range and narrows it as the pace settles. `json` emits progress records at two-second intervals and on transitions. `text` prints a line every five seconds and at step changes, including in the recovery environment. Counts and rates describe the current step. Object walks wait for at least 1% coverage before projecting time left because early directory checks can be unusually slow. Windows reports no progress during shrink, so that step labels its estimate from measured read speed. The console title carries the status even with `none`. Set `N2R_TIMING=1` to print timing lines alongside the bar. |
 | `--explain` | Says why as well as what before the question: what the verification proves, what is left to Windows, where the recovery records are, how the run compares and writes (allocation-bounded: free space is not verified), and what memory Windows reports beside the check's estimate. Without it the run prints the volume, the target, the verification and the way back only |
 | `--defender-exclusion add\|skip` | Excludes this program's process from Microsoft Defender scanning until the run ends, or not; without it a run at a terminal asks. See "Microsoft Defender" |
 | `--short-names refuse\|drop` | What to do with a data volume's 8.3 short names: convert without them and keep a list (the default; said before the question), or refuse the volume |
+| `--no-short-names` | Shorthand for `--short-names drop` on a data drive. Windows boot volumes keep short names as links. |
 | `--accept-plain <sha256>` | With `--yes`: agrees to the list of objects converted to plain files, by its SHA-256 as `--check` prints it |
 | `--leave-out-cloud <sha256>` | With `--yes --accept-plain`, agrees to omit the exact placeholders listed by `--check`. Retrieval of omitted content depends on the provider or storage manager |
-| `--windows-boot-volume` | The volume is an installed Windows that is not running |
-| `--restart-media <dir>` | Windows installation media, for a partition on the disk of the running Windows: it is converted through a restart |
-| `--recover <dir> --recovery-sha256 <sum>` `[--rollback]` | Finishes, or undoes, an interrupted run |
+| `--boot-partition <letter>` | FAT32 boot partition for WinRE when using a separate working disk. The single-disk route uses the existing EFI partition. |
+| `--windows-boot-volume` | Selects an offline Windows installation from another Windows installation. Omit this flag when starting from the system being converted. |
+| `--restart-media <dir>` | Selects the installation-media route for a neighboring data partition. Omit it when converting the Windows installation itself. |
+| `--recover <dir> --recovery-sha256 <sum>` `[--rollback]` | Follows the printed recovery command. Rollback is available only until handoff. The installation-media route uses its printed directory without a checksum. |
+| `--resume-workspace <dir>` | With `--recover`, [continue eligible preparation on a different working volume](#continue-preparation-on-a-different-working-volume). |
 | `--review` | Stops before the conversion is committed, with the volume mounted read-only as ReFS; see below |
 | `--yes` `--volume-serial XXXX-XXXX` | Runs without asking; see below |
 | `--verify fast\|thorough` | What is verified: `fast` (the default) proves data that stays in place by its extents; `thorough` reads and hashes every stream in full. See the route's handoff policy below |
@@ -1550,8 +1642,9 @@ the next WinRE boot finishes restoration.
 Version 1 restart bundles and existing interrupted-preparation continuations
 use their apply-time handoff. Rollback closes at the recorded handoff in
 each route. A resumed preparation reports its policy before it applies
-changes. The public route for a data partition sharing the running Windows
-disk uses WinRE and requires `--restart-media`.
+changes. The Windows-prepared bundles described here belong to the
+[`--restart-media` route](#using-installation-media). A command started
+with `--drive C` stages the installed WinRE environment instead.
 
 **If read-only verification fails before handoff**, the run ends with an
 error describing the failure and leaves the conversion sealed for retry or
@@ -1640,8 +1733,9 @@ takes the first listing after confirmation and any agreed placeholder
 hydration or recall. It converts the volume, takes the second listing and
 compares them. It prints the result, keeps both listings and the
 report in the run's directory (`listing-before.jsonl`, `listing-after.jsonl`,
-`listing-report.json`), and exits 6 if they differ. The conversion stands
-either way.
+`listing-report.json`), and exits 6 if they differ. On a direct drive
+the conversion stands either way. A [standalone VHDX job](#convert-a-standalone-vhdx)
+compares before publication and withholds the output on a difference.
 
 On a separate working volume, the listing records are written in batches.
 Ordinary ordered comparisons read the two listings incrementally. A plain

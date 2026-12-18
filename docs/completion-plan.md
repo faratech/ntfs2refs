@@ -3,6 +3,31 @@
 The functional priorities come from [#148](https://github.com/faratech/ntfs2refs/issues/148).
 Publication, licensing and expansion of supported profiles are owner decisions.
 
+## Build and release status
+
+The [changes in 0.0.8](../CHANGELOG.md#008) since the
+[0.0.7 x64 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.7)
+include diagnostic safeguards, standalone VHDX conversion, the updater
+and ARM64 packaging. Each [0.0.8 archive](https://github.com/faratech/ntfs2refs/releases/tag/0.0.8)
+contains the qualification report for its own signed binaries.
+Identify a build by its commit and executable hashes when interpreting
+the results below. A passing pull request does not qualify a signed release.
+
+## Current Windows coverage
+
+The [operating guide](cli-workflow.md#convert-an-installed-windows) covers
+two ways to convert an installed system. Windows 11 build 26300 has passed
+both. The single-disk case `runc-convert3` started from the running Windows
+installation and completed in WinRE. The offline case `pp0441` converted
+from a second installation and verified the desktop with Secure Boot on.
+The later timeout in [#408](https://github.com/faratech/ntfs2refs/issues/408)
+leaves that run's desktop unverified. Converting a data partition beside
+Windows is a separate test.
+
+See [remaining qualification](../README.md#remaining-qualification) for the
+open hardware, platform, integrity and performance questions. Use the
+linked issue and its evidence to interpret the older milestones below.
+
 ## What each check establishes
 
 - A [release rehearsal](../.github/CI.md#the-release) qualifies the signed

@@ -3,13 +3,13 @@
   Converts the Windows a lab VM runs from, with one command in that Windows.
 
 .DESCRIPTION
-  Boots the VM's own Windows (the disk at controller 0, location 0) with its
-  working disk attached, runs `ntfs2refs --drive C --scratch-directory ...`
-  in it, waits through the restarts the run makes (its Windows Recovery
-  Environment, then Windows again), and records what came back: the file
-  system of C:, the run's own report, and the boot menu.
+  Boots the VM's installed Windows and starts the conversion there. The VM
+  restarts into WinRE to apply the new file system, then boots the same
+  installation. Records the file system of C:, the report and the boot menu.
+  Use -BuiltInCarve for the single-disk command ntfs2refs --drive C.
+  Use -ScratchVhdx for a separate NTFS working disk and FAT32 boot partition.
 
-  The working disk is an NTFS disk left by a control-OS attempt
+  For -ScratchVhdx, the working disk is an NTFS disk left by a control-OS attempt
   (Invoke-BootConversionAttempt.ps1 -NoConvert -KeepScratch -ScratchFileSystem
   NTFS); its VHDX is named with -ScratchVhdx and is attached by that attempt's
   configuration. Nothing under .lab is deleted here. What earlier attempts
@@ -103,11 +103,11 @@ param(
     # is advisory. A data partition must pass the comparison.
     [switch]$Listing,
     # No second disk and nothing prepared: the converter is given neither a
-    # working directory nor a boot partition, so it shrinks C: and makes its
-    # own working and boot partitions, and gives them back when Windows has
-    # returned. The run's report is then looked for where the give-back keeps
+    # working directory nor a boot partition. It shrinks C: for a temporary
+    # NTFS working partition and boots WinRE from the existing EFI partition.
+    # The run's report is then looked for where the give-back keeps
     # it (C:\ProgramData\ntfs2refs\runs), and the attempt says whether the
-    # partitions are gone and C: has its size again.
+    # working partition is gone and C: has its size again.
     [switch]$BuiltInCarve,
     # Fill C: with a file of this many GiB (C:\n2r-fill.bin, written, not
     # only allocated) before the run: a conversion with little free space.

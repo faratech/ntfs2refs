@@ -26,8 +26,10 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   moves extents to the original NTFS cluster positions, then journals the
   shadow-versus-source byte differences onto the source partition.
 - The only raw ReFS write is the trust-label patch in `src/refs_security_patch.rs`.
-- Entry point for this goal: `ntfs2refs.exe --drive D --windows-boot-volume
+- Offline lab entry point: `ntfs2refs.exe --drive D --windows-boot-volume
   --scratch-directory <dir> --target-format dev-drive`, run in the control OS.
+  `--drive C` starts in the target Windows and converts it after restart
+  in WinRE (see [the guide](docs/cli-workflow.md#the-windows-this-machine-runs)).
   Stages are driven by `resource_preparation::prepare_with_mode`
   (`src/resource_preparation.rs`), then apply
   (`src/selected_journal/resource_domain/prepare/qualification/apply.rs`) and
@@ -217,8 +219,8 @@ reorder the work:
    spill; every phase's ledger follows `--memory-limit`; batches step down
    (`ArtifactArena::reserve_spare_units`). Per-file state moves to working
    storage behind a leased window, and the constructor's shadow handles are
-   windowed and reopened by file ID (owner, 2026-11-29). Lab qualification
-   of that count is still owed.
+   windowed and reopened by file ID (owner, 2026-11-29). See the
+   [memory measurements](docs/performance.md#memory-use-with-millions-of-files).
 3. Speed (#140, `docs/performance.md`). More threads help where a pass
    opens and queries, not where it changes ReFS metadata; measure with
    undisturbed runs and rank steps by `timing-steps:`.
@@ -228,4 +230,4 @@ reorder the work:
 5. A run cut off while it prepares is cancelled with the command it printed
    at its start and started again (`-StopDuringPreparation` shows it);
    resuming a preparation after a power cut is still out of scope.
-6. Not shown: a physical disk, and more than 23 GB of data (#86).
+6. Physical disks and hundreds of GiB of allocated data (#86, [coverage](docs/feature-matrix.md#remaining-qualification)).

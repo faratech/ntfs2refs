@@ -127,6 +127,35 @@ foreach ($outcome in 'preparation-cancelled','restart-refused-then-cancelled') {
         if (!$rejected) { throw "Released a cancelled image without $field" }
     }
 }
+# Preserve the diagnostic even when the pre-listing storage window is
+# incomplete or includes an NTFS transaction-log or write failure.
+& {
+    function Set-Content {
+        [CmdletBinding()]param($LiteralPath,$Encoding,[Parameter(ValueFromPipeline)]$Value)
+        process { $capture.json=$Value }
+    }
+    $image='S:\datalab\test.vhdx'
+    $stamp=[datetime]::UtcNow
+    foreach ($problem in 'clean','ntfs','missing','partial','wrong-disk','reversed') {
+        $window=@{image=$image;cycles=1;returns=1;events=@()
+            started_utc=$stamp.ToString('o');finished_utc=$stamp.AddSeconds(3).ToString('o')}
+        switch ($problem) {
+            'ntfs' { $window.events=@(@{provider='Ntfs';id=137;time_utc=$stamp.ToString('o');xml='<Event/>'}) }
+            'missing' { $window.returns=0 }
+            'partial' { $window.cycles=2 }
+            'wrong-disk' { $window.image='S:\datalab\other.vhdx' }
+            'reversed' { $window.finished_utc=$stamp.AddSeconds(-1).ToString('o') }
+        }
+        $capture=@{json=$null}; $reason=$null
+        try { Assert-MbrBaselineObservation $window $image $PSScriptRoot 'before' }
+        catch { $reason=$_.Exception.Message }
+        if (!$capture.json -or [bool]$reason -ne ($problem -ne 'clean') -or
+            ($problem -eq 'ntfs' -and ($reason -notlike '*event 137*' -or
+                ($capture.json | ConvertFrom-Json).events[0].xml -cne '<Event/>'))) {
+            throw "Incorrect MBR baseline evidence for $problem. $reason"
+        }
+    }
+}
 # Read just the boot harness's receipt assignment. No guest or journal is opened.
 $parseErrors = $null
 $boot = [Management.Automation.Language.Parser]::ParseFile(

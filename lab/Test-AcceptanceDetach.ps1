@@ -507,13 +507,11 @@ Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
 # A disk number and an empty partition GUID cannot establish MBR ownership.
 # Exercise both guest checks with synthetic devices, then check the receipt.
 & {
-    foreach ($fn in 'Get-AcceptanceDisk','Assert-MbrFixturePartition') {
-        $definition = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
-            param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn
-        }, $true))
-        if ($definition.Count -ne 1) { throw "Missing guest check $fn" }
-        . ([scriptblock]::Create($definition[0].Extent.Text))
-    }
+    $definition = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
+        param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AcceptanceDisk'
+    }, $true))
+    if ($definition.Count -ne 1) { throw 'Missing guest disk identity check' }
+    . ([scriptblock]::Create($definition[0].Extent.Text))
     $file = @{FullName=$postUse.image}
     $diskNumber = 5
     $mbr = @{style='mbr'; id='original'; disk=5; signature=1234; volume='target'; partition=1
@@ -535,13 +533,13 @@ Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
     $target = @{DiskNumber=5; PartitionNumber=1; Offset=1MB; Size=2GB; MbrType=7; DriveLetter='V'
         IsSystem=$false; IsBoot=$false; IsReadOnly=$false}
     $v = @{UniqueId='target'}
-    Assert-MbrFixturePartition $target $v $mbr 'V'
+    Assert-MbrFixturePartition $target $v $mbr 'V' $file $diskNumber
     foreach ($change in @(@{DiskNumber=6},@{PartitionNumber=2},@{Offset=2MB},@{Size=3GB},@{MbrType=6},
             @{IsSystem=$true},@{IsBoot=$true},@{IsReadOnly=$true},@{DriveLetter='W'})) {
         $wrong=$target.Clone()
         foreach ($key in $change.Keys) { $wrong[$key]=$change[$key] }
         $rejected=$false
-        try { Assert-MbrFixturePartition $wrong $v $mbr 'V' } catch { $rejected=$true }
+        try { Assert-MbrFixturePartition $wrong $v $mbr 'V' $file $diskNumber } catch { $rejected=$true }
         if (!$rejected) { throw "Accepted MBR partition change $($change.Keys)" }
     }
     $record = $postUse.Clone()
@@ -564,6 +562,38 @@ Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
     $rejected=$false
     try { Assert-AcceptanceDetach $record example ([guid]::Empty) 5 NTFS -MbrBinding $mbr } catch { $rejected=$true }
     if (!$rejected) { throw 'Accepted a changed MBR neighbor' }
+}
+
+# Both writable baseline volumes must be locked when the offline request
+# is sent. A failure to lock W: must release V: without offlining the disk.
+& {
+    $state = @{ calls=@(); fail=$false }
+    function Get-MbrBaselineVolumes($binding, $image) {
+        foreach ($letter in 'V','W') { @{disk=$binding; partition=$letter; volume=$letter} }
+    }
+    function Write-VolumeCache { [CmdletBinding()]param($InputObject) $state.calls += "flush $InputObject" }
+    function Open-UseVolumeLock($disk,$part,$volume,[switch]$MbrNtfs) {
+        if (!$MbrNtfs -or $part -ne $volume) { throw 'Unexpected lock request' }
+        if ($state.fail -and $part -eq 'W') { throw 'busy NTFS neighbor' }
+        $state.calls += "lock $part"
+        $handle = [pscustomobject]@{ IsInvalid=$false; IsClosed=$false; letter=$part }
+        $handle | Add-Member ScriptMethod Dispose { $state.calls += "close $($this.letter)" }
+        $handle
+    }
+    function Set-Disk {
+        [CmdletBinding()]param($InputObject,$IsOffline)
+        if (!$IsOffline -or $InputObject.disk -ne 5) { throw 'Unexpected offline request' }
+        $state.calls += 'offline'
+    }
+    Set-MbrBaselineOffline @{disk=5} 'test'
+    if (($state.calls -join ',') -ne 'flush V,flush W,lock V,lock W,offline,close V,close W') {
+        throw "Lost an NTFS baseline lock. $($state.calls)"
+    }
+    $state.fail=$true; $state.calls=@(); $stopped=$false
+    try { Set-MbrBaselineOffline @{disk=5} 'test' } catch { $stopped=$_.Exception.Message -like '*busy NTFS neighbor*' }
+    if (!$stopped -or ($state.calls -join ',') -ne 'flush V,flush W,lock V,close V') {
+        throw "Proceeded with an unlocked NTFS neighbor. $($state.calls)"
+    }
 }
 $small = $ok.Clone()
 $small.image = 'S:\datalab\example.vhd'

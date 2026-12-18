@@ -503,6 +503,12 @@ the harness's says, or the outcome gets `-but-own-listing-disagreed`.
 At each baseline remount, the harness checks the disk identity, partition
 number, offset and length before listing `V:`. It also checks the GPT
 partition GUID or, with `-SourceMbr`, the MBR disk signature.
+For MBR images created in the guest it flushes and locks both NTFS
+volumes when W: is present, waits for all test letters to disappear and
+checks the same volumes on return. A storage warning during this step
+stops the attempt before conversion. Inspect `mbr-baseline-before.json`
+and, for an initial capture before populating a large fixture,
+`mbr-baseline-initial.json` for NTFS and disk events.
 
 `-Siblings` puts the source on a disk it shares with four other partitions:
 an EFI system partition (FAT32, no letter), `W:` (NTFS), `X:` (NTFS,

@@ -1339,8 +1339,17 @@ public static class N2RLabNamedStreams {
         }
     }
     $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
+    $mbrSetup = $null
+    if ($SourceMbr -and !$hostDisk) {
+        $mbrSetup = @{ image="S:\datalab\$Name.$container"
+            locks=(Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop) }
+    }
     $captureBaseline = {
-        param($root, $unlock, $junctions, $listingState, $previous, $output, $binding)
+        param($root, $unlock, $junctions, $listingState, $previous, $output, $binding, $mbrSetup)
+        if ($mbrSetup) {
+            . ([scriptblock]::Create($mbrSetup.locks))
+            $began = Get-Date
+        }
         $state = $null
         $decide = [scriptblock]::Create($listingState)
         $unlock = [scriptblock]::Create($unlock)
@@ -1421,7 +1430,7 @@ public static class N2RLabNamedStreams {
             $clock = [Diagnostics.Stopwatch]::StartNew()
             do {
                 $present = @(& $letters)
-                if ('V:\' -notin $present -and (!$binding.sibling -or
+                if ('V:\' -notin $present -and (!$binding['beside'] -or 'W:\' -notin $present) -and (!$binding.sibling -or
                     ('W:\' -notin $present -and 'X:\' -notin $present))) { return }
                 Start-Sleep -Milliseconds 100
             } while ($clock.Elapsed.TotalSeconds -lt 60)
@@ -1441,7 +1450,8 @@ public static class N2RLabNamedStreams {
                 Write-VolumeCache -InputObject ($w | Get-Volume -ErrorAction Stop) -ErrorAction Stop
                 Write-VolumeCache -InputObject ($part | Get-Volume -ErrorAction Stop) -ErrorAction Stop
             }
-            Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop
+            if ($mbrSetup) { Set-MbrBaselineOffline $binding $mbrSetup.image }
+            else { Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop }
             $held = Get-BaselineDisk
             if (!$held.IsOffline) { throw "Baseline disk $($binding.disk) did not go offline" }
             try { Wait-BaselineDeparture { [IO.Directory]::GetLogicalDrives() } }
@@ -1452,9 +1462,14 @@ public static class N2RLabNamedStreams {
             }
         }
         & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
+        $cycles = 1; $returns = 0
         do {
             Start-Sleep -Seconds 2
             Wait-BaselineRoot { $null = [IO.File]::GetAttributes('V:\') }
+            if ($mbrSetup -and $returns -lt $cycles) {
+                $null = Get-MbrBaselineVolumes $binding $mbrSetup.image
+                $returns++
+            }
             $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\$output" 2>&1
             $code = $LASTEXITCODE
             $captures++
@@ -1466,21 +1481,51 @@ public static class N2RLabNamedStreams {
             $previous = $state.current
             if ($state.action -eq 'remount') {
                 & $mountAfresh
+                $cycles++
                 $remount = (Get-Date).AddSeconds(20)
                 $previous = $null
             }
             # A remount always has a new capture, even if it took us past
             # the deadline. Never use the listing taken before a remount.
         } while ($true)
-        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer
+        $observation = $null
+        if ($mbrSetup) {
+            $end = Get-Date
+            try {
+                $warnings = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=50,51,137,140; StartTime=$began; EndTime=$end} -ErrorAction Stop |
+                    Where-Object { $_.ProviderName -match '^(Microsoft-Windows-)?(Ntfs|disk)$' } | ForEach-Object {
+                        @{ id=$_.Id; provider=$_.ProviderName; record=$_.RecordId; xml=$_.ToXml()
+                            time_utc=$_.TimeCreated.ToUniversalTime().ToString('o') }
+                    })
+            } catch {
+                if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+                $warnings = @()
+            }
+            $observation = @{ started_utc=$began.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
+                cycles=$cycles; returns=$returns; events=$warnings; image=$mbrSetup.image }
+        }
+        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer; storage=$observation
             captures = $captures; missing = $state.missing; current = $state.current }
+    }
+    function Read-FixtureBaseline($UnlockScript, [bool]$Junctions, $Previous, $OutputFile, $Phase) {
+        try {
+            $result = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $UnlockScript, $Junctions, $listingState, $Previous, $OutputFile, $captureBinding, $mbrSetup -ErrorAction Stop
+            if ($mbrSetup) { Assert-MbrBaselineObservation $result.storage $mbrSetup.image $records $Phase }
+            $result
+        } catch {
+            if ($mbrSetup) {
+                $script:KeepVolume = $true
+                $verdict.outcome = 'mbr-baseline-unverified'
+            }
+            throw
+        }
     }
     # A whole listing of a large fixture may take longer than the entire
     # wait for Windows files. Initialize those on the small volume first.
     # Only the full capture after adding all features is used for comparison.
     $previousWindowsFiles = ''
     if ($manyFiles -or 'bigfile' -in $wanted -or 'large-sparse' -in $wanted -or 'full' -in $wanted) {
-        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl', $captureBinding -ErrorAction Stop
+        $initial = Read-FixtureBaseline ' ' $false '' 'fixture-initial.jsonl' 'initial'
         if ($initial.exit -ne 0) { throw "listing the NTFS fixture before population failed (exit $($initial.exit)): $($initial.text)" }
         if ($initial.settled) { $previousWindowsFiles = $initial.current }
         $verdict.source.windows_files_initialized = $initial.settled
@@ -1537,7 +1582,7 @@ public static class N2RLabNamedStreams {
         # the one below); a volume in use is unlocked, so the lab unlocks it.
         $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
         if ($NativeRefsControl) { $unlock = ' ' }
-        $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl', $captureBinding -ErrorAction Stop
+        $listed = Read-FixtureBaseline $unlock ($wanted -contains 'links') $previousWindowsFiles 'manifest-before.jsonl' 'before'
         if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
         $sourceListingSummary = $listed.text

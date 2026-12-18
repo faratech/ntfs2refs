@@ -40,14 +40,6 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
                 }
                 $disk[0]
             }
-            function Assert-MbrFixturePartition($part, $volume, $pin, $letter) {
-                if (!$pin -or !$pin.volume -or $part.DiskNumber -ne $diskNumber -or $part.DriveLetter -ne $letter -or
-                    $part.PartitionNumber -ne $pin.partition -or $part.Offset -ne $pin.offset -or $part.Size -ne $pin.bytes -or
-                    [int]$part.MbrType -ne 7 -or $part.IsBoot -or $part.IsSystem -or $part.IsReadOnly -or
-                    $volume.UniqueId -ine $pin.volume) {
-                    throw "MBR identity changed for $($file.FullName) on disk $diskNumber partition $($part.PartitionNumber) at $letter"
-                }
-            }
             function Wait-AcceptanceOffline($original, [string[]]$letters, [string[]]$volumeIds, [scriptblock]$drives) {
                 # Removing a drive letter does not remove the volume. The
                 # read-only sibling keeps its letter until the whole disk
@@ -106,6 +98,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
                 }
                 @{ events=@($seen.Values); reads=$reads; ended=$end; error=$reason }
             }
+            if ($locks) { . ([scriptblock]::Create($locks)) }
             $target = Get-AcceptanceDisk
             $part = Get-Partition -DriveLetter V
             $volume = $part | Get-Volume
@@ -135,11 +128,11 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
             $letters = @('V')
             $ids = @($volume.UniqueId)
             if ($mbr) {
-                Assert-MbrFixturePartition $part $volume $mbr 'V'
+                Assert-MbrFixturePartition $part $volume $mbr 'V' $file $diskNumber
                 if ($mbr.beside) {
                     $w = Get-Partition -DriveLetter W
                     $ordinary = $w | Get-Volume
-                    Assert-MbrFixturePartition $w $ordinary $mbr.beside 'W'
+                    Assert-MbrFixturePartition $w $ordinary $mbr.beside 'W' $file $diskNumber
                     if ($ordinary.FileSystem -ne 'NTFS' -or $ordinary.FileSystemLabel -ne 'BESIDE' -or
                         $w.PartitionNumber -eq $part.PartitionNumber -or $ordinary.UniqueId -eq $volume.UniqueId) {
                         throw "Unexpected NTFS neighbor on W: for $($file.FullName)"
@@ -198,7 +191,6 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
                 $remaining = Get-AcceptanceDisk
                 if ($remaining.UniqueId -cne $target.UniqueId) { throw "Disk changed before taking $name offline" }
                 if ($locks) {
-                    . ([scriptblock]::Create($locks))
                     $peerLock = $null
                     try {
                         if ($mbr -and $mbr.beside) {

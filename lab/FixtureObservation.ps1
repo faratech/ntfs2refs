@@ -155,6 +155,21 @@ function Complete-FixtureAssignment([hashtable]$Holds, [string]$VmId, [string]$N
     $Holds.Remove($VmId)
 }
 
+function Assert-MbrBaselineObservation($Window, [string]$Image, [string]$Records, [ValidateSet('initial','before')]$Stage) {
+    $record = Join-Path $Records "mbr-baseline-$Stage.json"
+    $Window | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $record -Encoding UTF8 -ErrorAction Stop
+    if (!$Window -or $Window.image -ine $Image -or $Window.returns -lt 1 -or $Window.cycles -ne $Window.returns -or
+        !$Window.started_utc -or !$Window.finished_utc -or
+        [datetimeoffset]$Window.started_utc -gt [datetimeoffset]$Window.finished_utc -or
+        $Window.events -isnot [Collections.IList]) {
+        throw "Missing baseline remount evidence for $Image. See $record"
+    }
+    if ($Window.events.Count) {
+        $first = $Window.events[0]
+        throw "$($first.provider) event $($first.id) at $($first.time_utc) during the NTFS baseline of $Image. See $record"
+    }
+}
+
 # Process cancellation returns a live NTFS volume. Do not release that
 # image on the strength of the converter exit code or a summary alone.
 function Assert-CancelledFixtureReturn([Collections.IDictionary]$Verdict) {

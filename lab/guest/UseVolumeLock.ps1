@@ -56,6 +56,15 @@ public static class N2RUseVolumeLock {
 '@
 }
 
+function Assert-MbrFixturePartition($part, $volume, $pin, $letter, $file, [int]$diskNumber) {
+    if (!$pin -or !$pin.volume -or $part.DiskNumber -ne $diskNumber -or $part.DriveLetter -ne $letter -or
+        $part.PartitionNumber -ne $pin.partition -or $part.Offset -ne $pin.offset -or $part.Size -ne $pin.bytes -or
+        [int]$part.MbrType -ne 7 -or $part.IsBoot -or $part.IsSystem -or $part.IsReadOnly -or
+        $volume.UniqueId -ine $pin.volume) {
+        throw "MBR identity changed for $($file.FullName) on disk $diskNumber partition $($part.PartitionNumber) at $letter"
+    }
+}
+
 function Open-UseVolumeLock($disk, $part, $volume, [switch]$NewSibling, [switch]$NtfsSnapshot, [switch]$MbrNtfs) {
     $expected = if ($NewSibling -or $NtfsSnapshot -or $MbrNtfs) { 'NTFS' } else { 'ReFS' }
     if ($disk.BusType -ne 'File Backed Virtual' -or $disk.IsSystem -or $disk.IsBoot -or $disk.IsOffline -or
@@ -70,6 +79,55 @@ function Open-UseVolumeLock($disk, $part, $volume, [switch]$NewSibling, [switch]
     }
     Initialize-UseVolumeLock
     [N2RUseVolumeLock]::Hold($volume.Path, $disk.Number, $part.Offset, $part.Size)
+}
+
+# A freshly formatted NTFS volume can still have pending transaction log
+# writes when the harness cycles the disk to settle the Windows files.
+function Get-MbrBaselineVolumes($Binding, [string]$Image) {
+    $file = Get-Item -LiteralPath $Image -Force -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.FullName -ine $Image -or $file.Directory.FullName -ine 'S:\datalab' -or
+        $file.Extension -notin '.vhdx','.vhd' -or (($file.Attributes -bor $file.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected the original MBR fixture at $Image"
+    }
+    $route = @(Get-DiskImage -ImagePath $Image -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+    if ($route.Count -ne 1 -or $route[0].Number -ne $Binding.disk -or !$Binding.id -or $route[0].UniqueId -cne $Binding.id -or
+        !$Binding.signature -or $route[0].Signature -ne $Binding.signature -or $route[0].PartitionStyle -ne 'MBR' -or
+        $route[0].BusType -ne 'File Backed Virtual' -or $route[0].IsOffline -or $route[0].IsReadOnly -or
+        $route[0].IsBoot -or $route[0].IsSystem) { throw "Invalid MBR image $Image on disk $($Binding.disk) before listing" }
+    $letters = @('V')
+    if ($Binding.beside) { $letters += 'W' }
+    if (@(Get-Partition -DiskNumber $Binding.disk -ErrorAction Stop).Count -ne $letters.Count) {
+        throw "Unexpected partitions on $Image disk $($Binding.disk)"
+    }
+    foreach ($letter in $letters) {
+        $pin = if ($letter -eq 'W') { $Binding.beside } else { $Binding }
+        $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
+        $volume = $part | Get-Volume -ErrorAction Stop
+        Assert-MbrFixturePartition $part $volume $pin $letter $file $Binding.disk
+        if ($volume.FileSystem -ne 'NTFS' -or ($letter -eq 'W' -and
+            ($volume.FileSystemLabel -ne 'BESIDE' -or $part.PartitionNumber -eq $Binding.partition -or $volume.UniqueId -eq $Binding.volume))) {
+            throw "Unexpected NTFS volume on $Image disk $($Binding.disk) partition $($part.PartitionNumber)"
+        }
+        @{ disk=$route[0]; partition=$part; volume=$volume }
+    }
+}
+
+function Set-MbrBaselineOffline($Binding, [string]$Image) {
+    $locks = New-Object System.Collections.Generic.List[object]
+    try {
+        $members = @(Get-MbrBaselineVolumes $Binding $Image)
+        foreach ($member in $members) { Write-VolumeCache -InputObject $member.volume -ErrorAction Stop }
+        foreach ($member in $members) {
+            $held = Open-UseVolumeLock $member.disk $member.partition $member.volume -MbrNtfs
+            if (!$held -or $held.IsInvalid -or $held.IsClosed) { throw 'Missing NTFS baseline lock' }
+            $locks.Add($held)
+        }
+        Set-Disk -InputObject $members[0].disk -IsOffline $true -ErrorAction Stop
+    } catch {
+        throw "Taking $Image on disk $($Binding.disk) offline for the NTFS baseline failed. $($_.FullyQualifiedErrorId) $($_.Exception.GetBaseException().Message)"
+    } finally {
+        foreach ($held in $locks) { $held.Dispose() }
+    }
 }
 
 function Set-LockedFixtureOffline($disk, $part, $volume, $transition, [switch]$NtfsSnapshot, [switch]$MbrNtfs) {

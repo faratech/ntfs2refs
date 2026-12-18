@@ -100,7 +100,7 @@ function Read-FixtureScript([string]$Leaf) {
     function Get-WinEvent {
         [CmdletBinding()]param($FilterHashtable)
         $state.reads++
-        if ($FilterHashtable.LogName -ne 'System' -or $FilterHashtable.StartTime.ToUniversalTime() -ne $state.started -or
+        if ($FilterHashtable.LogName -ne 'System' -or 50 -notin $FilterHashtable.Id -or $FilterHashtable.StartTime.ToUniversalTime() -ne $state.started -or
             $FilterHashtable.EndTime -lt $FilterHashtable.StartTime -or 131 -notin $FilterHashtable.Id -or
             134 -notin $FilterHashtable.Id) { throw 'Incomplete guest observation interval' }
         if ($state.mode -eq 'empty') { Write-Error 'No matching events' -ErrorId NoMatchingEventsFound -ErrorAction Stop }
@@ -113,13 +113,20 @@ function Read-FixtureScript([string]$Leaf) {
     $Name = 'example'; $VmId = [guid]::NewGuid(); $session = 'test'
     $hostDisk = $null; $container = 'vhdx'; $privateScratch = 'work'; $attemptGuestRoot = 'records'
     $ordinaryUse = $true
-    foreach ($mode in 'empty','lost','denied','malformed','late131','late134','failure','missing',
+    foreach ($mode in 'empty','lost','denied','malformed','late50','late131','late134','failure','missing',
+            'dirty','lost-mount','unjudged','premature','missing-xml','original50',
             'original131','original134','missing-step','invalid-pass','bad-events','control-failed','resume-failed','detach-failed') {
         $state.mode=$mode; $state.reads=0
-        $state.event=if ($mode -like '*134') { 134 } else { 131 }
+        $state.event=if ($mode -like '*134') { 134 } elseif ($mode -like '*50') { 50 } else { 131 }
         $KeepVolume = $false
         $step = [pscustomobject]@{step='ReFS events'; ok=$true; started_utc=$start.AddSeconds(20).ToString('o')}
-        $use = [pscustomobject]@{ passed=$true; started_utc=$start.ToString('o'); storage_events=@(); steps=@($step) }
+        $history = [pscustomobject]@{step='ReFS remount history'; ok=$true}
+        $mount = [pscustomobject]@{round=1; started_utc=$start; offline_utc=$start.AddSeconds(1); online_utc=$start.AddSeconds(3)}
+        $mountRecord = [pscustomobject]@{round=1; provider='Microsoft-Windows-ReFS'; id=4; record=32; time_utc=$start.AddSeconds(2)
+            dirty=$false; target=$true; xml='<Event/>'}
+        $use = [pscustomobject]@{ passed=$true; started_utc=$start.ToString('o'); storage_events=@(); steps=@($step,$history)
+            mount_log=[pscustomobject]@{channel='Microsoft-Windows-ReFS/Operational';reads=1;status='checked'}
+            mounts=@($mount); mount_events=@($mountRecord) }
         $verdict = [ordered]@{ outcome='converted'; acceptance=$use }
         switch ($mode) {
             'failure' { $verdict.outcome='converted-but-use-failed'; $use.passed=$false }
@@ -130,6 +137,11 @@ function Read-FixtureScript([string]$Leaf) {
             'missing-step' { $step.step='unrelated' }
             'invalid-pass' { $use.passed='false' }
             'bad-events' { $use.storage_events=$null }
+            'dirty' { $mountRecord.dirty=$true }
+            'lost-mount' { $use.mount_events=@() }
+            'unjudged' { $mountRecord.target=$null }
+            'premature' { $mountRecord.time_utc=$start }
+            'missing-xml' { $mountRecord.xml=$null }
             { $_ -like 'original*' } { $use.storage_events=@([pscustomobject]@{provider='Microsoft-Windows-ReFS';id=$state.event}) }
         }
         . $check

@@ -944,7 +944,7 @@ control creates the same files with their expanded bytes and skips the
 NTFS compression commands.
 
 After ordinary acceptance the harness checks the guest System log again
-for ReFS 131 and 134 from the start of use, including errors delivered
+for ReFS events 50, 131 and 134 from the start of use, including errors delivered
 during disk removal. The `use_integrity_window` in `verdict.json` keeps
 the guest times and original event XML. A late event gives
 `use-integrity-event`. A failed observation gives `use-observation-incomplete`.
@@ -992,7 +992,7 @@ retention and assignment checks without a VM.
 For a shared GPT disk, run both the conversion and the native control
 with `-Siblings -Content mixed -Acceptance`. Each records the neighboring
 partitions and checks their contents and the protection on X:. For both
-shared cases and for any failed use test, `acceptance-events.json`
+shared cases, dedicated integrity runs and any failed use test, `acceptance-events.json`
 preserves the guest's System storage events and the ReFS Operational
 events when enabled. Match their UTC times to the steps and `mounts` in
 `acceptance.json`. Each cycle flushes the identified ReFS volume and any
@@ -1019,6 +1019,21 @@ System event evaluated by the use test in `storage_events`. The record
 includes the original XML, event record number, UTC time and whether the
 test classified it as a planned removal.
 
+For both the converted volume and the Windows-formatted control, check
+`mount_log` and `mount_events` in that file as well. With the ReFS
+Operational channel enabled, the guest matches event 4 to the volume
+and remount interval. It keeps the original XML and checks every return,
+including a transient mount before the disk goes offline. A record with
+`LastShutdownWasDirty=true` fails use even when a later mount is clean.
+The flag alone cannot establish the cause of a dirty shutdown.
+
+Each cycle needs a clean return after the offline observation. The guest
+retries once for a late record. Missing or ambiguous evidence fails the
+check. If the channel is disabled or absent, the report marks this step
+as skipped. The test never changes Windows logging settings. ReFS event
+50 in the System log also fails use, including a delayed write failure
+received during cleanup.
+
 For ReFS event 135 the use test accepts device removal only when the
 event XML names the test drive and reports `FailureReason=0xc000000e`
 during a single completed remount. Read the matching Operational event
@@ -1044,7 +1059,7 @@ distinct event records and any cleanup error in `acceptance-detach.json`
 before retiring the file. An incomplete observation or a storage warning or
 error during detach gives `acceptance-detach-failed` and keeps the
 backing file for investigation. This includes Filter Manager errors,
-Disk event 51 and ReFS events 131, 134 and 135, even when the independent
+Disk event 51 and ReFS events 50, 131, 134 and 135, even when the independent
 listing matched and the image eventually detached. For the sibling fixture the
 harness binds both additional drive letters to their original partition
 GUIDs and verifies that X: remains read-only. It flushes only V: and W:.

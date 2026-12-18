@@ -60,6 +60,39 @@ function Confirm-FixtureWorkerExit([hashtable]$State, [string]$Root, $Observatio
     $State.pending = $null
 }
 
+# Keep a fixture if the guest's summary and the remount evidence disagree.
+# A disabled channel is a named skip and cannot certify a clean shutdown.
+function Test-FixtureMountObservation($Use) {
+    try {
+        $step = @($Use.steps | Where-Object step -eq 'ReFS remount history')
+        $log = $Use.mount_log
+        if ($step.Count -ne 1 -or $log.channel -ne 'Microsoft-Windows-ReFS/Operational' -or
+            $Use.mount_events -isnot [Collections.IList] -or $Use.mounts -isnot [Collections.IList] -or
+            !$Use.mounts.Count) { return $false }
+        if ($log.status -in 'disabled','unavailable') {
+            return $null -eq $step[0].ok -and $log.reads -eq 0 -and !$Use.mount_events.Count
+        }
+        if ($step[0].ok -isnot [bool] -or !$step[0].ok -or $log.status -ne 'checked' -or $log.reads -notin 1,2) {
+            return $false
+        }
+        $returned = @{}
+        foreach ($event in $Use.mount_events) {
+            if ($event.target -isnot [bool] -or $event.provider -ne 'Microsoft-Windows-ReFS' -or
+                $event.id -ne 4 -or !$event.record -or !$event.xml) { return $false }
+            if (!$event.target) { continue }
+            if ($event.dirty -isnot [bool] -or $event.dirty) { return $false }
+            $cycle = @($Use.mounts | Where-Object round -eq $event.round)
+            if ($cycle.Count -ne 1) { return $false }
+            $when = [datetimeoffset]$event.time_utc
+            if ($when -lt [datetimeoffset]$cycle[0].started_utc -or $when -gt [datetimeoffset]$cycle[0].online_utc) {
+                return $false
+            }
+            if ($when -ge [datetimeoffset]$cycle[0].offline_utc) { $returned[$event.round] = $true }
+        }
+        return $returned.Count -eq $Use.mounts.Count
+    } catch { return $false }
+}
+
 # Once the use workload has started, losing the guest or the response is
 # just as important as a reported failure. Keep the disk and working files
 # until the failure has been investigated. The dedicated integrity suite
@@ -76,9 +109,9 @@ function Test-CompletedFixtureUse([Collections.IDictionary]$Verdict) {
     foreach ($event in $use.storage_events) {
         if (!$event -or !$event.PSObject.Properties['provider'] -or !$event.provider -or
             !$event.PSObject.Properties['id'] -or !$event.id -or
-            ($event.provider -match 'ReFS' -and $event.id -in 131,134)) { return $false }
+            ($event.provider -match 'ReFS' -and $event.id -in 50,131,134)) { return $false }
     }
-    $true
+    Test-FixtureMountObservation $use
 }
 
 # A record queued before removal can appear after the use script's final
@@ -91,7 +124,7 @@ function Read-FixtureIntegrityWindow($Session, [datetimeoffset]$Start) {
         $end = Get-Date
         if ($end -lt $start) { throw 'The guest clock moved back before the start of the use test' }
         try {
-            $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=131,134; StartTime=$start; EndTime=$end} -ErrorAction Stop |
+            $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=50,131,134; StartTime=$start; EndTime=$end} -ErrorAction Stop |
                 Where-Object { $_.ProviderName -match 'ReFS' } | ForEach-Object {
                     @{ provider=$_.ProviderName; id=$_.Id; record=$_.RecordId
                         time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml() }

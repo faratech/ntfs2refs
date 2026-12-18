@@ -76,7 +76,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'guest/Test-ConvertedVolumeUse.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "Invalid remount script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
 foreach ($name in 'Assert-UseDisk','Assert-UsePartition','Sync-UseVolumes','Test-PlannedReFSRemoval',
-                  'Assert-UseImage','Set-UseDiskOffline') {
+                  'Assert-UseImage','Set-UseDiskOffline','Add-UseMountEvent') {
     $checks = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true))
     if ($checks.Count -ne 1) { throw "Expected one guest check for $name" }
     . ([scriptblock]::Create($checks[0].Extent.Text))
@@ -349,6 +349,90 @@ if ((Test-PlannedReFSRemoval $row 'V:' @()) -or (Test-PlannedReFSRemoval $row 'V
     try { $null = & $body } catch { $failed = $_.Exception.Message -like 'ReFS logged*' }
     if (!$failed -or $storageEvents.Count -ne 2 -or $storageEvents[0].planned_removal -or
         $storageEvents[0].xml -cne $accepted.Data) { throw 'Missing a fatal remount error' }
+    $accepted.Id = 50; $accepted.Level = 3; $accepted.ProviderName = 'ReFS'
+    $failed = $false
+    try { $null = & $body } catch { $failed = $_.Exception.Message -like 'ReFS logged*event 50*' }
+    if (!$failed) { throw 'Missed a delayed write failure at warning level' }
+}
+
+# Replay the actual guest step. The System log can be empty and the drive
+# healthy even though the mount event reports a dirty last shutdown.
+& {
+    $step = @($ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Step' -and
+            $n.CommandElements[1].Value -eq 'ReFS remount history'
+    }, $true))
+    if ($step.Count -ne 1) { throw 'Expected one guest remount observation' }
+    $body = $step[0].CommandElements[2].ScriptBlock.GetScriptBlock()
+    $drive = 'V:'; $started = $stamp.AddSeconds(-2).ToLocalTime()
+    $guid = [guid]::NewGuid()
+    $target = $cycle + @{round=1; disk=5; partition=4; guid=$guid.ToString('B'); volume_id="\\?\Volume{$guid}\"}
+    $template = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>' +
+        '<Data Name="VolumeName">V:</Data><Data Name="VolumeCorrelationId">' + $guid.ToString().ToUpperInvariant() +
+        '</Data><Data Name="LastShutdownWasDirty">false</Data></EventData></Event>'
+    $good = [pscustomobject]@{ ProviderName='Microsoft-Windows-ReFS'; Id=4; RecordId=685L
+        TimeCreated=$stamp.AddMilliseconds(100).ToLocalTime(); Data=$template }
+    $good | Add-Member -MemberType ScriptMethod -Name ToXml -Value { $this.Data }
+    function Start-Sleep([int]$Seconds) { if ($Seconds -ne 2) { throw 'Unexpected retry' } }
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable,$ListLog)
+        if ($ListLog) {
+            if ($ListLog -ne 'Microsoft-Windows-ReFS/Operational') { throw 'Unexpected channel' }
+            if ($case -eq 'absent') { Write-Error 'No log' -ErrorId NoMatchingLogsFound -ErrorAction Stop }
+            return [pscustomobject]@{IsEnabled=$case -ne 'disabled'}
+        }
+        if ($FilterHashtable.Id -ne 4 -or $FilterHashtable.LogName -ne $mountLog.channel -or
+            $FilterHashtable.StartTime -ne $started) { throw 'Incomplete remount filter' }
+        if ($case -eq 'denied') { throw 'Log read denied' }
+        if ($case -ne 'transient-only' -and ($case -ne 'late' -or $mountLog.reads)) { $good }
+        if ($extra) { $extra }
+    }
+    foreach ($case in 'clean','transient','unrelated','outside','other-provider','late','mbr','disabled','absent',
+            'dirty','dirty-first','transient-only','duplicate-id','duplicate-flag','bad-flag','no-flag','no-id','overlap','denied') {
+        $mountLog = [ordered]@{channel='Microsoft-Windows-ReFS/Operational'; status='incomplete'; reads=0}
+        $mountEvents = New-Object System.Collections.Generic.List[object]
+        $mounts = @($target.Clone())
+        $extra = $good.PSObject.Copy()
+        $extra.RecordId = 684L
+        $extra.Data = $template.Replace('false','true')
+        switch ($case) {
+            'clean' { $extra = $null }
+            'transient' { $extra.Data = $template; $extra.TimeCreated = $stamp.AddMilliseconds(-100) }
+            'unrelated' { $extra.Data = $extra.Data.Replace($guid.ToString().ToUpperInvariant(), [guid]::NewGuid().ToString()) }
+            'outside' { $extra.TimeCreated = $stamp.AddSeconds(2) }
+            'other-provider' { $extra.ProviderName = 'other' }
+            'late' { $extra = $null }
+            'mbr' { $mounts[0].guid = $null; $extra = $null }
+            'dirty-first' { $extra.TimeCreated = $stamp.AddMilliseconds(-100) }
+            'transient-only' { $extra.Data = $template; $extra.TimeCreated = $stamp.AddMilliseconds(-100) }
+            'duplicate-id' { $extra.Data = $template.Replace('</EventData>', '<Data Name="VolumeCorrelationId">x</Data></EventData>') }
+            'duplicate-flag' { $extra.Data = $template.Replace('</EventData>', '<Data Name="LastShutdownWasDirty">true</Data></EventData>') }
+            'bad-flag' { $extra.Data = $template.Replace('false','no') }
+            'no-flag' { $extra.Data = $template.Replace('LastShutdownWasDirty','unknown') }
+            'no-id' { $extra.Data = $template.Replace('VolumeCorrelationId','unknown') }
+            'overlap' { $mounts += $target.Clone() }
+        }
+        $reason = $null
+        try { $null = & $body } catch { $reason = $_.Exception.Message }
+        if ($case -in 'disabled','absent') {
+            if ($reason -notlike 'skipped:*' -or $mountLog.reads -or $mountLog.status -notin 'disabled','unavailable') {
+                throw "Misreported inactive channel for $case"
+            }
+        } elseif ($case -in 'clean','transient','unrelated','outside','other-provider','late','mbr') {
+            if ($reason -or $mountLog.status -ne 'checked' -or ($case -eq 'late' -and $mountLog.reads -ne 2) -or
+                ($case -eq 'unrelated' -and ($mountEvents.Count -ne 2 -or $mountEvents[1].target))) {
+                throw "Rejected or misclassified $case. $reason"
+            }
+        } elseif (!$reason -or $mountLog.status -notin 'failed','incomplete') {
+            throw "Missed remount problem for $case"
+        } elseif ($case -like 'dirty*') {
+            $saved = (@{mount_events=$mountEvents} | ConvertTo-Json -Depth 4 -Compress | ConvertFrom-Json).mount_events
+            if ($reason -notlike '*record 684*disk 5 partition 4*LastShutdownWasDirty=true*' -or $saved.Count -ne 2 -or
+                !$saved[1].dirty -or !$saved[1].target -or $saved[1].round -ne 1 -or $saved[1].xml -cne $extra.Data) {
+                throw "Lost dirty remount evidence. $reason"
+            }
+        }
+    }
 }
 # Intercept all volume calls. A flush must reach only the validated
 # writable volumes, with no attempts on the protected sibling or boot disk.

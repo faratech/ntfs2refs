@@ -75,7 +75,7 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
                     try {
                         Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$from; EndTime=$end} -ErrorAction Stop |
                             Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|volsnap|disk|storport|VHD|FilterManager' -and
-                                ($_.Level -le 3 -or $_.Id -in 51, 131, 134, 135) } |
+                                ($_.Level -le 3 -or $_.Id -in 50, 51, 131, 134, 135) } |
                             ForEach-Object {
                                 $seen[[string]$_.RecordId] = @{ provider=$_.ProviderName; id=$_.Id; level=$_.Level; time=$_.TimeCreated
                                     time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); record=$_.RecordId; xml=$_.ToXml() }
@@ -259,7 +259,7 @@ function Assert-AcceptanceOffline($Record, [string]$Name, [guid]$Partition, [int
         # Include filter errors even when the image disappeared and no Disk
         # 51 followed. Keep the full XML and the independent listing verdict.
         if ($event.level -le 3 -or ($event.provider -ieq 'disk' -and $event.id -eq 51) -or
-            ($event.provider -match 'ReFS' -and $event.id -in 131, 134, 135)) {
+            ($event.provider -match 'ReFS' -and $event.id -in 50, 131, 134, 135)) {
             throw "$($event.provider) event $($event.id) (level $($event.level)) during detach of $($Record.image) on disk $DiskNumber. See acceptance-detach.json."
         }
     }

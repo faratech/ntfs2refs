@@ -609,6 +609,9 @@ function Invoke-UseTest([string]$Root) {
     Set-Content -LiteralPath (Join-Path $records 'acceptance.json') -Value ($useJson | Select-Object -Last 1) -Encoding UTF8
     $verdict.acceptance = $use
     if ($use.passed -isnot [bool]) { throw "Missing use verdict for $Name" }
+    if ($use.passed -and !(Test-FixtureMountObservation $use)) {
+        throw "Missing or inconsistent ReFS remount evidence for V: in $Name. See acceptance.json."
+    }
     if ($image -and $use.passed -and ($use.mounts.Count -ne 5 -or @($use.mounts | Where-Object {
         $_.locked_and_dismounted -isnot [bool] -or !$_.locked_and_dismounted
     }).Count)) {
@@ -617,7 +620,7 @@ function Invoke-UseTest([string]$Root) {
     # Keep the actual mount sequence and failure codes alongside the
     # step verdicts before a reboot or cleanup can remove the evidence.
     # Only guest timestamps define the use window.
-    if ($Siblings -or !$use.passed) {
+    if ($Siblings -or $IntegrityRecords -or !$use.passed) {
         $window = Invoke-Command -Session $session -ArgumentList $use.started_utc -ScriptBlock {
             param($since)
             $start = ([datetimeoffset]$since).LocalDateTime
@@ -3943,8 +3946,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 Say "fixture detach failed, keeping the backing file: $_"
             }
         }
-        # A second problem during detach must not suppress a delayed 131
-        # or 134. Preserve the original failure alongside this window.
+        # A second problem during detach must not suppress a delayed
+        # 50, 131 or 134. Preserve the original failure alongside this window.
         if ($ordinaryUse -and $verdict['acceptance']) {
             $useSucceeded = $verdict.outcome -in 'converted','resumed','control-passed'
             try {

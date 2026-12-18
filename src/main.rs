@@ -16,16 +16,18 @@ Start with these, from an elevated terminal:
   ntfs2refs --drive E --scratch-directory S:\\runs --diagnose
   ntfs2refs --drive E --scratch-directory S:\\runs
 
---list says for each NTFS partition whether it can be converted. --diagnose
-checks a volume without writing to it. A conversion prints a recovery command
-before its first write to the volume; keep it. docs/cli-workflow.md is the
-guide. `ntfs2refs capabilities` prints what this executable admits and
-refuses, and `ntfs2refs update` installs the newest release.";
+Use --drive C to start in the Windows installation you want to convert.
+WinRE converts it after a restart. Check boot profiles with ntfs2refs capabilities.
+Use --windows-boot-volume for an offline Windows installation on another disk.
+
+--diagnose leaves the source on NTFS and reports required preparation.
+Keep the recovery instructions and working files until conversion finishes.
+Approved preparation changes can persist after rollback. See docs/cli-workflow.md.";
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Converts an NTFS volume to ReFS in place.",
+    about = "Converts NTFS to ReFS in place or creates a separate standalone VHDX.",
     after_help = AFTER_HELP,
     args_conflicts_with_subcommands = true,
     arg_required_else_help = true
@@ -426,11 +428,11 @@ fn run(started: std::time::Instant) -> Result<u8> {
                         "grants_runtime_authority": false,
                         "not_shown": [
                             "a physical disk: every lab disk is virtual",
-                            "a volume holding several hundred GiB of fully allocated user data",
+                            "a controlled data-volume test with several hundred GiB of fully allocated user data",
                             "a power cut to the storage itself: the lab ends the converter's process or turns the virtual machine off",
                             "a Windows build other than those in windows_builds.confirmed_builds, and a ReFS version other than 3.14",
                             "a conversion to standard ReFS on Windows 11 (the lab's does not format one), a Windows boot volume of Windows Server, and Windows 11 on build 26100",
-                            "the restart route (--restart-media) on a physical machine and recovery after interrupted apply",
+                            "conversion and interrupted recovery with --restart-media on a physical machine",
                         ],
                     },
                     // The registry of 2026-10-28 records builds before 0.2.0.

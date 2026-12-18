@@ -398,6 +398,7 @@ fn help_lists_the_product_and_capabilities_names_what_it_leaves_out() {
         "--drive",
         "--drive C",
         "WinRE",
+        "Approved preparation changes can persist after rollback",
         "--boot-partition",
         "--windows-boot-volume",
         "--scratch-directory",

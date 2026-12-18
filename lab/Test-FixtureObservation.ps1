@@ -98,6 +98,35 @@ foreach ($argsChange in @(@{outcome='converted'}, @{converter=@{exit=1}},
 if (Get-CancelledFixtureShadow $cancelled $scratch ([guid]::Empty)) { throw 'Accepted an unidentified source partition' }
 $cancelled.cancel_arguments += '--yes'
 if (!(Get-CancelledFixtureShadow $cancelled $scratch $partition)) { throw 'Missing unattended cancellation' }
+
+# Only a process cancellation can close the returned NTFS fixture here.
+# The power-cut path still needs that mounted source for its shadow proof.
+foreach ($outcome in 'preparation-cancelled','restart-refused-then-cancelled') {
+    $returned = $cancelled.Clone()
+    $returned.outcome = $outcome
+    Assert-CancelledFixtureReturn $returned
+    foreach ($change in @(
+        @{outcome='preparation-cancelled-after-power-off'}, @{converter=@{exit=1}},
+        @{manifest=@{result='identical';exact='true';differences=0}},
+        @{manifest=@{result='identical';exact=$true;differences=1}},
+        @{manifest=@{result='changed';exact=$true;differences=0}},
+        @{volume_after=$null}
+    )) {
+        $fault = $returned.Clone()
+        foreach ($key in $change.Keys) { $fault[$key] = $change[$key] }
+        $rejected = $false
+        try { Assert-CancelledFixtureReturn $fault } catch { $rejected = $true }
+        if (!$rejected) { throw "Released a cancelled image after changing $($change.Keys)" }
+    }
+    foreach ($field in 'filesystem','health','mounted','disk_offline','disk_read_only') {
+        $fault = $returned.Clone()
+        $fault.volume_after = $returned.volume_after.Clone()
+        $fault.volume_after[$field] = $null
+        $rejected = $false
+        try { Assert-CancelledFixtureReturn $fault } catch { $rejected = $true }
+        if (!$rejected) { throw "Released a cancelled image without $field" }
+    }
+}
 # Read just the boot harness's receipt assignment. No guest or journal is opened.
 $parseErrors = $null
 $boot = [Management.Automation.Language.Parser]::ParseFile(

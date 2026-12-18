@@ -428,6 +428,12 @@ if (!$wrong) { throw 'A VHD detach was accepted for a VHDX fixture' }
 $rollback = $ok.Clone()
 $rollback.filesystem = 'NTFS'
 Assert-AcceptanceDetach $rollback example $partition 5 NTFS
+$cancelWarning = $rollback.Clone()
+$cancelWarning.events = @(@{provider='disk'; id=51; level=3; xml='<Event/>'})
+$rejected = $false
+try { Assert-AcceptanceDetach $cancelWarning example $partition 5 NTFS }
+catch { $rejected = $_.Exception.Message -like '*disk event 51*' }
+if (!$rejected) { throw 'Accepted a Disk 51 warning while removing a returned NTFS volume' }
 $peers = @{ w=[guid]::NewGuid(); x=[guid]::NewGuid() }
 $shared = $ok.Clone()
 $shared.siblings = $peers.Clone()

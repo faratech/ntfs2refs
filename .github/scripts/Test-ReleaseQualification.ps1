@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/Test-SoakFixture.ps1"
 & "$PSScriptRoot/../../lab/Test-WindowsAcceptance.ps1"
+& "$PSScriptRoot/../../lab/Test-FixtureObservation.ps1"
 & "$PSScriptRoot/../../lab/Test-FixtureRetention.ps1"
 & "$PSScriptRoot/../../lab/Test-AcceptanceDetach.ps1"
 & "$PSScriptRoot/../../lab/Test-ConversionJobComparison.ps1"

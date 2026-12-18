@@ -407,6 +407,15 @@ run then (`restart-refused-then-cancelled`). Either way the cancellation has
 to say what the run that was cut off left in the working directory, or the
 outcome gets `-without-naming-what-is-left`.
 
+After either process cancellation, the harness verifies the exact NTFS
+comparison and the healthy, writable return of V: before removing a
+guest GPT fixture with GPT working storage. It flushes the volume, takes
+the disk offline and records both System log reads in `acceptance-detach.json`.
+For a single VHDX it also checks the original disk and partition geometry
+and locks and dismounts NTFS. An attached shadow left by cancellation
+fails cleanup. A VM power cut has a separate check that requires the
+source to stay mounted while the harness verifies the working image.
+
 Every attempt records what `ntfs2refs --list` says of the volume beforehand
 (`list.txt`; the verdict has the volume's row). `-Unattended` runs the
 converter as a script would, with `--yes --volume-serial <the serial number

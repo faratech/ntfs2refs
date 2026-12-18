@@ -122,6 +122,21 @@ function Complete-FixtureAssignment([hashtable]$Holds, [string]$VmId, [string]$N
     $Holds.Remove($VmId)
 }
 
+# Process cancellation returns a live NTFS volume. Do not release that
+# image on the strength of the converter exit code or a summary alone.
+function Assert-CancelledFixtureReturn([Collections.IDictionary]$Verdict) {
+    $m = $Verdict['manifest']
+    $v = $Verdict['volume_after']
+    if ($Verdict.outcome -notin 'preparation-cancelled','restart-refused-then-cancelled' -or
+        !$Verdict['converter'] -or $Verdict.converter.exit -ne 0 -or
+        !$m -or $m.result -ne 'identical' -or $m.exact -isnot [bool] -or !$m.exact -or $m.differences -ne 0 -or
+        !$v -or $v.filesystem -ne 'NTFS' -or $v.health -ne 'Healthy' -or
+        $v.mounted -isnot [bool] -or !$v.mounted -or $v.disk_offline -isnot [bool] -or $v.disk_offline -or
+        $v.disk_read_only -isnot [bool] -or $v.disk_read_only) {
+        throw "Cannot confirm a healthy, exactly compared NTFS volume at V: after cancellation of $($Verdict.name)"
+    }
+}
+
 # Only a completed cancellation with its exact NTFS comparison can identify
 # the private working image that was open during a VM power cut.
 function Get-CancelledFixtureShadow([Collections.IDictionary]$Verdict, [string]$Scratch, [guid]$Partition) {

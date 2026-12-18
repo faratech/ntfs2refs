@@ -3878,16 +3878,29 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         $afterConversion = $verdict.outcome -eq 'converted' -and $verdict['manifest'].result -eq 'identical'
         $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
             $verdict['manifest'].result -eq 'identical'
-        $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back','control-passed' -and
+        # A VM power cut has a separate proof that needs the NTFS source
+        # mounted while Windows checks the abandoned shadow.
+        $afterCancellation = $StopDuringPreparation -and !$PowerOffDuringPreparation -and
+            $verdict.outcome -in 'preparation-cancelled','restart-refused-then-cancelled'
+        $afterSiblings = $Siblings -and ($afterCancellation -or $verdict.outcome -in 'converted','resumed','rolled-back','control-passed') -and
             $verdict['siblings'].kept -and ($NativeRefsControl -or $verdict['manifest'].result -eq 'identical')
         if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
-            !$WorkingMbr -and ($afterConversion -or $afterUse -or $afterRecovery -or $afterSiblings)) {
+            !$WorkingMbr -and ($afterConversion -or $afterUse -or $afterRecovery -or $afterCancellation -or $afterSiblings)) {
             try {
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
-                $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
+                $fs = if ($afterCancellation -or $verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
                 if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
+                $guard = @{}
+                if ($afterCancellation) {
+                    Assert-CancelledFixtureReturn $verdict
+                    if (!$Siblings -and $container -eq 'vhdx') {
+                        # Use the same bound NTFS lock as before an image copy.
+                        if (!$captureBinding -or !$captureBinding.id) { throw "Missing NTFS binding for $Name" }
+                        $guard.NtfsSnapshot = $captureBinding
+                    }
+                }
                 $restart = $RestartForDetach -and $afterUse
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart
+                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart @guard
                 try {
                     if ($restart) {
                         $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-offline.json') -Encoding utf8
@@ -3912,6 +3925,10 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
                 }
                 Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
+                if ($guard['NtfsSnapshot'] -and ($record.locked_and_dismounted -isnot [bool] -or
+                    !$record.locked_and_dismounted -or !$record.snapshot_file_id -or $record.disk_id -cne $captureBinding.id)) {
+                    throw "Missing NTFS lock or disk identity while detaching $Name on disk $sourceDisk"
+                }
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
@@ -3964,8 +3981,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $cancelled = if ($PowerOffDuringPreparation -and $guestContainer -eq 'vhdx' -and !$WorkingMbr -and !$SourceMbr) {
                 Get-CancelledFixtureShadow $verdict $privateScratch $fixturePartition
             }
-            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled -ErrorAction Stop -ScriptBlock {
-                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled)
+            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled, $afterCancellation -ErrorAction Stop -ScriptBlock {
+                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled, $afterCancellation)
                 if (Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) {
                     throw "A converter is running. Refusing to clean up $name."
                 }
@@ -4034,7 +4051,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                         throw "Unexpected private scratch cleanup directory $privateScratch"
                     }
                     foreach ($image in @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse -Filter '*.vhdx' -ErrorAction Stop)) {
-                        Close-DataFixtureFile $image.FullName $false
+                        # Cancellation itself must have detached its shadow.
+                        # Never conceal a failed guarded detach by forcing it here.
+                        Close-DataFixtureFile $image.FullName $afterCancellation
                     }
                     Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop
                     if (Test-Path -LiteralPath $privateScratch) { throw "Working files remain in $privateScratch" }

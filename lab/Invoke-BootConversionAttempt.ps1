@@ -1092,22 +1092,35 @@ try {
     # still for 16 minutes while each of its disk I/Os took more than 30 s,
     # three minutes after Windows' automatic maintenance had started there,
     # and only the control OS's logs said so (issue 132).
+    $diskLog = 'control-disk-events.json'
     try {
-        $disks = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {
-            $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-            $slow = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Storage-Storport/Operational'; Id = 557; StartTime = $boot } -ErrorAction SilentlyContinue)
-            $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
-            [pscustomobject]@{
-                slow = $slow.Count
-                first = if ($slow.Count) { $slow[-1].TimeCreated.ToString('HH:mm:ss') } else { $null }
-                last = if ($slow.Count) { $slow[0].TimeCreated.ToString('HH:mm:ss') } else { $null }
-                maintenance = if ($task -and $task.LastRunTime -ge $boot) { $task.LastRunTime.ToString('HH:mm:ss') } else { $null }
-            }
+        $raw = Read-ControlDiskEvents $session
+        $observation = $raw | ConvertFrom-Json -ErrorAction Stop
+        $disks = $observation.summary
+        if ($observation.events -isnot [Collections.IList] -or
+            (!$disks.disk_io_error -and ($null -eq $disks.disk_io_over_30_seconds -or
+                $disks.disk_io_over_30_seconds -ne $observation.events.Count))) {
+            throw 'Incomplete control OS storage observation'
         }
-        $verdict.control_os = [ordered]@{ disk_io_over_30_seconds = $disks.slow; first = $disks.first; last = $disks.last; maintenance_started = $disks.maintenance }
-        if ($disks.slow) { Say "the control OS reported $($disks.slow) disk I/O(s) that took more than 30 s, from $($disks.first) to $($disks.last)$(if ($disks.maintenance) { "; its automatic maintenance had started at $($disks.maintenance)" }): the time this run took is not the converter's alone" }
-        elseif ($disks.maintenance) { Say "the control OS started its automatic maintenance at $($disks.maintenance); no disk I/O took more than 30 s" }
-    } catch { Say "the control OS's disk latency was not read: $($_.Exception.Message)" }
+        $verdict.control_os = $disks
+        $record = Join-Path $case $diskLog
+        Set-Content -LiteralPath $record -Value $raw -Encoding UTF8 -ErrorAction Stop
+        Add-Evidence $diskLog $record
+        if ($disks.disk_io_error) { Say $disks.disk_io_error }
+        elseif ($disks.disk_io_over_30_seconds) {
+            Say "The control OS reported $($disks.disk_io_over_30_seconds) disk operations over 30 s from $($disks.first) to $($disks.last). See $diskLog."
+        }
+        if ($disks.maintenance_error) { Say $disks.maintenance_error }
+        elseif ($disks.maintenance_started) { Say "ScheduledDefrag ran at $($disks.maintenance_started) in the control OS." }
+    } catch {
+        $problem = "Could not record the control OS storage observation in $diskLog. $($_.Exception.Message)"
+        if (!$verdict['control_os']) {
+            $verdict.control_os = [ordered]@{ disk_io_over_30_seconds=$null; first=$null; last=$null
+                maintenance_started=$null; disk_io_error=$problem; maintenance_error=$problem }
+        }
+        Add-Evidence $diskLog $null $problem
+        Say $problem
+    }
     Phase 'convert'
     if ($InterruptAt) {
         # The interruption under test: the converter stopped at the named

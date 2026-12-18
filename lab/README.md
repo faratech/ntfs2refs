@@ -171,6 +171,14 @@ run stood still for fifteen minutes (issue 132). `-WithDriveOptimization`
 leaves the task on, for a run that is meant to meet it; the verdict's
 `drive_optimization` says which it was.
 
+The boot harness saves the control OS's Storport event 557 records,
+including the original XML, in `control-disk-events.json`. It uses the guest
+clock from the last boot through the end of the conversion attempt.
+An unavailable, disabled or partially read log leaves
+`control_os.disk_io_over_30_seconds` null and records the error. Only
+a successful empty query reports zero. Check scheduled task history
+separately. A slow request identifies a delay without proving its cause.
+
 Recovery is checked by stopping the converter at a named point of apply,
 handoff or finalization (`crates/n2r-win32/src/lab_hold.rs` lists them), ending
 its process there, and running the recovery command it printed:

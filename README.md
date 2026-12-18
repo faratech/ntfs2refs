@@ -94,6 +94,21 @@ page. The guide has the details.
 - [Feature matrix](docs/feature-matrix.md) and [recovery matrix](docs/recovery-matrix.md): what the lab has shown
 - [Changelog](CHANGELOG.md) · [Performance](docs/performance.md) · [Disclaimer](DISCLAIMER.md)
 
+## Remaining qualification
+
+The [open issues](https://github.com/faratech/ntfs2refs/issues) track gaps in
+test coverage, one unexplained filesystem error and two performance questions.
+
+| Issue | Current evidence | What is still needed |
+|---|---|---|
+| [#86 · Large and physical disks](https://github.com/faratech/ntfs2refs/issues/86) | A [100 GiB virtual disk](docs/performance.md#data-volume-size-and-allocation) with a fully allocated 60 GiB file passed conversion and recovery. | Finish the fragmented and near-full 100 and 500 GiB cases. The larger one starts with 300 GiB of allocated data. Then test a disposable physical SATA or NVMe disk with separate working storage. Track physical power loss separately. |
+| [#184 · ReFS versions](https://github.com/faratech/ntfs2refs/issues/184) | NTFS index records of 2 and 4 KiB converted successfully. Both lab drivers support up to ReFS 3.14. | Test a Windows build that formats a newer ReFS version. Record the actual format version and compare the converted files. |
+| [#186 · Windows boot support](https://github.com/faratech/ntfs2refs/issues/186) | The lab has tested Windows 11 boot volumes on build 26300 and Server 2025 data volumes. | Use NTFS installations of Windows 11 build 26100 and Server 2025. On each, verify boot after an offline conversion and after a separate conversion through Windows Recovery Environment. |
+| [#408 · Desktop after conversion](https://github.com/faratech/ntfs2refs/issues/408) | A full conversion matched its listing and reached the lock screen. The guest session timed out. | Sign in to a fresh conversion of the original installation with only disk 0 attached and Secure Boot on. Verify the desktop, C: on partition 3, ReFS 3.14 with 4 KiB clusters, and the Microsoft signatures on `winload.efi` and `refs.sys`. |
+| [#253 · ReFS event 131](https://github.com/faratech/ntfs2refs/issues/253) | Windows reported a filesystem structure it could not correct. Follow-up tests have not reproduced it. | If it recurs, preserve the before and after images, recovery files, event XML, last operation and host load privately so the cause can be investigated. |
+| [#385 · Build options](https://github.com/faratech/ntfs2refs/issues/385) | The [capture measurements](docs/performance.md#how-much-of-a-volume-the-capture-compares) explain how much data needs comparison. | Time the same full Windows conversion with the release build, `release-max`, profile-guided optimization and `mimalloc` under matched conditions. |
+| [#441 · Total conversion time](https://github.com/faratech/ntfs2refs/issues/441) | A 30% reduction in fast-mode job time is a target. | Compare against `541f55f7` separately for physical data disks, offline Windows and standalone VHDX files hosted on NTFS and ReFS. Include image creation through publication and follow the [comparison criteria](docs/performance.md#end-to-end-optimization-criteria). |
+
 ## FAQ
 
 **Can I convert NTFS to ReFS without formatting or losing data?**
@@ -115,10 +130,10 @@ and can refuse volumes that have them. See the [conversion guide](docs/cli-workf
 
 ## Tell us what happened
 
-Every conversion so far was run in the project's own lab. If you ran the
-trial, a `--check` or a conversion,
+If you ran the trial, a `--check` or a conversion,
 [report the result](https://github.com/faratech/ntfs2refs/issues/new?template=report.yml),
-whether it worked or not: a line is enough. Questions go to
+including the Windows build and what happened. Keep credentials, disk
+images, recovery files and unredacted logs out of public issues. Questions go to
 [Discussions](https://github.com/faratech/ntfs2refs/discussions), and a
 security flaw goes privately: see [SECURITY.md](SECURITY.md).
 

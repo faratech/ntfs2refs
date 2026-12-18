@@ -18,10 +18,9 @@ A release is what this script makes from a clean checkout of a tagged commit:
   ntfs2refs-<version>-source.zip          (git archive of the commit)
   RELEASE-NOTES.md                        (also inside the ZIP)
 
-The notes are generated: the version, the commit, the toolchain, the SHA-256
-of both executables, what `ntfs2refs capabilities` reports as not carried
-over, refused and not shown, and the two matrices by reference. Nothing in
-them is typed by hand, so they cannot say more than the tree does.
+The notes include the version's changelog entry, commit, toolchain, SHA-256
+of all three executables, the routes, boot profiles and limitations reported
+by `ntfs2refs capabilities`, and references to the two matrices.
 
 It refuses a tree with uncommitted changes, a version that is not the one the
 executable reports, and (unless -AllowUntagged) a commit without the tag of
@@ -40,8 +39,8 @@ param(
     [string]$Output,
     # Build a commit that does not carry the version's tag (a rehearsal).
     [switch]$AllowUntagged,
-    # A directory with the ntfs2refs.exe and lab-volume-manifest.exe that the
-    # lab ran: this build has to equal them apart from the linker's stamps.
+    # A directory with the three executables the lab used. This build has
+    # to equal them apart from the linker's stamps.
     [string]$ComparedWith,
     # A directory with the three executables, built from this commit and
     # signed (the release workflow's): packed as they are, not built again.
@@ -220,6 +219,15 @@ try {
     $notes.Add('')
     $notes.Add("Built by ``lab\New-Release.ps1`` from commit ``$commit``$(if (-not $tagged) { ' (not tagged: a rehearsal)' }) with $((& (& $tool 'rustc') --version).Trim()), for Windows on $(@{ x64 = 'x64'; arm64 = 'ARM64' }[$Architecture]).")
     $notes.Add('')
+    $changes = Get-ReleaseChanges $version (Get-Content -LiteralPath (Join-Path $stage 'CHANGELOG.md') -Raw -Encoding utf8)
+    if ($changes) {
+        $notes.Add("## What changed in $version")
+        $notes.Add('')
+        $notes.Add($changes)
+        $notes.Add('')
+    }
+    $notes.Add("## Executable hashes for $Architecture")
+    $notes.Add('')
     $notes.Add('| File | SHA-256 | Signed by |')
     $notes.Add('|---|---|---|')
     foreach ($binary in $binaries) { $notes.Add("| ``$(Split-Path -Leaf $binary)`` | ``$(& $hash $binary)`` | $(& $signer $binary) |") }
@@ -237,13 +245,17 @@ try {
     $notes.Add("- Windows build $($reportedCapabilities.windows_builds.minimum_build) or later; conversions were run on builds $(@($reportedCapabilities.windows_builds.confirmed_builds) -join ' and ').")
     $notes.Add("- ReFS clusters of $(@($reportedCapabilities.target.refs_cluster_bytes) -join ' or ') bytes for a data volume; $($reportedCapabilities.target.refs_version).")
     $notes.Add("- A data volume: $($reportedCapabilities.data_volume.disk_layout).")
-    $notes.Add("- An installed Windows that is not running: $(@($reportedCapabilities.qualified_boot_profiles | ForEach-Object { $_.id }) -join ', ').")
+    $notes.Add("- Windows boot profiles supported by this build include $(@($reportedCapabilities.qualified_boot_profiles | ForEach-Object { $_.id }) -join ', ').")
     $notes.Add('')
-    $notes.Add('Not carried over:')
+    $notes.Add('### Conversion routes')
+    $notes.Add('')
+    foreach ($line in Get-ReleaseConversionRoutes $reportedCapabilities) { $notes.Add($line) }
+    $notes.Add('')
+    $notes.Add('### What a data volume leaves behind')
     $notes.Add('')
     foreach ($item in $reportedCapabilities.data_volume.not_carried_over) { $notes.Add("- $($item.what): $($item.why).") }
     $notes.Add('')
-    $notes.Add('Refused before anything is written:')
+    $notes.Add('### Refused before journal application')
     $notes.Add('')
     foreach ($item in $reportedCapabilities.data_volume.refused_by_name) { $notes.Add("- $($item.what)$(if ($item.PSObject.Properties['remedy']) { ". To do: $($item.remedy)" }).") }
     $notes.Add('')

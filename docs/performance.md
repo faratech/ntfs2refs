@@ -7,6 +7,14 @@ will do.
 
 ## How a conversion is timed
 
+Record which Windows installation is running when you start. The
+[offline Windows](cli-workflow.md#from-a-second-windows-installation)
+measurements below use a second Windows installation. When you
+[start in the target installation](cli-workflow.md#the-windows-this-machine-runs)
+with `--drive C`, preparation, WinRE and startup cleanup span different
+processes. Record each phase and the restart delays separately. Keep
+these results out of the offline Windows comparison.
+
 For total job time use the **`timing-job:` JSON record** on the error
 stream. Run with `--progress text` to capture the timings. The job clock
 starts at process entry and includes online inspection, optional live
@@ -611,6 +619,20 @@ Both readers still validate the file, its page index and every loaded page.
 Use `page-loads:` to see the bytes processed by each reader. The count
 includes data that Windows may have satisfied from its cache.
 
+### The 10 TB Windows conversion
+
+The [development notes](../CHANGELOG.md#008-development-notes) record a completed conversion of
+a 10 TB Windows volume on its own disk. A console selection paused output
+for 17 h 11 min of the 21 h 40 min elapsed time. That interruption makes
+the elapsed time unsuitable as a release comparison.
+
+In a separate [thin-clone rehearsal](https://github.com/faratech/ntfs2refs/pull/386),
+the 10 TB Windows 11 layout had 383,341 objects. The before and after
+listings matched. The clone retained the file system structures and
+omitted large-file contents. The 10 TiB sparse fixtures below also test
+large address ranges with little allocated data. For the controlled test
+with a fully allocated 60 GiB file, see the next section.
+
 ### Data volume size and allocation
 
 In `wrbench6dense` (#86), Windows 11 build 26300 converted a 100 GiB
@@ -894,6 +916,13 @@ copy still needs an actual frozen admission, journal and protected checks.
 On ReFS, an eligible block clone takes precedence.
 
 ## End-to-end optimization criteria
+
+The [build and allocator comparison](https://github.com/faratech/ntfs2refs/issues/385)
+still needs matched full-volume timings for the normal release,
+`release-max`, profile-guided optimization and `mimalloc`. The
+[capture measurements](#how-much-of-a-volume-the-capture-compares)
+describe byte coverage. Use the criteria below for the separate
+[whole-job comparison](https://github.com/faratech/ntfs2refs/issues/441).
 
 The comparison reference is the release build of `541f55f7`. Keep the
 architecture, toolchain, machine, storage arrangement, available memory,

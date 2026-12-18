@@ -1,15 +1,23 @@
 # Hyper-V qualification lab
 
-The current route is `Invoke-BootConversionAttempt.ps1`. It restores a disposable
-NTFS baseline, runs the converter from a separate control OS, compares independent
-before/after volume listings, and optionally boots the original source disk alone.
+Choose the harness by the target and where the user starts the job.
+
+| What you want to verify | Harness | What it exercises |
+|---|---|---|
+| [Convert the current Windows installation](#the-windows-a-vm-runs-from) | `Invoke-RunningWindowsAttempt.ps1` | Start `--drive C` in Windows, convert in its own WinRE and return to the same installation. Use `-BuiltInCarve` for the single-disk case. |
+| [Convert offline Windows](#existing-checks) | `Invoke-BootConversionAttempt.ps1` | Run `--windows-boot-volume` from the control OS. Compare both listings and optionally boot the original disk alone. |
+| Convert a data partition beside Windows | `Invoke-RunningWindowsAttempt.ps1 -DataPartitionGB <size> -Listing` | Use the installed WinRE to convert the data partition. C: must remain healthy NTFS. |
+| Convert that data partition using installation media | `Invoke-RestartRouteAttempt.ps1` or `Invoke-Windows11RestartAttempt.ps1` | Exercise `--restart-media` and the separate recovery executable. |
+| Convert a data volume on a separate disk | `Invoke-DataVolumeAttempt.ps1` | Build a disposable data image, convert it and compare its contents. |
+
 See [AGENTS.md](../AGENTS.md) for the VM identities and standing rules, and the
 [feature matrix](../docs/feature-matrix.md) and the
 [recovery matrix](../docs/recovery-matrix.md) for what the attempts have shown.
 
-The release workflow runs the gate round against the exact signed candidate
-and publishes a candidate-specific recovery matrix in `QUALIFICATION.md`.
-The checked-in matrix contains historical attempts. See the
+The hosted release workflow qualifies each signed x64 and ARM64 candidate
+with native virtual-disk cases and the seeded soak. Its `QUALIFICATION.md`
+states that the private Hyper-V lab was not run. The private gate round
+and the checked-in historical recovery matrix are separate evidence. See the
 [release workflow guide](../.github/CI.md#the-release) for runner setup and
 forensics retention.
 
@@ -131,6 +139,9 @@ without a usable lab login. The control OS records the converted
 partition and the two boot files' hashes and signatures. The harness starts
 disk0 alone and saves the console each minute without signing in.
 `boot-unverified` never passes a boot gate.
+The guest session and interactive desktop checks require a working lab
+account on the NTFS installation restored from the checkpoint. Access to
+the control OS alone cannot complete [#408](https://github.com/faratech/ntfs2refs/issues/408).
 
 With `-NoManifest`, the Windows harness still records any requested boot
 and use observations. Conversion ends as `converted-not-compared` or
@@ -1182,12 +1193,26 @@ checks agree. Do not widen the manifest allow-list to make it pass.
 
 ## The Windows a VM runs from
 
-`Invoke-RunningWindowsAttempt.ps1` converts `C:` of the Windows a lab VM
-starts from, with the one command a user gives in that Windows
-(`ntfs2refs --drive C --scratch-directory <working volume>\runs-<Name>
---boot-partition <letter>`), and waits through the restarts: the VM's own
-recovery environment, where the conversion runs and no remote session
-exists, then Windows again.
+`Invoke-RunningWindowsAttempt.ps1` starts the conversion from the VM's
+installed Windows. The VM restarts into its own Windows Recovery
+Environment (WinRE), where the volume is offline and PowerShell Direct
+is unavailable. The harness reconnects after Windows starts again.
+
+For the single-disk route, `-BuiltInCarve` exercises `ntfs2refs --drive C`.
+The harness adds `--yes` and the target's `--volume-serial` for unattended
+use. It leaves the working directory and boot partition unspecified.
+The converter creates a temporary NTFS working partition and starts
+WinRE using the existing EFI partition. The lab's `runc-convert3` case
+returned to healthy ReFS on Windows 11 build 26300 with SFC and DISM
+clean. Use a disposable NTFS checkpoint with a working lab sign-in.
+
+```powershell
+lab\Invoke-RunningWindowsAttempt.ps1 -Name c-single -VmId <vm> -Binary <frozen>\ntfs2refs.exe -Restore -BuiltInCarve -Acceptance -Reattach
+```
+
+For the separate-disk route, supply `-ScratchVhdx`. This exercises
+`--drive C --scratch-directory <working volume>\runs-<Name> --boot-partition <letter>`.
+Use this setup for `-Diagnose`, which requires existing working space.
 
 ```powershell
 lab\Invoke-BootConversionAttempt.ps1 -Name c-work -NoConvert -KeepScratch -ScratchFileSystem NTFS -VmId <vm>
@@ -1196,9 +1221,9 @@ lab\Invoke-RunningWindowsAttempt.ps1 -Name c-01 -VmId <vm> -Binary <frozen>\ntfs
     -ScratchVhdx .lab\hyperv\attempts\c-work\scratch.vhdx -Restore -Acceptance -Reattach
 ```
 
-The working disk is the NTFS scratch disk of a control-OS attempt, named
-with `-ScratchVhdx`; a 1 GB disk for the boot partition is made beside it
-once and kept. The attempt detaches the VM's other disks and its
+In the separate-disk example, `-ScratchVhdx` selects the NTFS scratch disk
+of a control-OS attempt. The harness creates and keeps a separate 1 GB
+boot disk beside it. The attempt detaches the VM's other disks and its
 installation media for the run (they are listed in `detached-disks.json`,
 and with their places in `.lab\hyperv\detached-disks-<vm>.json`, the record
 the boot harness keeps too).
@@ -1498,15 +1523,18 @@ records without invoking the converter.
 
 ## Building a release
 
-`New-Release.ps1` builds the release of the version in `Cargo.toml` from a
-clean checkout of the commit that carries that version as its tag: the ZIP
-(both executables, `capabilities.json`, the README, the guide, the two
-matrices and the notes), its SHA-256 file, a source archive and
-`RELEASE-NOTES.md`. The notes are generated from what the executable's
-`capabilities` reports and name the matrices; nothing in them is typed by
-hand. It refuses a tree with uncommitted changes and an executable that
-reports another version, and it publishes nothing: it ends by printing the
-two commands that would.
+`New-Release.ps1` packages a clean checkout tagged with the version in
+`Cargo.toml`. Each Windows ZIP contains `ntfs2refs.exe`,
+`ntfs2refs-recovery.exe`, `lab-volume-manifest.exe`, `capabilities.json`,
+the [archive documents and trial](ReleaseArchiveDocuments.ps1) and
+`RELEASE-NOTES.md`. The notes include the matching version section of
+the [changelog](../CHANGELOG.md) and the public routes reported by that
+executable. The script also writes a SHA-256 file and a source archive.
+It rejects uncommitted changes and mismatched versions.
+
+The [release workflow](../.github/CI.md#the-release) signs and qualifies
+x64 and ARM64 separately and supplies the binaries and qualification
+reports for packaging. Local rehearsals do not publish or attest a build.
 
 ```powershell
 lab\New-Release.ps1 -AllowUntagged                     # a rehearsal of any commit

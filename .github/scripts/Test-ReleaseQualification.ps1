@@ -13,6 +13,27 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../../lab/IntegrityWindowProof.ps1"
 . "$PSScriptRoot/../../lab/ReleaseArchiveDocuments.ps1"
 
+$history = @('## Unreleased', 'Later', '## 1.2.30', 'Different patch', '## 1.2.3', '',
+    'Changes', '### Recovery', 'Details', '', '## 1.2.2', 'Older')
+foreach ($separator in "`n", "`r`n") {
+    $section = Get-ReleaseChanges '1.2.3' ($history -join $separator)
+    if ($section -cne (@('Changes', '### Recovery', 'Details') -join $separator) -or
+        (Get-ReleaseChanges '1.2.2' ($history -join $separator)) -cne 'Older' -or
+        (Get-ReleaseChanges '1.2.0' ($history -join $separator))) {
+        throw 'Release notes must contain only the matching version and all its subsections.'
+    }
+}
+
+$routeNotes = @(Get-ReleaseConversionRoutes @{ conversion_routes = @(
+    @{ option = '--drive C'; status = 'Restart into WinRE.'; in_help = $true }
+    @{ option = '--windows-boot-volume'; status = 'Offline Windows.'; in_help = $true }
+    @{ option = '--internal'; status = 'Hidden.'; in_help = $false }
+) })
+if ($routeNotes.Count -ne 2 -or $routeNotes[0] -cne '- `--drive C` Restart into WinRE.' -or
+    $routeNotes[1] -cne '- `--windows-boot-volume` Offline Windows.') {
+    throw 'Release notes must describe each public conversion route reported by the packaged executable.'
+}
+
 # Exercise the runner's own settling policy. Seed 315781002 left a
 # zero-length settings file in a three-entry inventory on hosted x64.
 $svi = '{"path":"\\System Volume Information","directory":true}'

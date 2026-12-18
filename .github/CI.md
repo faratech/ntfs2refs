@@ -97,9 +97,11 @@ any elevated Windows machine with:
 .github\scripts\Invoke-Soak.ps1 -Binaries <dir> -Profile <profile> -Seed <seed> -Rounds 1
 ```
 
-The soak complements the lab, which it does not replace: the lab's VMs turn
-power off under a run, convert Windows boot volumes, take the restart route,
-and run on Windows 11.
+The private lab adds VM power cuts and Windows boot tests. Its [harness
+guide](../lab/README.md) distinguishes a conversion started in Windows
+with `--drive C`, an offline installation selected with
+`--windows-boot-volume`, and a neighboring data partition converted
+through a restart. A passing hosted data case proves none of the boot steps.
 
 ## The release
 
@@ -120,7 +122,11 @@ Dispatch a fresh run to retry qualification after a failure.
    their own as soon as the build is signed (owner, 2026-12-10). The
    nightly soak keeps 240 minutes and is not a gate.
 5. It checks the candidate commit and executable hashes against the native
-   verdicts. It packages and attests the ZIP and executables and checks the
+   verdicts. The [release notes](../lab/New-Release.ps1) include the matching
+   [changelog](../CHANGELOG.md) section and take the conversion routes
+   from that build's `capabilities` output. This describes
+   available commands. The qualification reports identify the cases run.
+   The workflow packages and attests the ZIP and executables and checks the
    executable hashes again inside the ZIP. Both architectures run the gate
    with `-WithoutLab`. Each ZIP contains `QUALIFICATION.json` with the
    per-case evidence and `QUALIFICATION.md` with a summary. The hosted
@@ -139,7 +145,10 @@ matrix checks alongside the existing CI checks in the main branch rules.
 
 ### Private Hyper-V runner setup
 
-Private qualification is a separate exercise. Restrict its
+Private qualification is a separate exercise. Keep evidence for each
+Windows route tied to its executable, Windows build and verification
+mode. A run that reaches the lock screen without a confirmed guest
+session and desktop remains unverified. Restrict the private lab's
 `lab-qualification` environment to main. When private evidence is
 supplied, the full-system row must identify C: on
 disk0 partition 3, the original partition, a fresh Secure Boot, a healthy
@@ -176,7 +185,8 @@ observation. A skipped scan leaves the proof incomplete.
   extents when a run recreates the same seed. To retain images when replaying
   a hosted failure on a private machine, pass `-FailureStorage` with a new
   private directory and sufficient free space.
-- The restart-route gate restores `N2R-Server-Baseline` before each case.
+- The installation-media gate for a data partition beside Windows
+  (`--restart-media`) restores `N2R-Server-Baseline` before each case.
   Conversion and cancellation both use a separate NTFS working disk
   sized from the host's free space. A refusal case asserts that ReFS working
   storage is rejected before the converter creates a run.
@@ -186,7 +196,7 @@ observation. A skipped scan leaves the proof incomplete.
   only when the post-flush pause appears. The verdict requires the matching
   durable receipt and confirms that the discovery write had not been
   requested. The working image is retained as lab evidence.
-- The Windows 11 restart cases use `Invoke-Windows11RestartAttempt.ps1` to
+- The Windows 11 installation-media cases use `Invoke-Windows11RestartAttempt.ps1` to
   restore the NTFS checkpoint on `ntfs2refs-reference-c` and boot its disk0.
   The lab takes the matching installation medium from `ntfs2refs-reference-b`
   and records the Windows build, revision and edition before preparation.

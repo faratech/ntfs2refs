@@ -16,16 +16,18 @@ Start with these, from an elevated terminal:
   ntfs2refs --drive E --scratch-directory S:\\runs --diagnose
   ntfs2refs --drive E --scratch-directory S:\\runs
 
---list says for each NTFS partition whether it can be converted. --diagnose
-checks a volume without writing to it. A conversion prints a recovery command
-before its first write to the volume; keep it. docs/cli-workflow.md is the
-guide. `ntfs2refs capabilities` prints what this executable admits and
-refuses, and `ntfs2refs update` installs the newest release.";
+Use --drive C to start in the Windows installation you want to convert.
+WinRE converts it after a restart. Check boot profiles with ntfs2refs capabilities.
+Use --windows-boot-volume for an offline Windows installation on another disk.
+
+--diagnose leaves the source on NTFS and reports required preparation.
+Keep the recovery instructions and working files until conversion finishes.
+Approved preparation changes can persist after rollback. See docs/cli-workflow.md.";
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Converts an NTFS volume to ReFS in place.",
+    about = "Converts NTFS to ReFS in place or creates a separate standalone VHDX.",
     after_help = AFTER_HELP,
     args_conflicts_with_subcommands = true,
     arg_required_else_help = true
@@ -156,9 +158,11 @@ fn run(started: std::time::Instant) -> Result<u8> {
                         {"route": "dedicated-data-volume", "option": "--drive", "in_help": true,
                          "status": "the default route; what the lab showed of it is in docs/feature-matrix.md and docs/recovery-matrix.md"},
                         {"route": "windows-boot-volume", "option": "--windows-boot-volume", "in_help": true,
-                         "status": "admitted for the listed boot profiles only; converted, booted and used in the lab"},
+                         "status": "Convert an offline Windows installation from a second Windows installation on another disk. Only the listed boot profiles qualify. Converted, booted and used in the lab."},
                         {"route": "restart", "option": "--restart-media", "in_help": true,
-                         "status": "A data partition on the GPT disk of the running Windows is prepared in Windows and converted by ntfs2refs-recovery.exe after a restart into a minimal Windows made from installation media. Working storage is on NTFS on another disk. Ordinary conversion passed in the lab on Windows Server 2025 and Windows 11 Pro 26300.9457. An encrypted running Windows volume is refused before preparation."},
+                         "status": "A data partition on the Windows disk can use WinRE. With --restart-media the converter prepares in Windows and uses ntfs2refs-recovery.exe in a minimal Windows made from installation media. The media route uses NTFS working storage on another disk. Ordinary conversion passed on Windows Server 2025 and Windows 11 Pro 26300.9457. An encrypted running Windows volume is refused before preparation."},
+                        {"route": "running-windows", "option": "--drive C", "in_help": true,
+                         "status": "Start in the running Windows installation. The PC restarts into WinRE to convert C: offline, then boots the same installation on ReFS. With sufficient space and approval, the converter can create a temporary working partition on the same disk. Tested on Windows 11 build 26300."},
                     ],
                     // The rows the boot-volume admission gate enforces.
                     "qualified_boot_profiles": ntfs2refs::boot_profile::QUALIFIED,
@@ -424,11 +428,11 @@ fn run(started: std::time::Instant) -> Result<u8> {
                         "grants_runtime_authority": false,
                         "not_shown": [
                             "a physical disk: every lab disk is virtual",
-                            "a volume holding more than 23 GB",
+                            "a controlled data-volume test with several hundred GiB of fully allocated user data",
                             "a power cut to the storage itself: the lab ends the converter's process or turns the virtual machine off",
                             "a Windows build other than those in windows_builds.confirmed_builds, and a ReFS version other than 3.14",
                             "a conversion to standard ReFS on Windows 11 (the lab's does not format one), a Windows boot volume of Windows Server, and Windows 11 on build 26100",
-                            "the restart route (--restart-media) on a physical machine and recovery after interrupted apply",
+                            "conversion and interrupted recovery with --restart-media on a physical machine",
                         ],
                     },
                     // The registry of 2026-10-28 records builds before 0.2.0.

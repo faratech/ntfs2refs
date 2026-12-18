@@ -4,6 +4,20 @@ Written by `lab\Write-RecoveryMatrix.ps1` from the verdicts of the lab's interru
 attempts (2511 verdicts read, 354 of them interrupted and recovered). Do not edit it by hand:
 run an attempt and write it again.
 
+## Which Windows volume was tested?
+
+- **Current Windows** (`--drive C`). Start in Windows and restart into its own
+  recovery environment (WinRE). The [single-disk case](cli-workflow.md#with-no-second-disk)
+  `runc-convert3` returned with healthy ReFS and clean SFC and DISM checks.
+  In `runc-convert1`, a VM power cut during preparation returned the installation
+  to NTFS. These are separate from the counts below.
+- **Offline Windows** (`--windows-boot-volume`). The Windows fixture and full-volume
+  rows run from a second installation. A listing comparison and a desktop boot
+  are separate checks. A lock screen alone cannot confirm the desktop.
+- **A data partition beside Windows**. The [installation-media cases](cli-workflow.md#using-installation-media)
+  use `--restart-media` and convert the data partition only. They do not test
+  conversion of the running Windows installation.
+
 Each attempt stops the converter at a named point (`--lab-hold-at`), ends it, runs
 the recovery command the run printed, and compares the volume's listing: after a
 resume with the listing before the conversion (the converted volume must be
@@ -40,12 +54,12 @@ file system; `NOT-BOOTED` means the attempt was run without its boot step.
 
 ## Stopped during preparation
 
-Until a run prints its recovery command it has written nothing to the source, but it holds the
-volume offline and read-only. These attempts end the converter's process in a named phase of
-preparation and then do one of two things. "cancel" runs what the run printed for this case at its
-start, `--recover <directory> --recovery-sha256 <preparation checksum> --rollback`; the NTFS volume
-must then be back and list exactly as before. "restart" starts the same conversion again as if
-nothing had happened.
+These data-volume attempts stop before the first journal write. A preparation
+can already have changed the partition size or moved or hydrated files with
+permission. Cancellation restores access to NTFS at the point it was frozen.
+The `cancel` cases use the printed command with the preparation checksum and
+`--rollback`, then require an exact listing. The `restart` cases first try the
+original conversion again and require a refusal that points to recovery.
 
 | Phase | The stop left the volume | Then | Ended as | Attempts |
 |---|---|---|---|---|
@@ -65,11 +79,11 @@ Attempts that ended otherwise:
 
 ## A partition on the Windows disk, converted through a restart
 
-The run prepares in Windows, restarts into a minimal Windows made from installation media and
-converts there (`--restart-media`). Until the conversion itself starts nothing is written to the
-partition, and each of these attempts stops the run at a laboratory point before that
-(`--lab-fail-at`): the volume has to be back as writable NTFS listing as before, and Windows'
-boot selection its own. An attempt without a point converts.
+For these `--restart-media` tests, the converter prepares in Windows, then
+restarts into a minimal Windows built from installation media. The injected
+failures (`--lab-fail-at`) occur before journal application. Each stopped
+case must restore writable NTFS with a matching listing and return the boot
+selection to Windows. An attempt without an injected failure converts.
 
 | Where the run was stopped | What has to follow | Ended as | Attempts |
 |---|---|---|---|
@@ -98,9 +112,11 @@ Attempts that ended otherwise:
 | `wb2-restart-skip-reboot` | `restart-skip-reboot` | cancel-incomplete | the same fault of the harness |
 | `wb2-winpe-before-apply` | `winpe-before-apply` | cancel-incomplete | build 60fbe4d: the machine was put back and Windows started, but the volume was not given back (the search for its volume stopped at a volume that is on no disk); wb3-winpe-before-apply is the same row after the fix of 0af9466 |
 
-Not shown: an interruption while the minimal Windows converts (it returns to the minimal Windows,
-which asks whether to go on or to put NTFS back), Windows 11, a physical machine, and BitLocker on
-the Windows volume.
+This table covers the installation-media attempts in this snapshot. Later
+[Windows 11 handoff tests](https://github.com/faratech/ntfs2refs/blob/main/docs/completion-plan.md#windows-11-restart-handoff-evidence)
+include separate resume and rollback results. They used a data partition.
+The [feature matrix](feature-matrix.md) describes BitLocker refusals and
+the Windows builds tested.
 
 ## Attempts that did not recover
 
@@ -121,5 +137,6 @@ the Windows volume.
 - How the converter was interrupted: process-termination; vm-turned-off. The lab cannot cut power to the storage
   itself. A marker write cut short is made by hand (`-TearMarker`) once the process has ended; other
   torn writes are covered by the model tests (`tests\recovery_model.rs` and its siblings) only.
-- A machine that loses power while a run prepares: the stops during preparation end the converter's
-  process, and the guest's unflushed writes survive that.
+- The preparation rows describe only the interruptions recorded there. A
+  process stop can leave unflushed writes in memory. A VM power cut and a
+  loss of power to physical storage are different tests.

@@ -1,63 +1,133 @@
 # Changelog
 
-What changed for someone who runs the converter. The measurements behind each
-entry are in the pull request named beside it and in `docs/performance.md`.
+## 0.0.8
 
-## Unreleased
+This experimental prerelease adds standalone VHDX conversion, protects
+the source during diagnosis, strengthens Windows restart and recovery
+checks, and ships separate signed builds for x64 and ARM64.
+[Compare all changes since 0.0.7](https://github.com/faratech/ntfs2refs/compare/0.0.7...0.0.8).
 
-- **Windows on ARM64**: every release has an ARM64 archive beside the x64 one
-  (`ntfs2refs-<version>-windows-arm64.zip`), built on Windows 11 on ARM64,
-  signed as the x64 executables are, and qualified by the same native cases
-  and soak on ARM64 runners. CI runs the native cases on ARM64 for every pull
-  request. `ntfs2refs update` installs the archive for its own machine and
-  refuses executables for another.
-- **`ntfs2refs update`**: installs the newest release, pre-releases included,
-  in the folder the converter is in. Only executables signed by Fara
-  Technologies LLC through Microsoft Trusted Signing whose version resource
-  names them and the release's exact version are installed, from an archive
-  that matches its published SHA-256; while another ntfs2refs process runs
-  nothing is changed. `--check` and `--list` say when a newer release is out.
-  The checks are htop-win's, from the same publisher. Every executable now has
-  a version resource, which the update needs: releases before this one cannot
-  be installed by it.
-- **A trial on a virtual disk**: `Try-Ntfs2Refs.ps1`, in the release beside
-  the converter, makes a virtual disk with an NTFS volume, fills it, converts
-  it and compares every file with what it was, so that a first conversion
-  needs none of your drives. The guide has it under "Try it on a virtual disk
-  first".
-- **Where a result goes**: a "Report a result" form for whoever ran the
-  trial, a check, a conversion or a recovery, and `SECURITY.md` for what is
-  reported privately. The README and the trial's last line point to the form.
-- **The guide** says why `--compare-listing` can exit 6 over
-  `System Volume Information` alone on a volume made a moment ago, and how to
-  compare such a volume cleanly.
+### Upgrading from 0.0.7
 
-## 0.0.7
+- **Download the ZIP for your architecture** from the
+  [0.0.8 release](https://github.com/faratech/ntfs2refs/releases/tag/0.0.8).
+  Check its SHA-256 against the companion file. Extract the entire archive
+  into a new folder and run `ntfs2refs --version`. It should print
+  `ntfs2refs 0.0.8`. Keep the executable, recovery tool and listing tool
+  together. Keep any unfinished job's working directory and recovery command.
+- **Use 0.0.8 for diagnosis.** The 0.0.7 download could shrink a partition,
+  expand Windows Overlay Filter (WOF) files or disable hibernation during
+  `--diagnose`. The new command reports required preparation and leaves
+  those changes to a conversion. This also applies with `--yes`.
+- **Back up and test the restore first.** Use disposable test data.
+  This software is for evaluation only. The
+  [operating and recovery guide](https://github.com/faratech/ntfs2refs/blob/0.0.8/docs/cli-workflow.md)
+  covers storage requirements, refusals and recovery.
 
-- **Working storage on the same disk**: a data volume converts without a
-  second disk. File data may stay in the zone ReFS keeps for its metadata,
-  working storage is carved from the source's own disk, and placement is
-  paged (#380).
-- **The running Windows (C:)**: its build reaches the converter in the
-  recovery environment, so an updated Windows is no longer refused there.
-  Boot profile file stamps compare by build number alone. The boot default
-  is kept by its identifier, and a staging that failed before the restart
-  is taken away.
-- **CompactOS and WOF**: before anything is changed, the running Windows'
-  route finds every file WOF keeps compressed, says what they take expanded,
-  and with a yes expands them. The files it cannot expand it names, and with
-  a yes the conversion makes them plain.
-- **Full volumes in use**: a 10 TB Windows volume 95% full gets through
-  source preparation. The paged resolver assembles `$Extend` members behind
-  an attribute list.
-- **Fixed**: `ntfs2refs.exe` did not start in the recovery environment,
-  because it imported `cldapi.dll` and `rstrtmgr.dll` statically. They are
-  now loaded when first used (#351). `--recheck-everything` compared a
-  re-derived projection by the wrong digest and always stopped before
-  publication (#352). The free-space check refused every volume with less
-  than 4 GiB free (#381).
+### Standalone images
 
-## 0.0.6
+- `ntfs2refs vhdx` converts one partition in a detached fixed or dynamic
+  VHDX. The source stays read-only. The output is an independent disk
+  image that preserves the guest disk identity, partition identities,
+  sector sizes, allocation type and neighboring partitions.
+- `--check` inspects a data partition. Use
+  `--windows-boot-volume --diagnose` for an offline Windows partition.
+  Add `--compare-listing` to check the original against the finished image
+  before publication. A mismatch prevents publication.
+- The converter can clone blocks on a compatible ReFS host volume, use
+  a private copy or stream the required data to a new disk. It checks the
+  output read-only and detaches it before publishing. It refuses to
+  replace an existing file. If interrupted, start again from the original.
+  **Attach only one copy at a time.**
+
+### Windows and data volumes
+
+- The existing `--drive C` route starts inside Windows. It can use one disk
+  with approval to create a temporary working partition. The machine
+  restarts into WinRE, converts C: offline and boots the same installation.
+  `--help`, `--list`, `capabilities` and the guides now distinguish it
+  from `--drive D --windows-boot-volume` for a separate offline installation
+  and `--restart-media` for a neighboring data partition.
+- For `--drive C --diagnose`, provide existing working space and a FAT32
+  boot partition. Missing working space, required alignment changes,
+  hibernation or WOF preparation are reported with exit code 3 before
+  restart. On a ready system the rehearsal still restarts into WinRE.
+- Boot checks bind the Windows build, loader and ReFS driver across the
+  restart. They check geometry, format and the actual ReFS version before
+  applying changes. The qualified boot profile remains Windows 11 build
+  26300 with 512-byte logical sectors, Dev Drive and ReFS 3.14 with
+  4 KiB clusters.
+- The converter handles object IDs on the root directory and supported
+  app execution aliases. Storage planning accounts for sparse allocations,
+  partial extent moves and the space needed for temporary working files.
+
+### Recovery and cleanup
+
+- WinRE saves and verifies the recovery command independently of console
+  output. Returning temporary working space requires matching disk,
+  partition and session identities and no pending recovery. Uncertain
+  cases preserve working storage for investigation.
+- New version 2 bundles for a data partition converted through
+  `--restart-media` verify ReFS read-only before handoff. Rollback remains
+  available until that handoff. Older journals and bundles follow the
+  order they recorded. Approved preparation changes can survive rollback.
+- Rollback verifies the frozen NTFS fingerprint even with
+  `--minimize-scratch`. It checks omitted free ranges against the
+  journal and source allocations and uses the recorded page size when
+  the recovery memory budget differs.
+- Checks and diagnosis report abandoned working images without detaching
+  them. Cleanup verifies ownership and pending recovery state, locks and
+  dismounts a live ReFS working volume, and verifies removal. If ownership
+  cannot be established, the image stays attached.
+
+### Performance and progress
+
+- Drive conversion reuses verified records, batches bitmap hashing,
+  groups adjacent reads and limits open handles. Large indexes, placement
+  reports and payload plans can use working storage when RAM is tight.
+  The pre-write verification gate, journal ordering and readback remain.
+- Console progress shows the current operation, count and rate. Time
+  estimates wait for the rate to settle. A paused console no longer
+  stalls the conversion. Text logs include a `timing-job:` record for
+  the process, including VHDX preparation, verification and publication.
+- Earlier development builds converted two million files on a 2 GiB
+  guest and resumed an interrupted conversion of the same layout.
+  A 100 GiB virtual data volume with a fully allocated 60 GiB file
+  also passed conversion and recovery. These are correctness and scale
+  results. No percentage speedup over 0.0.7 has been established.
+  See the [measurements and comparison criteria](https://github.com/faratech/ntfs2refs/blob/0.0.8/docs/performance.md).
+
+### Installation, verification and remaining limits
+
+- `Try-Ntfs2Refs.ps1` creates a disposable virtual disk, converts it and
+  compares the files independently. The
+  [result form](https://github.com/faratech/ntfs2refs/issues/new?template=report.yml)
+  distinguishes Windows, data, image and recovery cases.
+- For subsequent upgrades, `ntfs2refs update --check` checks releases
+  including prereleases. `ntfs2refs update` checks the archive checksum,
+  architecture, executable names, versions and publisher signatures
+  before replacing files. It refuses downgrades and concurrent use.
+  The archive reader uses `zip` 9.10.0. Windows bindings use
+  `windows-sys` 0.101.0.
+- The release workflow signs and tests x64 and ARM64 independently.
+  Each ZIP includes `QUALIFICATION.md` and `QUALIFICATION.json` for
+  its exact executables. Hosted tests check conversion, recovery,
+  cleanup and storage events. The private Hyper-V boot tests are
+  separate from signed-package qualification.
+- [Outstanding qualification](https://github.com/faratech/ntfs2refs/blob/0.0.8/README.md#remaining-qualification)
+  includes physical disks, larger fully allocated test volumes, additional
+  Windows and ReFS profiles, a desktop retest, an intermittent ReFS event
+  131 and matched performance comparisons.
+
+The [0.0.8 development notes](https://github.com/faratech/ntfs2refs/blob/0.0.8/CHANGELOG.md#008-development-notes)
+describe the 10 TB layout, large-directory fixes and progress reporting.
+
+## 0.0.8 development notes
+
+These changes landed after the 0.0.7 tag in
+[the progress and Windows conversion work](https://github.com/faratech/ntfs2refs/pull/386).
+The observations below describe the builds used at the time.
+The published entries for 0.0.7 and earlier follow these notes.
 
 - **A window that holds its output no longer holds the run**: the first
   conversion of a 10 TB Windows volume on its own disk took 21 h 40 min, of
@@ -74,14 +144,8 @@ entry are in the pull request named beside it and in `docs/performance.md`.
   carries `output_held_seconds` meanwhile. For the length of a run a click
   in its console window starts no selection (QuickEdit is put back at its
   end).
-- **Memory**: every phase of a run follows `--memory-limit`; open handles are
-  windowed, so two million files convert on a machine with 2 GiB. A run
-  short of working storage by its own growth says so at once instead of
-  waiting (#347).
-- **Progress**: at a console a run shows one line with its step, the time so
-  far and the time left (a range at first, one figure once its pace is
-  known), covering the whole run. Redirected output keeps the JSON rows.
-  `--progress auto|bar|json|text|none` chooses; auto is the default.
+- **Text progress.** `--progress auto|bar|json|text|none` selects the display.
+  The default is `auto`.
 - **Live readout**: each long step counts what it does (MFT records, files,
   ranges, bytes) with its rate and time left, in the bar, the console's
   title, and with `--progress text` one whole line every five seconds, as
@@ -218,6 +282,42 @@ entry are in the pull request named beside it and in `docs/performance.md`.
   first 4 MiB, and an earlier run's copy is never left in its place. A
   refusal shows its reason on the screen, its native evidence in the
   run's files.
+
+## 0.0.7
+
+- **Working storage on the same disk**: a data volume converts without a
+  second disk. File data may stay in the zone ReFS keeps for its metadata,
+  working storage is carved from the source's own disk, and placement is
+  paged (#380).
+- **The running Windows (C:)**: its build reaches the converter in the
+  recovery environment, so an updated Windows is no longer refused there.
+  Boot profile file stamps compare by build number alone. The boot default
+  is kept by its identifier, and a staging that failed before the restart
+  is taken away.
+- **CompactOS and WOF**: before anything is changed, the running Windows'
+  route finds every file WOF keeps compressed, says what they take expanded,
+  and with a yes expands them. The files it cannot expand it names, and with
+  a yes the conversion makes them plain.
+- **Full volumes in use**: a 10 TB Windows volume 95% full gets through
+  source preparation. The paged resolver assembles `$Extend` members behind
+  an attribute list.
+- **Fixed**: `ntfs2refs.exe` did not start in the recovery environment,
+  because it imported `cldapi.dll` and `rstrtmgr.dll` statically. They are
+  now loaded when first used (#351). `--recheck-everything` compared a
+  re-derived projection by the wrong digest and always stopped before
+  publication (#352). The free-space check refused every volume with less
+  than 4 GiB free (#381).
+
+## 0.0.6
+
+- **Memory**: every phase of a run follows `--memory-limit`; open handles are
+  windowed, so two million files convert on a machine with 2 GiB. A run
+  short of working storage by its own growth says so at once instead of
+  waiting (#347).
+- **Progress**: at a console a run shows one line with its step, the time so
+  far and the time left (a range at first, one figure once its pace is
+  known), covering the whole run. Redirected output keeps the JSON rows.
+  `--progress auto|bar|json|none` chooses; auto is the default.
 - **Shorter start**: the explanations printed before the question appear only
   with `--explain`; the volume, target, mode, verification and the way back
   to NTFS are always printed.

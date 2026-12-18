@@ -13,7 +13,8 @@ what was run and nothing more: a row with no attempt says so.
 Recoveries of the full Windows volume are listed one by one, with whether the
 recovered installation was then started. Attempts that end the converter
 while it prepares (-StopDuringPreparation of the data-volume harness) have a
-table of their own: nothing has been written to the source at that point.
+table of their own. The journal has not started writing at that point.
+Authorized preparation changes can persist.
 
 Attempts that did not recover are listed too, each with its outcome. The few
 that were made on purpose to show a defect are explained in $Explained below,
@@ -130,6 +131,54 @@ function Cell($point, $mode) {
     $parts -join '<br>'
 }
 
+# Context for the published tables. Keep later route evidence separate
+# from the counts derived from the available attempt directories.
+$recoveryNotes = @{
+    routes = @(
+        '## Which Windows volume was tested?'
+        ''
+        '- **Current Windows** (`--drive C`). Start in Windows and restart into its own'
+        '  recovery environment (WinRE). The [single-disk case](cli-workflow.md#with-no-second-disk)'
+        '  `runc-convert3` returned with healthy ReFS and clean SFC and DISM checks.'
+        '  In `runc-convert1`, a VM power cut during preparation returned the installation'
+        '  to NTFS. These are separate from the counts below.'
+        '- **Offline Windows** (`--windows-boot-volume`). The Windows fixture and full-volume'
+        '  rows run from a second installation. A listing comparison and a desktop boot'
+        '  are separate checks. A lock screen alone cannot confirm the desktop.'
+        '- **A data partition beside Windows**. The [installation-media cases](cli-workflow.md#using-installation-media)'
+        '  use `--restart-media` and convert the data partition only. They do not test'
+        '  conversion of the running Windows installation.'
+        ''
+    )
+    preparation = @(
+        'These data-volume attempts stop before the first journal write. A preparation'
+        'can already have changed the partition size or moved or hydrated files with'
+        'permission. Cancellation restores access to NTFS at the point it was frozen.'
+        'The `cancel` cases use the printed command with the preparation checksum and'
+        '`--rollback`, then require an exact listing. The `restart` cases first try the'
+        'original conversion again and require a refusal that points to recovery.'
+    )
+    mediaIntro = @(
+        'For these `--restart-media` tests, the converter prepares in Windows, then'
+        'restarts into a minimal Windows built from installation media. The injected'
+        'failures (`--lab-fail-at`) occur before journal application. Each stopped'
+        'case must restore writable NTFS with a matching listing and return the boot'
+        'selection to Windows. An attempt without an injected failure converts.'
+    )
+    media = @(
+        'This table covers the installation-media attempts in this snapshot. Later'
+        '[Windows 11 handoff tests](https://github.com/faratech/ntfs2refs/blob/main/docs/completion-plan.md#windows-11-restart-handoff-evidence)'
+        'include separate resume and rollback results. They used a data partition.'
+        'The [feature matrix](feature-matrix.md) describes BitLocker refusals and'
+        'the Windows builds tested.'
+    )
+    limits = @(
+        '- The preparation rows describe only the interruptions recorded there. A'
+        '  process stop can leave unflushed writes in memory. A VM power cut and a'
+        '  loss of power to physical storage are different tests.'
+    )
+}
+
 $text = New-Object System.Collections.Generic.List[string]
 $text.Add('# Recovery matrix')
 $text.Add('')
@@ -137,6 +186,7 @@ $text.Add('Written by `lab\Write-RecoveryMatrix.ps1` from the verdicts of the la
 $text.Add("attempts ($read verdicts read, $($rows.Count) of them interrupted and recovered). Do not edit it by hand:")
 $text.Add('run an attempt and write it again.')
 $text.Add('')
+$text.AddRange([string[]]$recoveryNotes.routes)
 $text.Add('Each attempt stops the converter at a named point (`--lab-hold-at`), ends it, runs')
 $text.Add('the recovery command the run printed, and compares the volume''s listing: after a')
 $text.Add('resume with the listing before the conversion (the converted volume must be')
@@ -166,12 +216,7 @@ $text.Add('')
 $text.Add('## Stopped during preparation')
 $text.Add('')
 if ($stops.Count) {
-    $text.Add('Until a run prints its recovery command it has written nothing to the source, but it holds the')
-    $text.Add('volume offline and read-only. These attempts end the converter''s process in a named phase of')
-    $text.Add('preparation and then do one of two things. "cancel" runs what the run printed for this case at its')
-    $text.Add('start, `--recover <directory> --recovery-sha256 <preparation checksum> --rollback`; the NTFS volume')
-    $text.Add('must then be back and list exactly as before. "restart" starts the same conversion again as if')
-    $text.Add('nothing had happened.')
+    $text.AddRange([string[]]$recoveryNotes.preparation)
     $text.Add('')
     $text.Add('| Phase | The stop left the volume | Then | Ended as | Attempts |')
     $text.Add('|---|---|---|---|---|')
@@ -190,17 +235,13 @@ if ($stops.Count) {
         foreach ($stop in $other) { $text.Add(('| `{0}` | `{1}` | {2} | {3} | {4} |' -f $stop.name, $stop.phase, $stop.then, $stop.outcome, $(if ($Explained.ContainsKey($stop.name)) { $Explained[$stop.name] } else { '' }))) }
     }
 } else {
-    $text.Add('Not run. Until a run prints its recovery command it has written nothing to the source.')
+    $text.Add('No preparation interruptions were recorded. Approved preparation changes can persist.')
 }
 $text.Add('')
 $text.Add('## A partition on the Windows disk, converted through a restart')
 $text.Add('')
 if ($restarts.Count) {
-    $text.Add('The run prepares in Windows, restarts into a minimal Windows made from installation media and')
-    $text.Add('converts there (`--restart-media`). Until the conversion itself starts nothing is written to the')
-    $text.Add('partition, and each of these attempts stops the run at a laboratory point before that')
-    $text.Add('(`--lab-fail-at`): the volume has to be back as writable NTFS listing as before, and Windows''')
-    $text.Add('boot selection its own. An attempt without a point converts.')
+    $text.AddRange([string[]]$recoveryNotes.mediaIntro)
     $text.Add('')
     $text.Add('| Where the run was stopped | What has to follow | Ended as | Attempts |')
     $text.Add('|---|---|---|---|')
@@ -228,9 +269,7 @@ if ($restarts.Count) {
         foreach ($run in $other) { $text.Add(('| `{0}` | {1} | {2} | {3} |' -f $run.name, $(if ($run.point) { "``$($run.point)``" } else { 'not stopped' }), $run.outcome, $(if ($Explained.ContainsKey($run.name)) { $Explained[$run.name] } else { '' }))) }
     }
     $text.Add('')
-    $text.Add('Not shown: an interruption while the minimal Windows converts (it returns to the minimal Windows,')
-    $text.Add('which asks whether to go on or to put NTFS back), Windows 11, a physical machine, and BitLocker on')
-    $text.Add('the Windows volume.')
+    $text.AddRange([string[]]$recoveryNotes.media)
 } else {
     $text.Add('Not run.')
 }
@@ -251,7 +290,6 @@ $text.Add("- How the converter was interrupted: $($kinds -join '; '). The lab ca
 $text.Add('  itself. A marker write cut short is made by hand (`-TearMarker`) once the process has ended; other')
 $text.Add('  torn writes are covered by the model tests (`tests\recovery_model.rs` and its siblings) only.')
 if (-not $full) { $text.Add('- No interrupted run of the full Windows volume has been recovered.') }
-$text.Add('- A machine that loses power while a run prepares: the stops during preparation end the converter''s')
-$text.Add('  process, and the guest''s unflushed writes survive that.')
+$text.AddRange([string[]]$recoveryNotes.limits)
 [IO.File]::WriteAllLines($Output, $text, [Text.UTF8Encoding]::new($false))
 "${Output}: $($points.Count) hold points, $($rows.Count) recoveries, $($failed.Count) that did not recover, $($stops.Count) stops during preparation"

@@ -3,7 +3,8 @@
 One row per feature of a volume, with what the default route does with it and
 the lab case that shows it. A lab case is an attempt of
 `lab\Invoke-DataVolumeAttempt.ps1` (its `-Content` or `-Features` name is the
-last word of the case) or of `lab\Invoke-BootConversionAttempt.ps1`. The
+last word of the case), `lab\Invoke-BootConversionAttempt.ps1` or
+`lab\Invoke-RunningWindowsAttempt.ps1`. The
 preformatted index-record fixtures use `lab/guest/Prepare-NtfsIndexFixture.ps1`.
 `lab/README.md` describes the fixture and harness procedures. "Identical" means that the listing of the volume before and
 after the conversion is the same under `lab-volume-manifest compare`, which
@@ -11,6 +12,21 @@ reads every file and stream in full.
 
 `tests/it/feature_matrix.rs` keeps the remedies quoted here equal to what the
 converter prints.
+
+## Windows conversion routes
+
+Choose the target by its role. A Windows installation and a data partition
+on its disk have different boot and recovery requirements.
+
+| Target | How conversion runs | Evidence |
+|---|---|---|
+| [The Windows installation in use](cli-workflow.md#the-windows-this-machine-runs) | Start `--drive C` in Windows. WinRE applies the changes after restart. With enough space, the converter can create a temporary working partition on the Windows disk with approval. | Windows 11 build 26300 returned with a healthy ReFS C: drive in the single-disk case `runc-convert3`. SFC and DISM passed. |
+| [An offline Windows installation](cli-workflow.md#from-a-second-windows-installation) | Start a second Windows installation and select the target with `--windows-boot-volume`. | In `pp0441` the original installation reached the desktop with only disk 0 attached, Secure Boot on and valid Microsoft signatures. A later guest-session timeout is tracked separately in [#408](https://github.com/faratech/ntfs2refs/issues/408). |
+| [Data beside Windows](cli-workflow.md#a-partition-on-the-windows-disk) | Select the data partition. The default uses WinRE. The `--restart-media` option selects a minimal Windows built from installation media. | The installation-media route passed on Windows Server 2025 and Windows 11 Pro build 26300.9457. These results cover the data partition only. |
+
+Both boot-volume routes require a matching Windows profile, 512-byte
+logical sectors, a Dev Drive and ReFS 3.14 with 4 KiB clusters. Run
+`ntfs2refs capabilities` to see the profiles in the executable.
 
 ## Carried over
 
@@ -72,7 +88,11 @@ converter prints.
 | A case-sensitive NTFS root on Windows 11 or Windows Server 2025 | No directory on the converted volume keeps its mark. The listing must account for every lost mark, including any inherited by directories Windows created. Every name must remain reachable. | `--check` and the conversion both warn that the marks will be lost. | `casemark-root`, `std-casemark-root` |
 | On the machine: a shadow-copy provider of backup software that answers Windows and holds no shadow copy | The volume converts. Software that keeps track of what changed on it since its last backup will not recognise it afterwards | "A shadow-copy (VSS) provider that the converter does not know is installed ... make a full backup afterwards" | `vss-answering` (Windows Server's iSCSI target storage provider, on Windows Server) |
 
-## Refused before anything is written
+## Refused before journal application
+
+These refusals prevent conversion writes. Preparation during an actual
+conversion can already have changed the NTFS volume. See the
+[recovery guide](cli-workflow.md#if-a-run-stops).
 
 Each is refused with the source unchanged: the volume lists exactly as before.
 Each is found before the volume is taken offline: BitLocker from the volume's
@@ -109,15 +129,21 @@ These take the same paths as rows above, or are checked by tests only.
 | A dirty volume, an NTFS log that was not closed, an open transaction | The lab dismounts its volumes cleanly |
 | A program holding a file on the volume open | Not arranged in the lab; the lock is retried for 20 seconds and then refused by name |
 | A volume with no file on it | An empty volume is formatted, not converted |
-| A data partition on the running Windows disk without `--restart-media` | The converter directs the user to the restart route. Ordinary conversion passed on Windows Server 2025 and Windows 11 Pro 26300.9457 (`w11restart-1124-095639`). The Server lab also exercised cancellation during preparation. |
+| A data partition beside Windows when the installed recovery environment is unavailable | The default restart route needs WinRE. The [installation-media route](cli-workflow.md#using-installation-media) has separate requirements. |
 | A data partition on the same disk as the BitLocker-protected running Windows | `--restart-media` refused before preparing the conversion. Windows stayed protected, the boot selection was unchanged, and the data partition was writable NTFS with an identical listing (`w11-bitlocker-1124-102655`). |
 | A page file of the running Windows on the volume's disk | Takes a restart with the lab's disk attached; it is refused by the check that refuses the crash-dump file (`shared-dump`) |
 | A volume beside the source that stores the shadow copies of another volume | Refused with the shadow copies of the volume itself; the words are covered by a test |
 
-## Not shown at all
+## Remaining qualification
 
-- A physical disk or several hundred GiB of fully allocated user data
-  (#86). The capacity of a virtual disk and the logical length of a sparse
+The [10 TB Windows conversion](performance.md#the-10-tb-windows-conversion)
+and the [controlled data-volume cases](performance.md#data-volume-size-and-allocation)
+answer different questions. The following combinations still need
+independent lab evidence.
+
+- A physical test disk or a controlled data-volume case with several
+  hundred GiB of fully allocated user data
+  ([#86](https://github.com/faratech/ntfs2refs/issues/86)). The capacity of a virtual disk and the logical length of a sparse
   file can each be much larger than the data stored.
 - Native conversion of NTFS file-record sizes besides 1 KiB and 4 KiB. The
   converter admits every size the boot sector can state (512 bytes to
@@ -167,13 +193,16 @@ These take the same paths as rows above, or are checked by tests only.
 - ReFS versions later than 3.14 and Windows builds besides 26100 and 26300.
   Both lab drivers reported 3.14 as their maximum supported ReFS version
   (`index184-2k` on Server 2025 and `pairedio-105413-native` on Windows 11).
+  The remaining [#184](https://github.com/faratech/ntfs2refs/issues/184)
+  case needs a Windows formatter that produces a later ReFS version.
 - A conversion to standard ReFS (`--target-format standard`) on Windows 11.
   On Windows 11 Pro 26300.9457 the formatter refused both allocation units
   before the source was touched. `--list` reports that observation and
   `--check` reports the same refusal (`standard-win11-refused` and
   `standard-win11-64k-refused`). Windows Server formats standard ReFS.
-- A Windows boot volume of Windows Server, and Windows 11 on build 26100:
-  the lab's Windows 11 is build 26300 and its Windows Server is the control
-  OS of data-volume attempts only.
-- The restart route (`--restart-media`) on a physical machine and recovery
-  after interrupted apply.
+- Booting a converted Windows Server 2025 installation or Windows 11 build
+  26100. [#186](https://github.com/faratech/ntfs2refs/issues/186) covers
+  both the offline and running-Windows routes for each system.
+- The restart route (`--restart-media`) and interrupted recovery on a
+  physical machine. The [recovery matrix](recovery-matrix.md) distinguishes
+  the virtual tests.

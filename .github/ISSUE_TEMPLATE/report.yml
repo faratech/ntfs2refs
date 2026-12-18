@@ -1,14 +1,14 @@
 name: Report a result
-description: You ran the trial, a check, a conversion or a recovery. Say how it ended, whether it worked or not.
+description: Report a trial, check, diagnosis, conversion or recovery and how it ended.
 title: "Report: "
 labels: ["field report"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you. Every conversion so far was run in the project's own laboratory, so a report from anywhere else is worth having, and "it worked" is as useful as "it did not". A line in each field is enough.
+        Both successful and unsuccessful attempts help. Choose the route you started and describe where it ended.
 
-        This page is public. Leave out anything you would not publish.
+        This page is public. Keep credentials, disk images, file listings, recovery records and unredacted logs private.
   - type: dropdown
     id: ran
     attributes:
@@ -16,9 +16,14 @@ body:
       options:
         - The trial on a virtual disk (Try-Ntfs2Refs.ps1)
         - A check of one of my volumes (--check)
+        - A diagnosis without conversion (--diagnose)
         - A conversion of a data volume
-        - A conversion of a partition on the Windows disk
-        - A conversion of an installed Windows, or of the running one
+        - The running Windows installation through WinRE (--drive C, one disk)
+        - The running Windows installation through WinRE (--drive C, separate working disk)
+        - An offline Windows installation from another Windows installation (--windows-boot-volume)
+        - A data partition beside Windows through its installed WinRE
+        - A data partition beside Windows using installation media (--restart-media)
+        - A standalone VHDX conversion to a new image
         - A recovery (--recover), finishing or rolling back
     validations:
       required: true
@@ -40,7 +45,7 @@ body:
     attributes:
       label: Version
       description: What `ntfs2refs --version` prints.
-      placeholder: ntfs2refs 0.0.7
+      placeholder: ntfs2refs 0.0.8
     validations:
       required: true
   - type: input
@@ -85,3 +90,4 @@ body:
     id: more
     attributes:
       label: Anything else
+      description: For a Windows boot volume, say whether you reached the recovery environment, the lock screen or the desktop. If Windows logged a storage error, include the provider and event ID.

@@ -1,3 +1,48 @@
+# Read the control guest's own clock and log together. The next checkpoint
+# restore discards the event data, including the device and request details.
+function Read-ControlDiskEvents($Session) {
+    Invoke-Command -Session $Session -ErrorAction Stop -ScriptBlock {
+        $log = 'Microsoft-Windows-Storage-Storport/Operational'
+        $rows = New-Object System.Collections.Generic.List[object]
+        $summary = [ordered]@{ disk_io_over_30_seconds=$null; first=$null; last=$null
+            maintenance_started=$null; disk_io_error=$null; maintenance_error=$null }
+        $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+        $end = Get-Date
+        if ($boot -isnot [datetime] -or $boot -gt $end) { throw 'Invalid boot time for the control OS storage log' }
+        try {
+            $channel = Get-WinEvent -ListLog $log -ErrorAction Stop
+            if ($channel.IsEnabled -isnot [bool] -or !$channel.IsEnabled) { throw 'The channel is disabled' }
+            try {
+                Get-WinEvent -FilterHashtable @{LogName=$log; Id=557; StartTime=$boot; EndTime=$end} -ErrorAction Stop |
+                    ForEach-Object {
+                        $rows.Add([ordered]@{ provider=$_.ProviderName; id=$_.Id; record=$_.RecordId
+                            time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml() })
+                        # Get-WinEvent returns newest first.
+                        if ($rows.Count -eq 1) { $summary.last = $_.TimeCreated.ToString('HH:mm:ss') }
+                        $summary.first = $_.TimeCreated.ToString('HH:mm:ss')
+                    }
+            } catch {
+                if ($rows.Count -or $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+            }
+            $summary.disk_io_over_30_seconds = $rows.Count
+        } catch {
+            $summary.first = $null
+            $summary.last = $null
+            $summary.disk_io_error = "Reading event 557 in $log failed. $($_.Exception.Message)"
+        }
+        try {
+            $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop |
+                Get-ScheduledTaskInfo -ErrorAction Stop
+            if ($task.LastRunTime -isnot [datetime]) { throw 'Missing task history' }
+            if ($task.LastRunTime -ge $boot) { $summary.maintenance_started = $task.LastRunTime.ToString('HH:mm:ss') }
+        } catch {
+            $summary.maintenance_error = "Reading ScheduledDefrag history failed. $($_.Exception.Message)"
+        }
+        [ordered]@{ log=$log; boot_utc=$boot.ToUniversalTime().ToString('o'); end_utc=$end.ToUniversalTime().ToString('o')
+            summary=$summary; events=$rows } | ConvertTo-Json -Depth 5 -Compress
+    }
+}
+
 # Decide from the booted OS's observations, independently of whether the
 # guest transport connected or the console reached the lab account's desktop.
 function Get-Disk0BootFailures($Observed, $Source, [ValidateSet('ReFS','NTFS')][string]$Expected) {

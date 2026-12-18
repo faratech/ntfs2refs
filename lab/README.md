@@ -171,6 +171,14 @@ run stood still for fifteen minutes (issue 132). `-WithDriveOptimization`
 leaves the task on, for a run that is meant to meet it; the verdict's
 `drive_optimization` says which it was.
 
+The boot harness saves the control OS's Storport event 557 records,
+including the original XML, in `control-disk-events.json`. It uses the guest
+clock from the last boot through the end of the conversion attempt.
+An unavailable, disabled or partially read log leaves
+`control_os.disk_io_over_30_seconds` null and records the error. Only
+a successful empty query reports zero. Check scheduled task history
+separately. A slow request identifies a delay without proving its cause.
+
 Recovery is checked by stopping the converter at a named point of apply,
 handoff or finalization (`crates/n2r-win32/src/lab_hold.rs` lists them), ending
 its process there, and running the recovery command it printed:
@@ -399,6 +407,15 @@ run then (`restart-refused-then-cancelled`). Either way the cancellation has
 to say what the run that was cut off left in the working directory, or the
 outcome gets `-without-naming-what-is-left`.
 
+After either process cancellation, the harness verifies the exact NTFS
+comparison and the healthy, writable return of V: before removing a
+guest MBR fixture or a GPT fixture with GPT working storage. It flushes the volume, takes
+the disk offline and records both System log reads in `acceptance-detach.json`.
+For a single VHDX it also checks the original disk and partition geometry
+and locks and dismounts NTFS. An attached shadow left by cancellation
+fails cleanup. A VM power cut has a separate check that requires the
+source to stay mounted while the harness verifies the working image.
+
 Every attempt records what `ntfs2refs --list` says of the volume beforehand
 (`list.txt`; the verdict has the volume's row). `-Unattended` runs the
 converter as a script would, with `--yes --volume-serial <the serial number
@@ -486,6 +503,12 @@ the harness's says, or the outcome gets `-but-own-listing-disagreed`.
 At each baseline remount, the harness checks the disk identity, partition
 number, offset and length before listing `V:`. It also checks the GPT
 partition GUID or, with `-SourceMbr`, the MBR disk signature.
+For MBR images created in the guest it flushes and locks both NTFS
+volumes when W: is present, waits for all test letters to disappear and
+checks the same volumes on return. A storage warning during this step
+stops the attempt before conversion. Inspect `mbr-baseline-before.json`
+and, for an initial capture before populating a large fixture,
+`mbr-baseline-initial.json` for NTFS and disk events.
 
 `-Siblings` puts the source on a disk it shares with four other partitions:
 an EFI system partition (FAT32, no letter), `W:` (NTFS), `X:` (NTFS,
@@ -927,7 +950,7 @@ control creates the same files with their expanded bytes and skips the
 NTFS compression commands.
 
 After ordinary acceptance the harness checks the guest System log again
-for ReFS 131 and 134 from the start of use, including errors delivered
+for ReFS events 50, 131 and 134 from the start of use, including errors delivered
 during disk removal. The `use_integrity_window` in `verdict.json` keeps
 the guest times and original event XML. A late event gives
 `use-integrity-event`. A failed observation gives `use-observation-incomplete`.
@@ -975,7 +998,7 @@ retention and assignment checks without a VM.
 For a shared GPT disk, run both the conversion and the native control
 with `-Siblings -Content mixed -Acceptance`. Each records the neighboring
 partitions and checks their contents and the protection on X:. For both
-shared cases and for any failed use test, `acceptance-events.json`
+shared cases, dedicated integrity runs and any failed use test, `acceptance-events.json`
 preserves the guest's System storage events and the ReFS Operational
 events when enabled. Match their UTC times to the steps and `mounts` in
 `acceptance.json`. Each cycle flushes the identified ReFS volume and any
@@ -1002,6 +1025,21 @@ System event evaluated by the use test in `storage_events`. The record
 includes the original XML, event record number, UTC time and whether the
 test classified it as a planned removal.
 
+For both the converted volume and the Windows-formatted control, check
+`mount_log` and `mount_events` in that file as well. With the ReFS
+Operational channel enabled, the guest matches event 4 to the volume
+and remount interval. It keeps the original XML and checks every return,
+including a transient mount before the disk goes offline. A record with
+`LastShutdownWasDirty=true` fails use even when a later mount is clean.
+The flag alone cannot establish the cause of a dirty shutdown.
+
+Each cycle needs a clean return after the offline observation. The guest
+retries once for a late record. Missing or ambiguous evidence fails the
+check. If the channel is disabled or absent, the report marks this step
+as skipped. The test never changes Windows logging settings. ReFS event
+50 in the System log also fails use, including a delayed write failure
+received during cleanup.
+
 For ReFS event 135 the use test accepts device removal only when the
 event XML names the test drive and reports `FailureReason=0xc000000e`
 during a single completed remount. Read the matching Operational event
@@ -1013,21 +1051,27 @@ the same driver source line and then mounted with a clean last shutdown.
 That status still fails the test. A later successful mount cannot clear
 an earlier corruption error, and event 131 requires its own investigation.
 
-After a successful conversion, use check, resume or rollback on a GPT
-VHD or VHDX in the guest, the harness verifies the original partition identity
+After a successful conversion, use check, resume or rollback on a guest
+MBR image or a guest GPT image with GPT working storage, the harness
+verifies the original partition identity
 and the resulting filesystem (NTFS for rollback), flushes the volume,
 removes its test drive letter and takes the disk offline. Before requesting
 detach it checks that Windows no longer lists the fixture's volumes or
 drive letters and that the same disk remains offline. This includes the
 read-only sibling, whose letter stays assigned until the disk goes offline.
 It then confirms that both the attachment and the device have disappeared.
+For an MBR image the binding includes the original virtual disk ID,
+disk signature, partition number, offset, length and volume ID. With
+`-MbrBeside`, the harness also checks the original NTFS partition on
+W: and its label. It holds both locks through the offline request.
+
 It reads the System log immediately and again two seconds later to catch
 events queued during removal. It saves the volume identities, both reads'
 distinct event records and any cleanup error in `acceptance-detach.json`
 before retiring the file. An incomplete observation or a storage warning or
 error during detach gives `acceptance-detach-failed` and keeps the
 backing file for investigation. This includes Filter Manager errors,
-Disk event 51 and ReFS events 131, 134 and 135, even when the independent
+Disk event 51 and ReFS events 50, 131, 134 and 135, even when the independent
 listing matched and the image eventually detached. For the sibling fixture the
 harness binds both additional drive letters to their original partition
 GUIDs and verifies that X: remains read-only. It flushes only V: and W:.
@@ -1059,6 +1103,16 @@ inventory. It reads the System log twice from a record saved before use.
 Both reads must reach that record. A missing shutdown or startup event,
 unexpected reboot, lost evidence or storage error retains the fixture.
 See `acceptance-detach.json` for the restart evidence and event XML.
+
+After restart and again before cleanup, the guest opens the original
+backing file for exclusive reading and checks its file ID on the same
+scratch volume. The virtual disk provider must report an empty attachment
+list and Windows must report no file-backed disks. If `Get-DiskImage`
+returns `0x80070005` after restart, the harness saves that error and
+requires these independent checks. Any other query error, a busy file
+or a change of identity stops cleanup. The initial attachment must
+always be confirmed before restarting. The final check is recorded in
+`acceptance_detach.final_release` in the verdict.
 
 The default data attempt still exercises direct removal. A direct failure
 never triggers a restart. `-KeepVolume` and `-IntegrityRecords` use their own

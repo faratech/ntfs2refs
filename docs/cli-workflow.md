@@ -1202,10 +1202,15 @@ If this run is cut off while it prepares (before any "To recover:" line), the vo
 ```
 
 That command cancels the unfinished preparation and gives the volume back as
-NTFS, as it was. Then start again. The run that was cut off leaves its
-working files behind, the volume it was building among them; the
-cancellation says where they are, how large they are, and how to detach that
-volume so that the folder can be deleted. If the screen is gone: the directory is
+NTFS, as it was. Then start again. Cancellation reports the location and
+size of the working files it leaves behind. A working VHDX can still be
+mounted when preparation stops. Before detaching it, the converter
+checks that the disk, partition and volume match the preparation record.
+It locks and dismounts a live ReFS volume and takes its disk offline
+and read-only. If cleanup fails, keep the folder and inspect the reported
+image. Cancellation can return NTFS successfully even if cleanup fails.
+
+If you lost the command printed at startup, the directory is
 the `conversion` folder of the run under the working directory, and the
 checksum is the SHA-256 of the `preparation-intent.json` in it
 (`Get-FileHash -Algorithm SHA256`).
@@ -1214,7 +1219,7 @@ A run that ends before it prints the line above has recorded nothing to
 recover from and NTFS is online. Authorized preparation changes such as a
 partition shrink, file relocation and downloaded or recalled data can persist.
 The working volume it was building may still be attached. A run that
-stops with an error then detaches it itself. One that is cut off cannot: the
+stops with an error tries to detach it itself. If the process was cut off, the
 next conversion run, or `ntfs2refs --list` from an elevated terminal,
 tries to detach it and names the run's folder. For a mounted working
 volume the converter checks the backing file, provider, disk, GPT

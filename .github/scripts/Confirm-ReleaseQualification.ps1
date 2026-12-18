@@ -68,6 +68,7 @@ $native = @(foreach ($case in $NativeRegressionCases.Keys) {
     Assert-NativeRegressionVerdict $case $row
     $null = $row.Remove('recovery')
     $null = $row.Remove('attached_before_cleanup')
+    $null = $row.Remove('attached_before_recovery')
     $row
 })
 $soak = @(foreach ($profile in 'convert', 'many', 'resume', 'rollback', 'cancel') {
@@ -90,6 +91,7 @@ $soak = @(foreach ($profile in 'convert', 'many', 'resume', 'rollback', 'cancel'
         Assert-SeededSoakVerdict $row $profile
         $null = $row.Remove('recovery')
         $null = $row.Remove('attached_before_cleanup')
+        $null = $row.Remove('attached_before_recovery')
         $row
     }
 })

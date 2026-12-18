@@ -14,6 +14,71 @@ function Read-LabScript([string]$Path) {
 
 $boot = Read-LabScript 'Invoke-BootConversionAttempt.ps1'
 $running = Read-LabScript 'Invoke-RunningWindowsAttempt.ps1'
+
+# A log read denied by Windows must never turn into a measured zero.
+# Replay the actual remote query against a simulated control guest.
+& {
+    $start = (Get-Date).AddMinutes(-5)
+    function Invoke-Command {
+        [CmdletBinding()]param($Session, [scriptblock]$ScriptBlock)
+        if ($Session -ne 'test') { throw 'Unexpected guest' }
+        & $ScriptBlock
+    }
+    function Get-CimInstance {
+        [CmdletBinding()]param($ClassName)
+        if ($ClassName -ne 'Win32_OperatingSystem') { throw 'Wrong clock source' }
+        [pscustomobject]@{LastBootUpTime=$start}
+    }
+    function Get-ScheduledTask {
+        [CmdletBinding()]param($TaskPath,$TaskName)
+        if ($mode -eq 'no-task') { throw 'History denied' }
+        [pscustomobject]@{Name=$TaskName}
+    }
+    function Get-ScheduledTaskInfo {
+        [CmdletBinding()]param([Parameter(ValueFromPipeline)]$Task)
+        process { [pscustomobject]@{ LastRunTime=$start.AddSeconds(1) } }
+    }
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable,$ListLog)
+        if ($ListLog) { return [pscustomobject]@{IsEnabled=$mode -ne 'disabled'} }
+        if ($FilterHashtable.LogName -ne 'Microsoft-Windows-Storage-Storport/Operational' -or
+            $FilterHashtable.Id -ne 557 -or $FilterHashtable.StartTime -ne $start -or
+            $FilterHashtable.EndTime -lt $start) { throw 'Invalid event filter' }
+        if ($mode -eq 'empty') { Write-Error 'No events' -ErrorId NoMatchingEventsFound; return }
+        if ($mode -eq 'denied') { Write-Error 'Channel access denied' -ErrorId AccessDenied; return }
+        foreach ($n in 2,1) {
+            $event = [pscustomobject]@{ProviderName='Microsoft-Windows-Storage-Storport'; Id=557
+                RecordId=$n; TimeCreated=$start.AddSeconds($n)}
+            $event | Add-Member -MemberType ScriptMethod -Name ToXml -Value { "<Event>$($this.RecordId)</Event>" }
+            $event
+            if ($mode -eq 'partial') { throw 'Event read interrupted' }
+        }
+    }
+    foreach ($mode in 'events','empty','denied','disabled','partial','no-task') {
+        $window = Read-ControlDiskEvents test | ConvertFrom-Json
+        $fields = $window.summary
+        if ([datetimeoffset]$window.boot_utc -ne [datetimeoffset]$start -or $window.events -isnot [Collections.IList]) {
+            throw "Lost the control OS event window for $mode"
+        }
+        if ($mode -in 'denied','disabled','partial') {
+            if ($null -ne $fields.disk_io_over_30_seconds -or $fields.first -or $fields.last -or
+                !$fields.disk_io_error -or !$fields.maintenance_started -or
+                ($mode -eq 'partial' -and ($window.events.Count -ne 1 -or $window.events[0].xml -cne '<Event>2</Event>'))) {
+                throw "Incomplete log reported as measured or lost partial evidence for $mode"
+            }
+        } elseif ($mode -eq 'empty') {
+            if ($null -eq $fields.disk_io_over_30_seconds -or $fields.disk_io_over_30_seconds -ne 0 -or
+                $window.events.Count -or $fields.disk_io_error) { throw 'A successful empty query did not record zero' }
+        } elseif ($fields.disk_io_over_30_seconds -ne 2 -or $window.events.Count -ne 2 -or
+            $fields.first -ne $start.AddSeconds(1).ToString('HH:mm:ss') -or
+            $fields.last -ne $start.AddSeconds(2).ToString('HH:mm:ss') -or
+            $window.events[1].record -ne 1 -or $window.events[1].xml -cne '<Event>1</Event>' -or
+            [datetimeoffset]$window.events[0].time_utc -ne [datetimeoffset]$start.AddSeconds(2) -or
+            ($mode -eq 'no-task' -and (!$fields.maintenance_error -or $fields.maintenance_started))) {
+            throw "Incomplete event observation for $mode"
+        }
+    }
+}
 foreach ($scriptTree in $boot, $running) {
     $routes = @($scriptTree.FindAll({ param($n)
         $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-WindowsAcceptance'

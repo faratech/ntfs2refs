@@ -76,7 +76,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'guest/Test-ConvertedVolumeUse.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw "Invalid remount script on PowerShell $($PSVersionTable.PSVersion): $($parseErrors[0])" }
 foreach ($name in 'Assert-UseDisk','Assert-UsePartition','Sync-UseVolumes','Test-PlannedReFSRemoval',
-                  'Assert-UseImage','Set-UseDiskOffline') {
+                  'Assert-UseImage','Set-UseDiskOffline','Add-UseMountEvent') {
     $checks = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true))
     if ($checks.Count -ne 1) { throw "Expected one guest check for $name" }
     . ([scriptblock]::Create($checks[0].Extent.Text))
@@ -349,6 +349,90 @@ if ((Test-PlannedReFSRemoval $row 'V:' @()) -or (Test-PlannedReFSRemoval $row 'V
     try { $null = & $body } catch { $failed = $_.Exception.Message -like 'ReFS logged*' }
     if (!$failed -or $storageEvents.Count -ne 2 -or $storageEvents[0].planned_removal -or
         $storageEvents[0].xml -cne $accepted.Data) { throw 'Missing a fatal remount error' }
+    $accepted.Id = 50; $accepted.Level = 3; $accepted.ProviderName = 'ReFS'
+    $failed = $false
+    try { $null = & $body } catch { $failed = $_.Exception.Message -like 'ReFS logged*event 50*' }
+    if (!$failed) { throw 'Missed a delayed write failure at warning level' }
+}
+
+# Replay the actual guest step. The System log can be empty and the drive
+# healthy even though the mount event reports a dirty last shutdown.
+& {
+    $step = @($ast.FindAll({ param($n)
+        $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Step' -and
+            $n.CommandElements[1].Value -eq 'ReFS remount history'
+    }, $true))
+    if ($step.Count -ne 1) { throw 'Expected one guest remount observation' }
+    $body = $step[0].CommandElements[2].ScriptBlock.GetScriptBlock()
+    $drive = 'V:'; $started = $stamp.AddSeconds(-2).ToLocalTime()
+    $guid = [guid]::NewGuid()
+    $target = $cycle + @{round=1; disk=5; partition=4; guid=$guid.ToString('B'); volume_id="\\?\Volume{$guid}\"}
+    $template = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>' +
+        '<Data Name="VolumeName">V:</Data><Data Name="VolumeCorrelationId">' + $guid.ToString().ToUpperInvariant() +
+        '</Data><Data Name="LastShutdownWasDirty">false</Data></EventData></Event>'
+    $good = [pscustomobject]@{ ProviderName='Microsoft-Windows-ReFS'; Id=4; RecordId=685L
+        TimeCreated=$stamp.AddMilliseconds(100).ToLocalTime(); Data=$template }
+    $good | Add-Member -MemberType ScriptMethod -Name ToXml -Value { $this.Data }
+    function Start-Sleep([int]$Seconds) { if ($Seconds -ne 2) { throw 'Unexpected retry' } }
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable,$ListLog)
+        if ($ListLog) {
+            if ($ListLog -ne 'Microsoft-Windows-ReFS/Operational') { throw 'Unexpected channel' }
+            if ($case -eq 'absent') { Write-Error 'No log' -ErrorId NoMatchingLogsFound -ErrorAction Stop }
+            return [pscustomobject]@{IsEnabled=$case -ne 'disabled'}
+        }
+        if ($FilterHashtable.Id -ne 4 -or $FilterHashtable.LogName -ne $mountLog.channel -or
+            $FilterHashtable.StartTime -ne $started) { throw 'Incomplete remount filter' }
+        if ($case -eq 'denied') { throw 'Log read denied' }
+        if ($case -ne 'transient-only' -and ($case -ne 'late' -or $mountLog.reads)) { $good }
+        if ($extra) { $extra }
+    }
+    foreach ($case in 'clean','transient','unrelated','outside','other-provider','late','mbr','disabled','absent',
+            'dirty','dirty-first','transient-only','duplicate-id','duplicate-flag','bad-flag','no-flag','no-id','overlap','denied') {
+        $mountLog = [ordered]@{channel='Microsoft-Windows-ReFS/Operational'; status='incomplete'; reads=0}
+        $mountEvents = New-Object System.Collections.Generic.List[object]
+        $mounts = @($target.Clone())
+        $extra = $good.PSObject.Copy()
+        $extra.RecordId = 684L
+        $extra.Data = $template.Replace('false','true')
+        switch ($case) {
+            'clean' { $extra = $null }
+            'transient' { $extra.Data = $template; $extra.TimeCreated = $stamp.AddMilliseconds(-100) }
+            'unrelated' { $extra.Data = $extra.Data.Replace($guid.ToString().ToUpperInvariant(), [guid]::NewGuid().ToString()) }
+            'outside' { $extra.TimeCreated = $stamp.AddSeconds(2) }
+            'other-provider' { $extra.ProviderName = 'other' }
+            'late' { $extra = $null }
+            'mbr' { $mounts[0].guid = $null; $extra = $null }
+            'dirty-first' { $extra.TimeCreated = $stamp.AddMilliseconds(-100) }
+            'transient-only' { $extra.Data = $template; $extra.TimeCreated = $stamp.AddMilliseconds(-100) }
+            'duplicate-id' { $extra.Data = $template.Replace('</EventData>', '<Data Name="VolumeCorrelationId">x</Data></EventData>') }
+            'duplicate-flag' { $extra.Data = $template.Replace('</EventData>', '<Data Name="LastShutdownWasDirty">true</Data></EventData>') }
+            'bad-flag' { $extra.Data = $template.Replace('false','no') }
+            'no-flag' { $extra.Data = $template.Replace('LastShutdownWasDirty','unknown') }
+            'no-id' { $extra.Data = $template.Replace('VolumeCorrelationId','unknown') }
+            'overlap' { $mounts += $target.Clone() }
+        }
+        $reason = $null
+        try { $null = & $body } catch { $reason = $_.Exception.Message }
+        if ($case -in 'disabled','absent') {
+            if ($reason -notlike 'skipped:*' -or $mountLog.reads -or $mountLog.status -notin 'disabled','unavailable') {
+                throw "Misreported inactive channel for $case"
+            }
+        } elseif ($case -in 'clean','transient','unrelated','outside','other-provider','late','mbr') {
+            if ($reason -or $mountLog.status -ne 'checked' -or ($case -eq 'late' -and $mountLog.reads -ne 2) -or
+                ($case -eq 'unrelated' -and ($mountEvents.Count -ne 2 -or $mountEvents[1].target))) {
+                throw "Rejected or misclassified $case. $reason"
+            }
+        } elseif (!$reason -or $mountLog.status -notin 'failed','incomplete') {
+            throw "Missed remount problem for $case"
+        } elseif ($case -like 'dirty*') {
+            $saved = (@{mount_events=$mountEvents} | ConvertTo-Json -Depth 4 -Compress | ConvertFrom-Json).mount_events
+            if ($reason -notlike '*record 684*disk 5 partition 4*LastShutdownWasDirty=true*' -or $saved.Count -ne 2 -or
+                !$saved[1].dirty -or !$saved[1].target -or $saved[1].round -ne 1 -or $saved[1].xml -cne $extra.Data) {
+                throw "Lost dirty remount evidence. $reason"
+            }
+        }
+    }
 }
 # Intercept all volume calls. A flush must reach only the validated
 # writable volumes, with no attempts on the protected sibling or boot disk.
@@ -419,6 +503,98 @@ foreach ($invalidLock in $false, 'true', $null) {
 }
 $postUse.locked_and_dismounted = $true
 Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
+
+# A disk number and an empty partition GUID cannot establish MBR ownership.
+# Exercise both guest checks with synthetic devices, then check the receipt.
+& {
+    $definition = @((Get-Command Invoke-AcceptanceDetach).ScriptBlock.Ast.FindAll({
+        param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AcceptanceDisk'
+    }, $true))
+    if ($definition.Count -ne 1) { throw 'Missing guest disk identity check' }
+    . ([scriptblock]::Create($definition[0].Extent.Text))
+    $file = @{FullName=$postUse.image}
+    $diskNumber = 5
+    $mbr = @{style='mbr'; id='original'; disk=5; signature=1234; volume='target'; partition=1
+        offset=1MB; bytes=2GB; beside=$null}
+    $expected = @{Number=5; UniqueId='original'; Signature=1234; PartitionStyle='MBR'; IsSystem=$false
+        IsBoot=$false; IsReadOnly=$false; BusType='File Backed Virtual'}
+    function Get-DiskImage($ImagePath) { @{Attached=$true} }
+    function Get-Disk { $current }
+    $current = $expected
+    $null = Get-AcceptanceDisk
+    foreach ($change in @(@{UniqueId='changed'},@{Number=4},@{Signature=4321},@{PartitionStyle='GPT'},
+            @{IsBoot=$true},@{IsSystem=$true},@{IsReadOnly=$true},@{BusType='SAS'})) {
+        $current=$expected.Clone()
+        foreach ($key in $change.Keys) { $current[$key]=$change[$key] }
+        $rejected=$false
+        try { $null=Get-AcceptanceDisk } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted MBR disk change $($change.Keys)" }
+    }
+    $target = @{DiskNumber=5; PartitionNumber=1; Offset=1MB; Size=2GB; MbrType=7; DriveLetter='V'
+        IsSystem=$false; IsBoot=$false; IsReadOnly=$false}
+    $v = @{UniqueId='target'}
+    Assert-MbrFixturePartition $target $v $mbr 'V' $file $diskNumber
+    foreach ($change in @(@{DiskNumber=6},@{PartitionNumber=2},@{Offset=2MB},@{Size=3GB},@{MbrType=6},
+            @{IsSystem=$true},@{IsBoot=$true},@{IsReadOnly=$true},@{DriveLetter='W'})) {
+        $wrong=$target.Clone()
+        foreach ($key in $change.Keys) { $wrong[$key]=$change[$key] }
+        $rejected=$false
+        try { Assert-MbrFixturePartition $wrong $v $mbr 'V' $file $diskNumber } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted MBR partition change $($change.Keys)" }
+    }
+    $record = $postUse.Clone()
+    $record.partition=1; $record.disk_id='original'; $record.signature=1234
+    $record.partition_offset=1MB; $record.partition_bytes=2GB
+    Assert-AcceptanceDetach $record example ([guid]::Empty) 5 -AfterUse -MbrBinding $mbr
+    foreach ($change in @(@{partition=2},@{signature=4321},@{disk_id='changed'},@{partition_bytes=3GB},
+            @{partition_offset=2MB},@{locked_and_dismounted=$false},@{offline_volumes=@('foreign')})) {
+        $bad=$record.Clone()
+        foreach ($key in $change.Keys) { $bad[$key]=$change[$key] }
+        $rejected=$false
+        try { Assert-AcceptanceDetach $bad example ([guid]::Empty) 5 -MbrBinding $mbr } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted MBR receipt change $($change.Keys)" }
+    }
+    $mbr.beside=@{volume='second'}
+    $record.filesystem='NTFS'
+    $record.offline_volumes=@('target','second')
+    Assert-AcceptanceDetach $record example ([guid]::Empty) 5 NTFS -MbrBinding $mbr
+    $record.offline_volumes=@('target','wrong')
+    $rejected=$false
+    try { Assert-AcceptanceDetach $record example ([guid]::Empty) 5 NTFS -MbrBinding $mbr } catch { $rejected=$true }
+    if (!$rejected) { throw 'Accepted a changed MBR neighbor' }
+}
+
+# Both writable baseline volumes must be locked when the offline request
+# is sent. A failure to lock W: must release V: without offlining the disk.
+& {
+    $state = @{ calls=@(); fail=$false }
+    function Get-MbrBaselineVolumes($binding, $image) {
+        foreach ($letter in 'V','W') { @{disk=$binding; partition=$letter; volume=$letter} }
+    }
+    function Write-VolumeCache { [CmdletBinding()]param($InputObject) $state.calls += "flush $InputObject" }
+    function Open-UseVolumeLock($disk,$part,$volume,[switch]$MbrNtfs) {
+        if (!$MbrNtfs -or $part -ne $volume) { throw 'Unexpected lock request' }
+        if ($state.fail -and $part -eq 'W') { throw 'busy NTFS neighbor' }
+        $state.calls += "lock $part"
+        $handle = [pscustomobject]@{ IsInvalid=$false; IsClosed=$false; letter=$part }
+        $handle | Add-Member ScriptMethod Dispose { $state.calls += "close $($this.letter)" }
+        $handle
+    }
+    function Set-Disk {
+        [CmdletBinding()]param($InputObject,$IsOffline)
+        if (!$IsOffline -or $InputObject.disk -ne 5) { throw 'Unexpected offline request' }
+        $state.calls += 'offline'
+    }
+    Set-MbrBaselineOffline @{disk=5} 'test'
+    if (($state.calls -join ',') -ne 'flush V,flush W,lock V,lock W,offline,close V,close W') {
+        throw "Lost an NTFS baseline lock. $($state.calls)"
+    }
+    $state.fail=$true; $state.calls=@(); $stopped=$false
+    try { Set-MbrBaselineOffline @{disk=5} 'test' } catch { $stopped=$_.Exception.Message -like '*busy NTFS neighbor*' }
+    if (!$stopped -or ($state.calls -join ',') -ne 'flush V,flush W,lock V,close V') {
+        throw "Proceeded with an unlocked NTFS neighbor. $($state.calls)"
+    }
+}
 $small = $ok.Clone()
 $small.image = 'S:\datalab\example.vhd'
 Assert-AcceptanceDetach $small example $partition 5 -Container vhd
@@ -428,6 +604,12 @@ if (!$wrong) { throw 'A VHD detach was accepted for a VHDX fixture' }
 $rollback = $ok.Clone()
 $rollback.filesystem = 'NTFS'
 Assert-AcceptanceDetach $rollback example $partition 5 NTFS
+$cancelWarning = $rollback.Clone()
+$cancelWarning.events = @(@{provider='disk'; id=51; level=3; xml='<Event/>'})
+$rejected = $false
+try { Assert-AcceptanceDetach $cancelWarning example $partition 5 NTFS }
+catch { $rejected = $_.Exception.Message -like '*disk event 51*' }
+if (!$rejected) { throw 'Accepted a Disk 51 warning while removing a returned NTFS volume' }
 $peers = @{ w=[guid]::NewGuid(); x=[guid]::NewGuid() }
 $shared = $ok.Clone()
 $shared.siblings = $peers.Clone()
@@ -546,7 +728,8 @@ foreach ($change in @(
         }
     }
     foreach ($fault in 'clean','early','late','denied','crash','missing-start','rolled','cleared','file','scratch','system',
-            'still-attached','same-boot','wrong-xml','unplanned','lost-lock','before-restart') {
+            'still-attached','same-boot','wrong-xml','unplanned','lost-lock','before-restart','query-denied',
+            'wrong-error','no-proof','other-file','other-path','other-volume','busy','provider','remounted') {
         $state.pass=0; $state.test=$fault
         $log = Read-FixtureRestartLog synthetic $anchor
         if ($fault -eq 'denied' -and ($log.reads -ne 1 -or $log.events.Count -ne 2 -or !$log.failure)) {
@@ -555,6 +738,8 @@ foreach ($change in @(
         $before = @{ system='os'; scratch='storage'; file_id=('a' * 32); boot=$now.AddMinutes(-5); attached=$true }
         $after = $before.Clone()
         $after.boot=$now; $after.attached=$false
+        $after.release = @{ attached=$false; file_id=$before.file_id; scratch=$before.scratch; image=$postUse.image
+            provider_empty=$true; exclusive_read=$true; query_error=$null }
         $cycle = @{ record=142; id=135; provider='Microsoft-Windows-ReFS'; planned_removal=$true; xml='<Event>142</Event>' }
         $receipt = $postUse.Clone()
         $receipt.verified_detached=$false; $receipt.device_absent=$false; $receipt.awaiting_restart=$true; $receipt.disk_id='device'
@@ -568,6 +753,15 @@ foreach ($change in @(
             'wrong-xml' { $cycle.xml='<Event>141</Event>' }
             'unplanned' { $cycle.planned_removal=$false }
             'lost-lock' { $receipt.locked_and_dismounted=$false }
+            'query-denied' { $after.release.query_error='HRESULT 0x80070005,Get-DiskImage Access is denied.' }
+            'wrong-error' { $after.release.query_error='HRESULT 0x80070002,Get-DiskImage File missing' }
+            'no-proof' { $after.release=$null }
+            'other-file' { $after.release.file_id='c' * 32 }
+            'other-path' { $after.release.image='S:\datalab\other.vhdx' }
+            'other-volume' { $after.release.scratch='other' }
+            'busy' { $after.release.exclusive_read=$false }
+            'provider' { $after.release.provider_empty='true' }
+            'remounted' { $after.release.attached=$true }
         }
         $reason = $null
         try {
@@ -575,7 +769,7 @@ foreach ($change in @(
             if ($fault -ne 'before-restart') { Confirm-FixtureRestart $receipt @{storage_events=@($cycle)} }
             Assert-AcceptanceDetach $receipt example $partition 5 -AfterUse
         } catch { $reason=$_.Exception.Message }
-        if ($fault -eq 'clean') {
+        if ($fault -in 'clean','query-denied') {
             if ($reason -or $state.pass -ne 2 -or $receipt.events.Count -or $log.events.Count -ne 1) {
                 throw "Clean restart was rejected or lost evidence. $reason"
             }

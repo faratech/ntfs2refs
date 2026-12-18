@@ -609,6 +609,9 @@ function Invoke-UseTest([string]$Root) {
     Set-Content -LiteralPath (Join-Path $records 'acceptance.json') -Value ($useJson | Select-Object -Last 1) -Encoding UTF8
     $verdict.acceptance = $use
     if ($use.passed -isnot [bool]) { throw "Missing use verdict for $Name" }
+    if ($use.passed -and !(Test-FixtureMountObservation $use)) {
+        throw "Missing or inconsistent ReFS remount evidence for V: in $Name. See acceptance.json."
+    }
     if ($image -and $use.passed -and ($use.mounts.Count -ne 5 -or @($use.mounts | Where-Object {
         $_.locked_and_dismounted -isnot [bool] -or !$_.locked_and_dismounted
     }).Count)) {
@@ -617,7 +620,7 @@ function Invoke-UseTest([string]$Root) {
     # Keep the actual mount sequence and failure codes alongside the
     # step verdicts before a reboot or cleanup can remove the evidence.
     # Only guest timestamps define the use window.
-    if ($Siblings -or !$use.passed) {
+    if ($Siblings -or $IntegrityRecords -or !$use.passed) {
         $window = Invoke-Command -Session $session -ArgumentList $use.started_utc -ScriptBlock {
             param($since)
             $start = ([datetimeoffset]$since).LocalDateTime
@@ -1080,6 +1083,7 @@ try {
         # PowerShell Direct. Send explicit nulls for the unused identity.
         $partitionGuid = $null
         $signature = $null
+        $mbrIdentity = $null
         if ($style -eq 'gpt') {
             $parsed = [guid]::Empty
             if (![guid]::TryParse([string]$partition.Guid, [ref]$parsed) -or $parsed -eq [guid]::Empty) {
@@ -1088,11 +1092,20 @@ try {
             $partitionGuid = $partition.Guid
         } elseif ($style -eq 'mbr' -and $source.Signature) {
             $signature = $source.Signature
+            $mbrIdentity = @{ volume=($partition | Get-Volume -ErrorAction Stop).UniqueId; beside=$null }
+            if ($mbrBeside) {
+                $other = Get-Partition -DriveLetter W -ErrorAction Stop
+                if ($other.DiskNumber -ne $source.Number -or $other.PartitionNumber -eq $partition.PartitionNumber) {
+                    throw "Cannot identify W: beside the MBR fixture $name on disk $($source.Number)"
+                }
+                $mbrIdentity.beside = @{ partition=$other.PartitionNumber; offset=$other.Offset; bytes=$other.Size
+                    volume=($other | Get-Volume -ErrorAction Stop).UniqueId }
+            }
         } else {
             throw "Missing MBR signature for V:\ disk $($source.Number) partition $($partition.PartitionNumber) before listing"
         }
         [pscustomobject]@{ diskpart = $diskpart; format = $format; ntfsinfo = $ntfs; disk = $partition.DiskNumber; partition = $partition.PartitionNumber
-            disk_id = $source.UniqueId; disk_signature = $signature
+            disk_id = $source.UniqueId; disk_signature = $signature; mbr_identity = $mbrIdentity
             sibling_ids = $peers
             partition_guid = $partitionGuid
             bytes = $partition.Size; offset = $partition.Offset; logical_sector = $source.LogicalSectorSize
@@ -1109,6 +1122,10 @@ try {
     $captureBinding = @{ disk=$made.disk; id=$made.disk_id; partition=$made.partition; style=$style; signature=$made.disk_signature
         guid=$made.partition_guid; offset=$made.offset; bytes=$made.bytes
         sibling=$(if ($Siblings) { [string]$made.sibling_ids.w } else { '' }) }
+    if ($SourceMbr) {
+        $captureBinding.volume = $made.mbr_identity.volume
+        $captureBinding.beside = $made.mbr_identity.beside
+    }
     $fixturePeers = $null
     if ($Siblings) {
         $fixturePeers = $made.sibling_ids
@@ -1322,8 +1339,17 @@ public static class N2RLabNamedStreams {
         }
     }
     $listingState = Get-Content -LiteralPath "$PSScriptRoot/guest/Get-FixtureListingState.ps1" -Raw
+    $mbrSetup = $null
+    if ($SourceMbr -and !$hostDisk) {
+        $mbrSetup = @{ image="S:\datalab\$Name.$container"
+            locks=(Get-Content -LiteralPath "$PSScriptRoot\guest\UseVolumeLock.ps1" -Raw -ErrorAction Stop) }
+    }
     $captureBaseline = {
-        param($root, $unlock, $junctions, $listingState, $previous, $output, $binding)
+        param($root, $unlock, $junctions, $listingState, $previous, $output, $binding, $mbrSetup)
+        if ($mbrSetup) {
+            . ([scriptblock]::Create($mbrSetup.locks))
+            $began = Get-Date
+        }
         $state = $null
         $decide = [scriptblock]::Create($listingState)
         $unlock = [scriptblock]::Create($unlock)
@@ -1404,7 +1430,7 @@ public static class N2RLabNamedStreams {
             $clock = [Diagnostics.Stopwatch]::StartNew()
             do {
                 $present = @(& $letters)
-                if ('V:\' -notin $present -and (!$binding.sibling -or
+                if ('V:\' -notin $present -and (!$binding['beside'] -or 'W:\' -notin $present) -and (!$binding.sibling -or
                     ('W:\' -notin $present -and 'X:\' -notin $present))) { return }
                 Start-Sleep -Milliseconds 100
             } while ($clock.Elapsed.TotalSeconds -lt 60)
@@ -1424,7 +1450,8 @@ public static class N2RLabNamedStreams {
                 Write-VolumeCache -InputObject ($w | Get-Volume -ErrorAction Stop) -ErrorAction Stop
                 Write-VolumeCache -InputObject ($part | Get-Volume -ErrorAction Stop) -ErrorAction Stop
             }
-            Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop
+            if ($mbrSetup) { Set-MbrBaselineOffline $binding $mbrSetup.image }
+            else { Set-Disk -InputObject $disk -IsOffline $true -ErrorAction Stop }
             $held = Get-BaselineDisk
             if (!$held.IsOffline) { throw "Baseline disk $($binding.disk) did not go offline" }
             try { Wait-BaselineDeparture { [IO.Directory]::GetLogicalDrives() } }
@@ -1435,9 +1462,14 @@ public static class N2RLabNamedStreams {
             }
         }
         & $mountAfresh; $remount = (Get-Date).AddSeconds(20)
+        $cycles = 1; $returns = 0
         do {
             Start-Sleep -Seconds 2
             Wait-BaselineRoot { $null = [IO.File]::GetAttributes('V:\') }
+            if ($mbrSetup -and $returns -lt $cycles) {
+                $null = Get-MbrBaselineVolumes $binding $mbrSetup.image
+                $returns++
+            }
             $text = & "$root\lab-volume-manifest.exe" capture --root 'V:\' --output "$root\$output" 2>&1
             $code = $LASTEXITCODE
             $captures++
@@ -1449,21 +1481,51 @@ public static class N2RLabNamedStreams {
             $previous = $state.current
             if ($state.action -eq 'remount') {
                 & $mountAfresh
+                $cycles++
                 $remount = (Get-Date).AddSeconds(20)
                 $previous = $null
             }
             # A remount always has a new capture, even if it took us past
             # the deadline. Never use the listing taken before a remount.
         } while ($true)
-        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer
+        $observation = $null
+        if ($mbrSetup) {
+            $end = Get-Date
+            try {
+                $warnings = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=50,51,137,140; StartTime=$began; EndTime=$end} -ErrorAction Stop |
+                    Where-Object { $_.ProviderName -match '^(Microsoft-Windows-)?(Ntfs|disk)$' } | ForEach-Object {
+                        @{ id=$_.Id; provider=$_.ProviderName; record=$_.RecordId; xml=$_.ToXml()
+                            time_utc=$_.TimeCreated.ToUniversalTime().ToString('o') }
+                    })
+            } catch {
+                if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+                $warnings = @()
+            }
+            $observation = @{ started_utc=$began.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
+                cycles=$cycles; returns=$returns; events=$warnings; image=$mbrSetup.image }
+        }
+        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer; storage=$observation
             captures = $captures; missing = $state.missing; current = $state.current }
+    }
+    function Read-FixtureBaseline($UnlockScript, [bool]$Junctions, $Previous, $OutputFile, $Phase) {
+        try {
+            $result = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $UnlockScript, $Junctions, $listingState, $Previous, $OutputFile, $captureBinding, $mbrSetup -ErrorAction Stop
+            if ($mbrSetup) { Assert-MbrBaselineObservation $result.storage $mbrSetup.image $records $Phase }
+            $result
+        } catch {
+            if ($mbrSetup) {
+                $script:KeepVolume = $true
+                $verdict.outcome = 'mbr-baseline-unverified'
+            }
+            throw
+        }
     }
     # A whole listing of a large fixture may take longer than the entire
     # wait for Windows files. Initialize those on the small volume first.
     # Only the full capture after adding all features is used for comparison.
     $previousWindowsFiles = ''
     if ($manyFiles -or 'bigfile' -in $wanted -or 'large-sparse' -in $wanted -or 'full' -in $wanted) {
-        $initial = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, ' ', $false, $listingState, '', 'fixture-initial.jsonl', $captureBinding -ErrorAction Stop
+        $initial = Read-FixtureBaseline ' ' $false '' 'fixture-initial.jsonl' 'initial'
         if ($initial.exit -ne 0) { throw "listing the NTFS fixture before population failed (exit $($initial.exit)): $($initial.text)" }
         if ($initial.settled) { $previousWindowsFiles = $initial.current }
         $verdict.source.windows_files_initialized = $initial.settled
@@ -1520,7 +1582,7 @@ public static class N2RLabNamedStreams {
         # the one below); a volume in use is unlocked, so the lab unlocks it.
         $unlock = 'if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) { $b = Get-BitLockerVolume -MountPoint "V:" -ErrorAction SilentlyContinue; if ($b -and "$($b.LockStatus)" -eq "Locked") { $null = Unlock-BitLocker -MountPoint "V:" -Password (ConvertTo-SecureString "Lab-volume-password-2026" -AsPlainText -Force) } }'
         if ($NativeRefsControl) { $unlock = ' ' }
-        $listed = Invoke-Command -Session $session -ScriptBlock $captureBaseline -ArgumentList $guestRoot, $unlock, ([bool]($wanted -contains 'links')), $listingState, $previousWindowsFiles, 'manifest-before.jsonl', $captureBinding -ErrorAction Stop
+        $listed = Read-FixtureBaseline $unlock ($wanted -contains 'links') $previousWindowsFiles 'manifest-before.jsonl' 'before'
         if ($listed.exit -ne 0) { throw "listing before the run failed (exit $($listed.exit)): $($listed.text)" }
         Copy-Item -FromSession $session -LiteralPath "$guestRoot\manifest-before.jsonl" -Destination $records
         $sourceListingSummary = $listed.text
@@ -3870,24 +3932,46 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             }
         }
         # A successful conversion or recovery ends with the disk attached.
-        # On a guest GPT disk close the tested partition and keep the
+        # On a guest image close the tested partition and keep the
         # detach evidence before allowing deletion. The integrity gate
         # already verified its own detach after reboot.
+        $restartRelease = $null
         $afterUse = ($Acceptance -or $NativeRefsControl) -and $verdict.outcome -in 'converted', 'resumed', 'control-passed' -and
             $verdict['acceptance'].passed
         $afterConversion = $verdict.outcome -eq 'converted' -and $verdict['manifest'].result -eq 'identical'
         $afterRecovery = ($verdict['interrupted_at'] -or $Review) -and $verdict.outcome -in 'resumed', 'rolled-back' -and
             $verdict['manifest'].result -eq 'identical'
-        $afterSiblings = $Siblings -and $verdict.outcome -in 'converted','resumed','rolled-back','control-passed' -and
+        # A VM power cut has a separate proof that needs the NTFS source
+        # mounted while Windows checks the abandoned shadow.
+        $afterCancellation = $StopDuringPreparation -and !$PowerOffDuringPreparation -and
+            $verdict.outcome -in 'preparation-cancelled','restart-refused-then-cancelled'
+        $afterSiblings = $Siblings -and ($afterCancellation -or $verdict.outcome -in 'converted','resumed','rolled-back','control-passed') -and
             $verdict['siblings'].kept -and ($NativeRefsControl -or $verdict['manifest'].result -eq 'identical')
-        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and !$SourceMbr -and
-            !$WorkingMbr -and ($afterConversion -or $afterUse -or $afterRecovery -or $afterSiblings)) {
+        if (!$KeepVolume -and !$IntegrityRecords -and !$hostDisk -and (!$WorkingMbr -or $SourceMbr) -and
+            ($afterConversion -or $afterUse -or $afterRecovery -or $afterCancellation -or $afterSiblings)) {
             try {
                 . "$PSScriptRoot\AcceptanceDetach.ps1"
-                $fs = if ($verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
+                $fs = if ($afterCancellation -or $verdict.outcome -eq 'rolled-back') { 'NTFS' } else { 'ReFS' }
                 if ($Siblings -and (!$fixturePeers -or !$afterSiblings)) { throw 'Unverified siblings before detach' }
+                $guard = @{}
+                $detachPartition = $fixturePartition
+                if ($SourceMbr) {
+                    if (!$captureBinding -or !$captureBinding.volume -or [bool]$captureBinding.beside -ne [bool]$MbrBeside) {
+                        throw "Missing MBR volume identity before removing $Name on disk $sourceDisk"
+                    }
+                    $guard.MbrBinding = $captureBinding
+                    $detachPartition = [guid]::Empty
+                }
+                if ($afterCancellation) {
+                    Assert-CancelledFixtureReturn $verdict
+                    if (!$Siblings -and !$SourceMbr -and $container -eq 'vhdx') {
+                        # Use the same bound NTFS lock as before an image copy.
+                        if (!$captureBinding -or !$captureBinding.id) { throw "Missing NTFS binding for $Name" }
+                        $guard.NtfsSnapshot = $captureBinding
+                    }
+                }
                 $restart = $RestartForDetach -and $afterUse
-                $record = Invoke-AcceptanceDetach $session $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart
+                $record = Invoke-AcceptanceDetach $session $Name $detachPartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -LeaveOffline:$restart @guard
                 try {
                     if ($restart) {
                         $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $records 'acceptance-offline.json') -Encoding utf8
@@ -3911,12 +3995,22 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 } finally {
                     $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $records 'acceptance-detach.json') -Encoding utf8
                 }
-                Assert-AcceptanceDetach $record $Name $fixturePartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse
+                Assert-AcceptanceDetach $record $Name $detachPartition $sourceDisk $fs $fixturePeers $container -AfterUse:$afterUse -MbrBinding $guard['MbrBinding']
+                if ($guard['NtfsSnapshot'] -and ($record.locked_and_dismounted -isnot [bool] -or
+                    !$record.locked_and_dismounted -or !$record.snapshot_file_id -or $record.disk_id -cne $captureBinding.id)) {
+                    throw "Missing NTFS lock or disk identity while detaching $Name on disk $sourceDisk"
+                }
                 $integrityDetached = $true
                 $verdict.acceptance_detach = @{ verified = $true; disk = $record.disk; partition = $record.partition
                     filesystem = $record.filesystem; detach_ms = $record.detach_ms; events = $record.events.Count }
                 if ($restart) {
+                    $restartRelease = @{ image=$record.image; disk=$record.disk; id=$record.disk_id
+                        file_id=$before.file_id; scratch=$before.scratch
+                        check=(Get-Content -Raw -LiteralPath "$PSScriptRoot\guest\Confirm-RestartImage.ps1" -ErrorAction Stop) }
                     $verdict.acceptance_detach.guest_restart_ms = $record.restart.elapsed_ms
+                    if ($record.restart.after.release.query_error) {
+                        Say "Verified the held image and empty provider list after $($record.restart.after.release.query_error)"
+                    }
                     Say "Verified removal of $Name after guest restart. Storage events saved in acceptance-detach.json."
                 } else { Say "verified detach of $Name in $($record.detach_ms) ms. Storage events saved in acceptance-detach.json." }
             } catch {
@@ -3926,8 +4020,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 Say "fixture detach failed, keeping the backing file: $_"
             }
         }
-        # A second problem during detach must not suppress a delayed 131
-        # or 134. Preserve the original failure alongside this window.
+        # A second problem during detach must not suppress a delayed
+        # 50, 131 or 134. Preserve the original failure alongside this window.
         if ($ordinaryUse -and $verdict['acceptance']) {
             $useSucceeded = $verdict.outcome -in 'converted','resumed','control-passed'
             try {
@@ -3964,8 +4058,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $cancelled = if ($PowerOffDuringPreparation -and $guestContainer -eq 'vhdx' -and !$WorkingMbr -and !$SourceMbr) {
                 Get-CancelledFixtureShadow $verdict $privateScratch $fixturePartition
             }
-            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled -ErrorAction Stop -ScriptBlock {
-                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled)
+            $cleanupEvidence = Invoke-Command -Session $session -ArgumentList $Name, $privateScratch, $integrityDetached, $guestContainer, ([bool]$WorkingMbr), $cancelled, $afterCancellation, $restartRelease -ErrorAction Stop -ScriptBlock {
+                param($name, $privateScratch, $integrityDetached, $container, $workingMbr, $cancelled, $afterCancellation, $restartRelease)
                 if (Get-CimInstance Win32_Process -Filter "Name = 'ntfs2refs.exe'" -ErrorAction Stop) {
                     throw "A converter is running. Refusing to clean up $name."
                 }
@@ -3993,6 +4087,15 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     if ((Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                         throw "Redirected fixture image $file"
                     }
+                    if ($alreadyDetached -and $restartRelease) {
+                        if ($file -ine $restartRelease.image) { throw "Unexpected restart fixture $file" }
+                        # No detach retry. Recheck the original file, provider
+                        # and disk inventory immediately before removal.
+                        $final = & ([scriptblock]::Create($restartRelease.check)) $file $restartRelease.file_id $restartRelease.scratch $restartRelease.disk $restartRelease.id
+                        if (!$final -or !$final.exclusive_read -or !$final.provider_empty -or $final.attached -or
+                            $final.file_id -ine $restartRelease.file_id) { throw "Incomplete final restart check for $file" }
+                        return $final
+                    }
                     $phase = 'querying the attachment'
                     try {
                         if ((Get-DiskImage -ImagePath $file -ErrorAction Stop).Attached) {
@@ -4018,6 +4121,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                         (Get-Item -LiteralPath 'S:\datalab' -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
                         throw "Unexpected fixture image path $file"
                     }
+                    if ($restartRelease -and $alreadyDetached -and !(Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {
+                        throw "Missing restart fixture $file before cleanup"
+                    }
                     if (Test-Path -LiteralPath $file) {
                         Close-DataFixtureFile $file $alreadyDetached
                         Remove-Item -LiteralPath $file -Force -ErrorAction Stop
@@ -4034,7 +4140,9 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                         throw "Unexpected private scratch cleanup directory $privateScratch"
                     }
                     foreach ($image in @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse -Filter '*.vhdx' -ErrorAction Stop)) {
-                        Close-DataFixtureFile $image.FullName $false
+                        # Cancellation itself must have detached its shadow.
+                        # Never conceal a failed guarded detach by forcing it here.
+                        Close-DataFixtureFile $image.FullName $afterCancellation
                     }
                     Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop
                     if (Test-Path -LiteralPath $privateScratch) { throw "Working files remain in $privateScratch" }
@@ -4042,7 +4150,12 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 if ($container -in 'vhdx','vhd') { Remove-DataFixtureFile "$name.$container" $integrityDetached }
                 if ($workingMbr) { Remove-DataFixtureFile "$name-work.vhdx" $false }
             }
-            if ($cleanupEvidence) {
+            if ($restartRelease) {
+                if (!$cleanupEvidence -or !$cleanupEvidence.exclusive_read -or !$cleanupEvidence.provider_empty) {
+                    throw "No final attachment check recorded for $($restartRelease.image)"
+                }
+                $verdict.acceptance_detach.final_release = $cleanupEvidence
+            } elseif ($cleanupEvidence) {
                 $verdict.cancelled_shadow_detach = $cleanupEvidence | Select-Object image,query_error,exclusive_read,only_attached_image,disk,partition
                 Say "$($cleanupEvidence.query_error) Verified the cancelled working image by exclusive read and disk inventory."
             }

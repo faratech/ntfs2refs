@@ -3711,6 +3711,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             }
             return error;
         };
+        // If retirement failed before dismount, a retry must still
+        // verify and freeze this same working volume before detach.
+        let binding = staged.binding().clone();
         let retirement = staged.retire_unpublished();
         remove_plain_copies(run);
         if let Some(note) = crate::drive_plain_prefreeze::note(run) {
@@ -3733,7 +3736,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
         let detached = match shadow.try_exists() {
             Ok(false) => Ok(false),
-            _ => n2r_win32::managed_shadow::detach_left_behind(&shadow),
+            _ => n2r_win32::managed_shadow::detach_unpublished(&shadow, &binding),
         };
         match detached {
             Ok(_) => {
@@ -3765,7 +3768,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         if !matches!(shadow.try_exists(), Ok(true)) {
             return error;
         }
-        match n2r_win32::managed_shadow::detach_left_behind(shadow) {
+        match n2r_win32::managed_shadow::detach_abandoned(shadow) {
             Ok(true) => {
                 eprintln!(
                     "The run stopped before it recorded anything to recover from. Windows had attached its working volume {}; it was detached, and nothing in {} is needed any more.",

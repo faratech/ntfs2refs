@@ -318,7 +318,7 @@ Step 'mount again' {
         # Finish pending writes before requesting removal. Errors during
         # this flush precede the deliberate offline window and stay fatal.
         Sync-UseVolumes $currentPart $volume $WritableSiblingGuid $round
-        $transition = [ordered]@{ round=$round; disk=$number; partition=$part.PartitionNumber; guid=$part.Guid
+        $transition = [ordered]@{ round=$round; disk=$number; partition=$part.PartitionNumber; guid=$part.Guid; volume_id=$volume.UniqueId
             flushed_utc=[datetime]::UtcNow.ToString('o'); flushed_sibling=$WritableSiblingGuid
             locked_and_dismounted=$false; started_utc=$null; offline_utc=$null; online_utc=$null }
         $mounts.Add($transition)
@@ -363,7 +363,7 @@ $storageEvents = New-Object System.Collections.Generic.List[object]
 Step 'ReFS events' {
     try {
         $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $started } -ErrorAction Stop |
-            Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk' -and ($_.Level -le 3 -or $_.Id -in 131, 134, 135) })
+            Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk' -and ($_.Level -le 3 -or $_.Id -in 50, 131, 134, 135) })
     } catch {
         if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
         $events = @()
@@ -379,13 +379,105 @@ Step 'ReFS events' {
         })
         if ($planned) { $event }
     })
-    $serious = @($events | Where-Object { $_.ProviderName -match 'ReFS' -and ($_.Level -le 2 -or $_.Id -in 131, 134, 135) -and $_ -notin $offline })
+    $serious = @($events | Where-Object { $_.ProviderName -match 'ReFS' -and ($_.Level -le 2 -or $_.Id -in 50, 131, 134, 135) -and $_ -notin $offline })
     if ($serious) {
         $first = $serious[0]
         throw "ReFS logged $($serious.Count) error(s) during use of $drive, event $($first.Id) at $($first.TimeCreated.ToUniversalTime().ToString('o')). $($first.Message)"
     }
     "no ReFS error; $($offline.Count) of event 135 from taking the disk offline; $($events.Count - $offline.Count) other storage warning(s) or error(s)"
 }
+
+# Event 4 is informational even when ReFS recovered a dirty volume.
+# Windows can mount it twice in one cycle, once before the disk is
+# observed offline. Judge every matching record, including that first one.
+function Add-UseMountEvent($record, $drive, $mounts, $saved, $pending) {
+    if ($record.ProviderName -ine 'Microsoft-Windows-ReFS' -or $record.Id -ne 4) { return }
+    $when = $record.TimeCreated.ToUniversalTime()
+    $during = @(foreach ($m in $mounts) {
+        if ($m.started_utc -and $m.online_utc -and $when -ge ([datetimeoffset]$m.started_utc).UtcDateTime -and
+            $when -le ([datetimeoffset]$m.online_utc).UtcDateTime) { $m }
+    })
+    if (!$during.Count) { return }
+    $event = [ordered]@{ provider=$record.ProviderName; id=$record.Id; record=$record.RecordId
+        time_utc=$when.ToString('o'); round=$null; target=$null; dirty=$null; xml=$record.ToXml() }
+    $saved.Add($event)
+    $at = "ReFS Operational event 4 record $($event.record) at $($event.time_utc) during remount of $drive"
+    if ($during.Count -ne 1) { throw "$at falls in overlapping remounts" }
+    $cycle = $during[0]
+    $event.round = $cycle.round
+    $at += " (round $($cycle.round), disk $($cycle.disk) partition $($cycle.partition))"
+    $target = [guid]::Empty
+    # For MBR there is no GPT partition GUID. Use the volume GUID whose
+    # identity was checked both before and after taking the disk offline.
+    if (!$cycle.guid -or [guid]$cycle.guid -eq [guid]::Empty) {
+        if ($cycle.volume_id -notmatch '^\\\\\?\\Volume\{([0-9a-f-]{36})\}\\?$' -or
+            ![guid]::TryParse($Matches[1], [ref]$target) -or $target -eq [guid]::Empty) {
+            throw "$at has no verified target volume ID"
+        }
+    } else { $target = [guid]$cycle.guid }
+    try { $fields = ([xml]$event.xml).Event.EventData.Data }
+    catch { throw "$at has unreadable event XML. $($_.Exception.Message)" }
+    $ids = @($fields | Where-Object { $_.GetAttribute('Name') -ceq 'VolumeCorrelationId' })
+    $id = [guid]::Empty
+    if ($ids.Count -ne 1 -or ![guid]::TryParse($ids[0].InnerText, [ref]$id) -or $id -eq [guid]::Empty) {
+        throw "$at has no unambiguous VolumeCorrelationId"
+    }
+    $event.target = $id -eq $target
+    if (!$event.target) { return }
+    $flags = @($fields | Where-Object { $_.GetAttribute('Name') -ceq 'LastShutdownWasDirty' })
+    $dirty = $false
+    if ($flags.Count -ne 1 -or ![bool]::TryParse($flags[0].InnerText, [ref]$dirty)) {
+        throw "$at has no unambiguous LastShutdownWasDirty value"
+    }
+    $event.dirty = $dirty
+    if ($dirty) { throw "$at reported LastShutdownWasDirty=true for $target" }
+    if ($cycle.offline_utc -and $when -ge ([datetimeoffset]$cycle.offline_utc).UtcDateTime) {
+        $pending.Remove($cycle.round)
+    }
+}
+
+$mountEvents = New-Object System.Collections.Generic.List[object]
+$mountLog = [ordered]@{ channel='Microsoft-Windows-ReFS/Operational'; status='incomplete'; reads=0 }
+Step 'ReFS remount history' {
+    try { $log = Get-WinEvent -ListLog $mountLog.channel -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingLogsFound*') { throw }
+        $mountLog.status = 'unavailable'
+        throw "skipped: $($mountLog.channel) is unavailable"
+    }
+    if (!$log.IsEnabled) {
+        $mountLog.status = 'disabled'
+        throw "skipped: $($mountLog.channel) is disabled"
+    }
+    $seen = @{}; $pending = @{}; $problems = New-Object System.Collections.Generic.List[string]
+    foreach ($m in $mounts) { $pending[$m.round] = $true }
+    foreach ($pass in 1, 2) {
+        # Allow a late final mount record to arrive. Preserve earlier
+        # failures and use only the cycle timestamps from this guest.
+        if ($pass -eq 2) { Start-Sleep -Seconds 2 }
+        try {
+            $records = @(Get-WinEvent -FilterHashtable @{ LogName=$mountLog.channel; Id=4; StartTime=$started } -ErrorAction Stop)
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+            $records = @()
+        }
+        $mountLog.reads++
+        foreach ($record in $records) {
+            if ($seen.ContainsKey($record.RecordId)) { continue }
+            $seen[$record.RecordId] = $true
+            try { Add-UseMountEvent $record $drive $mounts $mountEvents $pending }
+            catch { $problems.Add($_.Exception.Message) }
+        }
+        if ($problems.Count -or !$pending.Count) { break }
+    }
+    if ($problems.Count) { $mountLog.status = 'failed'; throw ($problems -join ' / ') }
+    if ($pending.Count -or !$mounts.Count) {
+        throw "No verified ReFS Operational event 4 after taking $drive offline in remount(s) $($pending.Keys -join ', ')"
+    }
+    $mountLog.status = 'checked'
+    "ReFS reported a clean last shutdown on all $($mounts.Count) returns of $drive"
+}
 [pscustomobject]@{ root = $drive; file_system = $volume.FileSystem; passed = -not ($steps | Where-Object { $_.ok -eq $false })
     started_utc = $started.ToUniversalTime().ToString('o')
-    steps = $steps; mounts = $mounts; storage_events = $storageEvents } | ConvertTo-Json -Depth 4 -Compress
+    steps = $steps; mounts = $mounts; storage_events = $storageEvents
+    mount_log = $mountLog; mount_events = $mountEvents } | ConvertTo-Json -Depth 4 -Compress

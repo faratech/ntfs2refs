@@ -41,7 +41,7 @@ function Complete-SoakWorker([Collections.IDictionary]$Worker) {
     $exitCode
 }
 
-# Read the provider's route before --list can remove the image. Do not
+# Read the provider's route before recovery or --list can remove the image. Do not
 # trust a disk number inferred from arrival order or a warning message.
 function Get-SoakWorkingDisk([string]$Image, [string]$Work, $Target) {
     $file = Get-Item -LiteralPath $Image -ErrorAction Stop
@@ -60,43 +60,54 @@ function Get-SoakWorkingDisk([string]$Image, [string]$Work, $Target) {
     $bound[0]
 }
 
-function Close-SoakWorkingDisk($Row, [string]$Work, [string]$Directory, [string]$Converter) {
+function Start-SoakWorkingDetach($Row, [string]$Work, [string]$Image) {
     $scope = $Row.event_observation
-    if ($Row.attached_before_cleanup.Count -ne 1 -or !$Row.manifest_matches) {
-        throw 'Expected one attached working image of a completed listing comparison'
-    }
-    $image = $Row.attached_before_cleanup[0]
-    $disk = Get-SoakWorkingDisk $image $Work $scope.target
+    if ($scope['working_detach']) { throw "A working detach has already started for $Image" }
+    $disk = Get-SoakWorkingDisk $Image $Work $scope.target
     $others = @{}
     foreach ($item in Get-Disk -ErrorAction Stop) {
         if ($item.UniqueId -and $item.Number -notin $disk.Number, $scope.target.disk_number) {
             $others[[int]$item.Number] = $item.UniqueId
         }
     }
-    $receipt = @{ schema=1; image=$image; disk_number=[int]$disk.Number; disk_id=$disk.UniqueId
+    $scope.working_detach = @{ schema=1; image=$Image; disk_number=[int]$disk.Number; disk_id=$disk.UniqueId
         other_disk_numbers=@(); verified_detached=$false; started_utc=[datetime]::UtcNow.ToString('o'); finished_utc=$null }
-    $scope.working_detach = $receipt
+    $others
+}
+
+function Complete-SoakWorkingDetach($Row, [hashtable]$Others) {
+    $receipt = $Row.event_observation.working_detach
+    $image = $receipt.image
     try {
-        $log = Join-Path $Directory 'list-after-run.txt'
-        & $Converter --list 2>&1 | Out-File -LiteralPath $log -Encoding utf8
-        if ($LASTEXITCODE -ne 0) { throw "Working volume cleanup probe exited $LASTEXITCODE for $image" }
-        if (!(Select-String -LiteralPath $log -SimpleMatch "Detached $image," -Quiet)) {
-            throw "No detach confirmation from the listing command for $image"
-        }
         $after = @(Get-Disk -ErrorAction Stop)
         $backing = Get-DiskImage -ImagePath $image -ErrorAction Stop
         if (!$after.Count -or $backing.Attached -isnot [bool] -or $backing.Attached -or
             !(Test-Path -LiteralPath $image -PathType Leaf) -or
-            ($after | Where-Object { $_.Number -eq $disk.Number -or $_.UniqueId -ceq $disk.UniqueId })) {
-            throw "Working disk $($disk.Number) or its attachment remains, or backing file $image was lost"
+            ($after | Where-Object { $_.Number -eq $receipt.disk_number -or $_.UniqueId -ceq $receipt.disk_id })) {
+            throw "Working disk $($receipt.disk_number) or its attachment remains, or backing file $image was lost"
         }
         $receipt.other_disk_numbers = @(foreach ($item in $after) {
-            if ($item.UniqueId -and $others[[int]$item.Number] -ceq $item.UniqueId) { [int]$item.Number }
+            if ($item.UniqueId -and $Others[[int]$item.Number] -ceq $item.UniqueId) { [int]$item.Number }
         })
         $receipt.verified_detached = $true
     } finally {
         $receipt.finished_utc = [datetime]::UtcNow.ToString('o')
     }
+}
+
+function Close-SoakWorkingDisk($Row, [string]$Work, [string]$Directory, [string]$Converter) {
+    if ($Row.attached_before_cleanup.Count -ne 1 -or !$Row.manifest_matches) {
+        throw 'Expected one attached working image of a completed listing comparison'
+    }
+    $image = $Row.attached_before_cleanup[0]
+    $others = Start-SoakWorkingDetach $Row $Work $image
+    $log = Join-Path $Directory 'list-after-run.txt'
+    & $Converter --list 2>&1 | Out-File -LiteralPath $log -Encoding utf8
+    if ($LASTEXITCODE -ne 0) { throw "Working volume cleanup probe exited $LASTEXITCODE for $image" }
+    if (!(Select-String -LiteralPath $log -SimpleMatch "Detached $image," -Quiet)) {
+        throw "No detach confirmation from the listing command for $image"
+    }
+    Complete-SoakWorkingDetach $Row $others
 }
 
 # Only the new VHDX mounted by this round can be taken offline.
@@ -192,7 +203,7 @@ function Save-SoakEvents([datetime]$Started, $Phases, [Collections.IDictionary]$
         $scope.ended_utc = $end.ToUniversalTime().ToString('o')
         try {
             Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $Started; EndTime = $end } -ErrorAction Stop |
-                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport|FilterManager' -and ($_.Level -le 3 -or $_.Id -in 51, 131, 134) } |
+                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport|FilterManager' -and ($_.Level -le 3 -or $_.Id -in 50, 51, 131, 134) } |
                 ForEach-Object { $events[[string]$_.RecordId] = $_ }
         } catch {
             if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {

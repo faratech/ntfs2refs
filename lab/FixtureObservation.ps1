@@ -60,6 +60,39 @@ function Confirm-FixtureWorkerExit([hashtable]$State, [string]$Root, $Observatio
     $State.pending = $null
 }
 
+# Keep a fixture if the guest's summary and the remount evidence disagree.
+# A disabled channel is a named skip and cannot certify a clean shutdown.
+function Test-FixtureMountObservation($Use) {
+    try {
+        $step = @($Use.steps | Where-Object step -eq 'ReFS remount history')
+        $log = $Use.mount_log
+        if ($step.Count -ne 1 -or $log.channel -ne 'Microsoft-Windows-ReFS/Operational' -or
+            $Use.mount_events -isnot [Collections.IList] -or $Use.mounts -isnot [Collections.IList] -or
+            !$Use.mounts.Count) { return $false }
+        if ($log.status -in 'disabled','unavailable') {
+            return $null -eq $step[0].ok -and $log.reads -eq 0 -and !$Use.mount_events.Count
+        }
+        if ($step[0].ok -isnot [bool] -or !$step[0].ok -or $log.status -ne 'checked' -or $log.reads -notin 1,2) {
+            return $false
+        }
+        $returned = @{}
+        foreach ($event in $Use.mount_events) {
+            if ($event.target -isnot [bool] -or $event.provider -ne 'Microsoft-Windows-ReFS' -or
+                $event.id -ne 4 -or !$event.record -or !$event.xml) { return $false }
+            if (!$event.target) { continue }
+            if ($event.dirty -isnot [bool] -or $event.dirty) { return $false }
+            $cycle = @($Use.mounts | Where-Object round -eq $event.round)
+            if ($cycle.Count -ne 1) { return $false }
+            $when = [datetimeoffset]$event.time_utc
+            if ($when -lt [datetimeoffset]$cycle[0].started_utc -or $when -gt [datetimeoffset]$cycle[0].online_utc) {
+                return $false
+            }
+            if ($when -ge [datetimeoffset]$cycle[0].offline_utc) { $returned[$event.round] = $true }
+        }
+        return $returned.Count -eq $Use.mounts.Count
+    } catch { return $false }
+}
+
 # Once the use workload has started, losing the guest or the response is
 # just as important as a reported failure. Keep the disk and working files
 # until the failure has been investigated. The dedicated integrity suite
@@ -76,9 +109,9 @@ function Test-CompletedFixtureUse([Collections.IDictionary]$Verdict) {
     foreach ($event in $use.storage_events) {
         if (!$event -or !$event.PSObject.Properties['provider'] -or !$event.provider -or
             !$event.PSObject.Properties['id'] -or !$event.id -or
-            ($event.provider -match 'ReFS' -and $event.id -in 131,134)) { return $false }
+            ($event.provider -match 'ReFS' -and $event.id -in 50,131,134)) { return $false }
     }
-    $true
+    Test-FixtureMountObservation $use
 }
 
 # A record queued before removal can appear after the use script's final
@@ -91,7 +124,7 @@ function Read-FixtureIntegrityWindow($Session, [datetimeoffset]$Start) {
         $end = Get-Date
         if ($end -lt $start) { throw 'The guest clock moved back before the start of the use test' }
         try {
-            $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=131,134; StartTime=$start; EndTime=$end} -ErrorAction Stop |
+            $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=50,131,134; StartTime=$start; EndTime=$end} -ErrorAction Stop |
                 Where-Object { $_.ProviderName -match 'ReFS' } | ForEach-Object {
                     @{ provider=$_.ProviderName; id=$_.Id; record=$_.RecordId
                         time_utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml() }
@@ -120,6 +153,36 @@ function Complete-FixtureAssignment([hashtable]$Holds, [string]$VmId, [string]$N
         $Result.vm -ine $VmId -or !$Result.PSObject.Properties['cleanup_ok'] -or
         $Result.cleanup_ok -isnot [bool] -or !$Result.cleanup_ok) { return }
     $Holds.Remove($VmId)
+}
+
+function Assert-MbrBaselineObservation($Window, [string]$Image, [string]$Records, [ValidateSet('initial','before')]$Stage) {
+    $record = Join-Path $Records "mbr-baseline-$Stage.json"
+    $Window | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $record -Encoding UTF8 -ErrorAction Stop
+    if (!$Window -or $Window.image -ine $Image -or $Window.returns -lt 1 -or $Window.cycles -ne $Window.returns -or
+        !$Window.started_utc -or !$Window.finished_utc -or
+        [datetimeoffset]$Window.started_utc -gt [datetimeoffset]$Window.finished_utc -or
+        $Window.events -isnot [Collections.IList]) {
+        throw "Missing baseline remount evidence for $Image. See $record"
+    }
+    if ($Window.events.Count) {
+        $first = $Window.events[0]
+        throw "$($first.provider) event $($first.id) at $($first.time_utc) during the NTFS baseline of $Image. See $record"
+    }
+}
+
+# Process cancellation returns a live NTFS volume. Do not release that
+# image on the strength of the converter exit code or a summary alone.
+function Assert-CancelledFixtureReturn([Collections.IDictionary]$Verdict) {
+    $m = $Verdict['manifest']
+    $v = $Verdict['volume_after']
+    if ($Verdict.outcome -notin 'preparation-cancelled','restart-refused-then-cancelled' -or
+        !$Verdict['converter'] -or $Verdict.converter.exit -ne 0 -or
+        !$m -or $m.result -ne 'identical' -or $m.exact -isnot [bool] -or !$m.exact -or $m.differences -ne 0 -or
+        !$v -or $v.filesystem -ne 'NTFS' -or $v.health -ne 'Healthy' -or
+        $v.mounted -isnot [bool] -or !$v.mounted -or $v.disk_offline -isnot [bool] -or $v.disk_offline -or
+        $v.disk_read_only -isnot [bool] -or $v.disk_read_only) {
+        throw "Cannot confirm a healthy, exactly compared NTFS volume at V: after cancellation of $($Verdict.name)"
+    }
 }
 
 # Only a completed cancellation with its exact NTFS comparison can identify

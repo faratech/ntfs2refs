@@ -157,7 +157,7 @@ function Save-IntegrityEvents($Session, [datetime]$Started, [string]$GuestRoot, 
         $ended = Get-Date
         try {
             $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $start.ToLocalTime(); EndTime = $ended } -ErrorAction Stop |
-                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport|FilterManager' -and ($_.Level -le 3 -or $_.Id -in 51, 131, 134) })
+                Where-Object { $_.ProviderName -match 'ReFS|Ntfs|volmgr|disk|storport|FilterManager' -and ($_.Level -le 3 -or $_.Id -in 50, 51, 131, 134) })
         } catch {
             if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
             $events = @()

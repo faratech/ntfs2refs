@@ -109,6 +109,13 @@ Push the version tag on main, then dispatch `workflows/release.yml` from
 main for that tag. Leave `publish` off for a rehearsal through packaging.
 Dispatch a fresh run to retry qualification after a failure.
 
+The native and seeded tests use the harness from the commit that dispatched
+the workflow, alongside its qualification checks. The executables and
+packaged documents come from the tag. For large fixtures, a first listing
+that takes over 150 seconds can still trigger the required second mount
+when Windows never created `WPSettings.dat`. Two consecutive initialized
+inventories must agree before conversion.
+
 1. It checks that the tag is a version, is on main, and equals the version
    in `Cargo.toml`.
 2. It builds `ntfs2refs.exe`, `ntfs2refs-recovery.exe` and

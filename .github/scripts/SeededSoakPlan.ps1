@@ -50,6 +50,9 @@ function Get-SoakBaselineState {
     $retryAfter = if ($seen -and !$populated) { 60 } else { 20 }
     $action = if ($initialized -and $null -ne $Previous -and $current -ceq $Previous) { 'ready' }
         elseif ($FinalCapture) { 'timeout' }
+        # A single large listing can exhaust the wait budget (#534). A
+        # missing settings file still requires observation on a second mount.
+        elseif (!$seen -and $Mounts -eq 1 -and $Mounted -ge $retryAfter) { 'remount' }
         elseif ($Elapsed -ge 150) { if ($initialized) { 'confirm' } else { 'timeout' } }
         elseif (!$initialized -and $Mounted -ge $retryAfter) { 'remount' }
         else { 'wait' }

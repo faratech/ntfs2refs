@@ -365,7 +365,145 @@ fn layout(disk: &mut DiskInventory, bytes: &[u8]) -> io::Result<()> {
         }
         disk.partitions.push(part);
     }
+    mark_logical_drives(&mut disk.partitions);
     Ok(())
+}
+
+/// Give each logical drive of an MBR disk the reason a run would refuse it
+/// with. In the layout only its place, inside an extended partition, tells
+/// it from a primary partition.
+fn mark_logical_drives(partitions: &mut [PartitionInventory]) {
+    let extent = |part: &PartitionInventory| {
+        let start = part.offset_bytes?;
+        Some((start, start.checked_add(part.size_bytes?)?))
+    };
+    let extended =
+        |part: &PartitionInventory| part.mbr_type.is_some_and(crate::mbr_layout::is_extended);
+    let containers: Vec<_> = partitions
+        .iter()
+        .filter(|part| extended(part))
+        .filter_map(extent)
+        .collect();
+    for part in partitions {
+        let inside = extent(part)
+            .is_some_and(|(start, end)| containers.iter().any(|(lo, hi)| start < *hi && *lo < end));
+        if inside && part.unsupported_reason.is_none() {
+            part.unsupported_reason = Some(
+                "a logical drive inside an extended partition; the converter takes a primary partition of an MBR disk"
+                    .into(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn a_logical_drive_is_refused_with_its_reason_and_what_is_beside_it_is_not() {
+        const MIB: u64 = 1 << 20;
+        // A primary partition, an extended one with two logical drives and
+        // the entry that leads to the second, a primary one behind it, and
+        // the unused rows Windows fills the reply up with.
+        let rows = [
+            (1u32, MIB, 1024 * MIB, 0x07u8),
+            (0, 1025 * MIB, 1024 * MIB, 0x0f),
+            (3, 1026 * MIB, 400 * MIB, 0x07),
+            (0, 1426 * MIB, 623 * MIB, 0x05),
+            (4, 1427 * MIB, 622 * MIB, 0x07),
+            (2, 2049 * MIB, 1024 * MIB, 0x07),
+        ];
+        let mut raw = vec![0u8; 48 + 8 * 144];
+        raw[4] = 8;
+        raw[8] = 1;
+        for ((number, offset, length, kind), row) in
+            rows.iter().zip(raw[48..].chunks_exact_mut(144))
+        {
+            row[8..16].copy_from_slice(&offset.to_le_bytes());
+            row[16..24].copy_from_slice(&length.to_le_bytes());
+            row[24..28].copy_from_slice(&number.to_le_bytes());
+            row[32] = *kind;
+            row[34] = 1;
+        }
+        let mut disk = DiskInventory {
+            disk_number: 7,
+            device_path: r"\\.\PhysicalDrive7".into(),
+            size_bytes: Some(4096 * MIB),
+            partition_style: None,
+            disk_guid: None,
+            mbr_signature: None,
+            read_only: None,
+            offline: None,
+            contains_running_windows: Some(false),
+            is_system: None,
+            partitions: vec![],
+            errors: vec![],
+        };
+        layout(&mut disk, &raw).unwrap();
+        assert_eq!(disk.partitions.len(), rows.len());
+        for part in &mut disk.partitions {
+            if part.partition_number != 0 {
+                part.filesystem = Some("NTFS".into());
+                part.volume_guid_paths = vec![format!(
+                    r"\\?\Volume{{33333333-3333-3333-3333-33333333333{}}}\",
+                    part.partition_number
+                )];
+            }
+        }
+        let volumes = disk
+            .partitions
+            .iter()
+            .filter(|part| part.partition_number != 0)
+            .map(|part| VolumeInventory {
+                volume_guid_path: part.volume_guid_paths[0].clone(),
+                mount_paths: vec![],
+                filesystem: part.filesystem.clone(),
+                label: None,
+                filesystem_read_only: None,
+                volume_serial: None,
+                contains_running_windows: Some(false),
+                extents: vec![VolumeExtent {
+                    disk_number: 7,
+                    offset_bytes: part.offset_bytes.unwrap(),
+                    length_bytes: part.size_bytes.unwrap(),
+                }],
+                errors: vec![],
+            })
+            .collect();
+        let inventory = DriveInventory {
+            schema_version: 1,
+            disks: vec![disk],
+            volumes,
+            logical_drive_roots: vec![],
+            errors: vec![],
+            enumeration_complete: true,
+            source_authorized: false,
+            mutation_authorized: false,
+        };
+        let select = |number| resolve_selection(&inventory, "7", Some(number));
+        for primary in [1, 2] {
+            assert_eq!(select(primary).unwrap().partition_number, primary);
+        }
+        for logical in [3, 4] {
+            let refused = select(logical).unwrap_err().to_string();
+            assert!(
+                refused.starts_with(&format!("disk 7 partition {logical}: a logical drive")),
+                "{refused}"
+            );
+            let disk = &inventory.disks[0];
+            let part = disk
+                .partitions
+                .iter()
+                .find(|part| part.partition_number == logical)
+                .unwrap();
+            let note = conversion_note(disk, part).unwrap();
+            assert!(
+                note.starts_with("not convertible: a logical drive"),
+                "{note}"
+            );
+        }
+    }
 }
 
 fn disk(number: u32) -> DiskInventory {

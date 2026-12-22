@@ -1072,7 +1072,8 @@ drive letters and that the same disk remains offline. This includes the
 read-only sibling, whose letter stays assigned until the disk goes offline.
 It then confirms that both the attachment and the device have disappeared.
 For an MBR image the binding includes the original virtual disk ID,
-disk signature, partition number, offset, length and volume ID. With
+disk signature, partition number, offset, length and volume ID. The
+length is the one a run leaves: the original's whole 64 MiB units. With
 `-MbrBeside`, the harness also checks the original NTFS partition on
 W: and its label. It holds both locks through the offline request.
 
@@ -1429,6 +1430,9 @@ disk number is an argument.
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case2 -ImageDirectory C:\images2 -Allocation fixed -Style MBR -Verify thorough -TargetCluster 65536
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case3 -ImageDirectory S:\images3 -SectorBytes 4096 -BlankTemplate S:\empty4kn.vhdx -TargetCluster 65536
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case4 -ImageDirectory C:\images4 -SparseHostFile -Check -CompareListing
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case5 -ImageDirectory C:\images5 -Style MBR -LogicalDrives -Siblings -Refusals -CompareListing
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case6 -ImageDirectory C:\images6 -Style MBR -LogicalDrives -Siblings -PartitionMiB 2051 -Check -CompareListing
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case7 -ImageDirectory C:\images7 -ListingMismatch -HoldTemporary
 ```
 
 For `-BlankTemplate`, supply a **new, detached, unpartitioned** VHDX with
@@ -1449,6 +1453,32 @@ Use `-PartitionMiB 2051 -Check` on an NTFS host to exercise the private
 copy required for a partition shrink. The check must include one copy of
 the input file. Put `-OutputDirectory` on a different volume from
 `-Records` to check separate output and scratch estimates.
+
+`-Siblings` adds one NTFS partition behind the source. `-LogicalDrives`
+needs `-Style MBR` and adds an extended partition with two NTFS logical
+drives and unused space. Each of these volumes gets a label and a
+`marker.txt`. With the output mounted read-only, every partition other than
+the source must have the number, offset, size and type it had in the input,
+and each marker must read back. The two lists are in `others-before.json`
+and `others-after.json`. With `-Refusals` the script also asks for each
+logical drive as the source. The converter must refuse it by that reason
+before it makes a private image. Each of these refusals takes about 15
+seconds. Case 5 covers the direct export, if the guest's C: is NTFS. Case 6
+shrinks the MBR partition and takes the private copy.
+
+`-ListingMismatch` first runs a job with `--compare-listing` and changes one
+digest in that job's listing of the original while it works. The job must
+exit 6, publish nothing and name the listings. Then the usual conversion
+runs from the same input.
+
+`-HoldTemporary` keeps the job's working child open while the job runs, as a
+scanner would, so the child cannot be deleted. The script marks the attached
+child read-only, opens it for reading once Windows allows that, and removes
+the mark. The job waits about a minute for the file. It must then name the
+file and OS error 32 in a warning, exit 0 and publish the output. The held
+child must be the only temporary file left, and it stays with the records.
+This needs the direct export: fast verification, whole 64 MiB units, and an
+output that cannot be block cloned from the input, as on an NTFS host.
 
 The script hashes the detached input, converts a specific guest partition,
 requires an independent listing comparison and verifies geometry, detachment,

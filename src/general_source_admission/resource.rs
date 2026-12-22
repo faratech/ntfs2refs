@@ -845,7 +845,7 @@ fn guarded_collection_failure(
     mut guard: Option<&mut crate::resource_preparation::early_guard::EarlyPreparationGuard>,
 ) -> anyhow::Error {
     eprintln!(
-        "Source preparation refused before apply: {original:#}. Restoring unchanged NTFS; preserve the preparation recovery records until cleanup completes."
+        "Source preparation refused before apply: {original:#}. Restoring unchanged NTFS; leave this run's files where they are until cleanup completes."
     );
     let _ = io::stderr().flush();
     let intent_error = if workspace.is_some() {

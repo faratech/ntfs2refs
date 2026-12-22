@@ -269,7 +269,7 @@ pub fn check_line(path: &str, probe: &Result<Status, String>) -> String {
 }
 
 #[cfg(windows)]
-pub use native::{Exclusion, Offer, check, offer, settle_interrupted, this_executable};
+pub use native::{Exclusion, Offer, check, offer, record_of, settle_interrupted, this_executable};
 
 #[cfg(windows)]
 mod native {
@@ -658,17 +658,22 @@ mod native {
         true
     }
 
-    /// `--recover` and the cancellation it is: removes the exclusion an
-    /// interrupted run added and that is still there. The record is looked
-    /// for in the folder named and in its parent (the printed commands name
-    /// the run's `conversion` folder). Says what it did; never fails.
-    pub fn settle_interrupted(folder: &Path) {
-        let Some(file) = [Some(folder), folder.parent()]
+    /// The record of the run whose folder is named. It is looked for there
+    /// and in the parent, because the printed commands name the run's
+    /// `conversion` folder.
+    pub fn record_of(folder: &Path) -> Option<PathBuf> {
+        [Some(folder), folder.parent()]
             .into_iter()
             .flatten()
             .map(|dir| dir.join(RECORD_FILE))
             .find(|file| file.is_file())
-        else {
+    }
+
+    /// `--recover` and the cancellation it is: removes the exclusion an
+    /// interrupted run added and that is still there. Says what it did;
+    /// never fails.
+    pub fn settle_interrupted(folder: &Path) {
+        let Some(file) = record_of(folder) else {
             return;
         };
         let mut record = match std::fs::read(&file)

@@ -135,37 +135,44 @@ impl<'a> Device<'a> {
     }
 }
 
-impl PrivateImage {
-    /// Windows can update a filesystem's own housekeeping as it mounts.
-    /// Copy back only differing sibling bytes on the *unmounted private
-    /// output*, bounded by the original layout. A separate read-only reopen
-    /// and digest comparison still follows this step.
-    pub fn preserve_siblings(&self, input: &Input, layout: &ImageLayout) -> io::Result<()> {
-        if layout.sibling_ranges().next().is_none() {
-            return Ok(());
-        }
-        layout.validate_image(input)?;
-        if !self.geometry.same_layout(&input.geometry) || self.geometry.kind != input.geometry.kind
-        {
-            return Err(invalid(
-                "only a private copy of this input can have sibling bytes restored",
-            ));
-        }
-        let mut source = Device::original(input)?;
-        let mut output = Device::output(self)?;
-        let mut before = vec![0u8; 1 << 20];
-        let mut after = vec![0u8; before.len()];
-        let mut wrote = false;
-        for (number, start, bytes, expected) in layout.sibling_ranges() {
-            let progress = crate::progress::activity(
-                format!("Preserving VHDX partition {number}"),
-                crate::progress::Unit::Bytes,
-                Some(bytes),
-            );
-            let mut hash = blake3::Hasher::new();
-            let mut at = start;
-            while at < start + bytes {
-                let n = (start + bytes - at).min(before.len() as u64) as usize;
+/// The bytes of a private output, as `restore_siblings` changes them.
+pub(super) trait GuestBytes {
+    fn read(&mut self, at: u64, data: &mut [u8]) -> io::Result<()>;
+    fn write(&mut self, at: u64, data: &[u8]) -> io::Result<()>;
+}
+impl GuestBytes for Device<'_> {
+    fn read(&mut self, at: u64, data: &mut [u8]) -> io::Result<()> {
+        Device::read(self, at, data)
+    }
+    fn write(&mut self, at: u64, data: &[u8]) -> io::Result<()> {
+        Device::write(self, at, data)
+    }
+}
+
+/// Copies the differing bytes of every sibling back, and returns whether
+/// there were any. An extended partition's logical drives are siblings of
+/// their own. Its range is not written as a whole, because the converted
+/// partition can be one of them.
+pub(super) fn restore_siblings(
+    layout: &ImageLayout,
+    source: &mut impl GuestBytes,
+    output: &mut impl GuestBytes,
+    path: &Path,
+) -> io::Result<bool> {
+    let mut before = vec![0u8; 1 << 20];
+    let mut after = vec![0u8; before.len()];
+    let mut wrote = false;
+    for sibling in layout.siblings() {
+        let name = &sibling.name;
+        let progress = crate::progress::activity(
+            format!("Preserving VHDX {name}"),
+            crate::progress::Unit::Bytes,
+            Some(sibling.ranges.iter().map(|(at, end)| end - at).sum()),
+        );
+        let mut hash = blake3::Hasher::new();
+        for (mut at, end) in sibling.ranges {
+            while at < end {
+                let n = (end - at).min(before.len() as u64) as usize;
                 let mut copy = || -> io::Result<()> {
                     source.read(at, &mut before[..n])?;
                     output.read(at, &mut after[..n])?;
@@ -180,19 +187,44 @@ impl PrivateImage {
                     io::Error::new(
                         e.kind(),
                         format!(
-                            "preserving sibling {number} at guest byte {at} in {}: {e}",
-                            self.path.display()
+                            "preserving sibling {name} at guest byte {at} in {}: {e}",
+                            path.display()
                         ),
                     )
                 })?;
                 at += n as u64;
                 progress.advance(n as u64);
             }
-            if hash.finalize() != expected {
-                return Err(invalid("original VHDX sibling digest changed"));
-            }
         }
-        if wrote {
+        if hash.finalize() != sibling.digest {
+            return Err(invalid(&format!(
+                "the digest of the original VHDX's {name} changed while its bytes were preserved in {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(wrote)
+}
+
+impl PrivateImage {
+    /// Windows can update a filesystem's own housekeeping as it mounts.
+    /// Copy back only differing sibling bytes on the *unmounted private
+    /// output*, bounded by the original layout. A separate read-only reopen
+    /// and digest comparison still follows this step.
+    pub fn preserve_siblings(&self, input: &Input, layout: &ImageLayout) -> io::Result<()> {
+        if layout.siblings().next().is_none() {
+            return Ok(());
+        }
+        layout.validate_image(input)?;
+        if !self.geometry.same_layout(&input.geometry) || self.geometry.kind != input.geometry.kind
+        {
+            return Err(invalid(
+                "only a private copy of this input can have sibling bytes restored",
+            ));
+        }
+        let mut source = Device::original(input)?;
+        let mut output = Device::output(self)?;
+        if restore_siblings(layout, &mut source, &mut output, &self.path)? {
             output.flush()?;
         }
         output.detach()?;

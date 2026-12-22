@@ -258,8 +258,9 @@ fn check_metadata_with_link_counter_hint(
                 .find(|s| s.name_utf16.is_empty())
                 .context("default stream absent")?;
             if !stream.resident {
-                let expected_allocation = if stream.flags == 0x8000 || stream.flags == 1 {
-                    if stream.flags == 1 {
+                let compressed = crate::ntfs_compression::is_lznt1(stream.flags);
+                let expected_allocation = if stream.flags == 0x8000 || compressed {
+                    if compressed {
                         let mut attrs = f
                             .attributes
                             .iter()

@@ -45,7 +45,7 @@ pub(crate) fn compressed_stream_supported_with_geometry(
     file: &FileInventory,
     stream: &ntfs::StreamInventory,
 ) -> bool {
-    if stream.flags != 1 {
+    if !crate::ntfs_compression::is_lznt1(stream.flags) {
         return false;
     }
     let mut attributes = file.attributes.iter().filter(|attribute| {
@@ -3290,7 +3290,7 @@ pub(crate) fn user_issues_with_context_alias_scope(
         let compressed_data = ordinary
             && data
             && !f.is_directory
-            && a.flags == 1
+            && crate::ntfs_compression::is_lznt1(a.flags)
             && crate::ntfs_compression::supported(a, geometry).is_ok();
         // Resident I30 compression is an inheritance policy marker; the
         // index value still passes the complete raw namespace parser.
@@ -3345,7 +3345,10 @@ pub(crate) fn user_issues_with_context_alias_scope(
     {
         issues.push("duplicate root transaction metadata".into());
     }
-    let has_sparse = f.streams.iter().any(|s| s.flags == 0x8000);
+    let has_sparse = f
+        .streams
+        .iter()
+        .any(|s| crate::ntfs_inspect::marked_sparse(s.flags));
     let has_verified_eas = ordinary && crate::ntfs_attestation::has_verified_nonempty_eas(f);
     let carried_attributes = 0x2027
         | if reparse.is_some() { 0x400 } else { 0 }

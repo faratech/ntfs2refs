@@ -1125,7 +1125,11 @@ fn build_object(
     );
     let eas = crate::ntfs_attestation::has_verified_nonempty_eas(file);
     let reparse = crate::ntfs_reparse::file_point(file)?;
-    let normalized = si.file_attributes & 0x800 != 0 || file.streams.iter().any(|s| s.flags == 1);
+    let normalized = si.file_attributes & 0x800 != 0
+        || file
+            .streams
+            .iter()
+            .any(|s| crate::ntfs_compression::is_lznt1(s.flags));
     let projected = crate::ntfs_file_attributes::project_user(file)?;
     // Both are refused by the admission first, with the object's path.
     if let Some(refusal) = ntfs_admission::stored_time_refusal(si) {
@@ -1138,7 +1142,7 @@ fn build_object(
     let unsupported_attributes = projected.source_attributes
         & !(0x2027
             | if reparse.is_some() { 0x400 } else { 0 }
-            | if file.streams.iter().any(|s| s.flags == 0x8000) {
+            | if file.streams.iter().any(|s| ntfs::marked_sparse(s.flags)) {
                 0x200
             } else {
                 0

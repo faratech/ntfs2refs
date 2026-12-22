@@ -85,6 +85,15 @@ pub struct Segment<'a> {
     pub instance: u16,
 }
 impl Segment<'_> {
+    /// The segment, stating that the stream holds `bytes` of clusters where
+    /// it starts an encoded or sparse one.
+    pub fn holding(&self, bytes: u64) -> Vec<u8> {
+        let mut a = self.build();
+        if self.lowest_vcn == 0 {
+            put64(&mut a, 64, bytes);
+        }
+        a
+    }
     pub fn build(&self) -> Vec<u8> {
         let mut pairs = Vec::new();
         let mut previous = 0i64;

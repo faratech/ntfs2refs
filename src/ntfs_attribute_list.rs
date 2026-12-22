@@ -958,7 +958,14 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
     let continuation = !attribute.resident && attribute.lowest_vcn > 0;
     match (attribute.type_code, attribute.flags) {
         (_, 0) => unit == 0,
-        (0x80, 1) => {
+        // Compressed DATA, marked sparse as well or not, has a unit of
+        // sixteen clusters on the segment that starts the stream and none
+        // on a continuation. A continuation may carry the sparse bit where
+        // its leader does not: NTFS keeps the stream's form on the leader.
+        // Seen on a file WOF had kept in a compressed folder and that was
+        // expanded: leader 0x1, continuations 0x8001 (2026-12-05). The merge
+        // holds it to a compressed leader.
+        (0x80, 1 | COMPRESSED_SPARSE) => {
             if attribute.resident {
                 unit == 0
             } else {
@@ -969,12 +976,6 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
         // segment that starts the stream and none on a continuation; the
         // unit is checked against the cluster size when the stream is merged.
         (0x80, SPARSE | ENCRYPTED_SPARSE) => !attribute.resident && unit <= 4,
-        // A continuation of a compressed stream that still carries the
-        // sparse bit (0x8001, no unit): NTFS keeps the stream's form on its
-        // leader. Seen on a file WOF had kept in a compressed folder and
-        // that was expanded: leader 0x1, continuations 0x8001 (2026-12-05).
-        // The merge holds it to a compressed leader.
-        (0x80, COMPRESSED_SPARSE) => continuation && unit == 0,
         (0x80, ENCRYPTED) => unit == 0,
         // The policy of a compressed directory (new files in it are
         // compressed), kept on its index root. The index is not compressed.
@@ -988,6 +989,8 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
 /// Whether a segment of a DATA stream has its leader's form. A continuation
 /// of a compressed stream may also carry the sparse bit: a compressed
 /// stream already has its holes, and NTFS keeps its form on the leader.
+/// (`FSCTL_SET_SPARSE` sets and clears the bit on every segment, so a leader
+/// that has it alone was not seen, and is not taken.)
 fn segment_form_matches(leader: &AttributeInventory, segment: &AttributeInventory) -> bool {
     segment.flags == leader.flags
         || leader.flags == 1
@@ -1294,7 +1297,9 @@ fn assemble_attributes_inner(
             "ordinary DATA has no VCN-zero leader"
         );
         let mut merged: AttributeInventory = (**leader).clone();
-        let compressed = complete_file && leader.type_code == 0x80 && leader.flags == 1;
+        let compressed = complete_file
+            && leader.type_code == 0x80
+            && crate::ntfs_compression::is_lznt1(leader.flags);
         let sparse = complete_file
             && leader.type_code == 0x80
             && matches!(leader.flags, SPARSE | ENCRYPTED_SPARSE)

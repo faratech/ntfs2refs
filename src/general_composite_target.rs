@@ -615,7 +615,7 @@ fn in_place_payload_ranges(
             continue; // Ambiguous or absent DATA: keep it compared.
         };
         ensure!(
-            stream.sparse.is_some() == (data.flags == 0x8000),
+            stream.sparse.is_some() == ntfs_inspect::marked_sparse(data.flags),
             "in-place source sparse state differs from canonical stream"
         );
         if data.resident
@@ -737,7 +737,7 @@ fn payload_copy_candidates(
             continue;
         };
         ensure!(
-            stream.sparse.is_some() == (attribute.flags == 0x8000),
+            stream.sparse.is_some() == ntfs_inspect::marked_sparse(attribute.flags),
             "copy source sparse state differs from canonical stream"
         );
         if file.is_directory

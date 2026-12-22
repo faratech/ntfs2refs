@@ -1085,15 +1085,18 @@ fn derive_profile(
         ];
         let has_verified_eas = crate::ntfs_attestation::has_verified_nonempty_eas(f);
         let reparse = crate::ntfs_reparse::file_point(f)?;
-        let ntfs_compression_normalized =
-            ordinary && (si.file_attributes & 0x800 != 0 || f.streams.iter().any(|s| s.flags == 1));
+        let ntfs_compression_normalized = ordinary
+            && (si.file_attributes & 0x800 != 0
+                || f.streams
+                    .iter()
+                    .any(|s| crate::ntfs_compression::is_lznt1(s.flags)));
         let projected_attributes = crate::ntfs_file_attributes::project_user(f)?;
         ensure!(
             times.iter().all(|t| *t > 0 && *t < i64::MAX as u64)
                 && projected_attributes.source_attributes
                     & !(0x2027
                         | if reparse.is_some() { 0x400 } else { 0 }
-                        | if f.streams.iter().any(|s| s.flags == 0x8000) {
+                        | if f.streams.iter().any(|s| ntfs::marked_sparse(s.flags)) {
                             0x200
                         } else {
                             0

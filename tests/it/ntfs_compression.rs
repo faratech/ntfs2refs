@@ -139,17 +139,24 @@ fn geometry(cluster: u32, volume: u64) -> ntfs2refs::ntfs_inspect::NtfsGeometry 
 /// NTFS compresses in units of sixteen clusters whatever the cluster size:
 /// 8 KiB units on 512-byte clusters up to 64 KiB units on 4 KiB clusters.
 /// One stream holds a unit stored raw, a unit encoded into one cluster with
-/// the rest of it padding, and a raw tail that ends at EOF.
+/// the rest of it padding, a unit without clusters, which reads as zeros, and
+/// a raw tail that ends at EOF. It reads the same marked sparse as well.
 #[test]
 fn a_compressed_stream_reads_the_same_on_every_cluster_size_ntfs_compresses_on() {
+    for flags in [1, 0x8001] {
+        read_on_every_cluster_size(flags);
+    }
+}
+
+fn read_on_every_cluster_size(flags: u16) {
     use ntfs2refs::ntfs_compression::{Reader, supported};
     use ntfs2refs::ntfs_inspect::{AttributeInventory, Extent};
     for cluster in [512u64, 1024, 2048, 4096] {
         let unit = 16 * cluster;
         let tail = 3 * cluster + 17;
-        let logical = 2 * unit + tail;
+        let logical = 3 * unit + tail;
         // The logical content: a pattern, then one letter per 4096 bytes,
-        // then a second pattern.
+        // then zeros, then a second pattern.
         let raw: Vec<u8> = (0..unit).map(|n| (n % 251) as u8).collect();
         let chunks = (unit / 4096) as u8;
         let mut encoded = Vec::new();
@@ -161,7 +168,7 @@ fn a_compressed_stream_reads_the_same_on_every_cluster_size_ntfs_compresses_on()
         }
         assert!(encoded.len() as u64 <= cluster);
         let last: Vec<u8> = (0..tail).map(|n| (n % 241) as u8 ^ 0x55).collect();
-        let expected = [raw.as_slice(), &letters, &last].concat();
+        let expected = [raw.as_slice(), &letters, &vec![0; unit as usize], &last].concat();
         assert_eq!(expected.len() as u64, logical);
 
         // The volume: each run somewhere of its own, on cluster boundaries.
@@ -181,19 +188,19 @@ fn a_compressed_stream_reads_the_same_on_every_cluster_size_ntfs_compresses_on()
             type_code: 0x80,
             instance: 1,
             name_utf16: vec![],
-            flags: 1,
+            flags,
             resident: false,
             logical_size: logical,
             initialized_size: logical,
-            allocated_size: 2 * unit + 4 * cluster,
+            allocated_size: 3 * unit + 4 * cluster,
             lowest_vcn: 0,
             compression_unit: 4,
             total_allocated_size: Some(unit + cluster + 4 * cluster),
             extents: vec![
                 run(0, Some(at_raw), unit),
                 run(unit, Some(at_encoded), cluster),
-                run(unit + cluster, None, unit - cluster),
-                run(2 * unit, Some(at_last), 4 * cluster),
+                run(unit + cluster, None, unit - cluster + unit),
+                run(3 * unit, Some(at_last), 4 * cluster),
             ],
             resident_sha256: None,
             resident_metadata_hex: None,

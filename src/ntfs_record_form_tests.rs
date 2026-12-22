@@ -212,3 +212,121 @@ fn an_encrypted_file_with_an_attribute_list_is_the_file_it_is_with_one_record() 
     };
     assert!(format!("{error:#}").contains("BIG.BIN"), "{error:#}");
 }
+
+/// A file that is compressed and marked sparse (0x8001), as Windows 11 26300
+/// writes one: a unit encoded into its first cluster, an empty unit, a unit
+/// stored as it is, another empty one, and the file's end in an encoded one.
+#[test]
+fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
+    const UNIT: u64 = 16 * 4096;
+    let length = 4 * UNIT + 100;
+    // Each 4 KiB chunk: a literal and a match of 4095 bytes one byte back.
+    let encoded = |letter: u8| -> Vec<u8> {
+        [0x03, 0xb0, 0b10, letter, 0xfc, 0x0f].repeat(UNIT as usize / 4096)
+    };
+    let stored: Vec<u8> = (0..UNIT).map(|n| (n % 251) as u8).collect();
+    let expected = [
+        vec![b'a'; UNIT as usize],
+        vec![0; UNIT as usize],
+        stored.clone(),
+        vec![0; UNIT as usize],
+        vec![b'z'; 100],
+    ]
+    .concat();
+    let runs = [
+        (Some(2000), 1),
+        (None, 31),
+        (Some(2010), 16),
+        (None, 16),
+        (Some(2040), 1),
+        (None, 15),
+    ];
+    let segment = |lowest_vcn, runs: &[(Option<u64>, u64)], instance| {
+        Segment {
+            flags: 0x8001,
+            unit: if lowest_vcn == 0 { 4 } else { 0 },
+            lowest_vcn,
+            runs,
+            sizes: [5 * UNIT, length, length],
+            instance,
+        }
+        .holding(18 * 4096)
+    };
+    let with_data = |place: &dyn Fn(&mut Disk, Parts)| {
+        let mut disk = volume();
+        disk.put(2000, 1, &encoded(b'a'));
+        disk.put(2010, 16, &stored);
+        disk.put(2040, 1, &encoded(b'z'));
+        let mut big = disk.record(BIG);
+        disk.release(&take(&mut big, 0x80)[0]);
+        set_file_attributes(&mut big, 0xa20);
+        place(&mut disk, big);
+        disk
+    };
+    let disk = with_data(&|disk, mut big| {
+        big.attributes.push(segment(0, &runs, 3));
+        disk.write(BIG, &big);
+    });
+    let one_record = seen(&disk, BIG);
+    assert_eq!(one_record.1, Vec::<String>::new());
+    let file: FileInventory = serde_json::from_value(one_record.0.clone()).unwrap();
+    assert_eq!(
+        (file.streams[0].flags, file.streams[0].logical_size),
+        (0x8001, length)
+    );
+    assert_eq!(
+        file.streams[0].logical_sha256.as_deref(),
+        Some(n2r_win32::content_digest::of(&expected).as_str())
+    );
+    // In two records, as Windows leaves a longer one: both segments marked.
+    let disk = with_data(&|disk, big| {
+        disk.write_split(
+            BIG,
+            &big,
+            &[
+                (FIRST_FREE, vec![segment(0, &runs[..2], 0)]),
+                (FIRST_FREE + 1, vec![segment(32, &runs[2..], 0)]),
+            ],
+        );
+    });
+    assert_eq!(seen(&disk, BIG), one_record);
+
+    // The other reader, and the plan for the new stream.
+    let disk = with_data(&|disk, mut big| {
+        big.attributes.push(segment(0, &runs, 3));
+        disk.write(BIG, &big);
+    });
+    let raw = super::inspect(&mut Cursor::new(&disk.image), disk.image.len() as u64).unwrap();
+    let mut content = Vec::new();
+    super::copy_plain_stream(
+        &mut Cursor::new(&disk.image),
+        &raw,
+        BIG,
+        length,
+        &mut content,
+    )
+    .unwrap();
+    assert!(content == expected);
+    let plan = crate::ntfs_stream_plan::classify(&raw);
+    let stream = plan
+        .streams
+        .iter()
+        .find(|s| s.record_number == BIG)
+        .unwrap();
+    assert_eq!(
+        stream.disposition,
+        crate::ntfs_stream_plan::Disposition::MaterializeCandidate,
+        "{}",
+        stream.reason
+    );
+    assert!(stream.source_offset.is_none() && stream.source_extents.is_empty());
+    let holes: Vec<_> = stream
+        .sparse
+        .as_ref()
+        .unwrap()
+        .holes
+        .iter()
+        .map(|hole| (hole.offset, hole.length))
+        .collect();
+    assert_eq!(holes, [(UNIT, UNIT), (3 * UNIT, UNIT)]);
+}

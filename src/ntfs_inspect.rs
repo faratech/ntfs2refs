@@ -2610,8 +2610,8 @@ fn checked_data_attribute<R: Read + Seek>(
         .filter(|a| a.type_code == 0x80 && a.name_utf16 == stream_name_utf16);
     let expected = inventoried.next().context("source DATA inventory absent")?;
     ensure!(inventoried.next().is_none(), "duplicate DATA inventory");
-    let compressed =
-        stream.flags == 1 && crate::ntfs_compression::supported(expected, &raw.geometry).is_ok();
+    let compressed = crate::ntfs_compression::is_lznt1(stream.flags)
+        && crate::ntfs_compression::supported(expected, &raw.geometry).is_ok();
     ensure!(
         (stream.flags == 0 || (allow_sparse && stream.flags == 0x8000) || compressed)
             && crate::ntfs_attestation::source_stream_evidence_valid(raw, file, stream)?
@@ -3168,6 +3168,12 @@ pub(crate) fn sparse_unit_supported(compression_unit: u16, cluster_size: u32) ->
     compression_unit == 0 || compression_unit == granule
 }
 
+/// Whether the flags of a stream the converter reads mark it sparse: alone,
+/// or compressed as well. Its new stream is made sparse.
+pub(crate) fn marked_sparse(flags: u16) -> bool {
+    matches!(flags, 0x8000 | 0x8001)
+}
+
 /// The same, where the volume's cluster size is not at hand: the attribute
 /// was admitted with it, and a range of it only needs telling apart from
 /// compressed data, which carries a method flag.
@@ -3532,6 +3538,23 @@ impl PlainStreamRangeSession {
         let end = offset
             .checked_add(length)
             .context("hole logical overflow")?;
+        // A stream that is compressed as well has its holes in whole units.
+        if let Some(compression) = &self.compression {
+            ensure!(
+                !self.poisoned && self.allow_sparse && marked_sparse(a.flags),
+                "logical hole requires a checked sparse stream: failed_session={}, sparse_allowed={}, flags={:#x}",
+                self.poisoned,
+                self.allow_sparse,
+                a.flags
+            );
+            return compression.require_hole(offset, end).with_context(|| {
+                format!(
+                    "source FILE {} stream {:?}",
+                    self.record_number,
+                    String::from_utf16_lossy(&self.stream_name_utf16)
+                )
+            });
+        }
         // As for an initialized range: a sparse attribute carries its
         // allocation granule as a compression unit, with no encoding.
         ensure!(
@@ -3771,7 +3794,8 @@ pub fn read_plain_named_stream_range_into<R: Read + Seek>(
 }
 
 /// Sparse-aware counterpart of the named logical reader. Plain, SPARSE
-/// (0x8000), and the checked LZNT1 profile are accepted; EFS remains refused.
+/// (0x8000), and the checked LZNT1 profile (0x1, 0x8001) are accepted; EFS
+/// remains refused.
 /// Encoded compression padding is decoded rather than exposed as sparse holes.
 /// The proof distinguishes header allocation from physical mapped bytes.
 pub fn read_sparse_named_stream_range_into<R: Read + Seek>(
@@ -4562,7 +4586,7 @@ mod record_form_tests;
 mod usa_fixup_tests {
     use super::*;
 
-    fn sample_geometry() -> NtfsGeometry {
+    pub(super) fn sample_geometry() -> NtfsGeometry {
         NtfsGeometry {
             bytes_per_sector: 512,
             sectors_per_cluster: 8,
@@ -4873,6 +4897,54 @@ mod in_place_mapping_tests {
         );
         source.attribute.report.compression_unit = 5;
         assert_eq!(source.contiguous_physical_range(0, 4096).unwrap(), None);
+    }
+
+    /// A stream that is compressed and marked sparse: a unit without a
+    /// cluster is a hole; the rest of a unit encoded into one is not, though
+    /// the run list says "no cluster" of both.
+    #[test]
+    fn only_a_whole_unit_without_clusters_is_a_hole_of_a_compressed_stream() {
+        const UNIT: u64 = 65536;
+        let mut source = session(vec![
+            extent(0, Some(1 << 20), 4096),
+            extent(4096, None, UNIT - 4096 + UNIT),
+            extent(2 * UNIT, Some(3 << 19), 8192),
+            extent(2 * UNIT + 8192, None, UNIT - 8192),
+            extent(3 * UNIT, None, UNIT),
+        ]);
+        let report = &mut source.attribute.report;
+        report.flags = 0x8001;
+        report.compression_unit = 4;
+        report.logical_size = 4 * UNIT;
+        report.initialized_size = 4 * UNIT;
+        report.allocated_size = 4 * UNIT;
+        report.total_allocated_size = Some(3 * 4096);
+        source.compression = compression_reader(
+            &source.attribute,
+            &super::usa_fixup_tests::sample_geometry(),
+        )
+        .unwrap();
+        source.allow_sparse = true;
+        source.require_zero_mapping(UNIT, UNIT).unwrap();
+        source.require_zero_mapping(UNIT + 4096, 4096).unwrap();
+        source.require_zero_mapping(3 * UNIT, UNIT).unwrap();
+        for (offset, length) in [
+            (4096, 4096),
+            (8192, UNIT),
+            (UNIT, UNIT + 1),
+            (2 * UNIT + 8192, 4096),
+        ] {
+            let error = source.require_zero_mapping(offset, length).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("holds data of the source"),
+                "{offset}: {error:#}"
+            );
+        }
+        // Nothing of it may stay where it is.
+        assert_eq!(source.contiguous_physical_range(0, 4096).unwrap(), None);
+        // Compressed only: the new stream has no holes to prove.
+        source.attribute.report.flags = 1;
+        assert!(source.require_zero_mapping(UNIT, UNIT).is_err());
     }
 
     #[test]

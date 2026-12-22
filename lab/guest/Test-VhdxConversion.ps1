@@ -26,6 +26,9 @@ param(
     [switch]$Refusals,
     [switch]$ListingMismatch,
     [switch]$HoldTemporary,
+    # Convert the partition where a user's disk has it: on an attached copy of
+    # the image, with --drive instead of the vhdx command.
+    [switch]$Attached,
     [switch]$PrepareOnly
 )
 
@@ -38,6 +41,7 @@ if ($LogicalDrives -and $Style -ne 'MBR') { throw '-LogicalDrives needs -Style M
 if ($HoldTemporary -and ($Verify -ne 'fast' -or $RecheckEverything -or $PartitionMiB % 64)) {
     throw '-HoldTemporary needs the direct export, which takes fast verification and a partition of whole 64 MiB units'
 }
+if ($Attached -and ($Refusals -or $Check -or $Diagnose -or $ListingMismatch -or $HoldTemporary -or $RecheckEverything)) { throw '-Attached converts with --drive and has none of the checks of a vhdx job' }
 if ($SectorBytes -eq 4096 -and !$BlankTemplate) { throw 'Use a new, detached 4Kn VHDX as -BlankTemplate' }
 if (!(Test-Path -LiteralPath $converter) -or !(Test-Path -LiteralPath $manifest)) { throw 'Missing converter or manifest tool' }
 foreach ($dir in @($Records, $ImageDirectory, $OutputDirectory) | Select-Object -Unique) {
@@ -364,7 +368,21 @@ if ($ListingMismatch) {
 }
 $convert = $confirmed
 if ($CompareListing) { $convert += '--compare-listing' }
-if ($HoldTemporary) {
+if ($Attached) {
+    [IO.File]::Copy($source, $output, $false)
+    $null = Mount-DiskImage -ImagePath $output -NoDriveLetter -Access ReadWrite
+    try {
+        $own = Get-ImageDisk $output
+        $null = Get-ImageRoot $own $number
+        if (!($own | Get-Partition -PartitionNumber $number).DriveLetter) { $own | Get-Partition -PartitionNumber $number | Add-PartitionAccessPath -AssignDriveLetter }
+        $letter = ($own | Get-Partition -PartitionNumber $number).DriveLetter
+        if ([string]$letter -notmatch '^[A-Z]$' -or (Get-Partition -DriveLetter $letter).DiskNumber -ne $own.Number) { throw "No drive letter for partition $number of $output" }
+        $convert = @('--drive',"$letter",'--scratch-directory',$Records,'--target-cluster-bytes',"$TargetCluster",'--progress','text',
+            '--verify',$Verify,'--short-names','drop','--yes','--volume-serial',$serial)
+        if ($CompareListing) { $convert += '--compare-listing' }
+        Invoke-TestProgram $converter $convert 'convert'
+    } finally { Dismount-DiskImage -ImagePath $output | Out-Null }
+} elseif ($HoldTemporary) {
     try { Invoke-TestProgram $converter $convert 'convert' -During ${function:Open-WorkingChild} } finally { if ($hold.file) { $hold.file.Dispose() } }
     $said = @(Select-String -LiteralPath "$Records\convert.err" -SimpleMatch "Warning: the temporary VHDX $($hold.path) could not be deleted and is still there")
     if ($said.Count -ne 1 -or $said[0].Line -notmatch 'os error 32') { throw "Expected one warning that names $($hold.path) and error 32. $($said | ForEach-Object Line)" }
@@ -391,6 +409,15 @@ if ($Refusals) {
     if ((Get-FileHash -LiteralPath $output).Hash -ne $saved) { throw 'Existing output changed' }
 }
 Confirm-Input -Published
+if ($Attached) {
+    # The listing's digests and the partitions beside it are what decides.
+    # The rest below reads the record a vhdx job keeps of itself.
+    if ((Get-Content -Raw -LiteralPath "$Records\report.json" | ConvertFrom-Json).difference_count -ne 0) { throw 'External manifest comparison differs' }
+    [ordered]@{outcome='converted'; route='drive'; style=$Style; markers_read_back=$others.Count; converter_sha256=(Get-FileHash -LiteralPath $converter).Hash} |
+        ConvertTo-Json | Set-Content -LiteralPath "$Records\verdict.json" -Encoding UTF8
+    "Attached copy converted with --drive, listing identical, partitions beside it as before"
+    return
+}
 "Checking the converter's whole-job timing record"
 $clock = @(Get-Content -LiteralPath "$Records\convert.err" | Where-Object { $_ -like 'timing-job: *' } | ForEach-Object { $_.Substring(12) | ConvertFrom-Json })
 if ($clock.Count -ne 1 -or $clock[0].exit -ne 0 -or $clock[0].route -ne 'vhdx' -or $clock[0].active_seconds -le 0) { throw 'Missing complete VHDX job timing' }

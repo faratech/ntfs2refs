@@ -385,6 +385,43 @@ fn mbr_row_identity(
     Ok((guid, kind))
 }
 
+/// Whether a row can stand in the catalog beside the `rows` already read. A
+/// partition has a number of its own. The extended partition of an MBR disk,
+/// which holds the logical drives and is no volume, is listed too, and
+/// Windows gives it the number 0.
+fn check_listed(
+    row: &StoragePartitionRole,
+    disks: &[u32],
+    rows: &[StoragePartitionRole],
+) -> io::Result<()> {
+    let extended = row.mbr_type.is_some_and(crate::mbr_layout::is_extended);
+    if !disks.contains(&row.disk_number)
+        || (row.partition_number == 0) != extended
+        || row.size == 0
+        || row.offset.checked_add(row.size).is_none()
+    {
+        return Err(invalid(&format!(
+            "WMI partition identity/extent invalid: disk {} partition {} at {} of {} bytes{}",
+            row.disk_number,
+            row.partition_number,
+            row.offset,
+            row.size,
+            row.mbr_type
+                .map(|kind| format!(", MBR type 0x{kind:02x}"))
+                .unwrap_or_default()
+        )));
+    }
+    need(
+        !rows.iter().any(|r| {
+            r.guid == row.guid
+                || (!extended
+                    && r.disk_number == row.disk_number
+                    && r.partition_number == row.partition_number)
+        }),
+        "Duplicate WMI partition identity",
+    )
+}
+
 /// The signatures of the MBR disks the catalog lists partitions of, each
 /// read from the disk's native layout the first time a row needs it. The
 /// source's own comes from its binding, which the selected disk's layout is
@@ -710,21 +747,7 @@ fn query(
             is_system: bool_property(&object, "IsSystem")?,
             mbr_type,
         };
-        need(
-            disks.contains(&row.disk_number)
-                && row.partition_number > 0
-                && row.size > 0
-                && row.offset.checked_add(row.size).is_some(),
-            "WMI partition identity/extent invalid",
-        )?;
-        need(
-            !rows.iter().any(|r: &StoragePartitionRole| {
-                r.guid == row.guid
-                    || (r.disk_number == row.disk_number
-                        && r.partition_number == row.partition_number)
-            }),
-            "Duplicate WMI partition identity",
-        )?;
+        check_listed(&row, disks, &rows)?;
         rows.push(row);
         if last_row {
             break;
@@ -1395,6 +1418,75 @@ mod tests {
                     && text.contains(said),
                 "{text}"
             );
+        }
+    }
+
+    /// What Windows listed of an MBR image with two primary partitions and
+    /// an extended one that holds two logical drives (#546).
+    #[test]
+    fn the_catalog_lists_an_extended_partition_with_the_number_0() {
+        let row = |number, offset, size, kind| {
+            let (guid, kind) =
+                mbr_row_identity(Some(SIGNATURE), 3, number, offset, size, false, Some(kind))
+                    .unwrap();
+            StoragePartitionRole {
+                disk_number: 3,
+                partition_number: number,
+                guid,
+                gpt_type: [0; 16],
+                offset,
+                size,
+                is_boot: false,
+                is_system: false,
+                mbr_type: Some(kind),
+            }
+        };
+        let listed = [
+            row(1, 1_048_576, 2_146_500_608, 0x07),
+            row(2, 2_147_549_184, 134_217_728, 0x07),
+            row(0, 2_281_766_912, 335_544_320, 0x05),
+            row(3, 2_281_832_448, 100_663_296, 0x07),
+            row(4, 2_382_561_280, 83_886_080, 0x07),
+        ];
+        for index in 0..listed.len() {
+            check_listed(&listed[index], &[0, 3], &listed[..index]).unwrap();
+        }
+        // The other two types of an extended partition, and a second one.
+        for kind in [0x0f, 0x85] {
+            check_listed(&row(0, 4096 * MIB, MIB, kind), &[3], &listed).unwrap();
+        }
+        // The number 0 is no other partition's, and an extended one has no
+        // other number.
+        for bad in [
+            row(0, 4096 * MIB, MIB, 0x07),
+            row(5, 4096 * MIB, MIB, 0x05),
+            StoragePartitionRole {
+                partition_number: 0,
+                ..gpt_row()
+            },
+        ] {
+            let error = check_listed(&bad, &[3], &listed).unwrap_err().to_string();
+            assert!(
+                error.contains("identity/extent invalid: disk 3 partition "),
+                "{error}"
+            );
+        }
+        // A repeated number or identity, another disk's row, and no extent.
+        for (bad, said) in [
+            (row(3, 4096 * MIB, MIB, 0x07), "Duplicate"),
+            (listed[2].clone(), "Duplicate"),
+            (
+                StoragePartitionRole {
+                    disk_number: 7,
+                    ..row(5, 4096 * MIB, MIB, 0x07)
+                },
+                "disk 7 partition 5",
+            ),
+            (row(5, 4096 * MIB, 0, 0x07), "of 0 bytes, MBR type 0x07"),
+            (row(5, u64::MAX, MIB, 0x07), "identity/extent invalid"),
+        ] {
+            let error = check_listed(&bad, &[3], &listed).unwrap_err().to_string();
+            assert!(error.contains(said), "{said}: {error}");
         }
     }
 

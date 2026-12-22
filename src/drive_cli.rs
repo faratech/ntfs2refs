@@ -1109,6 +1109,13 @@ mod windows {
             )
         })?;
         crate::running_windows::check_source_route(selected, letter)?;
+        if let Some(storage) = args.scratch_directory.as_deref() {
+            crate::running_windows::require_readable_storage(
+                inventory,
+                storage,
+                drive_inventory::probe_partition_bitlocker,
+            )?;
+        }
         if !data_volume {
             let boot = args.boot_partition.map(|boot| format!("{boot}:\\"));
             let storage: Vec<&std::path::Path> = args

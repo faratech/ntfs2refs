@@ -1210,6 +1210,26 @@ fn partition_of<'a>(
         })
 }
 
+/// The boot manager reads the recovery environment's image from the working
+/// volume, before any Windows runs that could unlock it: an encrypted one is
+/// refused in Windows, before anything is changed (#543).
+pub(crate) fn require_readable_storage(
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    storage: &Path,
+    probe: impl FnOnce(&n2r_win32::drive_inventory::PartitionInventory) -> std::io::Result<bool>,
+) -> Result<()> {
+    let Some(partition) = partition_of(inventory, storage) else {
+        // Refused by the rules for a working directory, with their reason.
+        return Ok(());
+    };
+    require_unencrypted(partition, probe).with_context(|| {
+        format!(
+            "the working directory {} is read while the machine starts, before a volume can be unlocked. Nothing was changed",
+            storage.display()
+        )
+    })
+}
+
 /// Whether the disk of a running Windows is one the recovery environment
 /// converts, asked before anything is changed: it refused others only after
 /// the restart (#540). `storage`: the run's own working and boot volumes,
@@ -3118,6 +3138,28 @@ pub(crate) mod tests {
             require_unencrypted(part, |_| Err(std::io::Error::from_raw_os_error(5))).unwrap_err();
         assert!(format!("{err:#}").contains("partition 2"));
         assert!(format!("{err:#}").contains("os error 5"));
+    }
+
+    #[test]
+    fn an_encrypted_working_volume_is_refused() {
+        let inventory = data_inventory();
+        let storage = Path::new(r"D:\runs");
+        let check = |answer| require_readable_storage(&inventory, storage, |_| answer);
+        assert!(check(Ok(false)).is_ok());
+        let said = format!("{:#}", check(Ok(true)).unwrap_err());
+        assert!(
+            said.contains(r"D:\runs") && said.contains("BitLocker"),
+            "{said}"
+        );
+        assert!(check(Err(std::io::Error::from_raw_os_error(5))).is_err());
+        // Its own partition is asked, and one that is not listed is left to
+        // the rules that name a missing disk.
+        require_readable_storage(&inventory, storage, |part| {
+            assert_eq!(part.partition_number, 2);
+            Ok(false)
+        })
+        .unwrap();
+        require_readable_storage(&inventory, Path::new(r"Q:\runs"), |_| unreachable!()).unwrap();
     }
 
     #[test]

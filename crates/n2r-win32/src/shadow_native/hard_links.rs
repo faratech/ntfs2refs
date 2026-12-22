@@ -326,7 +326,7 @@ fn validate_domain_inner(
 }
 
 #[cfg(test)]
-mod preflight_tests {
+pub(super) mod preflight_tests {
     use super::*;
     use crate::shadow_native::report_memory::{
         ReportMemoryAccountant, ReportMemoryLease, SpillFile, SpillSource, test_payer::Counted,
@@ -338,7 +338,12 @@ mod preflight_tests {
     };
 
     #[derive(Clone)]
-    struct Source(PathBuf, Arc<AtomicUsize>);
+    pub(in crate::shadow_native) struct Source(PathBuf, Arc<AtomicUsize>);
+    impl Source {
+        pub(in crate::shadow_native) fn in_directory(path: &Path) -> Self {
+            Self(path.to_owned(), Arc::default())
+        }
+    }
     struct Paid(Counted, Source);
     struct WorkFile(PathBuf);
     impl SpillFile for WorkFile {
@@ -383,7 +388,11 @@ mod preflight_tests {
         }
     }
 
-    fn item<'a>(path: &'a [String], directory: bool, links: &'a [Vec<String>]) -> Input<'a> {
+    pub(in crate::shadow_native) fn item<'a>(
+        path: &'a [String],
+        directory: bool,
+        links: &'a [Vec<String>],
+    ) -> Input<'a> {
         Input {
             components: path,
             directory,
@@ -418,6 +427,108 @@ mod preflight_tests {
                 parents_first: true,
             },
         )
+    }
+
+    fn parts(path: &str) -> Vec<String> {
+        path.split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The index the links are made with holds the directories they go into
+    /// and no others, and is paid for before it is held (#559).
+    #[test]
+    fn only_the_parents_of_other_names_are_held_and_they_are_paid_for() {
+        const DIRECTORIES: usize = 4000;
+        let directories: Vec<Vec<String>> = (0..DIRECTORIES)
+            .map(|i| parts(&format!("a directory with a long name {i:05}")))
+            .collect();
+        // Every directory is a parent of another name, or only the first.
+        let links = |parents: usize| -> Vec<Vec<String>> {
+            directories[..parents]
+                .iter()
+                .map(|parent| [parent.clone(), parts("link")].concat())
+                .collect()
+        };
+        let file = parts("file");
+        let child = [directories[1].clone(), parts("child")].concat();
+        let index = |links: &[Vec<String>], payer: &Counted| {
+            let mut input = vec![item(&[], true, &[]), item(&file, false, links)];
+            input.extend(directories.iter().map(|path| item(path, true, &[])));
+            input.push(item(&child, false, &[]));
+            LinkParents::collect(&SliceInputs(&input), Some(payer)).map(|parents| {
+                (
+                    parents.directories.clone(),
+                    parents.linked.clone(),
+                    payer.held(),
+                )
+            })
+        };
+        let payer = Counted::with_limit(64 << 20);
+        let (one, linked, held_for_one) = index(&links(1), &payer).unwrap();
+        assert_eq!(linked, [1]);
+        assert_eq!(
+            one.into_iter().collect::<Vec<_>>(),
+            [(directories[0].clone(), (2, 1))]
+        );
+        assert_eq!(payer.held(), 0);
+        let (all, _, held_for_all) = index(&links(DIRECTORIES), &payer).unwrap();
+        assert_eq!(all.len(), DIRECTORIES);
+        // The canonical child beside the link counts too.
+        assert_eq!(all[&directories[1]], (3, 2));
+        assert_eq!(payer.held(), 0);
+        // Paid for: the map's strings, and its slots at the least.
+        let strings: u64 = all
+            .keys()
+            .map(|path| domain_memory::path_heap(path).unwrap())
+            .sum();
+        let slots = (DIRECTORIES * mem::size_of::<(Vec<String>, (usize, usize))>()) as u64;
+        assert!(held_for_all >= strings + slots, "{held_for_all}");
+        assert!(
+            held_for_one <= 2 * report_memory::SteppedLease::STEP,
+            "{held_for_one}"
+        );
+        // A budget with no room for it refuses, and says for what.
+        let small = Counted::with_limit(512 * 1024);
+        let refusal = index(&links(DIRECTORIES), &small).unwrap_err();
+        assert_eq!(refusal.kind(), io::ErrorKind::OutOfMemory);
+        assert!(
+            refusal
+                .to_string()
+                .contains("directories that other names of files are made in"),
+            "{refusal}"
+        );
+        assert_eq!(small.held(), 0);
+        index(&links(1), &small).unwrap();
+    }
+
+    #[test]
+    fn a_link_into_what_is_not_an_owned_directory_is_refused_before_any_is_made() {
+        let (file, folder) = (parts("file"), parts("Folder"));
+        for (link, named) in [("missing/link", "missing"), ("folder/link", "folder")] {
+            let links = [parts(link)];
+            let input = [
+                item(&[], true, &[]),
+                item(&folder, true, &[]),
+                item(&file, false, &links),
+            ];
+            let refusal = LinkParents::collect(&SliceInputs(&input), None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                refusal.contains(&format!("\\{named} is not a canonical owned directory")),
+                "{refusal}"
+            );
+        }
+        let links = [parts("Folder/link")];
+        let twice = [
+            item(&folder, true, &[]),
+            item(&folder, true, &[]),
+            item(&file, false, &links),
+        ];
+        assert!(LinkParents::collect(&SliceInputs(&twice), None).is_err());
     }
 
     #[test]
@@ -732,6 +843,105 @@ fn entry_by_name(path: &str) -> io::Result<Option<(Vec<u8>, u32)>> {
     }
 }
 
+/// The directories the other names of files are made in, each with its
+/// object and how many names the new tree holds in it, and the files that
+/// have other names, which are all a pass that makes links decodes again.
+/// No other directory is held: the domain's validation has found every
+/// parent and no path twice. What is held is paid for as it grows.
+struct LinkParents<'a> {
+    directories: BTreeMap<Vec<String>, (usize, usize)>,
+    linked: Vec<usize>,
+    _memory: report_memory::SteppedLease<'a>,
+}
+impl<'a> LinkParents<'a> {
+    /// The object of a parent that is not found yet.
+    const NONE: usize = usize::MAX;
+    /// What the map's root and an insertion that splits a node at every
+    /// level take beyond the entries' share of the nodes.
+    const TREE_BYTES: u64 = 32 * 1024;
+
+    fn collect(
+        input: &impl InputDomain,
+        payer: Option<&'a dyn report_memory::ReportMemoryAccountant>,
+    ) -> io::Result<Self> {
+        let mut memory = report_memory::SteppedLease::new(payer);
+        let mut directories = BTreeMap::<Vec<String>, (usize, usize)>::new();
+        let mut linked = Vec::new();
+        let refused = |index: usize, parents: usize, error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "hard-link creation: memory for the directories that other names of files are made in ({parents} so far, at object {index}): {error}"
+                ),
+            )
+        };
+        memory
+            .take(Self::TREE_BYTES)
+            .map_err(|error| refused(0, 0, error))?;
+        input.for_each(|index, item| {
+            if item.additional_names.is_empty() {
+                return Ok(());
+            }
+            // A vector that doubles holds its old and its new half as it grows.
+            memory
+                .take(3 * mem::size_of::<usize>() as u64)
+                .map_err(|error| refused(index, directories.len(), error))?;
+            linked.push(index);
+            for name in item.additional_names {
+                let (_, parent) = name
+                    .split_last()
+                    .ok_or_else(|| invalid("empty hard-link name"))?;
+                if directories.contains_key(parent) {
+                    continue;
+                }
+                let bytes = domain_memory::path_heap(parent)?
+                    .checked_add(domain_memory::node(
+                        mem::size_of::<Vec<String>>(),
+                        mem::size_of::<(usize, usize)>(),
+                    )?)
+                    .ok_or_else(|| invalid("hard-link parent index overflow"))?;
+                memory
+                    .take(bytes)
+                    .map_err(|error| refused(index, directories.len(), error))?;
+                directories.insert(parent.to_vec(), (Self::NONE, 0));
+            }
+            Ok(())
+        })?;
+        input.for_each(|index, item| {
+            if item.directory
+                && let Some((object, _)) = directories.get_mut(item.components)
+                && std::mem::replace(object, index) != Self::NONE
+            {
+                return Err(invalid("duplicate canonical hard-link parent"));
+            }
+            for path in paths(item) {
+                if let Some((_, parent)) = path.split_last()
+                    && let Some((_, count)) = directories.get_mut(parent)
+                {
+                    *count = count
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("resource hard-link child count overflow"))?;
+                }
+            }
+            Ok(())
+        })?;
+        if let Some((path, _)) = directories
+            .iter()
+            .find(|(_, (object, _))| *object == Self::NONE)
+        {
+            return Err(invalid(&format!(
+                "hard-link parent \\{} is not a canonical owned directory",
+                path.join("\\")
+            )));
+        }
+        Ok(Self {
+            directories,
+            linked,
+            _memory: memory,
+        })
+    }
+}
+
 fn create_owned_domain_inner(
     input: &impl InputDomain,
     handles: &dyn super::private_tree::object_handles::HandleSource,
@@ -756,35 +966,7 @@ fn create_owned_domain_inner(
             crate::shadow_names::valid_unicode_component,
         )?;
     }
-    let mut directories = BTreeMap::new();
-    // The files that have other names: only these are decoded again below.
-    let mut linked = Vec::new();
-    input.for_each(|index, item| {
-        if item.directory
-            && directories
-                .insert(item.components.to_vec(), (index, 0usize))
-                .is_some()
-        {
-            return Err(invalid("duplicate canonical hard-link parent"));
-        }
-        if !item.additional_names.is_empty() {
-            linked.push(index);
-        }
-        Ok(())
-    })?;
-    if resources.is_some() {
-        input.for_each(|_, item| {
-            for path in paths(item).filter(|path| !path.is_empty()) {
-                let (_, count) = directories
-                    .get_mut(&path[..path.len() - 1])
-                    .ok_or_else(|| invalid("resource hard-link child has no owned parent"))?;
-                *count = count
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("resource hard-link child count overflow"))?;
-            }
-            Ok(())
-        })?;
-    }
+    let parents = LinkParents::collect(input, resources.map(|(_, _, payer)| payer))?;
     // The volume root and the namespace limit, without the payer: what the
     // links of one file are made with, on whichever thread makes them.
     let limits = resources.map(|(maximum_names, root, _)| (maximum_names, root));
@@ -840,7 +1022,8 @@ fn create_owned_domain_inner(
         }
         for (number, path) in item.additional_names.iter().enumerate() {
             let parent_path = &path[..path.len() - 1];
-            let &(parent_index, parent_children) = directories
+            let &(parent_index, parent_children) = parents
+                .directories
                 .get(parent_path)
                 .ok_or_else(|| invalid("hard-link parent is not a canonical owned directory"))?;
             let parent_held = handles
@@ -975,7 +1158,7 @@ fn create_owned_domain_inner(
     change_objects(
         input,
         resources.filter(|_| !recovering).map(|(_, _, payer)| payer),
-        linked.iter().map(|&index| (index, index, 0)),
+        parents.linked.iter().map(|&index| (index, index, 0)),
         // A name's path, its two lookups and its record.
         1024 * 1024,
         |_| {},

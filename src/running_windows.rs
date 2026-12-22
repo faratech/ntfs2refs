@@ -1115,6 +1115,64 @@ pub(crate) fn check_source_route(
     require_unencrypted(&current.partition, probe_partition_bitlocker)
 }
 
+/// The partition whose drive letter `path` begins with.
+fn partition_of<'a>(
+    inventory: &'a n2r_win32::drive_inventory::DriveInventory,
+    path: &Path,
+) -> Option<&'a n2r_win32::drive_inventory::PartitionInventory> {
+    let absolute = std::path::absolute(path).ok()?;
+    let text = absolute.to_string_lossy();
+    let letter = drive_letter_of(text.trim_start_matches(r"\\?\").get(..3)?)?;
+    inventory
+        .disks
+        .iter()
+        .flat_map(|disk| &disk.partitions)
+        .find(|part| {
+            part.mount_paths
+                .iter()
+                .any(|mount| drive_letter_of(mount) == Some(letter))
+        })
+}
+
+/// Whether the disk of a running Windows is one the recovery environment
+/// converts, asked before anything is changed: it refused others only after
+/// the restart (#540). `storage`: the run's own working and boot volumes,
+/// which it leaves out where they are on the same disk.
+pub(crate) fn require_windows_disk(
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    windows: &n2r_win32::drive_inventory::PartitionInventory,
+    storage: &[&Path],
+) -> Result<()> {
+    const RESERVED: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+    let own: Vec<Option<u64>> = storage
+        .iter()
+        .filter_map(|path| partition_of(inventory, path))
+        .filter(|part| {
+            part.disk_number == windows.disk_number && part.offset_bytes != windows.offset_bytes
+        })
+        .map(|part| part.offset_bytes)
+        .collect();
+    let disk = inventory
+        .disks
+        .iter()
+        .find(|disk| disk.disk_number == windows.disk_number)
+        .with_context(|| format!("disk {} is not listed", windows.disk_number))?;
+    let others = disk
+        .partitions
+        .iter()
+        .filter(|part| {
+            !part
+                .partition_type_guid
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(RESERVED))
+                && !own.contains(&part.offset_bytes)
+        })
+        .count();
+    n2r_win32::general_layout::require_windows_file_systems(disk.disk_number, others).context(
+        "This Windows cannot be converted in its recovery environment. Nothing was changed.",
+    )
+}
+
 const RECOVER_FILE: &str = "recover-command.json";
 const RECOVERED_FILE: &str = "recover-command.done.json";
 
@@ -2878,6 +2936,49 @@ pub(crate) mod tests {
         mounts.push(r"G:\".to_owned());
         assert_eq!(source_letter("G", &mounts).unwrap(), 'G');
         assert!(source_letter("0", &mounts).is_err());
+    }
+
+    /// Refused before the restart, not after it (#540).
+    #[test]
+    fn a_windows_disk_with_other_partitions_is_refused_before_anything_is_changed() {
+        let mut inventory = data_inventory();
+        let template = inventory.disks[0].partitions[0].clone();
+        let part = |number: u32, kind: &str, mount: Option<&str>| {
+            let mut part = template.clone();
+            part.partition_number = number;
+            part.offset_bytes = Some(u64::from(number) << 30);
+            part.partition_type_guid = Some(kind.into());
+            part.mount_paths = mount.into_iter().map(str::to_owned).collect();
+            part
+        };
+        const DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        let (efi, reserved, windows, recovery) = (
+            part(1, "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", None),
+            part(2, "E3C9E316-0b5c-4db8-817d-f92df00215ae", None),
+            part(3, DATA, Some("C:\\")),
+            part(4, "de94bba4-06d1-4d40-a16a-bfd50179d6ac", None),
+        );
+        let source = windows.clone();
+        let mut check = |partitions: Vec<_>, storage: &[&str]| {
+            inventory.disks[0].partitions = partitions;
+            let storage: Vec<&Path> = storage.iter().map(Path::new).collect();
+            require_windows_disk(&inventory, &source, &storage)
+        };
+        let usual = vec![efi, reserved, windows, recovery.clone()];
+        check(usual.clone(), &[]).unwrap();
+        // No recovery partition; then a data partition beside the three.
+        assert!(check(usual[..3].to_vec(), &[]).is_err());
+        let mut with_data = usual;
+        with_data.push(part(5, DATA, Some("E:\\")));
+        let said = format!("{:#}", check(with_data.clone(), &[]).unwrap_err());
+        assert!(said.contains("Nothing was changed"), "{said}");
+        assert!(said.contains("has 4 partitions"), "{said}");
+        // That partition as the run's own working volume is left out.
+        check(with_data.clone(), &[r"E:\runs"]).unwrap();
+        // One on C: itself does not hide C:; it is refused by its own rule.
+        assert!(check(with_data.clone(), &[r"C:\runs"]).is_err());
+        with_data.push(part(6, "de94bba4-06d1-4d40-a16a-bfd50179d6ac", None));
+        assert!(check(with_data, &[r"E:\runs"]).is_err());
     }
 
     pub(crate) fn data_inventory() -> n2r_win32::drive_inventory::DriveInventory {

@@ -204,10 +204,8 @@ fn survey(
     }
     // An installed Windows has exactly its three filesystems. A shared data
     // disk has the source and at least one more partition, of any number.
-    if windows && ranges.len() != 3 {
-        return Err(invalid(
-            "Windows source requires its OS, EFI and recovery filesystem volumes",
-        ));
+    if windows {
+        crate::general_layout::require_windows_file_systems(binding.disk_number, ranges.len())?;
     }
     if !windows && ranges.len() < 2 {
         return Err(invalid(

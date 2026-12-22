@@ -1108,6 +1108,16 @@ mod windows {
             )
         })?;
         crate::running_windows::check_source_route(selected, letter)?;
+        if !data_volume {
+            let boot = args.boot_partition.map(|boot| format!("{boot}:\\"));
+            let storage: Vec<&std::path::Path> = args
+                .scratch_directory
+                .as_deref()
+                .into_iter()
+                .chain(boot.as_deref().map(std::path::Path::new))
+                .collect();
+            crate::running_windows::require_windows_disk(inventory, &selected.partition, &storage)?;
+        }
         if data_volume {
             // This is also the donor when no separate working disk was
             // supplied. It has to start again after staging.

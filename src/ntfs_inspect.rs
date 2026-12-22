@@ -4545,6 +4545,19 @@ fn inspect_internal<R: Read + Seek>(
     Ok(report)
 }
 
+// Synthetic volumes for the tests of this module and of those in it.
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+#[path = "../tests/support/ntfs12.rs"]
+mod ntfs12_volume;
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+#[path = "../tests/support/ntfs_records.rs"]
+mod ntfs_records;
+#[cfg(all(test, windows))]
+#[path = "ntfs_record_form_tests.rs"]
+mod record_form_tests;
+
 #[cfg(test)]
 mod usa_fixup_tests {
     use super::*;

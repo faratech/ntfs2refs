@@ -932,8 +932,58 @@ pub fn parse_stream_entries_with_limit(bytes: &[u8], maximum: usize) -> Result<V
     Ok(entries)
 }
 
-/// The flags of a DATA attribute that is compressed and marked sparse.
+/// The flags of a DATA attribute marked sparse, and of one that is
+/// compressed and marked sparse.
+const SPARSE: u16 = 0x8000;
 const COMPRESSED_SPARSE: u16 = 0x8001;
+/// The flag of a DATA attribute whose bytes EFS encrypted.
+const ENCRYPTED: u16 = 0x4000;
+const ENCRYPTED_SPARSE: u16 = 0xc000;
+
+/// Whether the attributes of a file that has an attribute list can be put
+/// together with this one among them: the form it is stored in is one whose
+/// runs and sizes this assembly checks as they are. It says nothing about
+/// whether the file is converted. The admission decides that on the whole
+/// file, by its name, as it does for a file with one record: an encrypted
+/// file is made plain or refused there, and a compressed directory is held
+/// there to its own standard information.
+///
+/// The one rule for the base record, whose attributes are looked at before
+/// its list is read, and for every record the list names. (There were two,
+/// and neither knew the index root of a compressed directory or encrypted
+/// DATA: one such file with an attribute list ended the inspection of the
+/// whole volume, with a record number for its name. #556)
+pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
+    let unit = attribute.compression_unit;
+    let continuation = !attribute.resident && attribute.lowest_vcn > 0;
+    match (attribute.type_code, attribute.flags) {
+        (_, 0) => unit == 0,
+        (0x80, 1) => {
+            if attribute.resident {
+                unit == 0
+            } else {
+                unit == 4 || continuation && unit == 0
+            }
+        }
+        // Sparse DATA carries its allocation granule as a unit on the
+        // segment that starts the stream and none on a continuation; the
+        // unit is checked against the cluster size when the stream is merged.
+        (0x80, SPARSE | ENCRYPTED_SPARSE) => !attribute.resident && unit <= 4,
+        // A continuation of a compressed stream that still carries the
+        // sparse bit (0x8001, no unit): NTFS keeps the stream's form on its
+        // leader. Seen on a file WOF had kept in a compressed folder and
+        // that was expanded: leader 0x1, continuations 0x8001 (2026-12-05).
+        // The merge holds it to a compressed leader.
+        (0x80, COMPRESSED_SPARSE) => continuation && unit == 0,
+        (0x80, ENCRYPTED) => unit == 0,
+        // The policy of a compressed directory (new files in it are
+        // compressed), kept on its index root. The index is not compressed.
+        (0x90, 1) => {
+            attribute.resident && unit == 0 && crate::ntfs_namespace::is_i30(&attribute.name_utf16)
+        }
+        _ => false,
+    }
+}
 
 /// Whether a segment of a DATA stream has its leader's form. A continuation
 /// of a compressed stream may also carry the sparse bit: a compressed
@@ -957,40 +1007,10 @@ fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Resul
     );
     let mut instances = BTreeSet::new();
     for attribute in &record.attributes {
-        let encoded_data = complete_file
-            && attribute.type_code == 0x80
-            && attribute.flags == 1
-            && if attribute.resident {
-                attribute.compression_unit == 0
-            } else {
-                attribute.compression_unit == 4
-                    || attribute.lowest_vcn > 0 && attribute.compression_unit == 0
-            };
-        // Sparse DATA carries its allocation granule as a unit on the
-        // segment that starts the stream and none on a continuation; the
-        // unit is checked against the cluster size when the stream is merged.
-        let sparse_data = complete_file
-            && attribute.type_code == 0x80
-            && attribute.flags == 0x8000
-            && !attribute.resident
-            && attribute.compression_unit <= 4;
-        // A continuation of a compressed stream that still carries the
-        // sparse bit (0x8001, no unit): NTFS keeps the stream's form on its
-        // leader. Seen on a file WOF had kept in a compressed folder and
-        // that was expanded: leader 0x1, continuations 0x8001 (2026-12-05).
-        // The merge holds it to a compressed leader.
-        let compressed_continuation = complete_file
-            && attribute.type_code == 0x80
-            && attribute.flags == COMPRESSED_SPARSE
-            && !attribute.resident
-            && attribute.lowest_vcn > 0
-            && attribute.compression_unit == 0;
         ensure!(
             instances.insert(attribute.instance)
                 && (attribute.flags == 0 && attribute.compression_unit == 0
-                    || encoded_data
-                    || sparse_data
-                    || compressed_continuation)
+                    || complete_file && listed_form_supported(attribute))
                 && (attribute.type_code == 0x80
                     || complete_file && matches!(attribute.type_code, 0x90 | 0xa0 | 0xb0 | 0x100)
                     || attribute.name_utf16.is_empty()),
@@ -1275,8 +1295,15 @@ fn assemble_attributes_inner(
         );
         let mut merged: AttributeInventory = (**leader).clone();
         let compressed = complete_file && leader.type_code == 0x80 && leader.flags == 1;
-        let sparse =
-            complete_file && leader.type_code == 0x80 && leader.flags == 0x8000 && !leader.resident;
+        let sparse = complete_file
+            && leader.type_code == 0x80
+            && matches!(leader.flags, SPARSE | ENCRYPTED_SPARSE)
+            && !leader.resident;
+        ensure!(
+            leader.type_code != 0x90 || leader.flags == 0 || base.is_directory,
+            "FILE {} is not a directory and has an index root with a directory's compression mark",
+            base.record_number
+        );
         ensure!(
             !sparse
                 || crate::ntfs_inspect::sparse_unit_supported(

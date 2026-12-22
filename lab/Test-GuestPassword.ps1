@@ -26,10 +26,14 @@ function Update-Console {
 function Get-GuestConsole([string]$VmId) { [pscustomobject]@{ keyboard = 'keyboard' } }
 function Get-ConsolePicture($Console) {
     Update-Console
-    $picture = [byte[]]::new(400); $seed = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($script:shown))
+    # The lock screen has a clock, and its background is not the sign-in's.
+    $background = "$($script:shown.Split('|')[0])" -replace '^(expired|form|wrong|changed)$', 'sign-in'
+    $text = $script:shown; if ($background -eq 'lock') { $text += $script:clock.ToString('HH:mm') }
+    $picture = [byte[]]::new(2000); $seed = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))
     for ($i = 0; $i -lt 200; $i++) { $picture[$i] = $seed[$i % 32] }
+    for ($i = 200; $i -lt 1900; $i++) { $picture[$i] = @{ lock = 1; 'sign-in' = 2; desktop = 3 }[$background] }
     # A ring turns until the new page is there; a cursor blinks beside a field.
-    if ($script:turns -gt $script:clock -or $script:page -in 'sign-in', 'form') { $picture[399] = $script:clock.Second % 5 }
+    if ($script:turns -gt $script:clock -or $script:page -in 'sign-in', 'form') { $picture[1999] = $script:clock.Second % 5 }
     , $picture
 }
 function Invoke-CimMethod($InputObject, $MethodName, $Arguments) {
@@ -79,6 +83,11 @@ Assert (-not (Step $invalid 5) -and -not (Step $invalid 110) -and $script:typed.
 Assert (Step $invalid 15) 'an expired password was not renewed'
 Assert ($script:page -eq 'changed' -and ($script:typed -join ' ') -eq '08 simulated 0d 0d simulated 09 simulated 0d') 'the exchange differs'
 Assert ($script:said.Count -eq 1 -and $script:said[0] -notmatch 'simulated') 'the log is missing or holds the password'
+# The lock screen's clock goes on while the sign-in is still opening.
+foreach ($second in 0..11) {
+    Reset-Console -Expired; $renewal = New-GuestPasswordRenewal; $script:clock = [datetime]'2026-12-22T01:57:00'; $script:turns = $script:clock
+    Assert (-not (Step $invalid (5 * $second)) -and (Step $invalid 121)) "a minute that passed while the lock screen opened ($second)"
+}
 # A later try begins at the lock screen, whatever page an earlier one left.
 foreach ($left in 'lock', 'sign-in', 'expired', 'form', 'wrong') {
     Reset-Console $left 'sim' -Expired; $renewal = New-GuestPasswordRenewal; $renewal.tries = 1

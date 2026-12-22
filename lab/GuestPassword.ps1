@@ -36,7 +36,10 @@ function Measure-PictureChange([byte[]]$Before, [byte[]]$After) {
 # lost. Where a text field is expected its cursor may blink, a few pixels.
 # Where only a message is expected nothing may move: the "Welcome" that comes
 # first differs from it by no more than its small turning ring.
-function Step-Console($Console, [string]$What, [string]$Method, $Arguments, [switch]$Message, [int]$Seconds = 120) {
+# Between the lock screen and the sign-in nearly the whole picture changes
+# (76,000 of 76,800 pixels), at any step of the sign-in under 7,000, and at
+# each minute of the lock screen's clock 700: that is no answer to a key.
+function Step-Console($Console, [string]$What, [string]$Method, $Arguments, [switch]$Message, [switch]$Opens, [int]$Seconds = 120) {
     $before = Get-ConsolePicture $Console; $last = $before; $still = 0; $moving = if ($Message) { 1 } else { 30 }
     $null = Invoke-CimMethod -InputObject $Console.keyboard -MethodName $Method -Arguments $Arguments
     for ($second = 0; $second -lt $Seconds; $second++) {
@@ -44,7 +47,11 @@ function Step-Console($Console, [string]$What, [string]$Method, $Arguments, [swi
         $now = Get-ConsolePicture $Console
         $still = if ((Measure-PictureChange $last $now) -lt $moving) { $still + 1 } else { 0 }
         $last = $now
-        if ($still -ge 3 -and (Measure-PictureChange $before $now) -ge 30) { return }
+        if ($still -lt 3) { continue }
+        $changed = Measure-PictureChange $before $now; $whole = $changed -ge $now.Length / 4
+        if ($Opens -and $whole) { return }
+        if (!$Opens -and $whole) { throw "the console left the sign-in at $What" }
+        if (!$Opens -and $changed -ge 30) { return }
     }
     throw "the console did not answer $What within $Seconds seconds"
 }
@@ -67,7 +74,7 @@ function Update-ExpiredGuestPassword($Renewal, [string]$VmId, [pscredential]$Cre
         $enter = @{ keyCode = [uint32]0x0D }
         # Every try begins at the lock screen. A key opens it, and what is typed
         # before it has opened is lost, so the password waits for that.
-        $open = { Step-Console $console 'a key at the lock screen' TypeKey @{ keyCode = [uint32]0x08 } -Seconds 60 }
+        $open = { Step-Console $console 'a key at the lock screen' TypeKey @{ keyCode = [uint32]0x08 } -Opens -Seconds 60 }
         if ($Renewal.tries -eq 1) { & $open }
         else {
             # An earlier try may have left any page. Escape cancels one, and

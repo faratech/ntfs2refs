@@ -249,6 +249,15 @@ function Invoke-AcceptanceDetach($Session, [string]$Name, [guid]$Partition, [int
     }
 }
 
+# The MBR partition a run leaves is as long as whole 64 MiB units allow.
+# Windows shrinks any other before the conversion, and neither a rollback
+# nor a cancelled preparation undoes that. All else stays as it was bound.
+function Get-MbrBindingAfterRun([Collections.IDictionary]$Binding) {
+    $after = $Binding.Clone()
+    $after.bytes = [long]$Binding.bytes - [long]$Binding.bytes % 64MB
+    $after
+}
+
 # Save the guest XML before judging the result or retiring the image. In
 # this isolated test a warning of uncertain origin needs investigation too.
 function Assert-AcceptanceOffline($Record, [string]$Name, [guid]$Partition, [int]$DiskNumber,

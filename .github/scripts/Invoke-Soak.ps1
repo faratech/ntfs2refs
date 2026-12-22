@@ -450,11 +450,11 @@ function Capture-Settled([string]$path, [int]$diskNumber, [bool]$hasJunction, [C
         Capture $path
         $own = @(& $inventory)
         $elapsed = $clock.Elapsed.TotalSeconds
-        $state = Get-SoakBaselineState $own $hasJunction $elapsed ($elapsed - $mountedAt) $mounts $seen $previous $finalCapture
-        $seen = $state.seen
-        $previous = if ($state.initialized) { $state.current }
         $service = Get-Service -Name StorSvc -ErrorAction SilentlyContinue
         $status = if ($service) { "$($service.Status)" } else { 'unknown' }
+        $state = Get-SoakBaselineState $own $hasJunction $elapsed ($elapsed - $mountedAt) $mounts $seen $previous $finalCapture ($status -eq 'Running')
+        $seen = $state.seen
+        $previous = if ($state.initialized) { $state.current }
         @{ mount=$mounts; elapsed_seconds=$elapsed; settings_seen=$seen; settings_bytes=$state.bytes
            junction_ready=$state.junction_ready; storage_service=$status; entries=$own.Count; action=$state.action
            partition_guid=$target.partition_guid } | ConvertTo-Json -Compress | Add-Content -LiteralPath $evidence -Encoding utf8

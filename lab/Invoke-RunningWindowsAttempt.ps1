@@ -147,6 +147,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
 . "$PSScriptRoot/WindowsAcceptance.ps1"
+. "$PSScriptRoot/GuestPassword.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 if (-not $ScratchVhdx) { $ScratchVhdx = Join-Path $workspace '.lab\hyperv\attempts\envprobe-c-up\scratch.vhdx' }
 if ($Hold -and ($HoldAt -or $Acceptance -or $Reattach)) { throw '-Hold leaves the VM at a command prompt in the recovery environment: not with -HoldAt, -Acceptance or -Reattach' }
@@ -173,7 +174,7 @@ $credential = if ($CredentialPath) {
 function Get-LabVm { Get-VM -Id $VmId }
 function Wait-Guest([int]$Minutes) {
     $deadline = (Get-Date).AddMinutes($Minutes)
-    $lastGuestError = $null
+    $lastGuestError = $null; $renewal = New-GuestPasswordRenewal
     while ((Get-Date) -lt $deadline) {
         $probe = $null
         try {
@@ -183,7 +184,10 @@ function Wait-Guest([int]$Minutes) {
         } catch {
             $lastGuestError = $_.Exception.Message
             if ($probe) { Remove-PSSession $probe -ErrorAction SilentlyContinue }
-            if ($lastGuestError -match 'credential is invalid|logon failure|username or password is incorrect') { break }
+            if ($lastGuestError -match 'logon failure|username or password is incorrect') { break }
+            if (Update-ExpiredGuestPassword $renewal $VmId $credential $lastGuestError { param($text) Say $text }) {
+                $deadline = @($deadline, (Get-Date).AddMinutes(10)) | Sort-Object | Select-Object -Last 1
+            }
             Start-Sleep -Seconds 15
         }
     }

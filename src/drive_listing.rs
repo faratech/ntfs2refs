@@ -52,8 +52,18 @@ pub(super) fn before(root: &str, run: &Path) -> Result<bool> {
     Ok(list(root, &run.join(BEFORE))?.root_marked)
 }
 
+/// What was listed, which decides what a difference means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Listed {
+    /// A volume converted in place. The conversion stands whatever is found.
+    Volume,
+    /// The private image of a `vhdx` job. A difference withholds the output,
+    /// and what was listed before is an input held read-only throughout.
+    PrivateImage,
+}
+
 /// What the comparison found, as the lines a run prints.
-fn describe(comparison: &Comparison, report: &Path) -> Vec<String> {
+fn describe(comparison: &Comparison, report: &Path, listed: Listed) -> Vec<String> {
     let mut lines = Vec::new();
     // Short names the run was asked to leave behind.
     let dropped = if comparison.short_names_dropped == 0 {
@@ -131,10 +141,16 @@ fn describe(comparison: &Comparison, report: &Path) -> Vec<String> {
             comparison.difference_count - PRINTED
         ));
     }
-    lines.push(format!(
-        "The conversion itself completed and its recovery records are kept. A program that wrote to the volume between the first listing and the start of the conversion shows here too. Both listings and the report: {}",
-        report.display()
-    ));
+    lines.push(match listed {
+        Listed::Volume => format!(
+            "The conversion itself completed and its recovery records are kept. A program that wrote to the volume between the first listing and the start of the conversion shows here too. Both listings and the report: {}",
+            report.display()
+        ),
+        Listed::PrivateImage => format!(
+            "A converted image that lists differently is not published. Both listings and the report: {}",
+            report.display()
+        ),
+    });
     lines
 }
 
@@ -189,6 +205,7 @@ pub(super) fn after(
     run: &Path,
     case_marks: n2r_win32::directory_case::CaseMarkCarry,
     plain_ledger: Option<&Path>,
+    listed: Listed,
 ) -> Result<bool> {
     println!("Listing the converted volume and comparing it with the listing taken before.");
     let before_path = run.join(BEFORE);
@@ -223,7 +240,7 @@ pub(super) fn after(
         serde_json::to_writer_pretty(&mut out, &verdict.listing)?;
     }
     out.flush()?;
-    for line in describe(&verdict.listing, &report) {
+    for line in describe(&verdict.listing, &report, listed) {
         println!("{line}");
     }
     for line in describe_plain(&verdict.plain) {
@@ -278,7 +295,7 @@ mod tests {
         };
         same.allowed
             .insert("NTFS compression flag removed".into(), 4);
-        let text = describe(&same, report).join("\n");
+        let text = describe(&same, report, Listed::Volume).join("\n");
         assert!(
             text.starts_with(
                 "The volume lists as it did before the conversion: 75 object(s) then, 75 now."
@@ -295,7 +312,7 @@ mod tests {
             short_names_as_links: 15_620,
             ..Comparison::default()
         };
-        let text = describe(&windows, report).join("\n");
+        let text = describe(&windows, report, Listed::Volume).join("\n");
         assert!(
             text.contains("of which 15620 are the 8.3 names as links"),
             "{text}"
@@ -310,7 +327,7 @@ mod tests {
             case_marks_not_carried: 2,
             ..Comparison::default()
         };
-        let text = describe(&unmarked, report).join("\n");
+        let text = describe(&unmarked, report, Listed::Volume).join("\n");
         assert!(
             text.starts_with("The volume lists as it did before the conversion")
                 && text.contains(
@@ -335,7 +352,7 @@ mod tests {
                 what: "is on the volume only afterwards".into(),
             })
             .collect();
-        let lines = describe(&differs, report);
+        let lines = describe(&differs, report, Listed::Volume);
         assert!(
             lines[0].contains("does NOT list as it did")
                 && lines[0].contains("11 difference(s) (only afterwards: 11)"),
@@ -358,6 +375,24 @@ mod tests {
                 .unwrap()
                 .contains("The conversion itself completed"),
             "{lines:?}"
+        );
+
+        // The output of a private image job is withheld: nothing completed
+        // and nothing is kept, but the same differences are named.
+        let image = describe(&differs, report, Listed::PrivateImage);
+        assert_eq!(image[..image.len() - 1], lines[..lines.len() - 1]);
+        let last = image.last().unwrap();
+        assert!(
+            last.contains("is not published")
+                && last.contains("listing-report.json")
+                && !last.contains("completed")
+                && !last.contains("recovery records"),
+            "{last}"
+        );
+        // A listing that agrees says the same on both routes.
+        assert_eq!(
+            describe(&same, report, Listed::PrivateImage),
+            describe(&same, report, Listed::Volume)
         );
     }
 }

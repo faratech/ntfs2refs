@@ -3961,7 +3961,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     if (!$captureBinding -or !$captureBinding.volume -or [bool]$captureBinding.beside -ne [bool]$MbrBeside) {
                         throw "Missing MBR volume identity before removing $Name on disk $sourceDisk"
                     }
-                    $guard.MbrBinding = $captureBinding
+                    # The control is formatted as ReFS and never converted.
+                    $guard.MbrBinding = if ($NativeRefsControl) { $captureBinding } else { Get-MbrBindingAfterRun $captureBinding }
                     $detachPartition = [guid]::Empty
                 }
                 if ($afterCancellation) {

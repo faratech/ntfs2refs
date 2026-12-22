@@ -2,7 +2,10 @@
 //! requirements; only the existing native source issuer authorizes writes.
 use crate::execution_mode::{ExecutionMode, SourceChangeAuthority};
 use anyhow::{Context, Result, bail, ensure};
-use n2r_win32::general_layout::{GeneralDiskBinding, GeneralDiskLayoutProfile};
+use n2r_win32::{
+    general_layout::{GeneralDiskBinding, GeneralDiskLayoutProfile},
+    mbr_layout,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -74,7 +77,7 @@ pub(super) fn admit_geometry(
     Ok(())
 }
 
-pub(super) fn describe_geometry(decision: GeometryDecision) {
+pub(super) fn describe_geometry(decision: GeometryDecision, source: &GeneralDiskBinding) {
     if let GeometryDecision::Shrink {
         shrink_bytes: remainder,
         ..
@@ -84,13 +87,119 @@ pub(super) fn describe_geometry(decision: GeometryDecision) {
             "ReFS covers a volume in whole units of 64 MiB. Once Windows has formatted the run's working volume, and before anything else is done, the Windows NTFS driver shrinks this NTFS partition by {remainder} bytes."
         );
         println!(
-            "Its GUID and start remain unchanged. The recovery baseline begins after that resize; a later cancellation can leave a healthy, slightly smaller NTFS partition."
+            "Its {} remain unchanged. The recovery baseline begins after that resize; a later cancellation can leave a healthy, slightly smaller NTFS partition.",
+            kept_by_the_shrink(source)
         );
     }
 }
 
+/// What the shrink leaves of the partition's place and identity, in words.
+/// An MBR partition has no GUID.
+fn kept_by_the_shrink(source: &GeneralDiskBinding) -> &'static str {
+    if mbr_layout::is_mbr_disk(&source.identity.disk_guid) {
+        "type and start"
+    } else {
+        "GUID and start"
+    }
+}
+
+/// How many partitions the source disk has, as the resize script counts
+/// them. Every row of a GPT layout is one. An MBR layout has rows that are
+/// none (`mbr_layout::partition_count`).
+fn partition_count(layout: &[u8]) -> Result<usize> {
+    let rows = layout.get(48..).context("source disk layout absent")?;
+    Ok(if mbr_layout::is_mbr_layout(layout) {
+        mbr_layout::partition_count(layout)
+    } else {
+        rows.chunks_exact(144).count()
+    })
+}
+
+/// What the resize script is given. For an MBR disk also its signature:
+/// Windows has no GUIDs for such a disk or its partitions, and the ones in
+/// the binding are made here (`mbr_layout`). The script holds the disk to
+/// the signature and the partition to its number, type, offset and length,
+/// which is all that those identities are made of.
+fn resize_request(
+    source: &GeneralDiskBinding,
+    volume_guid_path: &str,
+    target_bytes: u64,
+    partitions: usize,
+) -> serde_json::Value {
+    let mut request = serde_json::json!({"source":source,"volume_guid_path":volume_guid_path,"target_bytes":target_bytes,"partitions":partitions});
+    if let Some(signature) = mbr_layout::disk_signature(&source.identity.disk_guid) {
+        request["mbr_signature"] = signature.into();
+    }
+    request
+}
+
+/// The source's binding once its partition is `target_bytes` long. The
+/// identity of an MBR partition is made of its length too, so it is made
+/// again. That of a GPT partition stays.
+fn binding_after_shrink(source: &GeneralDiskBinding, target_bytes: u64) -> GeneralDiskBinding {
+    let mut after = source.clone();
+    let partition = &mut after.identity;
+    partition.partition_bytes = target_bytes;
+    if let Some(signature) = mbr_layout::disk_signature(&partition.disk_guid) {
+        partition.partition_guid = mbr_layout::partition_identity(
+            signature,
+            partition.partition_number,
+            partition.partition_offset,
+            target_bytes,
+        );
+    }
+    after
+}
+
+/// The source disk's layout once its partition is `target_bytes` long and
+/// nothing else about the disk has changed.
+fn layout_after_shrink(
+    layout: &[u8],
+    source: &GeneralDiskBinding,
+    target_bytes: u64,
+) -> Result<Vec<u8>> {
+    let partition = &source.identity;
+    let mut expected = layout.to_vec();
+    let mut changed = 0usize;
+    for row in expected
+        .get_mut(48..)
+        .context("source disk layout absent")?
+        .chunks_exact_mut(144)
+    {
+        if u32::from_le_bytes(row[24..28].try_into()?) == partition.partition_number {
+            ensure!(
+                u64::from_le_bytes(row[8..16].try_into()?) == partition.partition_offset
+                    && u64::from_le_bytes(row[16..24].try_into()?) == partition.partition_bytes,
+                "the extent of partition {} on disk {} changed before the native resize",
+                partition.partition_number,
+                source.disk_number
+            );
+            row[16..24].copy_from_slice(&target_bytes.to_le_bytes());
+            changed += 1;
+        }
+    }
+    ensure!(
+        changed == 1,
+        "the layout of disk {} lists partition {} {changed} times",
+        source.disk_number,
+        partition.partition_number
+    );
+    Ok(expected)
+}
+
+/// Whether the disk's layout is the expected one: byte for byte, but for the
+/// checksum that an MBR layout has of the table itself.
+fn same_layout(expected: &[u8], observed: &[u8]) -> bool {
+    if mbr_layout::is_mbr_layout(expected) {
+        mbr_layout::same_table(expected, observed)
+    } else {
+        expected == observed
+    }
+}
+
 /// Called only after interactive confirmation and creation of the external run
-/// intent. The existing NTFS driver owns every filesystem/GPT resize write.
+/// intent. The existing NTFS driver owns every write to the file system and
+/// the partition table.
 pub(super) fn normalize_geometry(
     before: n2r_win32::discovery::VolumeDiscovery,
     run: &Path,
@@ -177,15 +286,9 @@ pub(super) fn normalize_geometry(
         journal.binding.disk_number,
         before.binding.disk_number
     );
-    // The partitions of the source disk, as its GPT lists them: the resize
-    // must leave every one but the source exactly as it is.
-    let partitions = clean
-        .probe
-        .gpt_layout
-        .get(48..)
-        .context("source GPT header absent")?
-        .chunks_exact(144)
-        .count();
+    // The partitions of the source disk, as its layout lists them: the
+    // resize must leave every one but the source exactly as it is.
+    let partitions = partition_count(&clean.probe.gpt_layout)?;
     let intent = serde_json::json!({"kind": if windows { "confirmed-offline-Windows-NTFS-geometry-maintenance-v1" } else { "confirmed-data-volume-NTFS-geometry-maintenance-v1" },
         "source_before":before,"clean_native_before":clean,"native_events_before":events,
         "requested_partition_bytes":target,"shrink_bytes":remainder,"formatter_geometry_unit_bytes":REFS_GEOMETRY_UNIT,
@@ -200,9 +303,12 @@ pub(super) fn normalize_geometry(
     let request = run.join("boot-geometry-request.json");
     let _request_owner = write_new(
         &request,
-        &serde_json::to_vec(
-            &serde_json::json!({"source":before.binding,"volume_guid_path":before.volume_guid_path,"target_bytes":target,"partitions":partitions}),
-        )?,
+        &serde_json::to_vec(&resize_request(
+            &before.binding,
+            &before.volume_guid_path,
+            target,
+            partitions,
+        ))?,
     )?;
     let script = run.join("boot-geometry-resize.ps1");
     let _script_owner = write_new(&script, RESIZE_SCRIPT.as_bytes())?;
@@ -331,10 +437,8 @@ pub(super) fn normalize_geometry(
         reply.get("error").unwrap_or(&serde_json::Value::Null),
         run.display()
     );
-    let mut expected = before.binding.clone();
-    expected.identity.partition_bytes = target;
     ensure!(
-        after.binding == expected
+        after.binding == binding_after_shrink(&before.binding, target)
             && after.filesystem == "NTFS"
             && after.label == before.label
             && after.volume_serial_low32 == before.volume_serial_low32
@@ -342,45 +446,33 @@ pub(super) fn normalize_geometry(
             && after_clean.bytes_per_cluster == clean.bytes_per_cluster,
         "native NTFS identity/serial/geometry differs after resize"
     );
-    let mut expected_layout = clean.probe.gpt_layout.clone();
-    let mut changed = 0usize;
-    for row in expected_layout
-        .get_mut(48..)
-        .context("source GPT header absent")?
-        .chunks_exact_mut(144)
-    {
-        if u32::from_le_bytes(row[24..28].try_into()?) == before.binding.identity.partition_number {
-            ensure!(
-                u64::from_le_bytes(row[8..16].try_into()?)
-                    == before.binding.identity.partition_offset
-                    && u64::from_le_bytes(row[16..24].try_into()?) == old,
-                "selected GPT extent changed before native resize"
-            );
-            row[16..24].copy_from_slice(&target.to_le_bytes());
-            changed += 1;
-        }
-    }
+    let expected_layout = layout_after_shrink(&clean.probe.gpt_layout, &before.binding, target)?;
     ensure!(
-        changed == 1
-            && expected_layout == after_clean.probe.gpt_layout
+        same_layout(&expected_layout, &after_clean.probe.gpt_layout)
             && clean.probe.device == after_clean.probe.device
             && clean.probe.disk_length == after_clean.probe.disk_length
             && clean.probe.alignment == after_clean.probe.alignment,
-        "source disk, sibling partitions or selected GPT metadata changed beyond the admitted length"
+        "source disk, sibling partitions or the selected partition's table entry changed beyond the admitted length"
     );
     if windows {
         validate(&after.binding, running_windows_build)?;
     }
+    let siblings = if mbr_layout::is_mbr_disk(&before.binding.identity.disk_guid) {
+        "sibling_mbr_entries_byte_identical"
+    } else {
+        "sibling_gpt_entries_byte_identical"
+    };
     write_new(
         &run.join("boot-geometry-complete.json"),
         &serde_json::to_vec_pretty(&serde_json::json!({
         "kind":"native-NTFS-boot-geometry-maintenance-complete-v1","original_binding":before.binding,
         "conversion_baseline_binding":after.binding,"ntfs_serial_preserved":clean.ntfs_serial,
-        "sibling_gpt_entries_byte_identical":true,"shrink_bytes":remainder,"source_still_ntfs":true,
+        siblings:true,"shrink_bytes":remainder,"source_still_ntfs":true,
         "raw_source_writes":false,"ntfs_driver_resize":true,"recovery_baseline_begins_after_resize":true}))?,
     )?;
     println!(
-        "NTFS geometry adjustment completed; the disk's other partitions, this partition's GUID and start, and the NTFS serial are unchanged."
+        "NTFS geometry adjustment completed; the disk's other partitions, this partition's {}, and the NTFS serial are unchanged.",
+        kept_by_the_shrink(&before.binding)
     );
     Ok(after)
 }
@@ -418,8 +510,8 @@ fn generic_storage_failure(reply: &serde_json::Value) -> bool {
 }
 
 /// Whether the source is exactly as it was before the shrink was asked for:
-/// the same partition of the same disk, the same GPT byte for byte, and the
-/// same clean NTFS of the same size.
+/// the same partition of the same disk, the same layout byte for byte, and
+/// the same clean NTFS of the same size.
 fn source_unchanged(
     before: &n2r_win32::discovery::VolumeDiscovery,
     clean: &n2r_win32::windows_boot_geometry::CleanNtfsGeometry,
@@ -533,33 +625,51 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<File> {
 
 const RESIZE_SCRIPT: &str = r#"param([Parameter(Mandatory)][string]$InputPath,[Parameter(Mandatory)][string]$OutputPath)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';Set-StrictMode -Version Latest
-$request=$null;$before=$null;$after=$null;$support=$null;$attempted=$false
+$request=$null;$before=$null;$after=$null;$support=$null;$attempted=$false;$mbr=$false
 function Emit($value){$bytes=[Text.UTF8Encoding]::new($false).GetBytes(($value|ConvertTo-Json -Depth 12 -Compress));if($bytes.Length-gt1048576){throw 'Geometry report exceeds its bound'};$f=[IO.File]::Open($OutputPath,'CreateNew','Write','Read');try{$f.Write($bytes,0,$bytes.Length);$f.Flush($true)}finally{$f.Dispose()}}
+# Windows gives null for the GUIDs of an MBR disk and its partitions. Such a
+# disk is known by its signature, and a partition of it by number, type and
+# place. Extended partitions have the number 0, so the start orders them.
 function State {
- $d=Get-Disk -Number $request.source.disk_number;$parts=@(Get-Partition -DiskNumber $d.Number|Sort-Object PartitionNumber)
+ $d=Get-Disk -Number $request.source.disk_number;$parts=@(Get-Partition -DiskNumber $d.Number|Sort-Object PartitionNumber,Offset)
  $selected=@($parts|Where-Object{$_.PartitionNumber-eq$request.source.identity.partition_number});if($selected.Count-ne1){throw 'Unique selected source partition required'}
  $p=$selected[0];$v=Get-Volume -Partition $p
- $rows=@(foreach($part in $parts){[ordered]@{number=[int]$part.PartitionNumber;guid=([guid]$part.Guid).ToString('D');gpt_type=([guid]$part.GptType).ToString('D');offset=[long]$part.Offset;size=[long]$part.Size;is_boot=$part.IsBoot;is_system=$part.IsSystem;is_readonly=$part.IsReadOnly;is_offline=$part.IsOffline;is_hidden=$part.IsHidden;no_default_drive_letter=$part.NoDefaultDriveLetter;access_paths=@($part.AccessPaths|Sort-Object)}})
- [ordered]@{disk=[ordered]@{number=[int]$d.Number;guid=([guid]$d.Guid).ToString('D');unique_id=[string]$d.UniqueId;size=[long]$d.Size;logical_sector=[int]$d.LogicalSectorSize;physical_sector=[int]$d.PhysicalSectorSize;is_boot=$d.IsBoot;is_system=$d.IsSystem;is_offline=$d.IsOffline;is_readonly=$d.IsReadOnly};parts=$rows;source=[ordered]@{guid=([guid]$p.Guid).ToString('D');offset=[long]$p.Offset;size=[long]$p.Size;filesystem=[string]$v.FileSystem;health=[string]$v.HealthStatus;volume_unique_id=[string]$v.UniqueId;volume_size=[long]$v.Size;paths=@($p.AccessPaths|Sort-Object)}}
+ $rows=@(foreach($part in $parts){
+  $row=[ordered]@{number=[int]$part.PartitionNumber}
+  if($mbr){$row.mbr_type=[int]$part.MbrType;$row.is_active=$part.IsActive}else{$row.guid=([guid]$part.Guid).ToString('D');$row.gpt_type=([guid]$part.GptType).ToString('D')}
+  $row.offset=[long]$part.Offset;$row.size=[long]$part.Size;$row.is_boot=$part.IsBoot;$row.is_system=$part.IsSystem;$row.is_readonly=$part.IsReadOnly;$row.is_offline=$part.IsOffline;$row.is_hidden=$part.IsHidden;$row.no_default_drive_letter=$part.NoDefaultDriveLetter;$row.access_paths=@($part.AccessPaths|Sort-Object);$row})
+ $disk=[ordered]@{number=[int]$d.Number}
+ if($mbr){$disk.partition_style=[string]$d.PartitionStyle;$disk.signature=[long]$d.Signature}else{$disk.guid=([guid]$d.Guid).ToString('D')}
+ $disk.unique_id=[string]$d.UniqueId;$disk.size=[long]$d.Size;$disk.logical_sector=[int]$d.LogicalSectorSize;$disk.physical_sector=[int]$d.PhysicalSectorSize;$disk.is_boot=$d.IsBoot;$disk.is_system=$d.IsSystem;$disk.is_offline=$d.IsOffline;$disk.is_readonly=$d.IsReadOnly
+ $source=[ordered]@{}
+ if($mbr){$source.mbr_type=[int]$p.MbrType}else{$source.guid=([guid]$p.Guid).ToString('D')}
+ $source.offset=[long]$p.Offset;$source.size=[long]$p.Size;$source.filesystem=[string]$v.FileSystem;$source.health=[string]$v.HealthStatus;$source.volume_unique_id=[string]$v.UniqueId;$source.volume_size=[long]$v.Size;$source.paths=@($p.AccessPaths|Sort-Object)
+ [ordered]@{disk=$disk;parts=$rows;source=$source}
 }
 function Guard($state,[long]$bytes){
  $d=$state.disk;$s=$request.source;$p=$state.source
  $current=Get-Partition -DriveLetter ([IO.Path]::GetPathRoot([Environment]::SystemDirectory).Substring(0,1))
- if($d.number-ne$s.disk_number-or$d.number-eq$current.DiskNumber-or[guid]$d.guid-ne[guid]$s.identity.disk_guid-or$d.size-ne$s.identity.disk_bytes-or$d.logical_sector-ne$s.identity.logical_sector_bytes-or$d.physical_sector-ne$s.identity.physical_sector_bytes-or$d.is_offline-ne$false-or$d.is_readonly-ne$false-or$d.is_boot-ne$false-or$d.is_system-ne$false){throw 'Source disk identity/current Windows role changed'}
+ if($d.number-ne$s.disk_number-or$d.number-eq$current.DiskNumber-or($mbr-and($d.partition_style-cne'MBR'-or$d.signature-ne[long]$request.mbr_signature))-or(!$mbr-and[guid]$d.guid-ne[guid]$s.identity.disk_guid)-or$d.size-ne$s.identity.disk_bytes-or$d.logical_sector-ne$s.identity.logical_sector_bytes-or$d.physical_sector-ne$s.identity.physical_sector_bytes-or$d.is_offline-ne$false-or$d.is_readonly-ne$false-or$d.is_boot-ne$false-or$d.is_system-ne$false){throw 'Source disk identity/current Windows role changed'}
  # ReadOnly is inapplicable/null on EFI, MSR and WinRE in the native storage
  # provider. Preserve that raw observation; these siblings are never resized.
  # The actual source partition and physical disk must be positively writable.
- if($state.parts.Count-ne[int]$request.partitions-or@($state.parts|Where-Object{$_.is_boot-ne$false-or$_.is_system-ne$false-or$_.is_offline-ne$false}).Count){throw 'Source sibling or critical partition roles changed'}
+ # Of an MBR disk the extended partitions are not counted, as in the request.
+ $counted=@($state.parts|Where-Object{!$mbr-or$_.mbr_type-notin@(0,5,15,133)})
+ if($counted.Count-ne[int]$request.partitions-or@($state.parts|Where-Object{$_.is_boot-ne$false-or$_.is_system-ne$false-or$_.is_offline-ne$false}).Count){throw 'Source sibling or critical partition roles changed'}
  $selected=@($state.parts|Where-Object{$_.number-eq$s.identity.partition_number})
  if($selected.Count-ne1-or$selected[0].is_readonly-ne$false){throw 'Selected NTFS partition is not positively writable'}
- if([guid]$p.guid-ne[guid]$s.identity.partition_guid-or$p.offset-ne$s.identity.partition_offset-or$p.size-ne$bytes-or$p.filesystem-cne'NTFS'-or$p.health-cne'Healthy'-or$p.paths-notcontains$request.volume_guid_path){throw 'Healthy mounted source NTFS binding changed'}
+ if(($mbr-and$p.mbr_type-ne7)-or(!$mbr-and[guid]$p.guid-ne[guid]$s.identity.partition_guid)-or$p.offset-ne$s.identity.partition_offset-or$p.size-ne$bytes-or$p.filesystem-cne'NTFS'-or$p.health-cne'Healthy'-or$p.paths-notcontains$request.volume_guid_path){throw 'Healthy mounted source NTFS binding changed'}
 }
 try{
  $request=Get-Content -LiteralPath $InputPath -Encoding UTF8 -Raw|ConvertFrom-Json
+ $mbr=$null-ne$request.PSObject.Properties['mbr_signature']
  $old=[long]$request.source.identity.partition_bytes;$target=[long]$request.target_bytes
  # A data disk's binding is written without its layout, which is the default.
  $profile=$request.source.PSObject.Properties['layout_profile'];$layout=if($profile){[string]$profile.Value}else{'dedicated_data'};$count=[int]$request.partitions
- if(($layout-cne'offline_windows'-and$layout-cne'dedicated_data'-and$layout-cne'shared_data')-or($layout-ceq'offline_windows'-and$count-ne4)-or($layout-ceq'dedicated_data'-and($count-lt1-or$count-gt2))-or($layout-ceq'shared_data'-and$count-lt2)-or$target-le0-or$target-ge$old-or($old-$target)-ge67108864-or$target%67108864-ne0-or$target-ne($old-$old%67108864)){throw 'Only the necessary sub64MiB geometry shrink of a Windows or data source is admitted'}
+ # A GPT disk may have a reserved partition beside its one volume. An MBR
+ # disk has none, and an extended partition beside the source is not counted.
+ $bound=if($mbr){1}else{2}
+ if(($mbr-and$layout-ceq'offline_windows')-or($layout-cne'offline_windows'-and$layout-cne'dedicated_data'-and$layout-cne'shared_data')-or($layout-ceq'offline_windows'-and$count-ne4)-or($layout-ceq'dedicated_data'-and($count-lt1-or$count-gt$bound))-or($layout-ceq'shared_data'-and$count-lt$bound)-or$target-le0-or$target-ge$old-or($old-$target)-ge67108864-or$target%67108864-ne0-or$target-ne($old-$old%67108864)){throw 'Only the necessary sub64MiB geometry shrink of a Windows or data source is admitted'}
  $before=State;Guard $before $old
  $support=Get-PartitionSupportedSize -DiskNumber $request.source.disk_number -PartitionNumber $request.source.identity.partition_number
  if($target-lt[long]$support.SizeMin-or$target-gt[long]$support.SizeMax){throw 'NTFS driver cannot shrink to the exact required ReFS geometry'}
@@ -1112,6 +1222,332 @@ mod tests {
         ] {
             assert!(!generic_storage_failure(&reply(other.clone())), "{other}");
         }
+    }
+
+    const MIB: u64 = 1 << 20;
+    /// No host has a disk of this number. The commands of the script that
+    /// ask for one are replaced below as well, and no module can be loaded.
+    const DISK: u32 = 4094;
+    const DISK_BYTES: u64 = 16 << 30;
+    const VOLUME: &str = r"\\?\Volume{33333333-3333-3333-3333-333333333333}\";
+
+    /// A row of a disk's layout: number, offset, length and MBR type.
+    type Row = (u32, u64, u64, u8);
+    /// The source, 37 MiB over a whole number of units, with a primary
+    /// partition beside it and an extended one that holds two logical drives.
+    const MBR_ROWS: [Row; 6] = [
+        (1, MIB, 8229 * MIB, 0x07),
+        (2, 8230 * MIB, 1024 * MIB, 0x07),
+        (0, 9254 * MIB, 2048 * MIB, 0x0f),
+        (3, 9255 * MIB, 512 * MIB, 0x07),
+        (0, 9767 * MIB, 1024 * MIB, 0x05),
+        (4, 9768 * MIB, 1023 * MIB, 0x07),
+    ];
+    const SIGNATURE: u32 = 0xfeed_1234;
+    const TARGET: u64 = 8192 * MIB;
+
+    /// The layout Windows reports of an MBR disk with these partitions: rows
+    /// in fours, the unused ones empty, and a checksum of the boot record.
+    fn mbr_layout_of(rows: &[Row], checksum: u32) -> Vec<u8> {
+        let count = rows.len().next_multiple_of(4).max(4);
+        let mut raw = vec![0u8; 48 + count * 144];
+        raw[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+        raw[8..12].copy_from_slice(&SIGNATURE.to_le_bytes());
+        raw[12..16].copy_from_slice(&checksum.to_le_bytes());
+        for ((number, offset, length, kind), row) in
+            rows.iter().zip(raw[48..].chunks_exact_mut(144))
+        {
+            row[8..16].copy_from_slice(&offset.to_le_bytes());
+            row[16..24].copy_from_slice(&length.to_le_bytes());
+            row[24..28].copy_from_slice(&number.to_le_bytes());
+            row[32] = *kind;
+            row[34] = 1;
+        }
+        raw
+    }
+
+    fn binding(disk_guid: String, partition_guid: String, bytes: u64) -> GeneralDiskBinding {
+        GeneralDiskBinding {
+            disk_number: DISK,
+            volume_guid: "33333333-3333-3333-3333-333333333333".into(),
+            identity: n2r_win32::layout::PartitionIdentity {
+                disk_guid,
+                partition_guid,
+                partition_number: 1,
+                disk_bytes: DISK_BYTES,
+                partition_offset: MIB,
+                partition_bytes: bytes,
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 4096,
+            },
+            layout_profile: GeneralDiskLayoutProfile::SharedData,
+        }
+    }
+
+    /// The binding discovery makes of partition 1 of that MBR layout.
+    fn mbr_binding(layout: &[u8], bytes: u64) -> GeneralDiskBinding {
+        let found = mbr_layout::mbr_partition(layout, DISK_BYTES, MIB, bytes).unwrap();
+        let mut binding = binding(found.disk_guid, found.partition_guid, bytes);
+        if found.beside == 0 {
+            binding.layout_profile = GeneralDiskLayoutProfile::DedicatedData;
+        }
+        binding.validate_layout(layout).unwrap();
+        binding
+    }
+
+    /// What the storage commands say of the disk, as Windows does: an MBR
+    /// disk and its partitions have no GUIDs, a GPT one no types and no
+    /// signature.
+    fn provider(rows: &[Row], mbr: bool) -> String {
+        let (disk, guids) = if mbr {
+            (
+                format!("PartitionStyle='MBR';Signature=[uint32]{SIGNATURE};Guid=$null"),
+                None,
+            )
+        } else {
+            (
+                "PartitionStyle='GPT';Signature=$null;Guid='{11111111-1111-1111-1111-111111111111}'"
+                    .to_owned(),
+                Some("GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}';MbrType=$null;IsActive=$null"),
+            )
+        };
+        // Listed backwards: the script puts them in order.
+        let parts: Vec<String> = rows
+            .iter()
+            .rev()
+            .map(|(number, offset, length, kind)| {
+                let identity = match guids {
+                    Some(kind) => format!("Guid='{{22222222-2222-2222-2222-22222222222{number}}}';{kind}"),
+                    None => format!("Guid=$null;GptType=$null;MbrType=[uint16]{kind};IsActive=$false"),
+                };
+                let paths = if *number == 1 { format!("'V:\\','{VOLUME}'") } else { String::new() };
+                format!("[pscustomobject]@{{DiskNumber={DISK};PartitionNumber=[uint32]{number};Offset=[uint64]{offset};Size=[uint64]{length};IsBoot=$false;IsSystem=$false;IsReadOnly=$false;IsOffline=$false;IsHidden=$false;NoDefaultDriveLetter=$false;AccessPaths=@({paths});{identity}}}")
+            })
+            .collect();
+        format!(
+            "$global:disk=[pscustomobject]@{{Number={DISK};UniqueId='made';Size=[uint64]{DISK_BYTES};LogicalSectorSize=512;PhysicalSectorSize=4096;IsBoot=$false;IsSystem=$false;IsOffline=$false;IsReadOnly=$false;{disk}}}\n$global:parts=@({})\n$global:resized={{}}\n",
+            parts.join(",\n")
+        )
+    }
+
+    /// Runs the resize script once for each change made to that disk first,
+    /// and gives its reports.
+    fn resize(request: &serde_json::Value, provider: &str, changes: &[&str]) -> Vec<String> {
+        let run = tempfile::tempdir().unwrap();
+        std::fs::write(run.path().join("resize.ps1"), RESIZE_SCRIPT).unwrap();
+        std::fs::write(
+            run.path().join("request.json"),
+            serde_json::to_vec(request).unwrap(),
+        )
+        .unwrap();
+        let mut caller = String::from(
+            r"Import-Module Microsoft.PowerShell.Utility,Microsoft.PowerShell.Management
+$PSModuleAutoLoadingPreference='None'
+function Get-Disk{param($Number)if($Number-ne$global:disk.Number){throw 'another disk'};$global:disk}
+function Get-Partition{param($DiskNumber,$DriveLetter)if($DriveLetter){@{DiskNumber=0}}elseif($DiskNumber-ne$global:disk.Number){throw 'another disk'}else{$global:parts}}
+function Get-Volume{param($Partition)@{FileSystem='NTFS';HealthStatus='Healthy';UniqueId='volume of '+$Partition.PartitionNumber;Size=$Partition.Size}}
+function Get-PartitionSupportedSize{param($DiskNumber,$PartitionNumber)@{SizeMin=1MB;SizeMax=@($global:parts|Where-Object PartitionNumber -eq $PartitionNumber)[0].Size}}
+function Resize-Partition{[CmdletBinding(SupportsShouldProcess)]param($DiskNumber,$PartitionNumber,$Size)@($global:parts|Where-Object PartitionNumber -eq $PartitionNumber)[0].Size=[uint64]$Size;& $global:resized}
+",
+        );
+        for (index, change) in changes.iter().enumerate() {
+            caller += &format!(
+                "{provider}{change}\n& \"$PSScriptRoot\\resize.ps1\" -InputPath \"$PSScriptRoot\\request.json\" -OutputPath \"$PSScriptRoot\\report-{index}.json\"\n"
+            );
+        }
+        let path = run.path().join("caller.ps1");
+        std::fs::write(&path, caller).unwrap();
+        let output = Command::new(
+            n2r_win32::current_windows_directory()
+                .unwrap()
+                .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+        )
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        (0..changes.len())
+            .map(|index| {
+                std::fs::read_to_string(run.path().join(format!("report-{index}.json")))
+                    .unwrap_or_else(|error| {
+                        panic!("{error}: {}", String::from_utf8_lossy(&output.stderr))
+                    })
+            })
+            .collect()
+    }
+
+    fn parsed(report: &str) -> serde_json::Value {
+        serde_json::from_str(report).unwrap()
+    }
+
+    #[test]
+    fn an_mbr_partition_is_shrunk_and_nothing_beside_it_changes() {
+        for rows in [&MBR_ROWS[..], &MBR_ROWS[..3], &MBR_ROWS[..1]] {
+            let layout = mbr_layout_of(rows, 1);
+            let source = mbr_binding(&layout, 8229 * MIB);
+            let partitions = partition_count(&layout).unwrap();
+            assert_eq!(partitions, rows.iter().filter(|row| row.0 != 0).count());
+            let request = resize_request(&source, VOLUME, TARGET, partitions);
+            assert_eq!(request["mbr_signature"], SIGNATURE);
+            let report = parsed(&resize(&request, &provider(rows, true), &[""])[0]);
+            assert_eq!(report["success"], true, "{report}");
+            // Every partition is in the report, the extended ones too, and
+            // only the source is another one afterwards.
+            let mut expected = report["before"]["parts"].clone();
+            assert_eq!(expected.as_array().unwrap().len(), rows.len());
+            for row in expected.as_array_mut().unwrap() {
+                if row["number"] == 1 {
+                    assert_eq!(row["size"], 8229 * MIB);
+                    row["size"] = TARGET.into();
+                }
+            }
+            assert_eq!(report["after"]["parts"], expected);
+            assert_eq!(report["after"]["disk"]["signature"], SIGNATURE);
+        }
+    }
+
+    #[test]
+    fn the_shrink_of_an_mbr_partition_stops_where_disk_or_partitions_are_others() {
+        let layout = mbr_layout_of(&MBR_ROWS, 1);
+        let request = resize_request(
+            &mbr_binding(&layout, 8229 * MIB),
+            VOLUME,
+            TARGET,
+            partition_count(&layout).unwrap(),
+        );
+        // `$parts` is listed backwards: the last entry is the source.
+        let before = [
+            ("$global:disk.Signature=[uint32]7", "Source disk identity"),
+            ("$global:disk.PartitionStyle='GPT'", "Source disk identity"),
+            ("$global:disk.IsReadOnly=$true", "Source disk identity"),
+            (
+                "$global:parts[5].MbrType=[uint16]0x27",
+                "NTFS binding changed",
+            ),
+            ("$global:parts[5].Offset+=512", "NTFS binding changed"),
+            (
+                "$global:parts[5].IsReadOnly=$true",
+                "not positively writable",
+            ),
+            (
+                "$global:parts=@($global:parts|Select-Object -Skip 1)",
+                "Source sibling",
+            ),
+            ("$global:parts[4].IsSystem=$true", "Source sibling"),
+        ];
+        let after = [
+            "$global:resized={$global:parts[4].Size-=512}",
+            "$global:resized={$global:parts[3].Size-=512}",
+            "$global:resized={$global:parts[4].IsActive=$true}",
+            "$global:resized={$global:parts[4].MbrType=[uint16]12}",
+        ];
+        let changes: Vec<&str> = before
+            .iter()
+            .map(|(change, _)| *change)
+            .chain(after)
+            .collect();
+        let reports = resize(&request, &provider(&MBR_ROWS, true), &changes);
+        for ((change, said), report) in before.iter().zip(&reports) {
+            let report = parsed(report);
+            assert_eq!(report["success"], false, "{change}");
+            assert_eq!(report["resize_attempted"], false, "{change}");
+            let error = report["error"].as_str().unwrap();
+            assert!(error.contains(said), "{change}: {error}");
+        }
+        for (change, report) in after.iter().zip(&reports[before.len()..]) {
+            let report = parsed(report);
+            assert_eq!(report["success"], false, "{change}");
+            assert_eq!(report["resize_attempted"], true, "{change}");
+            let error = report["error"].as_str().unwrap();
+            assert!(error.contains("Driver resize changed"), "{change}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_request_and_the_report_of_a_gpt_disk_are_as_they_were() {
+        let source = binding(
+            "11111111-1111-1111-1111-111111111111".into(),
+            "22222222-2222-2222-2222-222222222221".into(),
+            8229 * MIB,
+        );
+        let request = resize_request(&source, VOLUME, TARGET, 2);
+        assert_eq!(
+            request,
+            serde_json::json!({"source":source,"volume_guid_path":VOLUME,"target_bytes":TARGET,"partitions":2})
+        );
+        let report = &resize(&request, &provider(&MBR_ROWS[..2], false), &[""])[0];
+        assert_eq!(parsed(report)["success"], true, "{report}");
+        let paths = serde_json::to_string(&[VOLUME, "V:\\"]).unwrap();
+        for (state, size) in [("before", 8229 * MIB), ("after", TARGET)] {
+            let expected = format!(
+                r#""{state}":{{"disk":{{"number":4094,"guid":"11111111-1111-1111-1111-111111111111","unique_id":"made","size":17179869184,"logical_sector":512,"physical_sector":4096,"is_boot":false,"is_system":false,"is_offline":false,"is_readonly":false}},"parts":[{{"number":1,"guid":"22222222-2222-2222-2222-222222222221","gpt_type":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7","offset":1048576,"size":{size},"is_boot":false,"is_system":false,"is_readonly":false,"is_offline":false,"is_hidden":false,"no_default_drive_letter":false,"access_paths":{paths}}},{{"number":2,"guid":"22222222-2222-2222-2222-222222222222","gpt_type":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7","offset":8629780480,"size":1073741824,"is_boot":false,"is_system":false,"is_readonly":false,"is_offline":false,"is_hidden":false,"no_default_drive_letter":false,"access_paths":[]}}],"source":{{"guid":"22222222-2222-2222-2222-222222222221","offset":1048576,"size":{size},"filesystem":"NTFS","health":"Healthy","volume_unique_id":"volume of 1","volume_size":{size},"paths":{paths}}}}}"#
+            );
+            assert!(report.contains(&expected), "{expected}\n{report}");
+        }
+    }
+
+    #[test]
+    fn after_the_shrink_the_layout_and_the_binding_differ_in_the_length_alone() {
+        let layout = mbr_layout_of(&MBR_ROWS, 1);
+        let source = mbr_binding(&layout, 8229 * MIB);
+        let mut rows = MBR_ROWS;
+        rows[0].2 = TARGET;
+        let shrunk = mbr_layout_of(&rows, 2);
+        // Discovery makes the MBR identity again, from the new length.
+        let after = binding_after_shrink(&source, TARGET);
+        assert_eq!(after, mbr_binding(&shrunk, TARGET));
+        assert_ne!(
+            after.identity.partition_guid,
+            source.identity.partition_guid
+        );
+        let expected = layout_after_shrink(&layout, &source, TARGET).unwrap();
+        // The boot record's checksum follows the table; nothing else may.
+        assert_ne!(expected, shrunk);
+        assert!(same_layout(&expected, &shrunk));
+        assert!(!same_layout(&layout, &shrunk));
+        let signature = 8;
+        let (sibling, extended, unused) = (48 + 144, 48 + 2 * 144, 48 + 6 * 144);
+        for at in [
+            signature,
+            sibling + 16,
+            sibling + 32,
+            extended + 16,
+            unused + 8,
+        ] {
+            let mut other = shrunk.clone();
+            other[at] ^= 1;
+            assert!(!same_layout(&expected, &other), "byte {at}");
+        }
+        // Not the partition that was bound, or not once.
+        let mut moved = source.clone();
+        moved.identity.partition_offset += 512;
+        assert!(layout_after_shrink(&layout, &moved, TARGET).is_err());
+        moved = source;
+        moved.identity.partition_number = 9;
+        assert!(layout_after_shrink(&layout, &moved, TARGET).is_err());
+
+        // A GPT partition keeps its GUID, and every byte of the layout counts.
+        let gpt = binding(
+            "11111111-1111-1111-1111-111111111111".into(),
+            "22222222-2222-2222-2222-222222222221".into(),
+            8229 * MIB,
+        );
+        let mut expected = gpt.clone();
+        expected.identity.partition_bytes = TARGET;
+        assert_eq!(binding_after_shrink(&gpt, TARGET), expected);
+        let mut layout = layout;
+        layout[0] = 1;
+        assert_eq!(partition_count(&layout).unwrap(), 8);
+        let mut other = layout.clone();
+        other[12] ^= 1;
+        assert!(same_layout(&layout, &layout) && !same_layout(&layout, &other));
     }
 
     #[test]

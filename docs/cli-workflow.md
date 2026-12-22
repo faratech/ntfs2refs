@@ -151,7 +151,9 @@ destination. Keep both input and output detached during the job.
 - **Verify.** Fast mode is the default. `--verify thorough` reads the
   complete contents. `--compare-listing` lists the original input read-only
   before staging and the sealed output read-only before publication.
-  A difference or a listing error prevents publication. The printed
+  A difference or a listing error prevents publication. The job then says
+  that it did not publish the output and why, discards the converted image,
+  and exits 6 for a difference. The printed
   `vhdx-listing-…` folder under scratch holds both listings and their report.
 
 On the same ReFS host volume the converter first tries a block clone.
@@ -173,12 +175,29 @@ Only the selected partition can shrink, by the amount announced before
 conversion. The last check reopens the independent image read-only and
 compares the partition layout and every sibling's digest. After detachment
 the converter renames the verified file without replacing an existing file.
+
+An MBR image can hold logical drives inside an extended partition. Each
+logical drive is compared as a sibling, and so are the boot records and the
+unused space of the extended partition itself. Partitions that overlap in
+any other way are refused. The partition to convert must be a primary one:
+a logical drive is refused as a source, in an image as on a disk, before a
+private copy is made. `--list` says so too.
 **Never attach both images at once.** Their on-disk identities match.
 
 **After a stop** start a new `vhdx` job from the unchanged input. The
-drive recovery command does not apply to private image jobs. A normal
+drive recovery command does not apply to private image jobs, and a job that
+fails prints none: it says that the output was not published and names the
+input to start again from. The run's folder under scratch stays, for its
+logs. It holds nothing to recover and can be deleted. If the process was
+terminated, first remove the [Microsoft Defender
+exclusion](#microsoft-defender) that the folder's
+`defender-exclusion.json` may record. A normal
 refusal or cancellation retires the temporary output. A terminated process
-can leave a scratch folder and files ending in `.partial.vhdx`. Keep the
+can leave a scratch folder and files ending in `.partial.vhdx`. So can a
+program that has a temporary image open, such as a virus scanner. The job
+waits up to a minute for it, then warns with the path of the file that is
+left and ends as it would have: a finished output is still published. The
+output itself is published only once no other program has it open. Keep the
 log. After the process has ended, verify that Windows has detached the
 images and remove only the temporary files named by that job. Do not use
 a partial file as a guest disk, and do not delete the original. If the
@@ -407,7 +426,9 @@ working volume (between steps 1 and 2). The shrink is not undone if the run
 stops later. Where Windows' storage service answers the shrink with a bare
 "Failed" and leaves the partition exactly as it was, the converter checks the
 source again and asks once more after a few seconds; any other failure, or a
-second one, stops the run.
+second one, stops the run. The disk's other partitions keep their entries in
+the GPT or MBR partition table, and the run stops if any of them differs
+after the shrink.
 
 - **Source geometry.** Any that Windows formats NTFS with: clusters from 512
   bytes to 2 MiB, 512-byte or 4096-byte (4Kn) sectors, and every file-record
@@ -746,8 +767,10 @@ as it lasts, and only with your agreement:
   folder before it added the exclusion, and `--recover` on that run (the
   printed command, with or without `--rollback`, which is also how a cut-off
   preparation is cancelled) removes the exclusion first, if Defender still
-  lists it. By hand, as administrator: `Remove-MpPreference -ExclusionProcess
-  '<path>'`, with the path the run printed.
+  lists it. For a `vhdx` job, name the run's folder: `--recover` removes the
+  exclusion there too, and then refuses the folder, which holds nothing else
+  to recover. By hand, as administrator: `Remove-MpPreference
+  -ExclusionProcess '<path>'`, with the path the run printed.
 - **An exclusion that was there before** (the same path, or the bare name
   `ntfs2refs.exe`) is left alone: nothing is added and nothing is removed.
 - **Where nothing is added:** where Defender's PowerShell module does not

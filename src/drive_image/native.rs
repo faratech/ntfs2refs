@@ -13,7 +13,7 @@ use n2r_win32::{
 };
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Listings are taken through the immutable original and the sealed
@@ -262,6 +262,54 @@ fn fast_check_counts_a_private_copy_only_when_geometry_requires_it() {
     }
 }
 
+/// What is said of a temporary image that could not be deleted. That is only
+/// cleanup: neither the input nor an export depends on the file, so the job
+/// ends as it would have.
+fn left_behind(path: &Path, deleted: std::io::Result<()>) -> Option<String> {
+    let error = deleted.err()?;
+    Some(format!(
+        "Warning: the temporary VHDX {} could not be deleted and is still there: {error}. Nothing needs it, and it is no usable disk. Delete it once no program has it open.",
+        path.display()
+    ))
+}
+
+fn retire(image: PrivateImage) {
+    let path = image.path().to_owned();
+    if let Some(warning) = left_behind(&path, image.discard()) {
+        eprintln!("{warning}");
+    }
+}
+
+/// Finishes the export after its working child was deleted, or could not be:
+/// the export takes everything it still needs from the original.
+fn finish_after<T>(
+    child: &Path,
+    deleted: std::io::Result<()>,
+    finish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if let Some(warning) = left_behind(child, deleted) {
+        eprintln!("{warning}");
+    }
+    finish()
+}
+
+#[test]
+fn a_child_that_cannot_be_deleted_is_named_and_does_not_stop_its_export() {
+    let child = Path::new(r"S:\runs\ntfs2refs-0123-working.partial.vhdx");
+    let refused = || Err(std::io::Error::from_raw_os_error(32));
+    let warning = left_behind(child, refused()).unwrap();
+    assert!(
+        warning.contains(&child.display().to_string()) && warning.contains("os error 32"),
+        "{warning}"
+    );
+    assert_eq!(left_behind(child, Ok(())), None);
+    for deleted in [Ok(()), refused()] {
+        assert_eq!(finish_after(child, deleted, || Ok(7)).unwrap(), 7);
+    }
+    // The export's own failure is still one.
+    assert!(finish_after::<()>(child, Ok(()), || anyhow::bail!("export")).is_err());
+}
+
 fn check_serial(args: &DriveArgs, selected: &PartitionSelection) -> Result<()> {
     let serial = selected
         .partition
@@ -280,7 +328,19 @@ fn check_serial(args: &DriveArgs, selected: &PartitionSelection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
+pub(crate) fn execute(args: DriveArgs, paths: Paths) -> Result<u8> {
+    let publishes = !(args.check || args.diagnose);
+    let staged = Cell::new(false);
+    let result = job(args, &paths, &staged);
+    // A refusal before anything was staged says enough itself.
+    if publishes && staged.get() && result.is_err() {
+        eprintln!("{}", super::stopped(&paths));
+    }
+    result
+}
+
+/// `staged` is set once a private image exists, which goes with the job.
+fn job(mut args: DriveArgs, paths: &Paths, staged: &Cell<bool>) -> Result<u8> {
     windows::require_elevation("a VHDX job")?;
     windows::require_windows_build("a VHDX job")?;
     let read_only = args.check || args.diagnose;
@@ -338,7 +398,12 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             boot::GeometryDecision::Aligned => bytes,
             boot::GeometryDecision::Shrink { target_bytes, .. } => target_bytes,
         };
-        let layout = original.snapshot(&selected)?;
+        let layout = original.snapshot(&selected).with_context(|| {
+            format!(
+                "recording the partitions of the original VHDX {}",
+                paths.input.display()
+            )
+        })?;
         if args.compare_listing {
             listing = Some(OriginalListing::capture(
                 &scratch,
@@ -419,6 +484,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         );
         image
     };
+    staged.set(true);
     println!(
         "Temporary VHDX {}. A stopped image job restarts from the detached original.",
         private.path().display()
@@ -459,8 +525,9 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
     match result {
         Ok((0, true)) => {
             let mut private = if let Some(export) = &export {
-                private.discard()?;
-                export.finish()?
+                // First, because it gives back working storage.
+                let child = private.path().to_owned();
+                finish_after(&child, private.discard(), || export.finish())?
             } else {
                 private
             };
@@ -483,8 +550,10 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
                 Ok(code)
             })();
             if !matches!(verified, Ok(0)) {
-                if let Err(error) = private.discard() {
-                    eprintln!("Could not retire unpublished image: {error}");
+                retire(private);
+                // An error is reported by its own words and by `execute`.
+                if let (Ok(_), Some(listing)) = (&verified, &listing) {
+                    eprintln!("{}", super::withheld(paths, listing.directory.path()));
                 }
                 return verified;
             }
@@ -495,22 +564,12 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             private.publish(output)?;
             println!(
                 "Published independent VHDX {}. Attach only one copy of the disk at a time.",
-                paths.output.context("no output path")?.display()
+                paths.output.as_ref().context("no output path")?.display()
             );
             Ok(0)
         }
         other => {
-            let path = private.path().to_owned();
-            if let Err(error) = private.discard() {
-                let message = format!(
-                    "unable to remove unpublished VHDX {}: {error}",
-                    path.display()
-                );
-                if let Err(stopped) = other {
-                    return Err(stopped.context(message));
-                }
-                anyhow::bail!(message);
-            }
+            retire(private);
             other.map(|(code, _)| code)
         }
     }
@@ -532,7 +591,10 @@ fn verify(
         selected.partition.filesystem.as_deref() == Some("ReFS"),
         "publication stopped because Windows did not recognize VHDX partition {partition} as ReFS"
     );
-    layout.require_result(attached.snapshot(&selected)?, bytes)?;
+    let result = attached
+        .snapshot(&selected)
+        .context("recording the partitions of the converted VHDX")?;
+    layout.require_result(result, bytes)?;
     let mut result = 0;
     if let Some(before) = listing {
         let case_marks = n2r_win32::directory_case::CaseMarkCarry::of_this_windows(windows_volume)?
@@ -548,7 +610,14 @@ fn verify(
             before.directory.path(),
             case_marks,
             ledger.is_file().then_some(ledger.as_path()),
-        )? {
+            super::super::listing::Listed::PrivateImage,
+        )
+        .with_context(|| {
+            format!(
+                "comparing the listing of the converted VHDX partition {partition} with the original's in {}",
+                before.directory.path().display()
+            )
+        })? {
             result = super::super::EXIT_LISTING_DIFFERS;
         }
     }

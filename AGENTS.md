@@ -107,6 +107,10 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
 - VM `ntfs2refs-reference-isolated`, Id `8f7fc646-8c9f-41d0-b65a-ecfadccfc36a`,
   generation 2, Secure Boot on, no network adapter. Guest credential:
   `.lab/hyperv/win11/secrets/guest-credential.xml` (user `LabAdmin`).
+  Windows expires its password after 42 days, so a restored checkpoint can
+  refuse it. `lab\GuestPassword.ps1` then renews it at the console with the
+  same value; the boot, running-Windows and fixture scripts call it. A VM
+  started by hand needs the same.
 - Baseline: checkpoint `0821c0da-3905-4032-a798-e1024092b795`
   (`N2R-Qualification-NTFS-…`). Fixtures made from it: `N2R-Thinned-Fixture`
   (1 file in 10, about 26,000 objects) and `N2R-Thinned-Fixture-40` (1 in 40,

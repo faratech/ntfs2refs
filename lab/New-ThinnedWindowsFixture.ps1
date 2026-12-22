@@ -18,15 +18,21 @@ param(
     [guid]$VmId = '8f7fc646-8c9f-41d0-b65a-ecfadccfc36a'
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+. "$PSScriptRoot/GuestPassword.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 function Say([string]$Text) { Write-Host ('{0} {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text) }
 $saved = Import-Clixml -LiteralPath (Join-Path $workspace '.lab\hyperv\win11\secrets\guest-credential.xml')
 $credential = [pscredential]::new('LabAdmin', $saved.Password)
 function Connect([int]$Minutes) {
-    $deadline = (Get-Date).AddMinutes($Minutes)
+    $deadline = (Get-Date).AddMinutes($Minutes); $renewal = New-GuestPasswordRenewal
     while ((Get-Date) -lt $deadline) {
         try { $s = New-PSSession -VMId $vmId -Credential $credential -ErrorAction Stop; $null = Invoke-Command -Session $s -ScriptBlock { 1 } -ErrorAction Stop; return $s }
-        catch { Start-Sleep -Seconds 10 }
+        catch {
+            if (Update-ExpiredGuestPassword $renewal $vmId $credential $_.Exception.Message { param($text) Say $text }) {
+                $deadline = @($deadline, (Get-Date).AddMinutes(10)) | Sort-Object | Select-Object -Last 1
+            }
+            Start-Sleep -Seconds 10
+        }
     }
     throw 'Control OS did not accept a PowerShell Direct session'
 }

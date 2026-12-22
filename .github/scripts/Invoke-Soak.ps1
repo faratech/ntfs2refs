@@ -54,7 +54,7 @@ param(
     [string]$Scratch,
     # Where each round's records go.
     [string]$Records = (Join-Path ([IO.Path]::GetTempPath()) 'n2r-soak-records'),
-    [ValidateSet('seeded', 'handled-preparation', 'cancel-preparation', 'cancel-observation', 'abandoned-shadow', 'abandoned-partition', 'tail-boundaries')][string]$Scenario = 'seeded',
+    [ValidateSet('seeded', 'handled-preparation', 'cancel-preparation', 'cancel-observation', 'abandoned-shadow', 'abandoned-partition', 'tail-boundaries', 'stored-forms')][string]$Scenario = 'seeded',
     [ValidateSet(4096, 65536)][int]$TargetClusterBytes,
     [int]$MemoryLimitMiB,
     [switch]$WriteTailsSingly,
@@ -385,6 +385,20 @@ function Capture([string]$path) {
     if ($LASTEXITCODE -ne 0) { throw "lab-volume-manifest capture failed ($LASTEXITCODE): $said" }
 }
 
+# The forms NTFS stores files in that the seeded content does not have: names
+# and streams, compressed and sparse data, WSL's files and WOF's. They are the
+# lab's own (lab/guest/Add-VolumeFeatures.ps1), which reads the MFT back to
+# know that Windows wrote each. All of them have to be there.
+function Add-SoakStoredForms([string]$root, [string]$records) {
+    $features = 'names', 'streamnames', 'compressed-sparse', 'compressed-folder-list', 'wsl', 'wof'
+    $said = & "$PSScriptRoot/../../lab/guest/Add-VolumeFeatures.ps1" -Root $root -Features $features | Out-String
+    Set-Content -LiteralPath (Join-Path $records 'stored-forms.json') -Value $said -Encoding utf8
+    $made = $said | ConvertFrom-Json -AsHashtable
+    $missing = @($features | Where-Object { !$made.Contains($_) })
+    if ($missing -or $said -cmatch 'NOT made|NOT taken') { throw "Windows did not take every form of the fixture: $said" }
+    "the lab's $($features -join ', ')"
+}
+
 # A seed fixes the writes to sparse.bin. Windows chooses their physical clusters.
 function Save-SparseSourceLayout([string]$root, [string]$records) {
     $path = Join-Path $root 'sparse.bin'
@@ -533,6 +547,8 @@ for ($round = 1; ; $round++) {
     $hold = $plan.hold_at
     $endAfter = $plan.end_after_seconds
     if ($Scenario -ne 'seeded') { $verify = 'fast'; $endAfter = 0; $hold = '' }
+    # NTFS compresses on clusters of 4 KiB and smaller only.
+    if ($Scenario -eq 'stored-forms') { $ntfsCluster = 4096 }
     switch ($Scenario) {
         'cancel-preparation' { $hold = 'preparation-shadow-built' }
         'cancel-observation' { $hold = 'preparation-shadow-observed' }
@@ -564,6 +580,8 @@ for ($round = 1; ; $round++) {
         Save-SoakTargetIdentity $vhd $letter $result.event_observation.target
         if ($Scenario -eq 'seeded') {
             $result.content = New-SoakContent "${letter}:" $roundSeed $ntfsCluster ($kind -eq 'many') ([Math]::Min(1.5GB, [long]$gib * 1GB / 4))
+        } elseif ($Scenario -eq 'stored-forms') {
+            $result.content = Add-SoakStoredForms "${letter}:" $dir
         } else {
             $random = [Random]::new($roundSeed)
             foreach ($index in 0..63) {
@@ -590,6 +608,18 @@ for ($round = 1; ; $round++) {
         if ($MemoryLimitMiB) { $arguments += @('--memory-limit', "$MemoryLimitMiB") }
         if ($WriteTailsSingly) { $arguments += '--lab-write-tails-singly' }
         if ($Scenario -eq 'handled-preparation') { $arguments += '--lab-fail-preparation-after-shadow' }
+        if ($Scenario -eq 'stored-forms') {
+            # The check refuses nothing and lists what is made plain (exit 7);
+            # the conversion is given the agreement to exactly that list.
+            $phases.Add(@{ name = 'check'; at = Get-Date })
+            $check = Invoke-Converter $worker @('--drive', $letter, '--scratch-directory', $work, '--check') (Join-Path $dir 'check')
+            $plainList = [regex]::Match($check.said, '--accept-plain ([0-9a-f]{64})')
+            if ($check.exit -ne 7 -or !$plainList.Success) {
+                throw "the check ended with exit $($check.exit), not with 7 and a list of files to make plain: $(($check.said -split '\r?\n' | Where-Object { $_ -match '^error|refuse|^\s+\d+\.\s' } | Select-Object -First 8) -join ' / ')"
+            }
+            $serial = '{0:X8}' -f [uint32](Get-CimInstance Win32_Volume -Filter "DriveLetter='${letter}:'").SerialNumber
+            $arguments += @('--yes', '--volume-serial', $serial.Insert(4, '-'), '--accept-plain', $plainList.Groups[1].Value)
+        }
         $phases.Add(@{ name = 'conversion'; at = Get-Date })
         $run = Invoke-Converter $worker $arguments (Join-Path $dir 'convert') $hold $endAfter
         $result.convert_seconds = $run.seconds
@@ -719,9 +749,20 @@ for ($round = 1; ; $round++) {
         Capture (Join-Path $dir 'after.jsonl')
         $compare = @('compare', '--before', (Join-Path $dir 'before.jsonl'), '--after', (Join-Path $dir 'after.jsonl'), '--report', (Join-Path $dir 'report.json'))
         if ($expect -eq 'NTFS') { $compare += '--exact' }
+        elseif ($Scenario -eq 'stored-forms') {
+            $ledgers = @(Get-ChildItem -LiteralPath $work -Recurse -File -Filter 'plain-conversions.json')
+            if ($ledgers.Count -ne 1) { throw "Expected one record of the files made plain under $work, found $($ledgers.Count)" }
+            Copy-Item -LiteralPath $ledgers[0].FullName -Destination $dir
+            $compare += @('--plain-ledger', (Join-Path $dir 'plain-conversions.json'))
+        }
         $summary = & $manifest @compare 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) {
-            $first = try { (Get-Content -Raw -LiteralPath (Join-Path $dir 'report.json') | ConvertFrom-Json).differences | Select-Object -First 12 | ForEach-Object { "$($_.path): $($_.kind): $($_.what)" } } catch { @("(no report: $_)") }
+            $first = try {
+                $report = Get-Content -Raw -LiteralPath (Join-Path $dir 'report.json') | ConvertFrom-Json
+                # With a record of files made plain the listing's verdict is one of two.
+                if ($report.PSObject.Properties['listing']) { $report = $report.listing }
+                $report.differences | Select-Object -First 12 | ForEach-Object { "$($_.path): $($_.kind): $($_.what)" }
+            } catch { @("(no report: $_)") }
             foreach ($line in $first) { Say "    differs: $line" }
             throw "the listings differ ($(if ($expect -eq 'NTFS') { 'exact' } else { 'with the allowances of a conversion' })): $($summary.Trim()); first: $($first -join ' | ')"
         }

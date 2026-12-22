@@ -1,0 +1,33 @@
+name: Event 131 campaign
+on:
+  push:
+    branches: ['proof/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  use:
+    strategy:
+      fail-fast: false
+      matrix:
+        index: [1]
+    runs-on: windows-2025
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 51042794846 -R ${{ github.repository }} -n ntfs2refs-047fdfd9d354933e1d6fdce7811db8142e1f1050 -D build
+      - shell: pwsh
+        run: ./.github/scripts/Stop-BitLockerService.ps1
+      - shell: pwsh
+        run: ./.github/proof/Campaign131.ps1 -Binaries build -Minutes 14 -Index ${{ matrix.index }} -Records "$env:RUNNER_TEMP\c131"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: c131-${{ matrix.index }}
+          path: ${{ runner.temp }}/c131
+          retention-days: 30
+          if-no-files-found: ignore

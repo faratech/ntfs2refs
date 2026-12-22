@@ -103,7 +103,10 @@ pub(crate) fn transform_for(source_attributes: u32, reparse_point: bool) -> Opti
 /// A file WOF's file provider keeps compressed, as the raw source shows it:
 /// its reparse point of tag 0x80000017 read exactly, an unnamed stream of
 /// the file's plain length, and the `WofCompressedData` stream that holds
-/// the compressed data. Nothing else.
+/// the compressed data. What other named streams the file has (the mark of
+/// a download, `Zone.Identifier`) are its own and are carried over as any
+/// file's are; each has to be a plain one, since WOF hides the file's
+/// sparse mark from Windows whichever stream it is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WofFile {
     pub algorithm: u32,
@@ -129,11 +132,23 @@ pub(crate) fn wof_file(file: &FileInventory) -> Result<Option<WofFile>> {
     let data = file.streams.iter().filter(|s| s.name_utf16 == compressed);
     let (unnamed, data): (Vec<_>, Vec<_>) = (unnamed.collect(), data.collect());
     anyhow::ensure!(
-        !file.is_directory && file.streams.len() == 2 && unnamed.len() == 1 && data.len() == 1,
-        "MFT record {}: a WOF reparse point without exactly its unnamed stream and {}",
+        !file.is_directory && unnamed.len() == 1 && data.len() == 1,
+        "MFT record {}: a WOF reparse point without exactly one unnamed stream and one {}",
         file.record_number,
         n2r_win32::reparse_layout::WOF_COMPRESSED_DATA
     );
+    if let Some(other) = file
+        .streams
+        .iter()
+        .find(|s| !s.name_utf16.is_empty() && s.name_utf16 != compressed && s.flags != 0)
+    {
+        anyhow::bail!(
+            "MFT record {}: a file WOF keeps compressed, with a named stream {:?} that is compressed, sparse or encrypted itself (flags {:#x})",
+            file.record_number,
+            other.name,
+            other.flags
+        );
+    }
     Ok(Some(WofFile {
         algorithm,
         plain_bytes: unnamed[0].logical_size,
@@ -619,6 +634,20 @@ pub(crate) fn cloud_dropped_stream(
     stream: &crate::ntfs_inspect::StreamInventory,
 ) -> bool {
     file.is_directory && sync_root_stream(stream) && placeholder_taken(file)
+}
+
+/// The named streams `file`'s new object is made with: every one of its own.
+/// Left off are WOF's WofCompressedData, of a file this run makes plain from
+/// its copy, and the Cloud Files API's own stream on a folder made plain.
+pub(crate) fn carried_named_streams(
+    file: &FileInventory,
+) -> impl Iterator<Item = &crate::ntfs_inspect::StreamInventory> {
+    let wof = wof_taken(file);
+    file.streams
+        .iter()
+        .filter(|stream| !stream.name_utf16.is_empty())
+        .filter(move |stream| !wof || !is_wof_compressed_data(stream))
+        .filter(|stream| !cloud_dropped_stream(file, stream))
 }
 
 /// Whether this run makes `file`, a cloud placeholder, plain (where
@@ -1918,6 +1947,73 @@ mod tests {
         let mut none = wof_file();
         none.streams.retain(|s| !s.name_utf16.is_empty());
         assert!(filter_view(&none, false, &copy).is_err());
+    }
+
+    /// A program downloaded and then compressed with `compact /exe` keeps
+    /// the mark of its download (#555): the file is made plain as any other
+    /// WOF file is, and the mark stays with it.
+    #[test]
+    fn a_wof_files_other_named_streams_stay_with_it() {
+        let point = {
+            let mut point = n2r_win32::reparse_layout::IO_REPARSE_TAG_WOF
+                .to_le_bytes()
+                .to_vec();
+            point.extend_from_slice(&16u16.to_le_bytes());
+            point.extend_from_slice(&0u16.to_le_bytes());
+            for value in [1u32, 2, 1, 0] {
+                point.extend_from_slice(&value.to_le_bytes());
+            }
+            point
+        };
+        let plain = with_point(wof_file(), point);
+        let mut marked = plain.clone();
+        marked.streams.insert(1, stream("Zone.Identifier", 0));
+        marked
+            .attributes
+            .push(attribute(0x80, "Zone.Identifier", 0));
+        let as_wof = |file: &FileInventory| super::wof_file(file);
+        // It is the same WOF file with the mark as without it.
+        assert_eq!(
+            as_wof(&marked).unwrap().unwrap(),
+            as_wof(&plain).unwrap().unwrap()
+        );
+        let names = |file: &FileInventory| -> Vec<String> {
+            carried_named_streams(file)
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        crate::plain_consent::take_plain_on_this_thread(true);
+        let taken = (wof_taken(&marked), names(&marked), names(&plain));
+        crate::plain_consent::take_plain_on_this_thread(false);
+        assert_eq!(
+            taken,
+            (true, vec!["Zone.Identifier".to_owned()], Vec::new())
+        );
+        // Windows is held to a view that shows it.
+        let view = filter_view(&marked, true, &"ab".repeat(16)).unwrap();
+        assert_eq!(
+            view.streams
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["", "Zone.Identifier"]
+        );
+        assert_eq!(view.attributes.len(), 2);
+        // WOF's own stream missing or there twice, no unnamed stream, or
+        // another stream that is not a plain one: not a file this makes
+        // plain.
+        for change in [
+            |file: &mut FileInventory| file.streams.retain(|s| s.name != "WofCompressedData"),
+            |file: &mut FileInventory| file.streams.push(stream("WofCompressedData", 0)),
+            |file: &mut FileInventory| file.streams.retain(|s| !s.name.is_empty()),
+            |file: &mut FileInventory| file.streams[1].flags = 0x8000,
+            |file: &mut FileInventory| file.streams[1].flags = 1,
+            |file: &mut FileInventory| file.is_directory = true,
+        ] {
+            let mut other = marked.clone();
+            change(&mut other);
+            assert!(as_wof(&other).is_err());
+        }
     }
 
     /// A SIS link's reparse point as SI_REPARSE_BUFFER version 5 has it,

@@ -568,7 +568,8 @@ plain silently. This version converts:
   mounted read-only, into a copy in the run's directory
   (`plain-copies`, deleted when the run ends), and the new file is made
   from that copy, uncompressed. Its WofCompressedData stream and reparse
-  point are not carried over. The run refuses the volume, with the
+  point are not carried over; any other named stream it has, such as the
+  `Zone.Identifier` of a download, is. The run refuses the volume, with the
   numbers, when the files made plain would not fit its free space: each
   takes its length rounded up to the new volume's cluster, and frees what
   its compressed data took. A WIM-backed file is still refused;

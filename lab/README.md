@@ -812,16 +812,18 @@ refused, each by name: `shortnames` with `-RefuseShortNames`, `casesensitive`
 1 MiB) converts since `ds3-dirstream-minimal` and `ds3-dirstream-lived-in`
 showed it. Four more are to convert without `-AcceptPlain`, each with a listing
 that differs in nothing but the compressed mark, which the converted files and
-folders lose (written for #553, #554, #556 and #560; not run yet):
+folders lose (written for #553, #554, #556 and #560; not run yet). The gate
+round runs the first as `names` and the others together as `stored-forms`:
 
 - `names` has a file name with the control character U+0081 among its others.
 - `streamnames`: one file with streams named `\u0005SummaryInformation`,
   `\u0005DocumentSummaryInformation`, `a<b`, `c"d|e?f*g>`, `trailing ` (with
   its space) and `dot.`.
 - `compressed-sparse`: a 32 MiB file with three islands and two holes, one of
-  200 bytes in its MFT record, and one of 2,000 islands whose data is
-  described in several records. The converted files are sparse and no longer
-  compressed; the listing counts that as `NTFS compression flag removed`.
+  200 bytes in its MFT record, one of 2,000 islands whose data is described in
+  several records, and two that were marked sparse, or compressed, only when
+  they had such records, which then keep the older marks. The converted files
+  are sparse and no longer compressed; the listing counts that as `NTFS compression flag removed`.
 - `compressed-folder-list`: a compressed folder with seven named streams, so
   that its attributes need an attribute list. Before #556 the check and the
   run ended with an inspection error for such a folder.

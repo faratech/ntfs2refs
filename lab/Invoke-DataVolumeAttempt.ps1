@@ -3530,8 +3530,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $wofReturned = @(Get-Content -LiteralPath (Join-Path $records 'manifest-after.jsonl') -Encoding UTF8 |
                 Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
             $verdict.wof_content = @{
-                source = @($wofListed | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256)
-                returned_volume = @($wofReturned | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256)
+                source = @($wofListed | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256, streams)
+                returned_volume = @($wofReturned | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256, streams)
             }
         }
         $verdict.manifest = [ordered]@{ result = $listing; exact = (-not $converted); baseline = $compared.baseline; stage = $compared.stage; exit = $compared.exit; differences = $compared.differences; listed = $compared.listed; summary = $compared.summary }

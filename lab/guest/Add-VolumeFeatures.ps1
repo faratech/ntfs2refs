@@ -114,26 +114,41 @@ public static class N2RLabForms {
     public static void MakeSparse(string path) {
         using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x000900C4, new byte[] { 1 }, 0, "marking " + path + " sparse");
     }
-    // The attributes in the object's base MFT record, as type:flags in
-    // hexadecimal ("80:8001" is compressed and sparse data, "20:0" an
-    // attribute list), read with FSCTL_GET_NTFS_FILE_RECORD.
-    public static string[] BaseRecord(string volume, string path) {
+    // The attributes in one MFT record, as type:flags in hexadecimal
+    // ("80:8001" is compressed and sparse data, "20:0" an attribute list),
+    // read with FSCTL_GET_NTFS_FILE_RECORD; and the records its attribute
+    // list names, where the list is in the record.
+    static void ReadRecord(SafeFileHandle volume, long number, List<string> found, List<long> listed) {
+        byte[] output = Control(volume, 0x00090068, BitConverter.GetBytes(number), 12 + 65536, "reading MFT record " + number);
+        if ((BitConverter.ToInt64(output, 0) & 0xFFFFFFFFFFFF) != number) throw new IOException("MFT record " + number + " is not in use");
+        int at = 12 + BitConverter.ToUInt16(output, 12 + 20);
+        while (BitConverter.ToUInt32(output, at) != 0xFFFFFFFF) {
+            uint type = BitConverter.ToUInt32(output, at);
+            found.Add(type.ToString("x") + ":" + BitConverter.ToUInt16(output, at + 12).ToString("x"));
+            if (type == 0x20 && output[at + 8] == 0) {
+                int entry = at + BitConverter.ToUInt16(output, at + 20), end = entry + BitConverter.ToInt32(output, at + 16);
+                for (; entry < end; entry += BitConverter.ToUInt16(output, entry + 4)) {
+                    long record = BitConverter.ToInt64(output, entry + 16) & 0xFFFFFFFFFFFF;
+                    if (record != number && !listed.Contains(record)) listed.Add(record);
+                }
+            }
+            at += BitConverter.ToInt32(output, at + 4);
+        }
+    }
+    static string[] Records(string volume, string path, bool all) {
         byte[] information = new byte[52];
         using (SafeFileHandle handle = Open(path, 0x80, 3))
             if (!GetFileInformationByHandle(handle, information)) throw new Win32Exception(Marshal.GetLastWin32Error(), "asking for the file ID of " + path);
         long number = ((long)BitConverter.ToUInt32(information, 44) << 32 | BitConverter.ToUInt32(information, 48)) & 0xFFFFFFFFFFFF;
-        byte[] output;
-        using (SafeFileHandle handle = Open(volume, 0x80000000, 3))
-            output = Control(handle, 0x00090068, BitConverter.GetBytes(number), 12 + 65536, "reading MFT record " + number + " of " + volume);
-        if ((BitConverter.ToInt64(output, 0) & 0xFFFFFFFFFFFF) != number) throw new IOException("MFT record " + number + " of " + path + " is not in use");
-        List<string> found = new List<string>();
-        int at = 12 + BitConverter.ToUInt16(output, 12 + 20);
-        while (BitConverter.ToUInt32(output, at) != 0xFFFFFFFF) {
-            found.Add(BitConverter.ToUInt32(output, at).ToString("x") + ":" + BitConverter.ToUInt16(output, at + 12).ToString("x"));
-            at += BitConverter.ToInt32(output, at + 4);
+        List<string> found = new List<string>(); List<long> listed = new List<long>();
+        using (SafeFileHandle handle = Open(volume, 0x80000000, 3)) {
+            ReadRecord(handle, number, found, listed);
+            if (all) foreach (long record in listed) ReadRecord(handle, record, found, new List<long>());
         }
         return found.ToArray();
     }
+    public static string[] BaseRecord(string volume, string path) { return Records(volume, path, false); }
+    public static string[] AllRecords(string volume, string path) { return Records(volume, path, true); }
 }
 '@
 }
@@ -1204,7 +1219,29 @@ public static class N2RLabWsl {
             } finally { $file.Dispose() }
             & $checked $path
             Assert-StoredForm $path '20:0' 'attribute list'
-            $made[$feature] = "three compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, and one of $islands islands with an attribute list"
+            # The second mark on a file that has its attribute list already:
+            # NTFS changes the first segment of the data only, and the others
+            # keep the mark they were written with (#560). Few enough islands
+            # that the list stays in the base record, to be read here.
+            foreach ($order in @(
+                @{ file = 'sparse-later.bin'; first = 'Compress'; then = 'MakeSparse'; kept = '80:1' }
+                @{ file = 'compressed-later.bin'; first = 'MakeSparse'; then = 'Compress'; kept = '80:8000' })) {
+                $path = "$dir\$($order.file)"; [IO.File]::WriteAllBytes($path, [byte[]]@())
+                [N2RLabForms]::($order.first)($path)
+                $file = [IO.File]::Open($path, 'Open', 'Write')
+                try {
+                    for ($i = 0; $i -lt 700; $i++) { $file.Position = [long]$i * 131072; $file.Write($island, 0, $island.Length) }
+                    $file.Flush($true)
+                } finally { $file.Dispose() }
+                Assert-StoredForm $path '20:0' 'attribute list before its second mark'
+                [N2RLabForms]::($order.then)($path)
+                & $checked $path
+                $found = [N2RLabForms]::AllRecords("\\.\$drive", $path)
+                foreach ($form in '80:8001', $order.kept) {
+                    if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
+                }
+            }
+            $made[$feature] = "five compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list"
         }
         'compressed-folder-list' {
             # A compressed folder (new files in it are compressed) whose

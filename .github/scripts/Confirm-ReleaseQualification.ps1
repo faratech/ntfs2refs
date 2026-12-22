@@ -223,7 +223,9 @@ foreach ($case in $gateCases.Keys) {
     }
     if ($case -cin 'wof-plain', 'wof-report-resume', 'wof-report-rollback') {
         $wof = $row.wof_content
-        $algorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3 }
+        # The last is a downloaded file: compressed like the first, and with a
+        # Zone.Identifier stream that has to be there before and after (#555).
+        $algorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3; downloaded = 0 }
         if ($row.manifest -cne 'identical' -or $row.cleanup_ok -ne $true -or
             @($wof.source).Count -ne $algorithms.Count -or @($wof.returned_volume).Count -ne $algorithms.Count) {
             throw "Incomplete WOF algorithm or content evidence for Hyper-V case $case"
@@ -239,6 +241,13 @@ foreach ($case in $gateCases.Keys) {
                 $source[0].bytes -le 0 -or $source[0].bytes -ne $returned[0].bytes -or
                 $source[0].sha256 -cnotmatch '^[0-9a-f]{64}$' -or $source[0].sha256 -cne $returned[0].sha256) {
                 throw "Incomplete WOF algorithm or content evidence for Hyper-V case $case"
+            }
+            if ($algorithm -ceq 'downloaded') {
+                $zones = @(foreach ($file in $source[0], $returned[0]) { @($file.streams | Where-Object name -CEQ ':Zone.Identifier:$DATA') })
+                if ($zones.Count -ne 2 -or $zones[0].bytes -le 0 -or $zones[0].bytes -ne $zones[1].bytes -or
+                    $zones[0].sha256 -cnotmatch '^[0-9a-f]{64}$' -or $zones[0].sha256 -cne $zones[1].sha256) {
+                    throw "Incomplete Zone.Identifier evidence for Hyper-V case $case"
+                }
             }
         }
     }

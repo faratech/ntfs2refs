@@ -2977,7 +2977,16 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 $copies = @(Get-ChildItem -LiteralPath $copyDirectory -File -Filter '*.plain')
                 $copyBytes = [long](($copies | Measure-Object Length -Sum).Sum)
                 if (!$copies.Count -or $copyBytes -le 0) { throw 'The interrupted EFS conversion retained no plaintext copies' }
-                $paths = @($run, $copyDirectory, (Join-Path $run 'shadow.vhdx')) + @($copies.FullName)
+                $paths = @($run, $copyDirectory) + @($copies.FullName)
+                # The converter retires its working disk before it writes to
+                # the source, and records that first. A disk that is gone
+                # without the record is an error, one that stays is checked.
+                $shadow = Join-Path $run 'shadow.vhdx'
+                $released = -not (Test-Path -LiteralPath $shadow)
+                $record = Join-Path $conversion 'shadow-released.json'
+                if (!$released) { $paths += $shadow }
+                elseif (!(Test-Path -LiteralPath $record -PathType Leaf)) { throw "$shadow is gone, and $record does not say that the run released it" }
+                else { $paths += $record }
                 foreach ($path in $paths) {
                     $rules = (Get-Acl -LiteralPath $path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
                     if (!$rules.Count -or ($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $allowed })) {
@@ -2985,7 +2994,7 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                     }
                 }
                 @{ protected = $true; permissive_parent_verified = $true; copies = $copies.Count; copy_bytes = $copyBytes
-                    copy_directory_checked = $true; shadow_checked = $true }
+                    copy_directory_checked = $true; shadow_checked = $true; shadow_released = $released }
             }
         }
         if ($RecoveryMemoryLimitMiB) {

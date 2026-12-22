@@ -2350,6 +2350,13 @@ impl<'a> VerifiedProtectedHandoff<'a> {
             new_selected_sha256: ticket.new_selected_sha256,
         };
         let policy = observation.index.clone();
+        let online_record = crate::finished_online::record_path(Path::new(
+            &recovery.publication_file.snapshot.final_path,
+        ))?;
+        let (publication_sha256, publication_source) = (
+            recovery.publication_file.sha256,
+            &recovery.publication.source,
+        );
         let target = recovery
             .target
             .take()
@@ -2362,6 +2369,15 @@ impl<'a> VerifiedProtectedHandoff<'a> {
                     journal,
                     &pins,
                     native_observation,
+                    || {
+                        crate::finished_online::record(
+                            &online_record,
+                            publication_sha256,
+                            publication_source,
+                            SelectedLifecycle::Handoff,
+                        )
+                        .map_err(std::io::Error::other)
+                    },
                     events,
                 ),
                 ObservedTarget::Activated(_) => {
@@ -2987,10 +3003,36 @@ impl ReopenedResourceRecovery {
                     initial_lifecycle,
                     SelectedLifecycle::Handoff | SelectedLifecycle::Aborted
                 ) {
-                let state = n2r_win32::observe_general_disk_state_readonly(
+                let mut state = n2r_win32::observe_general_disk_state_readonly(
                     publication.source.clone(),
                     events,
                 )?;
+                // A recovery environment starts every disk offline: there the
+                // run's record says that the volume had gone online, and its
+                // bytes are Windows' own since (#550).
+                if state.disk_attributes != 0
+                    && n2r_win32::offline_environment::in_recovery_environment()
+                    && crate::finished_online::recorded(
+                        &crate::finished_online::record_path(path)?,
+                        independently_supplied_sha256,
+                        &publication.source,
+                        initial_lifecycle,
+                    )?
+                {
+                    n2r_win32::return_finished_disk_online_in_recovery_environment(
+                        &publication.source,
+                        events,
+                    )
+                    .context("bringing the disk of the finished volume back online")?;
+                    eprintln!(
+                        "Disk {} came back offline, as this environment starts every disk; the run had finished with its volume and put it online, so it is online again.",
+                        publication.source.disk_number
+                    );
+                    state = n2r_win32::observe_general_disk_state_readonly(
+                        publication.source.clone(),
+                        events,
+                    )?;
+                }
                 if state.disk_attributes == 0 {
                     let mounted = n2r_win32::rediscover_general_volume_wait(
                         publication.source.clone(),
@@ -3763,17 +3805,39 @@ impl ReopenedResourceRecovery {
             new_selected_sha256: ticket.new_selected_sha256,
         };
         let policy = observation.index.clone();
+        let online_record = crate::finished_online::record_path(Path::new(
+            &self.publication_file.snapshot.final_path,
+        ))?;
+        let (publication_sha256, publication_source) =
+            (self.publication_file.sha256, &self.publication.source);
+        let before_online = || {
+            crate::finished_online::record(
+                &online_record,
+                publication_sha256,
+                publication_source,
+                SelectedLifecycle::Aborted,
+            )
+            .map_err(std::io::Error::other)
+        };
         let target = self.target.take().context("rollback target was consumed")?;
         n2r_win32::perf::step("rollback: bring online");
         let transition = {
             let journal = observation.journal.markerless_recovery_file()?;
             match target {
-                ObservedTarget::Activated(target) => {
-                    target.bring_online_after_paged_abort(&policy, journal, &pins, events)
-                }
-                ObservedTarget::Frozen(target) => {
-                    target.bring_online_after_paged_abort(&policy, journal, &pins, events)
-                }
+                ObservedTarget::Activated(target) => target.bring_online_after_paged_abort(
+                    &policy,
+                    journal,
+                    &pins,
+                    before_online,
+                    events,
+                ),
+                ObservedTarget::Frozen(target) => target.bring_online_after_paged_abort(
+                    &policy,
+                    journal,
+                    &pins,
+                    before_online,
+                    events,
+                ),
             }
         };
         drop(policy);

@@ -83,6 +83,9 @@ pub(crate) fn recover_resource_allocation_with_observer<O: PreparationObserver>(
     let initial = recovery.observed_lifecycle();
     events.checkpoint()?;
     if recovery.mounted_source().is_some() {
+        // A command to resume also gives back a volume nothing was written
+        // to. Cut off after that and given again, it finds NTFS online.
+        let rollback = rollback || initial == SelectedLifecycle::Aborted;
         ensure!(
             matches!(
                 (rollback, initial),

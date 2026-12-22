@@ -59,6 +59,8 @@ pub(crate) mod drive_recovery;
 pub(crate) mod execution_mode;
 pub(crate) mod explain;
 #[cfg(windows)]
+pub(crate) mod finished_online;
+#[cfg(windows)]
 pub(crate) mod general_composite_target;
 #[cfg(windows)]
 pub(crate) mod general_conversion;

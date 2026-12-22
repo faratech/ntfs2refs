@@ -577,7 +577,7 @@ try {
     }
     foreach ($row in $cases | Where-Object route -CEQ 'running') {
         $row.manifest = $null
-        $converted = $row.case_id -in 'c-convert', 'c-cut-apply-mid', 'c-cut-verify'
+        $converted = $row.case_id -in 'c-convert', 'c-cut-apply-mid', 'c-cut-verify', 'c-cut-online'
         $row.boot = @{ filesystem = if ($converted) { 'ReFS' } else { 'NTFS' }; health = 'Healthy'; cluster_bytes = 4096
             boot_utc = '2026-11-24T14:00:00Z' }
         if ($converted) {
@@ -598,6 +598,9 @@ try {
     $runningVerify = $cases | Where-Object case_id -CEQ 'c-cut-verify'
     $runningVerify.hold = 'verify-source-readonly'; $runningVerify.reached_hold = $true
     $runningVerify.interruption = 'vm-turned-off'; $runningVerify.recovery = 'resume'
+    $runningOnline = $cases | Where-Object case_id -CEQ 'c-cut-online'
+    $runningOnline.hold = 'finalize-online'; $runningOnline.reached_hold = $true
+    $runningOnline.interruption = 'vm-turned-off'; $runningOnline.recovery = 'resume'
     $unusualGeometryCases = @('512-to-4k', '512-to-64k', '4kn-4k', '4kn-64k-to-64k')
     $unusualGeometryCases += @($unusualGeometryCases | ForEach-Object { "std-$_" })
     $unusualGeometryCases += @('large-records-to-4k', 'large-records-to-64k')
@@ -1075,7 +1078,7 @@ try {
         throw 'Recovery matrix dropped the running-Windows cut or claimed unobserved results'
     }
     $bootProfile = $record.profiles | Where-Object case_id -CEQ 'full-system'
-    if (@($record.profiles).Count -ne 28 -or
+    if (@($record.profiles).Count -ne 29 -or
         $bootProfile.windows_build -ne 26300 -or $bootProfile.windows_edition -ne 48 -or
         $report -notmatch 'full-system \| boot \| 26300 \| 48 \| dev-drive \| 3.14 \| 4096' -or
         $report -notmatch 'std-64k \| data \| 26100 \| 79 \| standard \| 3\.14 \| 65536' -or
@@ -1108,6 +1111,10 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'missing-running-windows-verify-hold' 'Incomplete running-Windows recovery evidence for c-cut-verify'
     $runningVerify.reached_hold = $true
+    $runningOnline.hold = 'verify-source-readonly'
+    Save-Json $lab $labPath
+    Invoke-Gate 'wrong-running-windows-online-hold' 'Incomplete running-Windows recovery evidence for c-cut-online'
+    $runningOnline.hold = 'finalize-online'
     $windowsResume = $cases | Where-Object case_id -EQ 'restart-w11-postflush-resume'
     $windowsResume.windows_revision = $null
     Save-Json $lab $labPath

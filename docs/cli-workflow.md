@@ -1678,6 +1678,13 @@ what stopped the first attempt was the machine (memory, a device that went
 away), not the volume. The run records the seal in `verification-seal.json`
 beside the recovery envelope. Keep it with the other records.
 
+Just before the finished volume goes online for good, as ReFS or after a
+rollback as NTFS, the run records that in `finished-online.json` in the
+same place. From then on Windows may change the volume, so recovery must
+not compare it with the journal. WinRE starts every disk offline: after a
+power cut there, this record is what tells recovery to put the disk back
+online and restore what was still missing, such as the drive letter.
+
 For a whole-disk run that verifies before handoff, rollback checks the
 restored NTFS fingerprint while the disk is still offline. This applies
 after the run recorded its intent to write, including in fast mode and

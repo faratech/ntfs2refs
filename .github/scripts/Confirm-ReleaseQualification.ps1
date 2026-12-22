@@ -287,7 +287,7 @@ foreach ($case in $gateCases.Keys) {
         }
     }
 }
-$runningRefsCases = @('c-convert', 'c-cut-apply-mid', 'c-cut-verify')
+$runningRefsCases = @('c-convert', 'c-cut-apply-mid', 'c-cut-verify', 'c-cut-online')
 foreach ($case in @('c-diagnose', 'c-cut-preparation') + $runningRefsCases) {
     $row = $indexed[$case]
     $filesystem = if ($case -in $runningRefsCases) { 'ReFS' } else { 'NTFS' }
@@ -318,9 +318,10 @@ foreach ($step in 'files in a profile', 'Windows checks its own files (sfc)', 'c
         throw "Incomplete running-Windows servicing step for c-convert: $step"
     }
 }
-foreach ($case in 'c-cut-apply-mid', 'c-cut-verify') {
+$runningHolds = @{ 'c-cut-apply-mid' = 'apply-mid-ranges'; 'c-cut-verify' = 'verify-source-readonly'; 'c-cut-online' = 'finalize-online' }
+foreach ($case in $runningHolds.Keys) {
     $row = $indexed[$case]
-    $hold = if ($case -eq 'c-cut-apply-mid') { 'apply-mid-ranges' } else { 'verify-source-readonly' }
+    $hold = $runningHolds[$case]
     if ($row.interruption -cne 'vm-turned-off' -or $row.hold -cne $hold -or $row.reached_hold -ne $true -or $row.recovery -cne 'resume') {
         throw "Incomplete running-Windows recovery evidence for $case"
     }

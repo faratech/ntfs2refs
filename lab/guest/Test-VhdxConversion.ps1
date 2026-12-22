@@ -17,12 +17,15 @@ param(
     [int]$FileCount = 0,
     [ValidateSet('fast','thorough')][string]$Verify = 'fast',
     [switch]$Siblings,
+    [switch]$LogicalDrives,
     [switch]$SparseHostFile,
     [switch]$Check,
     [switch]$Diagnose,
     [switch]$CompareListing,
     [switch]$RecheckEverything,
     [switch]$Refusals,
+    [switch]$ListingMismatch,
+    [switch]$HoldTemporary,
     [switch]$PrepareOnly
 )
 
@@ -31,6 +34,10 @@ Set-StrictMode -Version Latest
 $converter = Join-Path $Tools 'ntfs2refs.exe'
 $manifest = Join-Path $Tools 'lab-volume-manifest.exe'
 if ($PartitionMiB -lt 1024 -or $PayloadMiB -lt 1 -or $FileCount -lt 0 -or $SourceCluster -lt $SectorBytes) { throw 'Inconsistent test geometry or content size' }
+if ($LogicalDrives -and $Style -ne 'MBR') { throw '-LogicalDrives needs -Style MBR' }
+if ($HoldTemporary -and ($Verify -ne 'fast' -or $RecheckEverything -or $PartitionMiB % 64)) {
+    throw '-HoldTemporary needs the direct export, which takes fast verification and a partition of whole 64 MiB units'
+}
 if ($SectorBytes -eq 4096 -and !$BlankTemplate) { throw 'Use a new, detached 4Kn VHDX as -BlankTemplate' }
 if (!(Test-Path -LiteralPath $converter) -or !(Test-Path -LiteralPath $manifest)) { throw 'Missing converter or manifest tool' }
 foreach ($dir in @($Records, $ImageDirectory, $OutputDirectory) | Select-Object -Unique) {
@@ -41,21 +48,36 @@ $source = Join-Path $ImageDirectory 'original.vhdx'
 $output = Join-Path $OutputDirectory 'converted.vhdx'
 $before = Join-Path $Records 'before.jsonl'
 $after = Join-Path $Records 'after.jsonl'
+# The volumes this test makes beside the source, each with a marker file.
+$others = @()
+# The job's working child while this process has it open, and its path.
+$hold = @{file=$null; path=$null}
 
-function Invoke-TestProgram([string]$Executable, [string[]]$Arguments, [string]$Name, [string]$Refusal) {
+# -During is called with the process and its output file while it runs. What
+# goes wrong there is reported once the process has ended by itself.
+function Invoke-TestProgram([string]$Executable, [string[]]$Arguments, [string]$Name, [string]$Refusal, [int]$ExitCode, [scriptblock]$During) {
     $stdout = Join-Path $Records "$Name.out"
     $stderr = Join-Path $Records "$Name.err"
     $quoted = foreach ($arg in $Arguments) {
         if ($arg.Contains('"')) { throw "Invalid test argument" }
         '"' + ($arg -replace '(\\+)$','$1$1') + '"'
     }
-    $process = Start-Process -WindowStyle Hidden -FilePath $Executable -ArgumentList ($quoted -join ' ') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait
+    $process = Start-Process -WindowStyle Hidden -FilePath $Executable -ArgumentList ($quoted -join ' ') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait:(!$During)
+    $failure = $null
+    if ($During) {
+        # Windows PowerShell has the exit code only if it kept the handle.
+        $null = $process.Handle
+        try { & $During $process $stdout } catch { $failure = $_ }
+        $process.WaitForExit()
+    }
     if (($process.ExitCode -eq 0) -eq [bool]$Refusal -or
         ($Refusal -and !(Select-String -LiteralPath $stderr -Pattern $Refusal -Quiet))) {
         Get-Content -LiteralPath $stdout -Tail 8
         Get-Content -LiteralPath $stderr -Tail 8
         throw "$Name exited $($process.ExitCode), expected $(if ($Refusal) { $Refusal } else { 'success' })"
     }
+    if ($PSBoundParameters.ContainsKey('ExitCode') -and $process.ExitCode -ne $ExitCode) { throw "$Name exited $($process.ExitCode), expected $ExitCode" }
+    if ($failure) { throw $failure }
     "$Name exited $($process.ExitCode)"
 }
 function Get-ImageDisk([string]$Path) {
@@ -73,6 +95,80 @@ function Get-ImageRoot($Disk, $Number) {
         Start-Sleep -Milliseconds 200
     } while ((Get-Date) -lt $limit)
     throw "Volume $Number not ready"
+}
+function Add-Marker($Volume, [int]$Number, [string]$Text) {
+    [IO.File]::WriteAllText("$($Volume.Path)marker.txt", $Text)
+    $Volume | Write-VolumeCache
+    @{number=$Number; label=$Volume.FileSystemLabel; text=$Text}
+}
+# Every partition but the source as Windows lists it, and the marker of each
+# volume this test made. An extended partition can be listed too. It has no
+# volume. Returns the list as text, to compare two images by.
+function Read-OtherPartitions($Disk, [int]$Except, [string]$Name) {
+    $listed = @($Disk | Get-Partition | Where-Object { $_.PartitionNumber -ne $Except } | Sort-Object Offset, PartitionNumber | ForEach-Object {
+        [ordered]@{number=[int]$_.PartitionNumber; offset=[long]$_.Offset; bytes=[long]$_.Size
+            type=$(if ($Disk.PartitionStyle -eq 'MBR') { [int]$_.MbrType } else { [string]$_.GptType })}
+    })
+    $text = ConvertTo-Json -InputObject $listed -Compress
+    $text | Set-Content -LiteralPath (Join-Path $Records "$Name.json") -Encoding UTF8
+    if ($listed.Count -lt $others.Count) { throw "$Name lists fewer partitions than were made. $text" }
+    foreach ($made in $others) {
+        $volume = Get-ImageRoot $Disk $made.number
+        if ($volume.FileSystemType -ne 'NTFS' -or $volume.FileSystemLabel -cne $made.label) {
+            throw "$Name has $($volume.FileSystemType) '$($volume.FileSystemLabel)' on partition $($made.number), expected NTFS '$($made.label)'"
+        }
+        $read = [IO.File]::ReadAllText("$($volume.Path)marker.txt")
+        if ($read -cne $made.text) { throw "$Name partition $($made.number) has '$read' in marker.txt, expected '$($made.text)'" }
+    }
+    $text
+}
+# Make the job's own comparison find a difference: change one digest in the
+# listing it took of the original. The job reads that file again at the end
+# and does not hold it open. Neither volume is touched.
+function Set-WrongDigest($Job, [string]$Log) {
+    while (!$Job.HasExited) {
+        # The listing is complete before the job makes its private image.
+        if (Select-String -LiteralPath $Log -SimpleMatch 'Temporary VHDX ' -Quiet) {
+            $listing = @(Get-ChildItem -Path "$Records\vhdx-listing-*\listing-before.jsonl")
+            if ($listing.Count -ne 1) { throw "Expected one listing of the original in $Records, found $($listing.Count)" }
+            $changed = 0
+            $lines = @(foreach ($line in [IO.File]::ReadAllLines($listing[0].FullName)) {
+                if ($line.Contains('aligned.bin')) {
+                    $record = $line | ConvertFrom-Json
+                    if ($record.path -ceq '\aligned.bin') { $line = $line.Replace($record.sha256, '0' * 64); $changed++ }
+                }
+                $line
+            })
+            if ($changed -ne 1) { throw "Expected aligned.bin once in $($listing[0].FullName), found it $changed times" }
+            [IO.File]::WriteAllText($listing[0].FullName, ($lines -join "`n") + "`n")
+            return
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'The job ended before its first listing could be changed'
+}
+# Read the working child as a scanner does, sharing no deletion. While it is
+# attached Windows may refuse that, and the job deletes it as soon as it is
+# detached. The read-only mark needs no sharing. It keeps the job from opening
+# the file until this process has, and the job tries again for a minute.
+function Open-WorkingChild($Job) {
+    while (!$Job.HasExited) {
+        if (!$hold.path) {
+            $child = @(Get-ChildItem -LiteralPath $Records -Filter '*-working.partial.vhdx')
+            if ($child.Count -eq 1 -and @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.Location -ieq $child[0].FullName }).Count -eq 1) {
+                [IO.File]::SetAttributes($child[0].FullName, [IO.FileAttributes]::ReadOnly)
+                $hold.path = $child[0].FullName
+            }
+        } else {
+            try { $hold.file = [IO.File]::Open($hold.path, 'Open', 'Read', 'ReadWrite') } catch [IO.IOException] { }
+            if ($hold.file) {
+                [IO.File]::SetAttributes($hold.path, [IO.FileAttributes]::Normal)
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "The job ended before its working child in $Records could be held. Only a direct export has one."
 }
 
 $max = $PartitionMiB + 512
@@ -132,7 +228,32 @@ try {
     }
     if ($Siblings) {
         $sibling = $disk | New-Partition -Size 128MB -AssignDriveLetter | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'N2R_SIBLING' -Force -Confirm:$false
-        [IO.File]::WriteAllText("$($sibling.DriveLetter):\marker.txt", 'untouched')
+        $others += Add-Marker $sibling (Get-Partition -DriveLetter $sibling.DriveLetter).PartitionNumber 'untouched'
+    }
+    if ($LogicalDrives) {
+        # Two logical drives leave part of the extended partition unused.
+        $disk = Get-ImageDisk $source
+        $steps = @("select disk $($disk.Number)", 'create partition extended size=320')
+        foreach ($drive in @{label='N2R_LOGICAL1'; size=96}, @{label='N2R_LOGICAL2'; size=80}) {
+            $steps += "create partition logical size=$($drive.size)", "format fs=ntfs quick label=$($drive.label)"
+        }
+        $steps | Set-Content -LiteralPath "$Records\new-logical.txt" -Encoding Ascii
+        & diskpart.exe /s "$Records\new-logical.txt" | Out-File -LiteralPath "$Records\logical.out"
+        if ($LASTEXITCODE) { throw "diskpart exit $LASTEXITCODE while making logical drives on $source. See logical.out" }
+        Update-HostStorageCache
+        foreach ($label in 'N2R_LOGICAL1', 'N2R_LOGICAL2') {
+            $limit = (Get-Date).AddSeconds(30)
+            do {
+                $made = @(Get-ImageDisk $source | Get-Partition | ForEach-Object {
+                    $found = $_ | Get-Volume -ErrorAction SilentlyContinue
+                    if ($found -and $found.FileSystemLabel -ceq $label) { @{number=$_.PartitionNumber; volume=$found} }
+                })
+                if ($made.Count -eq 1) { break }
+                Start-Sleep -Milliseconds 200
+            } while ((Get-Date) -lt $limit)
+            if ($made.Count -ne 1) { throw "Expected one $label on $source, found $($made.Count)" }
+            $others += Add-Marker $made[0].volume $made[0].number "logical drive $label"
+        }
     }
     $serial = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($volume.DriveLetter):'").VolumeSerialNumber -replace '^(.{4})(.{4})$', '$1-$2'
     if ($serial -notmatch '^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$') { throw 'No volume serial' }
@@ -159,6 +280,7 @@ try {
         throw 'Unexpected filesystem on the detached input'
     }
     Invoke-TestProgram $manifest @('capture','--root',$baseline.Path,'--output',$before) 'before'
+    $beside = Read-OtherPartitions $observed $number 'others-before'
 } finally { Dismount-DiskImage -ImagePath $source | Out-Null }
 if ((Get-FileHash -LiteralPath $source).Hash -ne $original) { throw 'The baseline read changed the original' }
 $fixture = [ordered]@{arguments=$base; partition=$number; serial=$serial; input=$source; output=$output; sha256=$original; type=$Allocation; style=$Style; sectors=$disk.LogicalSectorSize; physical=$disk.PhysicalSectorSize; capacity=$disk.Size}
@@ -167,9 +289,11 @@ if ($PrepareOnly) { $fixture | ConvertTo-Json -Compress; return }
 function Confirm-Input([switch]$Published) {
     if ((Get-DiskImage -ImagePath $source).Attached -or (Get-FileHash -LiteralPath $source).Hash -ne $original) { throw 'Input changed or remains attached' }
     if ((Test-Path -LiteralPath $output) -ne [bool]$Published) { throw 'Incorrect output publication' }
-    foreach ($dir in @($Records,$OutputDirectory,$ImageDirectory) | Select-Object -Unique) {
-        if (Get-ChildItem -LiteralPath $dir -Filter '*.partial.vhdx') { throw "Private temporary file left in $dir" }
-    }
+    # Only a child this test held open may be left, and then it must be.
+    $left = @(foreach ($dir in @($Records,$OutputDirectory,$ImageDirectory) | Select-Object -Unique) {
+        Get-ChildItem -LiteralPath $dir -Filter '*.partial.vhdx' | ForEach-Object FullName
+    }) -join ', '
+    if ($left -ine [string]$hold.path) { throw "Expected private temporary files [$($hold.path)], found [$left]" }
 }
 if ($Refusals) {
     Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition',"$number",'--output',$source,'--check') 'same-path' -Refusal 'VHDX output already exists'
@@ -182,6 +306,15 @@ if ($Refusals) {
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $child)) { throw 'Could not create the differencing test image' }
     Invoke-TestProgram $converter @('vhdx','--input',$child,'--partition',"$number",'--output',$output,'--check') 'differencing' -Refusal 'differencing images are unsupported'
     Invoke-TestProgram $converter @('vhdx','--input',$source,'--partition','8000','--output',$output,'--check') 'missing-partition' -Refusal 'selected partition is absent or ambiguous'
+    foreach ($logical in @($others | Where-Object { $_.label -like 'N2R_LOGICAL*' })) {
+        # A conversion and not a check, which works on a private child anyway.
+        $job = $base + @('--yes','--volume-serial',$serial)
+        $job[[array]::IndexOf($job, '--partition') + 1] = "$($logical.number)"
+        $name = "logical-$($logical.number)"
+        Invoke-TestProgram $converter $job $name -Refusal "partition $($logical.number): a logical drive inside an extended partition"
+        $staged = @(Select-String -LiteralPath "$Records\$name.out","$Records\$name.err" -SimpleMatch 'VHDX staging','Temporary VHDX')
+        if ($staged.Count) { throw "$name made a private image before the refusal. $($staged[0].Line)" }
+    }
     Confirm-Input
 }
 $policy = $base + @('--verify',$Verify)
@@ -214,9 +347,30 @@ if ($Diagnose) {
     Invoke-TestProgram $converter ($confirmed + '--diagnose') 'diagnose'
     Confirm-Input
 }
+if ($ListingMismatch) {
+    Invoke-TestProgram $converter ($confirmed + '--compare-listing') 'mismatch' -Refusal 'The VHDX job did not publish .* because comparing the converted partition' -ExitCode 6 -During ${function:Set-WrongDigest}
+    Confirm-Input
+    $reports = @(Get-ChildItem -Path "$Records\vhdx-listing-*\listing-report.json")
+    $said = @(Select-String -LiteralPath "$Records\mismatch.err" -SimpleMatch 'The VHDX job did not publish')
+    if ($reports.Count -ne 1 -or $said.Count -ne 1 -or !$said[0].Line.Contains($reports[0].DirectoryName) -or
+        !$said[0].Line.Contains($output) -or !$said[0].Line.Contains($source)) {
+        throw 'The withheld job does not name its output, input and listing folder'
+    }
+    $report = Get-Content -Raw -LiteralPath $reports[0].FullName | ConvertFrom-Json
+    # A run that left anything out or made it plain keeps two verdicts there.
+    if ($report.PSObject.Properties['listing']) { $report = $report.listing }
+    $found = $report.difference_count
+    if ($found -ne 1) { throw "Expected the one changed digest as a difference, found $found" }
+}
 $convert = $confirmed
 if ($CompareListing) { $convert += '--compare-listing' }
-Invoke-TestProgram $converter $convert 'convert'
+if ($HoldTemporary) {
+    try { Invoke-TestProgram $converter $convert 'convert' -During ${function:Open-WorkingChild} } finally { if ($hold.file) { $hold.file.Dispose() } }
+    $said = @(Select-String -LiteralPath "$Records\convert.err" -SimpleMatch "Warning: the temporary VHDX $($hold.path) could not be deleted and is still there")
+    if ($said.Count -ne 1 -or $said[0].Line -notmatch 'os error 32') { throw "Expected one warning that names $($hold.path) and error 32. $($said | ForEach-Object Line)" }
+} else {
+    Invoke-TestProgram $converter $convert 'convert'
+}
 Confirm-Input -Published
 if ((Get-DiskImage -ImagePath $output).Attached) { throw 'Output remains attached' }
 $null = Mount-DiskImage -ImagePath $output -Access ReadOnly -NoDriveLetter
@@ -227,6 +381,8 @@ try {
     if ($result.FileSystemType -ne 'ReFS' -or $result.AllocationUnitSize -ne $TargetCluster) { throw 'Incorrect ReFS target' }
     $targetBytes = ($converted | Get-Partition -PartitionNumber $number).Size
     Invoke-TestProgram $manifest @('capture','--root',$result.Path,'--output',$after) 'after'
+    $kept = Read-OtherPartitions $converted $number 'others-after'
+    if ($kept -cne $beside) { throw "The partitions beside the source differ. Before $beside, after $kept" }
 } finally { Dismount-DiskImage -ImagePath $output | Out-Null }
 Invoke-TestProgram $manifest @('compare','--before',$before,'--after',$after,'--report',(Join-Path $Records 'report.json'),'--short-names-dropped') 'comparison'
 if ($Refusals) {
@@ -270,6 +426,9 @@ if ($selection.partition_bytes -ne $targetBytes -or $selection.required_bytes -g
     recheck_everything = [bool]$RecheckEverything
     input_sha256 = $original
     sparse_host_file = [bool]$SparseHostFile
+    markers_read_back = $others.Count
+    listing_mismatch_withheld = [bool]$ListingMismatch
+    temporary_left_behind = $hold.path
     capture_selection = $selection
     source_cluster_bytes = $SourceCluster
     target_cluster_bytes = $TargetCluster

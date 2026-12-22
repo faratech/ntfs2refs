@@ -1193,6 +1193,46 @@ mod refusal_tests {
         assert_eq!(admission_issues(&root), Vec::<String>::new());
     }
 
+    /// A small file marked sparse has its bytes in its MFT record, with the
+    /// mark (#575). It is admitted like any small file, and so is a small
+    /// named stream; other marks there are not.
+    #[test]
+    fn a_small_file_marked_sparse_is_admitted() {
+        let marked = |name: &str, mark: u16, change: &dyn Fn(&mut AttributeInventory)| {
+            let mut file = named_file("small.txt");
+            let mut data = attribute(0x80, name, &[7; 5]);
+            data.flags = mark;
+            data.allocated_size = data.logical_size;
+            change(&mut data);
+            let mut stream = directory_with_stream(name, 0).streams.remove(0);
+            stream.flags = mark;
+            stream.logical_size = data.logical_size;
+            stream.initialized_size = data.initialized_size;
+            stream.allocated_size = data.allocated_size;
+            if name.is_empty() {
+                file.streams.clear();
+            }
+            file.streams.push(stream);
+            file.attributes = vec![data];
+            admission_issues(&file)
+        };
+        for name in ["", "stream"] {
+            assert_eq!(marked(name, 0x8000, &|_| {}), Vec::<String>::new());
+            for mark in [0x4000, 0xc000, 0x8002] {
+                assert_ne!(marked(name, mark, &|_| {}), Vec::<String>::new());
+            }
+            // Forms NTFS does not write there.
+            assert_ne!(
+                marked(name, 0x8000, &|data| data.compression_unit = 4),
+                Vec::<String>::new()
+            );
+            assert_ne!(
+                marked(name, 0x8000, &|data| data.initialized_size = 3),
+                Vec::<String>::new()
+            );
+        }
+    }
+
     /// The names Windows' own programs and others give streams (#554), on a
     /// file and on a directory, and what neither file system takes in one.
     #[test]
@@ -3281,12 +3321,7 @@ pub(crate) fn user_issues_with_context_alias_scope(
         let sparse_data = ordinary
             && data
             && !f.is_directory
-            && !a.resident
-            && a.flags == 0x8000
-            && crate::ntfs_inspect::sparse_unit_supported(
-                a.compression_unit,
-                geometry.cluster_size,
-            );
+            && crate::ntfs_inspect::sparse_data_supported(a, geometry.cluster_size);
         let compressed_data = ordinary
             && data
             && !f.is_directory
@@ -3451,7 +3486,7 @@ pub(crate) fn user_issues_with_context_alias_scope(
                 !efs_plain
                     && ((!ordinary && !s.name_utf16.is_empty())
                         || (s.flags != 0
-                            && !(ordinary && !s.resident && s.flags == 0x8000)
+                            && !(ordinary && s.flags == 0x8000)
                             && !(ordinary
                                 && compressed_stream_supported_with_geometry(geometry, f, s)))
                         || s.initialized_size > s.logical_size

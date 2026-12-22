@@ -1574,6 +1574,37 @@ mod tests {
         });
     }
 
+    /// The expected tree takes a small stream marked sparse whose bytes are
+    /// in the source's MFT record (#575), an empty one too: nothing of it
+    /// stays in place, and it has no hole.
+    #[test]
+    fn a_small_sparse_stream_stands_in_the_tree_without_a_source_run() {
+        for unit in [4096, 65536] {
+            n2r_win32::target_cluster::with(unit, || {
+                for length in [0, 5, 400] {
+                    let whole = (length != 0).then_some(n2r_win32::sparse_layout::LogicalRange {
+                        offset: 0,
+                        length: unit,
+                    });
+                    let layout =
+                        SparseLayout::from_allocated(length, length, whole.into_iter().collect())
+                            .unwrap();
+                    let digest = n2r_win32::content_digest::of(&vec![7; length as usize]);
+                    let stream = StreamRef {
+                        sha256: Some(&digest),
+                        source_evidence: None,
+                        sparse: Some(&layout),
+                        ..plain(length, &[])
+                    };
+                    let mut physical = Vec::new();
+                    validate_stream_source(stream, &mut physical).unwrap();
+                    assert!(physical.is_empty() && layout.holes.is_empty());
+                    assert_eq!(stream.tail_requires_materialization(), length != 0);
+                }
+            });
+        }
+    }
+
     #[test]
     fn a_source_run_stays_in_place_only_on_target_cluster_boundaries() {
         // 200,000 bytes: a prefix of 196,608 in either unit, and a tail.

@@ -828,6 +828,9 @@ round runs the first as `names` and the others together as `stored-forms`:
   Five more, of 400 islands, lost a mark when they had such records
   (expanded, or no longer sparse), and are converted as what they are now
   (#574): before, the check and the run ended with an inspection error for them.
+  And three are small and marked sparse only, so that the marked data is in the
+  MFT record (#575): a file of 200 bytes, an empty one, and a file with a
+  named stream of 60 bytes. They were refused before; the marks stay.
 - `compressed-folder-list`: a compressed folder with seven named streams, so
   that its attributes need an attribute list. Before #556 the check and the
   run ended with an inspection error for such a folder.

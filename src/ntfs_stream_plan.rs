@@ -90,9 +90,7 @@ fn sparse_candidate(
     stream: &StreamInventory,
 ) -> Result<SparseCandidate> {
     ensure!(
-        !stream.resident
-            && stream.flags == 0x8000
-            && stream.initialized_size <= stream.logical_size,
+        stream.flags == 0x8000 && stream.initialized_size <= stream.logical_size,
         "unsupported sparse source form"
     );
     let attributes: Vec<_> = file
@@ -105,12 +103,9 @@ fn sparse_candidate(
     };
     ensure!(
         attribute.flags == stream.flags
-            && !attribute.resident
+            && attribute.resident == stream.resident
             && attribute.lowest_vcn == 0
-            && crate::ntfs_inspect::sparse_unit_supported(
-                attribute.compression_unit,
-                geometry.cluster_size,
-            )
+            && crate::ntfs_inspect::sparse_data_supported(attribute, geometry.cluster_size)
             && attribute.extents == stream.extents
             && attribute.logical_size == stream.logical_size
             && attribute.initialized_size == stream.initialized_size
@@ -127,6 +122,30 @@ fn sparse_candidate(
         .logical_size
         .checked_next_multiple_of(target)
         .context("sparse EOF overflow")?;
+    if stream.resident {
+        // The bytes are in the file's MFT record: none of them has a cluster
+        // that could stay, and there is no hole. The new stream keeps the mark.
+        let allocated = if rounded == 0 {
+            Vec::new()
+        } else {
+            vec![LogicalRange {
+                offset: 0,
+                length: rounded,
+            }]
+        };
+        return Ok(SparseCandidate {
+            layout: SparseLayout::from_allocated(
+                stream.logical_size,
+                stream.initialized_size,
+                allocated,
+            )?,
+            initialized_extents: Vec::new(),
+            retained: 0,
+            materialized: stream.logical_size,
+            zero_logical: 0,
+            allocated: rounded,
+        });
+    }
     let initialized_end = stream.initialized_size / target * target;
     let mut coverage = 0u64;
     let mut physical_bytes = 0u64;
@@ -543,6 +562,11 @@ fn candidate_source(
         (
             Disposition::MaterializeCandidate,
             "NTFS LZNT1 is decoded and rewritten as ordinary ReFS data; compressed physical bytes cannot be adopted",
+        )
+    } else if sparse.is_some() && stream.resident {
+        (
+            Disposition::MaterializeCandidate,
+            "a small stream marked sparse has its bytes in the MFT record; the new stream has them in a cluster of its own, and the mark",
         )
     } else if let Some(sparse) = &sparse {
         (

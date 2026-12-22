@@ -96,6 +96,14 @@ fn seen_in(inspected: &Inspected, record: u64) -> (serde_json::Value, Vec<String
 
 /// What a conversion does with a file's contents.
 fn planned(inspected: &Inspected, record: u64) -> crate::ntfs_stream_plan::StreamDecision {
+    planned_stream(inspected, record, &[])
+}
+
+fn planned_stream(
+    inspected: &Inspected,
+    record: u64,
+    name: &[u16],
+) -> crate::ntfs_stream_plan::StreamDecision {
     let source = &inspected.source;
     let file = inspected.file(record);
     let ram = 256u64 << 20;
@@ -117,7 +125,8 @@ fn planned(inspected: &Inspected, record: u64) -> crate::ntfs_stream_plan::Strea
         },
     )
     .unwrap();
-    crate::ntfs_stream_plan::classify_stream_domain(source, &file, &file.streams[0], admission)
+    let stream = file.streams.iter().find(|s| s.name_utf16 == name).unwrap();
+    crate::ntfs_stream_plan::classify_stream_domain(source, &file, stream, admission)
         .unwrap_or_else(|error| panic!("FILE {record}: {error:#}"))
 }
 
@@ -522,5 +531,99 @@ fn a_file_is_what_the_first_segment_of_its_data_says() {
         };
         let error = format!("{error:#}");
         assert!(error.contains(why) && error.contains("BIG.BIN"), "{error}");
+    }
+}
+
+/// A small file that is marked sparse and nothing else has its bytes in its
+/// MFT record under that mark (0x8000), as Windows 11 26300 writes it; so has
+/// a small named stream, and an empty file (#575). There is nothing to leave
+/// out: the bytes are read and written anew like any small file's, and the
+/// new stream is marked sparse. With more attributes than a record holds the
+/// data may lie in another one.
+#[test]
+fn small_data_marked_sparse_is_read_from_its_record_and_written_anew() {
+    use super::{PlainStreamRangeSession, StreamTransferBudget};
+    const NAME: &str = "marked";
+    for content in [&b"small"[..], b"", &[0xa5; 400]] {
+        let volume_with = |split: bool, mark: u16| {
+            let mut disk = volume();
+            let mut big = disk.record(BIG);
+            disk.release(&take(&mut big, 0x80)[0]);
+            set_file_attributes(&mut big, 0x220);
+            let data = |instance| records::resident(0x80, "", mark, content, instance);
+            let named = |instance| records::resident(0x80, NAME, mark, b"named", instance);
+            if split {
+                disk.write_split(
+                    BIG,
+                    &big,
+                    &[
+                        (FIRST_FREE, vec![data(0)]),
+                        (FIRST_FREE + 1, vec![named(0)]),
+                    ],
+                );
+            } else {
+                big.attributes.extend([data(3), named(4)]);
+                disk.write(BIG, &big);
+            }
+            disk
+        };
+        let disk = volume_with(false, 0x8000);
+        let one = inspect(&disk).unwrap();
+        let one_record = seen_in(&one, BIG);
+        assert_eq!(one_record.1, Vec::<String>::new());
+        assert_eq!(seen(&volume_with(true, 0x8000), BIG), one_record);
+
+        for (stream, content) in one.file(BIG).streams.iter().zip([content, b"named"]) {
+            assert!(stream.resident && stream.flags == 0x8000);
+            assert_eq!(
+                stream.logical_sha256.as_deref(),
+                Some(n2r_win32::content_digest::of(content).as_str())
+            );
+            // Read as the conversion reads a stream it writes anew.
+            let mut source = Cursor::new(&disk.image);
+            let mut budget = StreamTransferBudget::new(4096, 8192).unwrap();
+            let name = &stream.name_utf16;
+            let mut read = vec![0; content.len()];
+            let mut session = PlainStreamRangeSession::open_sparse_named_domain(
+                &mut source,
+                &one.source,
+                BIG,
+                name,
+                4096,
+            )
+            .unwrap();
+            session
+                .read_domain(&mut source, &one.source, 0, &mut read, &mut budget)
+                .unwrap();
+            session.finish_domain(&mut source, &one.source).unwrap();
+            assert_eq!(read, content);
+            // And with the other reader.
+            let raw = super::inspect(&mut source, disk.image.len() as u64).unwrap();
+            let mut session =
+                PlainStreamRangeSession::open_sparse_named(&mut source, &raw, BIG, name, 4096)
+                    .unwrap();
+            read.fill(0);
+            session
+                .read(&mut source, &raw, 0, &mut read, &mut budget)
+                .unwrap();
+            assert_eq!(read, content);
+
+            let plan = planned_stream(&one, BIG, name);
+            assert_eq!(
+                plan.disposition,
+                crate::ntfs_stream_plan::Disposition::MaterializeCandidate,
+                "{}",
+                plan.reason
+            );
+            assert!(plan.source_offset.is_none() && plan.source_extents.is_empty());
+            let layout = plan.sparse.expect("the new stream is marked sparse");
+            layout.validate(content.len() as u64).unwrap();
+            assert_eq!(layout.holes, []);
+        }
+        // No other mark on it is read as this one is.
+        for mark in [0x4000, 0xc000, 0x8002] {
+            let other = inspect(&volume_with(false, mark)).unwrap();
+            assert_ne!(other.blockers(BIG), Vec::<String>::new(), "{mark:#x}");
+        }
     }
 }

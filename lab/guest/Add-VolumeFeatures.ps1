@@ -99,6 +99,10 @@ public static class N2RLabForms {
     public static void WriteStream(string path, byte[] bytes) {
         using (FileStream file = new FileStream(Open(path, 0x40000000, 1), FileAccess.Write)) file.Write(bytes, 0, bytes.Length);
     }
+    // The same into one that is there: its marks stay.
+    public static void FillStream(string path, byte[] bytes) {
+        using (FileStream file = new FileStream(Open(path, 0x40000000, 3), FileAccess.Write)) { file.Write(bytes, 0, bytes.Length); file.Flush(true); }
+    }
     public static byte[] ReadStream(string path) {
         using (FileStream file = new FileStream(Open(path, 0x80000000, 3), FileAccess.Read)) {
             byte[] bytes = new byte[file.Length]; int at = 0, n;
@@ -1222,6 +1226,17 @@ public static class N2RLabWsl {
             $path = "$dir\empty.txt"; & $both $path
             & $checked $path
             Assert-StoredForm $path '80:8001 in the record' 'compressed and sparse data in its record'
+            # The same marked sparse only (#575).
+            $path = "$dir\small-sparse.txt"; [IO.File]::WriteAllBytes($path, [byte[]]@()); [N2RLabForms]::MakeSparse($path)
+            $file = [IO.File]::Open($path, 'Open', 'Write'); try { $file.Write($text, 0, 200); $file.Flush($true) } finally { $file.Dispose() }
+            Assert-StoredForm $path '80:8000 in the record' 'sparse data in its record'
+            # An empty one, and a small named stream that has the mark.
+            $path = "$dir\empty-sparse.txt"; [IO.File]::WriteAllBytes($path, [byte[]]@()); [N2RLabForms]::MakeSparse($path)
+            Assert-StoredForm $path '80:8000 in the record' 'sparse data in its record'
+            $path = "$dir\sparse-stream.txt"; [IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3))
+            [N2RLabForms]::WriteStream("${path}:marked", [byte[]]@()); [N2RLabForms]::MakeSparse("${path}:marked")
+            [N2RLabForms]::FillStream("${path}:marked", (Bytes 60))
+            Assert-StoredForm $path '80:8000 in the record' 'a sparse named stream in its record'
             # One in more runs than an MFT record holds: an island in every
             # second unit, so its data is described in several records.
             $path = "$dir\islands.bin"; & $both $path
@@ -1281,7 +1296,7 @@ public static class N2RLabWsl {
                     if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
                 }
             }
-            $made[$feature] = "six compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, an empty one, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list; and five of 400 islands that lost a mark then: two expanded, one expanded with its holes, one compressed and no longer sparse, one no longer sparse"
+            $made[$feature] = "six compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, an empty one, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list; and five of 400 islands that lost a mark then: two expanded, one expanded with its holes, one compressed and no longer sparse, one no longer sparse; and, marked sparse only, one of 200 bytes, an empty one and a named stream of 60 bytes"
         }
         'compressed-folder-list' {
             # A compressed folder (new files in it are compressed) whose

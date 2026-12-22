@@ -991,6 +991,8 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
         // Sparse DATA carries its allocation granule as a unit on the
         // segment that starts the stream and none on a continuation; the
         // unit is checked against the cluster size when the stream is merged.
+        // A small file's bytes are in a record, with the sparse mark alone.
+        (0x80, SPARSE) if attribute.resident => unit == 0,
         (0x80, SPARSE | ENCRYPTED_SPARSE) => !attribute.resident && unit <= 4,
         (0x80, ENCRYPTED) => unit == 0,
         // The policy of a compressed directory (new files in it are

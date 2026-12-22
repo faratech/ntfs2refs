@@ -1334,6 +1334,7 @@ fn read_logical_range_observed<R: Read + Seek>(
     if let Some(data) = &attribute.resident_value {
         ensure!(
             (attribute.report.flags == 0 && attribute.report.compression_unit == 0)
+                || sparse_in_record(&attribute.report)
                 || crate::ntfs_compression::supported(&attribute.report, geometry).is_ok(),
             "unsupported resident attribute encoding"
         );
@@ -1830,7 +1831,10 @@ fn logical_hash_metadata_status(
     } else if a.flags & 0x4000 != 0 {
         Some(LogicalHashStatus::UnsupportedEncryption)
     } else if a.flags & !0xc0ff != 0
-        || (a.resident && a.flags != 0 && crate::ntfs_compression::supported(a, geometry).is_err())
+        || (a.resident
+            && a.flags != 0
+            && !sparse_in_record(a)
+            && crate::ntfs_compression::supported(a, geometry).is_err())
     {
         Some(LogicalHashStatus::UnsupportedFlags)
     } else if a.compression_unit != 0
@@ -2689,10 +2693,7 @@ fn checked_data_attribute<R: Read + Seek>(
     ensure!(
         data.report == *expected
             && ((data.report.flags == 0 && data.report.compression_unit == 0)
-                || (allow_sparse
-                    && data.report.flags == 0x8000
-                    && !data.report.resident
-                    && sparse_unit_supported(data.report.compression_unit, geometry.cluster_size))
+                || (allow_sparse && sparse_data_supported(&data.report, geometry.cluster_size))
                 || (compressed
                     && crate::ntfs_compression::supported(&data.report, geometry).is_ok()))
             && data.report.logical_size == stream.logical_size,
@@ -3166,6 +3167,32 @@ pub(crate) fn sparse_unit_supported(compression_unit: u16, cluster_size: u32) ->
         _ => 0,
     };
     compression_unit == 0 || compression_unit == granule
+}
+
+/// Whether this is DATA that is marked sparse and nothing else, in a form the
+/// converter reads: in runs, whose holes read as zeros; or, for a small file,
+/// with its bytes in its MFT record, where NTFS keeps the mark and there is
+/// nothing to leave out (#575).
+pub(crate) fn sparse_data_supported(a: &AttributeInventory, cluster_size: u32) -> bool {
+    a.type_code == 0x80
+        && a.flags == 0x8000
+        && if a.resident {
+            sparse_in_record(a)
+        } else {
+            sparse_unit_supported(a.compression_unit, cluster_size)
+        }
+}
+
+/// DATA marked sparse whose bytes are in the MFT record.
+fn sparse_in_record(a: &AttributeInventory) -> bool {
+    a.resident
+        && a.flags == 0x8000
+        && a.compression_unit == 0
+        && a.lowest_vcn == 0
+        && a.total_allocated_size.is_none()
+        && a.extents.is_empty()
+        && a.logical_size == a.initialized_size
+        && a.logical_size == a.allocated_size
 }
 
 /// Whether the flags of a stream the converter reads mark it sparse: alone,

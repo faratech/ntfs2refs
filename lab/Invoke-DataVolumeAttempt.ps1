@@ -3808,7 +3808,11 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
                 $acl = Get-Acl -LiteralPath $path
                 $acl.SetSecurityDescriptorSddlForm($sddl, 'Access')
                 Set-Acl -LiteralPath $path -AclObject $acl
-                if ((Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access') -cne $sddl) {
+                # Windows marks a DACL it has written as auto-inherited (AI).
+                # The entries and the protection (P) have to be the same (#591).
+                $entries = { $args[0] -replace '^D:(P?)(?:AR|AI)*', 'D:$1' }
+                $now = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access')
+                if ((& $entries $now) -cne (& $entries $sddl)) {
                     throw 'The EFS fixture scratch DACL differs from the original'
                 }
             }

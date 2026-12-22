@@ -164,6 +164,18 @@ impl OwnBoot {
         )
     }
 
+    /// Whether the boot store is as it was, from what `bcdedit /enum` says
+    /// with `/v` of the boot manager and of everything.
+    fn is_put_back(&self, manager: &str, everything: &str) -> bool {
+        let everything = everything.to_ascii_lowercase();
+        bcd_value(manager, "default")
+            .is_some_and(|found| found.eq_ignore_ascii_case(&self.previous_default))
+            && bcd_value(manager, "timeout") == self.previous_timeout
+            && [&self.loader, &self.options]
+                .iter()
+                .all(|entry| !everything.contains(&entry.to_ascii_lowercase()))
+    }
+
     /// Puts Windows' boot store back; the first error, if any.
     fn restore(&self) -> Result<()> {
         let mut first = None;
@@ -175,7 +187,17 @@ impl OwnBoot {
                 first = Some(error);
             }
         }
-        first.map_or(Ok(()), Err)
+        let Some(error) = first else {
+            return Ok(());
+        };
+        // An earlier start cut off here may have put a part of it back, and
+        // bcdedit refuses to delete what is gone: the store decides (#539).
+        let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"]);
+        let everything = tool("bcdedit.exe", &["/enum", "all", "/v"]);
+        match (manager, everything) {
+            (Ok(manager), Ok(everything)) if self.is_put_back(&manager, &everything) => Ok(()),
+            _ => Err(error),
+        }
     }
 }
 
@@ -2264,6 +2286,67 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
     }
 }
 
+/// Whether an earlier start finished with the volume, retired its recovery
+/// command and was cut off before the boot order was put back (#539). Any
+/// other session that has ended starts nothing.
+fn only_the_boot_order_is_left(directory: &Path, pending: bool) -> Result<bool> {
+    let retired = directory.join(RECOVERED_FILE).try_exists()?;
+    ensure!(
+        !directory.join(COMPLETION_FILE).try_exists()? && !(retired && pending),
+        "the session at {} already finished or retired its recovery command. It cannot start a second conversion",
+        directory.display()
+    );
+    Ok(retired)
+}
+
+/// How a run ended, from the file system its volume has now.
+fn ended_as(file_system: Option<&str>) -> u8 {
+    match file_system {
+        Some("ReFS") => 0,
+        Some("NTFS") => 1,
+        _ => NEEDS_ATTENTION,
+    }
+}
+
+/// The rest of a session whose volume is finished with: how it ended is read
+/// from the volume, and nothing is converted or recovered.
+fn finish_ended_session(
+    session: &Session,
+    same_disk_source: Option<(u32, u64)>,
+    note: &mut dyn FnMut(String),
+) -> Result<u8> {
+    note(
+        "An earlier start of this run had finished with the volume and was cut off before it put the boot order back."
+            .to_owned(),
+    );
+    if session.same_disk.is_none() {
+        // Offline since this start, by the image's policy.
+        online_disk(&session.windows_disk_id)
+            .context("bringing the Windows disk online to see how the run ended")?;
+    }
+    let letter = find_windows_after_recovery(session);
+    let file_system = letter.and_then(file_system_of);
+    let code = ended_as(file_system.as_deref());
+    if code == NEEDS_ATTENTION {
+        note(format!(
+            "The volume is {}: it needs a person.",
+            file_system.as_deref().unwrap_or("not found")
+        ));
+        return Ok(code);
+    }
+    if let (Some((number, offset)), Some(letter)) = (same_disk_source, letter) {
+        // Read-only since this start, like the source of any other.
+        n2r_win32::same_disk::writable_again(number, offset, Some(&format!("\\\\.\\{letter}:")))
+            .context("making the volume writable again")?;
+    }
+    note(if code == 0 {
+        "The volume is converted: it is ReFS.".to_owned()
+    } else {
+        "The volume is NTFS.".to_owned()
+    });
+    Ok(code)
+}
+
 fn run_session_inner(session_path: &Path) -> Result<u8> {
     let session_bytes =
         fs::read(session_path).with_context(|| format!("reading {}", session_path.display()))?;
@@ -2345,58 +2428,56 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
     let pending = pending_command(&directory)?;
-    ensure!(
-        !directory.join(RECOVERED_FILE).try_exists()?
-            && !directory.join(COMPLETION_FILE).try_exists()?,
-        "the session at {} already finished or retired its recovery command. It cannot start a second conversion",
-        directory.display()
-    );
-    let record = directory.join(SAME_DISK_RECORD);
-    if session.same_disk.is_some() && pending.is_some() {
-        // The Windows disk is the working disk, online already: its volume,
-        // half converted or not, is dismounted again before anything else.
-        n2r_win32::same_disk::resume(&record)
-            .and_then(|_| n2r_win32::same_disk::settle_keeping_read_only())
-            .context("taking up the exclusion of the Windows volume on its own disk")?;
-        n2r_win32::same_disk::lab_trace_source_head("session-settled");
-        // Dismounted, and read-only until the recovery has taken the lock in
-        // its own process and sets the attribute through it.
-        n2r_win32::same_disk::release_lock();
-    }
-    let windows = if pending.is_some() {
-        // A recovery takes the Windows disk as it found it: offline.
-        None
+    let code = if only_the_boot_order_is_left(&directory, pending.is_some())? {
+        finish_ended_session(&session, same_disk_source, &mut note)?
     } else {
-        if session.same_disk.is_none() {
-            online_disk(&session.windows_disk_id)
-                .context("bringing the Windows disk online for the conversion")?;
+        let record = directory.join(SAME_DISK_RECORD);
+        if session.same_disk.is_some() && pending.is_some() {
+            // The Windows disk is the working disk, online already: its volume,
+            // half converted or not, is dismounted again before anything else.
+            n2r_win32::same_disk::resume(&record)
+                .and_then(|_| n2r_win32::same_disk::settle_keeping_read_only())
+                .context("taking up the exclusion of the Windows volume on its own disk")?;
+            n2r_win32::same_disk::lab_trace_source_head("session-settled");
+            // Dismounted, and read-only until the recovery has taken the lock in
+            // its own process and sets the attribute through it.
+            n2r_win32::same_disk::release_lock();
         }
-        let found = find_windows(&session);
-        // A new start: the volume is writable again, whether or not a
-        // Windows was found on it (where none was, Windows starts again).
-        if let Some((number, offset)) = same_disk_source {
-            let volume = found.map(|letter| format!("\\\\.\\{letter}:"));
-            n2r_win32::same_disk::writable_again(number, offset, volume.as_deref())
-                .context("making the Windows volume writable again")?;
+        let windows = if pending.is_some() {
+            // A recovery takes the Windows disk as it found it: offline.
+            None
+        } else {
+            if session.same_disk.is_none() {
+                online_disk(&session.windows_disk_id)
+                    .context("bringing the Windows disk online for the conversion")?;
+            }
+            let found = find_windows(&session);
+            // A new start: the volume is writable again, whether or not a
+            // Windows was found on it (where none was, Windows starts again).
+            if let Some((number, offset)) = same_disk_source {
+                let volume = found.map(|letter| format!("\\\\.\\{letter}:"));
+                n2r_win32::same_disk::writable_again(number, offset, volume.as_deref())
+                    .context("making the Windows volume writable again")?;
+            }
+            found
+        };
+        if let (Some(same_disk), Some(letter), None) = (&session.same_disk, windows, &pending) {
+            // A conversion starts again from the volume as it is: an earlier
+            // start's record goes, as a disk the environment brings online
+            // starts again at 0.
+            let _ = fs::remove_file(&record);
+            activate_same_disk(same_disk, letter, scratch, &record)
+                .context("excluding the Windows volume on its own disk")?;
         }
-        found
-    };
-    if let (Some(same_disk), Some(letter), None) = (&session.same_disk, windows, &pending) {
-        // A conversion starts again from the volume as it is: an earlier
-        // start's record goes, as a disk the environment brings online
-        // starts again at 0.
-        let _ = fs::remove_file(&record);
-        activate_same_disk(same_disk, letter, scratch, &record)
-            .context("excluding the Windows volume on its own disk")?;
-    }
-    let code = if windows.is_none() && pending.is_none() {
-        note(format!(
-            "No matching volume with serial {} was found here. Nothing was converted.",
-            session.volume_serial
-        ));
-        2
-    } else {
-        run_or_recover(&directory, scratch, windows, pending, &session, &mut note)?
+        if windows.is_none() && pending.is_none() {
+            note(format!(
+                "No matching volume with serial {} was found here. Nothing was converted.",
+                session.volume_serial
+            ));
+            2
+        } else {
+            run_or_recover(&directory, scratch, windows, pending, &session, &mut note)?
+        }
     };
     if code == NEEDS_ATTENTION {
         note(match &session.own_boot {
@@ -2997,6 +3078,66 @@ pub(crate) mod tests {
             fs::read(dir.path().join("recover-command.incomplete.json")).unwrap(),
             b"{"
         );
+    }
+
+    /// A power cut after the recovery command was retired left every later
+    /// start refusing the session, which never reached Windows (#539).
+    #[test]
+    fn a_session_cut_off_before_the_boot_order_was_put_back_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = |pending| only_the_boot_order_is_left(dir.path(), pending);
+        // A new session, and one whose command is still to be recovered from.
+        assert!(!left(false).unwrap());
+        assert!(!left(true).unwrap());
+        RecoveryDelivery(dir.path().to_owned())
+            .save(&dir.path().join("conversion"), &"5".repeat(64), true)
+            .unwrap();
+        retire_command(dir.path()).unwrap();
+        assert!(left(false).unwrap());
+        // Two records that no run leaves together, and a session that ended.
+        assert!(left(true).is_err());
+        fs::write(dir.path().join(COMPLETION_FILE), b"{}").unwrap();
+        assert!(left(false).is_err());
+        assert_eq!(ended_as(Some("ReFS")), 0);
+        assert_eq!(ended_as(Some("NTFS")), 1);
+        // Neither: no receipt is written for it, and Windows is not started.
+        for other in [None, Some("RAW"), Some("FAT32"), Some("")] {
+            assert_eq!(ended_as(other), NEEDS_ATTENTION);
+        }
+    }
+
+    #[test]
+    fn a_boot_store_put_back_in_part_is_judged_by_what_it_says() {
+        let own = OwnBoot {
+            previous_default: "{9ccc4005-fc73-11ef-b167-645d86f72929}".into(),
+            previous_timeout: Some("10".into()),
+            loader: "{11111111-1111-1111-1111-111111111111}".into(),
+            options: "{22222222-2222-2222-2222-222222222222}".into(),
+        };
+        let manager = "Windows Boot Manager
+--------------------
+identifier              {9dea862c-5cdd-4e70-acc1-f32b344d4795}
+default                 {9CCC4005-fc73-11ef-b167-645d86f72929}
+displayorder            {9ccc4005-fc73-11ef-b167-645d86f72929}
+timeout                 10
+";
+        assert!(own.is_put_back(manager, manager));
+        for left in [&own.loader, &own.options] {
+            let everything = format!("{manager}\nidentifier              {left}\n");
+            assert!(!own.is_put_back(manager, &everything), "{left}");
+        }
+        let still = manager.replace("{9CCC4005", "{11111111");
+        assert!(!own.is_put_back(&still, manager));
+        let no_wait = manager.replace("timeout                 10", "timeout                 0");
+        assert!(!own.is_put_back(&no_wait, manager));
+        assert!(!own.is_put_back("", ""));
+        let none = OwnBoot {
+            previous_timeout: None,
+            ..own
+        };
+        assert!(!none.is_put_back(manager, manager));
+        let unset = manager.replace("timeout                 10\n", "");
+        assert!(none.is_put_back(&unset, manager));
     }
 
     #[test]

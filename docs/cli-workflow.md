@@ -1070,6 +1070,10 @@ confirmation. A diagnosis requires existing working storage.
   command refuses and says what changes that. Files of your own on that
   partition keep it. Until the space is back, a new run is refused, with a
   second disk too, and names the command.
+- If the recovery environment stops with a message that Windows is not
+  started, it prints the commands that start Windows without a conversion.
+  The first one makes the volume writable again. It refuses where a
+  conversion had begun: restart into the environment, which recovers it.
 - If the power fails in the moment between the making of that partition and
   the record of it, nothing tells it from one you made. It is kept, and the
   message says which partition to delete if it is not yours.

@@ -102,6 +102,20 @@ impl Session {
             None => firmware_put_back_lines(&self.firmware_entry),
         }
     }
+
+    /// The same where no conversion began. On one disk each start of the
+    /// recovery environment makes the volume read-only first, and Windows
+    /// would start with its own volume so (#586).
+    fn leave_unconverted_lines(&self) -> Vec<String> {
+        let mut lines = self.start_windows_lines();
+        if self.same_disk.is_some() {
+            lines.insert(
+                0,
+                r"X:\n2r\ntfs2refs.exe --running-windows-writable X:\n2r\session.json".to_owned(),
+            );
+        }
+        lines
+    }
 }
 
 /// What a same-disk session knows of the run's own partitions.
@@ -677,15 +691,20 @@ impl NextStart {
     }
 }
 
-/// Whether the next start is a run's, of the entries `stale` that runs left
-/// in Windows' boot store or by the firmware's order.
-fn next_start(stale: &[String]) -> Result<Option<NextStart>> {
+/// Whether the next start is a run's: by the entries `stale` that runs left
+/// in Windows' boot store, and by the `firmware`'s order. Only a run on a
+/// second disk is started by the latter, which says nothing of the working
+/// partition of a run on one disk.
+fn next_start(stale: &[String], firmware: bool) -> Result<Option<NextStart>> {
     let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
     if let Some(entry) = still_started(&manager, stale) {
         return Ok(Some(NextStart {
             entry: entry.clone(),
             undo: "bcdedit /default {current}".to_owned(),
         }));
+    }
+    if !firmware {
+        return Ok(None);
     }
     let own = own_firmware_entries()?;
     if own.is_empty() {
@@ -716,19 +735,19 @@ fn own_system_entries() -> Result<Vec<String>> {
     ))
 }
 
-/// What to say where the next start is still an earlier run's.
+/// What to say where the next start is still that of a run on one disk.
 pub(crate) fn next_start_is_a_run() -> Result<Option<String>> {
-    Ok(next_start(&own_system_entries()?)?.map(|next| next.refusal()))
+    Ok(next_start(&own_system_entries()?, false)?.map(|next| next.refusal()))
 }
 
 /// Removes the loader and ramdisk entries an earlier run left in Windows'
 /// own store. Refused where the next start is still a run's, staged and
 /// neither made nor called off: deleting its entry would leave the boot
 /// manager without a default (#542), and what the caller deletes after this
-/// may be what that start reads (#583).
-pub(crate) fn remove_stale_system_entries() -> Result<()> {
+/// may be what that start reads (#583). `firmware`: [`next_start`].
+pub(crate) fn remove_stale_system_entries(firmware: bool) -> Result<()> {
     let stale = own_system_entries()?;
-    if let Some(next) = next_start(&stale)? {
+    if let Some(next) = next_start(&stale, firmware)? {
         bail!("{}", next.refusal());
     }
     for id in stale {
@@ -777,9 +796,9 @@ pub(crate) fn holds_only_staging(directory: &Path, session: bool) -> Result<bool
 
 /// Clears what a run that ended before its restart left: its entries in
 /// Windows' boot store, and its staging folder where one was made. Refused
-/// where the boot manager starts such an entry by default.
-pub(crate) fn discard_unstarted(directory: Option<&Path>) -> Result<()> {
-    remove_stale_system_entries()?;
+/// where the next start is such a run's ([`remove_stale_system_entries`]).
+pub(crate) fn discard_unstarted(directory: Option<&Path>, firmware: bool) -> Result<()> {
+    remove_stale_system_entries(firmware)?;
     if let Some(directory) = directory
         && directory.try_exists()?
     {
@@ -913,15 +932,15 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     hold_staging()?;
     if directory.try_exists()? {
         // One with its session file was staged to the end. A session writes
-        // into the folder before it touches a volume, so where nothing else
-        // is in it, and `discard_unstarted` finds that the next start is not
-        // its own, nothing began (#582).
+        // into the folder before anything of the volume is written, so where
+        // nothing else is in it, and `discard_unstarted` finds that the next
+        // start is not its own, nothing began (#582).
         ensure!(
             holds_only_staging(&directory, true)? || session_completed(&directory)?,
             "preserving {} because the previous session has no confirmed completion. Check its recovery records or choose a different working directory",
             directory.display()
         );
-        discard_unstarted(Some(&directory))
+        discard_unstarted(Some(&directory), true)
             .with_context(|| format!("clearing an earlier {}", directory.display()))?;
     }
     fs::create_dir_all(directory.join("mount"))
@@ -944,7 +963,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
                         )
                     })?;
                 }
-                remove_stale_system_entries()?;
+                remove_stale_system_entries(true)?;
                 println!(
                     "Writing boot files to {boot}: (bcdboot); Windows' own boot files are not touched"
                 );
@@ -1012,7 +1031,9 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             (firmware_entry, Some(store))
         }
         None => {
-            if let Err(error) = remove_stale_system_entries() {
+            // By the firmware too: a run on a second disk that comes first
+            // there would start instead of this one.
+            if let Err(error) = remove_stale_system_entries(true) {
                 discard_staging(&directory);
                 return Err(error);
             }
@@ -1553,17 +1574,55 @@ fn session_digest(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-fn record_completion(directory: &Path, session: &[u8], code: u8, report: &str) -> Result<()> {
+/// How a session ended for good: converted, NTFS as it was, or without its
+/// volume, in which case nothing was started (#585).
+fn confirmed_end(code: u8) -> bool {
+    matches!(code, 0..=2)
+}
+
+/// What the script does after a session. A boot order that could not be put
+/// back is tried once more by the script itself. A start that had only that
+/// left to do, and could not, would come back here again and again: it waits
+/// for a person.
+fn session_exit(code: u8, restored: bool, only_the_order_was_left: bool) -> u8 {
+    match (restored, only_the_order_was_left) {
+        (true, _) => code,
+        (false, true) => NEEDS_ATTENTION,
+        (false, false) => code.max(1),
+    }
+}
+
+/// The report, replaced as a whole: a power cut leaves the one before it.
+fn save_report(directory: &Path, report: &str) -> Result<()> {
     use std::io::Write;
-    ensure!(matches!(code, 0 | 1), "unconfirmed WinRE result {code}");
     let path = directory.join(RESULT_FILE);
-    let mut file = fs::File::create(&path)
-        .with_context(|| format!("creating the WinRE report {}", path.display()))?;
-    file.write_all(report.as_bytes())
-        .and_then(|_| file.sync_all())
-        .with_context(|| format!("saving the WinRE report {}", path.display()))?;
+    let next = path.with_extension("txt.next");
+    let save = || -> Result<()> {
+        let mut file = fs::File::create(&next)?;
+        file.write_all(report.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        n2r_win32::same_disk::replace_record(&next, &path)?;
+        Ok(())
+    };
+    save().with_context(|| format!("saving the WinRE report {}", path.display()))
+}
+
+fn record_completion(directory: &Path, session: &[u8], code: u8, report: &str) -> Result<()> {
+    ensure!(confirmed_end(code), "unconfirmed WinRE result {code}");
+    save_report(directory, report)?;
+    let path = directory.join(COMPLETION_FILE);
+    // What a power cut left of an earlier write: it goes, or no later write
+    // would succeed, and the working partition would be kept for good.
+    let left = path.with_extension("json.next");
+    match fs::remove_file(&left) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("removing {}", left.display()));
+        }
+        _ => {}
+    }
     write_record(
-        &directory.join(COMPLETION_FILE),
+        &path,
         &Completion {
             session_sha256: session_digest(session),
             exit: code,
@@ -1591,7 +1650,7 @@ fn completed_as(directory: &Path) -> Result<Option<u8>> {
     let path = directory.join(SESSION_FILE);
     let session = fs::read(&path).with_context(|| format!("checking {}", path.display()))?;
     Ok(
-        (matches!(completion.exit, 0 | 1) && completion.session_sha256 == session_digest(&session))
+        (confirmed_end(completion.exit) && completion.session_sha256 == session_digest(&session))
             .then_some(completion.exit),
     )
 }
@@ -2747,7 +2806,7 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
                 .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
                 .map_or_else(
                     || "put the boot order back".to_owned(),
-                    |session| format!("`{}`", session.start_windows_lines().join("`, `")),
+                    |session| format!("`{}`", session.leave_unconverted_lines().join("`, `")),
                 );
             println!(
                 "Whether the Windows volume was being converted is not known here, so Windows is not started. Bring the working disk back (or fix the cause above) and restart into this environment; or, if no conversion was started, {start_windows} and `wpeutil reboot` start Windows."
@@ -2797,6 +2856,59 @@ fn finished_volume_writable(number: u32, offset: u64) -> Result<()> {
     }
     n2r_win32::same_disk::writable_again(number, offset, volume.as_deref())
         .context("making the volume writable again")
+}
+
+/// For a person who leaves the recovery environment without a conversion:
+/// what `guard_session` did is taken back (#586). Refused where a recovery
+/// command says that the volume may be half converted.
+pub fn writable_session(session_path: &Path) -> Result<u8> {
+    let session_bytes =
+        fs::read(session_path).with_context(|| format!("reading {}", session_path.display()))?;
+    let session: Session = serde_json::from_slice(&session_bytes)
+        .with_context(|| format!("reading {}", session_path.display()))?;
+    let (Some(_), Some(offset)) = (&session.same_disk, session.windows_partition_offset) else {
+        return Ok(0);
+    };
+    match find_staging(&session, &session_bytes) {
+        Ok(directory) => ensure!(
+            pending_command(&directory)?.is_none(),
+            "the conversion had begun: {} says how to recover it. Restart into this environment, which does that. The volume stays read-only",
+            directory.join(RECOVER_FILE).display()
+        ),
+        Err(error) => println!(
+            "ntfs2refs: the run's folder cannot be read ({error:#}), so this goes by your word that no conversion was started."
+        ),
+    }
+    let number = n2r_win32::same_disk::disk_by_guid(&session.scratch_disk_id)
+        .context("finding the disk of the volume")?;
+    finished_volume_writable(number, offset)?;
+    println!("ntfs2refs: the volume is writable again.");
+    Ok(0)
+}
+
+/// The same in Windows, before the folder of a run that never started is
+/// removed: a start that went no further than `guard_session` left a data
+/// partition read-only.
+pub(crate) fn unstarted_volume_writable(directory: &Path) -> Result<()> {
+    let path = directory.join(SESSION_FILE);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let session: Session = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let (Some(_), Some(offset)) = (&session.same_disk, session.windows_partition_offset) else {
+        return Ok(());
+    };
+    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly()?;
+    let disk = unique_disk(&inventory, &session.scratch_disk_id)?;
+    if disk
+        .partitions
+        .iter()
+        .any(|part| part.offset_bytes == Some(offset) && part.read_only == Some(true))
+    {
+        finished_volume_writable(disk.disk_number, offset)?;
+    }
+    Ok(())
 }
 
 /// The volume of the partition at `offset`, as a device to open.
@@ -2939,7 +3051,8 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // (runc-cut-midranges-3 found no volume and restarted into a Windows that
     // could not start).
     let pending = pending_command(&directory)?;
-    let code = if only_the_boot_order_is_left(&directory, pending.is_some())? {
+    let finishing = only_the_boot_order_is_left(&directory, pending.is_some())?;
+    let code = if finishing {
         // What its own start wrote of how it ended stays in the report.
         if let Ok(earlier) = fs::read_to_string(directory.join(RESULT_FILE)) {
             report.borrow_mut().push_str(&earlier);
@@ -2999,14 +3112,14 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             "The next start is this environment again. When the volume is dealt with, `{}` and `wpeutil reboot` start Windows.",
             session.start_windows_lines().join("`, `")
         ));
-        let _ = fs::write(directory.join(RESULT_FILE), report.borrow().as_bytes());
+        let _ = save_report(&directory, &report.borrow());
         return Ok(code);
     }
     retire_command(&directory)?;
     // The receipt before the boot order: from the moment that order is as it
     // was, no start comes back here, and without the receipt Windows would
     // keep the run's working partition for good (#582).
-    if matches!(code, 0 | 1) {
+    if confirmed_end(code) {
         let written = record_completion(&directory, &session_bytes, code, &report.borrow());
         if let Err(error) = written {
             note(format!(
@@ -3036,8 +3149,8 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         });
         restored.is_ok()
     };
-    let _ = fs::write(directory.join(RESULT_FILE), report.borrow().as_bytes());
-    Ok(if !restored_ok && code == 0 { 1 } else { code })
+    let _ = save_report(&directory, &report.borrow());
+    Ok(session_exit(code, restored_ok, finishing))
 }
 
 fn dism_discard_unmount_args(mount_dir: &Path) -> [String; 3] {
@@ -3721,11 +3834,27 @@ timeout                 1
         fs::remove_file(dir.path().join(RECOVERED_FILE)).unwrap();
         assert!(!left(false).unwrap());
         fs::write(dir.path().join(SESSION_FILE), b"session").unwrap();
-        for code in [0, 1] {
+        for code in [0, 1, 2] {
+            // What a power cut left of an earlier write does not stop it.
+            let next = dir.path().join(COMPLETION_FILE).with_extension("json.next");
+            fs::write(&next, b"{").unwrap();
             record_completion(dir.path(), b"session", code, "report").unwrap();
+            assert!(!next.exists());
+            let report = fs::read_to_string(dir.path().join(RESULT_FILE)).unwrap();
+            assert_eq!(report, "report");
             assert!(left(false).unwrap());
             assert!(left(true).is_err());
             assert_eq!(completed_as(dir.path()).unwrap(), Some(code));
+        }
+        assert!(record_completion(dir.path(), b"session", NEEDS_ATTENTION, "").is_err());
+        // Put back, the session's own end counts. Not put back, the script
+        // tries once more; a second start that cannot either stays (or the
+        // machine would restart into this environment without end).
+        for code in [0, 1, 2] {
+            assert_eq!(session_exit(code, true, false), code);
+            assert_eq!(session_exit(code, true, true), code);
+            assert_eq!(session_exit(code, false, false), code.max(1));
+            assert_eq!(session_exit(code, false, true), NEEDS_ATTENTION);
         }
         // One of another session says nothing of this one.
         fs::write(dir.path().join(SESSION_FILE), b"another").unwrap();

@@ -225,6 +225,10 @@ pub struct DriveArgs {
     /// makes the converted volume read-only on its own disk.
     #[arg(long, hide = true, conflicts_with_all = ["list", "drive", "recover", "running_windows_session"])]
     pub running_windows_guard: Option<PathBuf>,
+    /// For a person who leaves that environment without a conversion: takes
+    /// back what the option above did.
+    #[arg(long, hide = true, conflicts_with_all = ["list", "drive", "recover", "running_windows_session", "running_windows_guard"])]
+    pub running_windows_writable: Option<PathBuf>,
     /// The checksum printed with that directory (the SHA-256 of its
     /// recovery-envelope.json), or the preparation SHA-256 printed at the
     /// start of a run that had not yet written to the volume.
@@ -485,6 +489,7 @@ impl DriveArgs {
             || self.recover.is_some()
             || self.running_windows_session.is_some()
             || self.running_windows_guard.is_some()
+            || self.running_windows_writable.is_some()
     }
 
     /// What `--diagnose` cannot be combined with, and why. Diagnose never
@@ -1725,6 +1730,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
         if let Some(session) = &args.running_windows_guard {
             return crate::running_windows::guard_session(session);
+        }
+        if let Some(session) = &args.running_windows_writable {
+            return crate::running_windows::writable_session(session);
         }
         let mode = args.execution_mode()?;
         // Refuses contradictory verification options before anything is opened.

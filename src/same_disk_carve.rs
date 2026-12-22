@@ -134,14 +134,28 @@ pub(crate) struct LeftBehind {
 
 pub(crate) fn left_behind() -> Result<Option<LeftBehind>> {
     let path = record_path()?;
-    Ok(read_record(&path)?.map(|record| LeftBehind {
-        said: what_is_left(&record, &path),
+    let Some(record) = read_record(&path)? else {
+        return Ok(None);
+    };
+    let donor = n2r_win32::drive_inventory::parse_drive_letter(&os_root()?)?;
+    let in_the_way = match (&record.layout, record.unarmed) {
+        (Some(layout), true) => layout.observe(donor).err(),
+        _ => None,
+    };
+    Ok(Some(LeftBehind {
+        said: what_is_left(&record, &path, in_the_way.as_ref()),
         unstarted: record.unarmed,
     }))
 }
 
-fn what_is_left(record: &CarveRecord, path: &Path) -> String {
-    if record.unarmed {
+/// `in_the_way`: why Windows cannot give the space back at its next start.
+fn what_is_left(record: &CarveRecord, path: &Path, in_the_way: Option<&anyhow::Error>) -> String {
+    if let (true, Some(error)) = (record.unarmed, in_the_way) {
+        format!(
+            "The working space of an earlier run, which ended before its restart, is still taken from this disk ({}), and Windows cannot give it back by itself: {error:#}. Once that is settled, `ntfs2refs --give-back-working-storage` does it.",
+            path.display()
+        )
+    } else if record.unarmed {
         format!(
             "The working partition of an earlier run, which ended before its restart, is still on this disk ({}). Windows gives its space back at the next start; `ntfs2refs --give-back-working-storage` does it at once.",
             path.display()
@@ -521,7 +535,7 @@ pub(crate) fn carve(
     let home = home(os_root);
     let path = home.join("carve.json");
     if let Some(left) = read_record(&path)? {
-        bail!("{}", what_is_left(&left, &path));
+        bail!("{}", what_is_left(&left, &path, None));
     }
     let shrink = layout.bytes >> 20;
     let working_letter = free_letter('C')?;
@@ -828,7 +842,15 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
             },
             None => None,
         };
-        crate::running_windows::discard_unstarted(staging.as_deref())?;
+        if let Some(Err(error)) = staging
+            .as_deref()
+            .map(crate::running_windows::unstarted_volume_writable)
+        {
+            say(format!(
+                "Whether that run's volume is still read-only could not be checked ({error:#})."
+            ));
+        }
+        crate::running_windows::discard_unstarted(staging.as_deref(), false)?;
         say(format!(
             "A run ended before it made its restart, so nothing began on its working partition. Giving the space back to {donor}:."
         ));
@@ -865,7 +887,7 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
         if !before_restart {
             // The receipt comes before the boot order was put back: cut off
             // in between, the next start may still read this partition.
-            crate::running_windows::remove_stale_system_entries()?;
+            crate::running_windows::remove_stale_system_entries(false)?;
             let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
             copy_records(&runs, &kept)?;
             say(format!("The run's records are kept in {}.", kept.display()));
@@ -899,8 +921,9 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
 }
 
 /// Whether a run that was staged to the end never started: its folder holds
-/// only what staging put there, though a session writes into it before it
-/// touches a volume, and the next start is not that run's (#582). An empty
+/// only what staging put there, though a session writes into it before
+/// anything of the volume is written, and the next start is not that run's
+/// (#582). An empty
 /// folder says nothing by itself; `called_off` (`--yes`) does, and the
 /// caller then asks the boot order itself.
 fn never_started(
@@ -1088,11 +1111,17 @@ mod tests {
         assert!(super::set_unarmed(&path, false).unwrap());
         // An earlier version reads this one: it has no field it lacks.
         assert!(!std::fs::read_to_string(&path).unwrap().contains("unarmed"));
-        let said = super::what_is_left(&super::read_record(&path).unwrap().unwrap(), &path);
-        assert!(said.contains("Check that run"), "{said}");
+        let said = |error: Option<&anyhow::Error>| {
+            super::what_is_left(&super::read_record(&path).unwrap().unwrap(), &path, error)
+        };
+        assert!(said(None).contains("Check that run"), "{}", said(None));
         assert!(super::set_unarmed(&path, true).unwrap());
-        let said = super::what_is_left(&super::read_record(&path).unwrap().unwrap(), &path);
-        assert!(said.contains("--give-back-working-storage"), "{said}");
+        assert!(said(None).contains("gives its space back at the next start"));
+        // Not promised where the partition there is not known as the run's.
+        let other = anyhow::anyhow!("partition 4 of disk 0 is not the run's");
+        let kept = said(Some(&other));
+        assert!(kept.contains("partition 4") && !kept.contains("at the next start"));
+        assert!(kept.contains("--give-back-working-storage"), "{kept}");
         std::fs::write(&path, b"{").unwrap();
         assert!(super::read_record(&path).is_err());
     }

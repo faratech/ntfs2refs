@@ -1058,6 +1058,12 @@ confirmation. A diagnosis requires existing working storage.
   If a session still needs attention or an older record lacks the required
   identity evidence, the task preserves the working partition. A run
   cancelled before staging can give the space back immediately.
+- A run that is closed or loses power before its restart, even while it
+  shrinks `C:`, leaves the boot order as it was. Nothing has begun on its
+  working partition, so the startup task returns the space when Windows
+  next starts. `ntfs2refs --give-back-working-storage` returns it at once.
+  Files of your own on that partition keep it. Until the space is back, a
+  new run is refused and names the command.
 
 In the single-disk lab case `runc-convert3`, Windows 11 build 26300
 returned with a healthy ReFS C: drive. SFC and DISM found no errors.

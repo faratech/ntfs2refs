@@ -161,9 +161,10 @@ impl Layout {
             })
     }
 
-    /// Ask for the exact byte range. Keep the GUID returned by this
-    /// creation before formatting, even if the drive letter cannot be set.
-    pub(super) fn create(&mut self, letter: char, working_letter: char) -> Result<()> {
+    /// Ask for the exact byte range and keep the GUID this creation returns:
+    /// the caller records it before [`Self::format`], so that a run ended in
+    /// between leaves a partition that is known as its own.
+    pub(super) fn create(&mut self, letter: char) -> Result<()> {
         let observed = self.observe(letter)?;
         ensure!(
             observed.shrunk && observed.working.is_none(),
@@ -189,7 +190,13 @@ impl Layout {
             "creating the working partition on disk {disk} at {start} returned no GUID"
         );
         self.working = Some(guid);
+        Ok(())
+    }
+
+    pub(super) fn format(&self, letter: char, working_letter: char) -> Result<()> {
+        let start = self.start()?;
         let observed = self.observe(letter)?;
+        let disk = observed.disk;
         let part = observed
             .working
             .context("the new working partition is missing before format")?;

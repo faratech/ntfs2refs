@@ -608,8 +608,8 @@ fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
 /// Writes what the next start reads through to the disk: that start is
 /// armed after this, and a power cut must not leave it an image that is
 /// only in memory.
-fn sync_staged(directory: &Path) -> Result<()> {
-    for name in ["winre.wim", "boot.sdi", "ntfs2refs.exe", SESSION_FILE] {
+fn sync_staged(directory: &Path, names: &[&str]) -> Result<()> {
+    for name in names {
         let path = directory.join(name);
         fs::OpenOptions::new()
             .write(true)
@@ -666,6 +666,100 @@ fn still_started<'a>(manager: &str, entries: &'a [String]) -> Option<&'a String>
     entries
         .iter()
         .find(|entry| entry.eq_ignore_ascii_case(&default))
+}
+
+/// What staging puts into its folder before the session file, which it
+/// writes last.
+const STAGED_BEFORE_SESSION: [&str; 5] = [
+    "mount",
+    "winre.wim",
+    "boot.sdi",
+    "ntfs2refs.exe",
+    crate::capability_evidence::RELEASE_QUALIFICATION_FILE,
+];
+
+/// Whether a staging folder holds nothing but what staging writes. Without
+/// its session file (`session`: that file is allowed) the staging was cut
+/// short, and the recovery environment was never started from it (#578).
+pub(crate) fn holds_only_staging(directory: &Path, session: bool) -> Result<bool> {
+    for entry in fs::read_dir(directory)
+        .with_context(|| format!("reading the staging folder {}", directory.display()))?
+    {
+        let name = entry?.file_name();
+        if !STAGED_BEFORE_SESSION
+            .iter()
+            .chain(session.then_some(&SESSION_FILE))
+            .any(|known| name.eq_ignore_ascii_case(known))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Clears what a run that ended before its restart left: its entries in
+/// Windows' boot store, and its staging folder where one was made. Refused
+/// where the boot manager starts such an entry by default.
+pub(crate) fn discard_unstarted(directory: Option<&Path>) -> Result<()> {
+    remove_stale_system_entries()?;
+    if let Some(directory) = directory
+        && directory.try_exists()?
+    {
+        unmount_staged_image(directory);
+        fs::remove_dir_all(directory).with_context(|| {
+            format!(
+                "removing {}. DISM, which that run had started, may still be using it: try again in a few minutes, or restart Windows",
+                directory.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Held from a run's first change on this Windows to the end of its
+/// process, and while working storage is given back: what one of them
+/// makes, another would take for the leftover of a run that ended.
+static STAGING: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
+
+pub(crate) fn hold_staging() -> Result<()> {
+    let mut held = STAGING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.is_none() {
+        let path = n2r_win32::current_windows_directory()?
+            .join("Temp")
+            .join("ntfs2refs-staging.lock");
+        *held = Some(lock_file(&path)?);
+    }
+    Ok(())
+}
+
+/// Opened for this process alone; Windows deletes it with the last handle.
+fn lock_file(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+        .map_err(|error| {
+            let busy = error.raw_os_error() == Some(ERROR_SHARING_VIOLATION);
+            let error = anyhow::Error::new(error).context(format!("opening {}", path.display()));
+            if busy {
+                error.context(
+                    "another ntfs2refs is preparing a conversion of this machine's Windows disk, or giving its working storage back. Wait until it has ended",
+                )
+            } else {
+                error
+            }
+        })
 }
 
 /// The commands that call a staged run off, for a Command Prompt run as
@@ -738,16 +832,14 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         Err(_) => (winre_image()?, "1".to_owned()),
     };
     let directory = absolute.join(STAGING_DIRECTORY);
+    hold_staging()?;
     if directory.try_exists()? {
         ensure!(
-            fs::read_dir(&directory)?.next().is_none() || session_completed(&directory)?,
+            holds_only_staging(&directory, false)? || session_completed(&directory)?,
             "preserving {} because the previous session has no confirmed completion. Check its recovery records or choose a different working directory",
             directory.display()
         );
-        let mount_dir = directory.join("mount");
-        let unmount_args = dism_discard_unmount_args(&mount_dir);
-        let _ = Command::new("dism.exe").args(&unmount_args).output();
-        fs::remove_dir_all(&directory)
+        discard_unstarted(Some(&directory))
             .with_context(|| format!("clearing an earlier {}", directory.display()))?;
     }
     fs::create_dir_all(directory.join("mount"))
@@ -842,6 +934,8 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     };
     let mut own_boot: Option<OwnBoot> = None;
     let mut staged: Option<Session> = None;
+    // Whether the record of this run's carve says that the restart is next.
+    let mut recorded = false;
     let armed = (|| -> Result<()> {
         println!(
             "Staging the Windows Recovery Environment ({}) on {}",
@@ -891,7 +985,6 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             drop_origin_claims: request.drop_origin_claims && !request.data_volume,
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
-        fs::write(directory.join(SESSION_FILE), &session_json)?;
         staged = Some(session);
         let edited = (|| -> Result<()> {
             // Every disk arrives offline in the environment: nothing mounts
@@ -953,13 +1046,19 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             );
         }
 
-        sync_staged(&directory)?;
+        // Last of the folder's files: without it the folder is that of a
+        // staging cut short, which the next run clears (#578).
+        sync_staged(&directory, &["winre.wim", "boot.sdi", "ntfs2refs.exe"])?;
+        fs::write(directory.join(SESSION_FILE), &session_json)?;
+        sync_staged(&directory, &[SESSION_FILE])?;
         let Some(store) = &store else {
             // From the machine's own EFI partition the entries are in
             // Windows' store already, made above. Last: they are started.
-            return own_boot
+            let own = own_boot
                 .as_ref()
-                .context("the run's entries in Windows' boot store are missing")?
+                .context("the run's entries in Windows' boot store are missing")?;
+            recorded = crate::same_disk_carve::restart_is_next()?;
+            return own
                 .arm()
                 .context("making the recovery environment the next start");
         };
@@ -1003,6 +1102,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         bcd(&["/set", &firmware_entry, "displayorder", &loader])?;
         bcd(&["/set", &firmware_entry, "timeout", "0"])?;
         // Last: the boot partition becomes the firmware's first choice.
+        recorded = crate::same_disk_carve::restart_is_next()?;
         tool(
             "bcdedit.exe",
             &[
@@ -1027,6 +1127,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         } else if store.is_some() {
             remove_firmware_entry(&firmware_entry);
         }
+        restart_called_off(recorded);
         discard_staging(&directory);
         return Err(error.context("staging the recovery environment; the boot order is as it was"));
     }
@@ -1073,6 +1174,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         } else {
             remove_firmware_entry(&firmware_entry);
         }
+        restart_called_off(recorded);
         discard_staging(&directory);
         return Err(error.context("requesting the WinRE restart"));
     }
@@ -1120,9 +1222,23 @@ pub(crate) fn open_report_at_logon(report: &Path, if_pending: bool) -> Result<()
 /// this run made (an earlier one is cleared first), is taken away. Left in
 /// place, a staging without its session result reads as a run that has not
 /// ended, and its working partition was never given back (2026-12-05).
-fn discard_staging(directory: &Path) {
+/// The boot order is as it was: the record of the run's carve, where this
+/// run had changed it, says again that nothing starts from it.
+fn restart_called_off(recorded: bool) {
+    if recorded && let Err(error) = crate::same_disk_carve::restart_put_back() {
+        println!(
+            "Note: the record of the working partition could not be put back ({error:#}). If the partition is not given back below, it is kept."
+        );
+    }
+}
+
+fn unmount_staged_image(directory: &Path) {
     let unmount_args = dism_discard_unmount_args(&directory.join("mount"));
     let _ = Command::new("dism.exe").args(&unmount_args).output();
+}
+
+fn discard_staging(directory: &Path) {
+    unmount_staged_image(directory);
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -3541,7 +3657,7 @@ timeout                 10
             "\"/Unmount-Image\"",
             "directory.join(\"boot.sdi\")",
             "directory.join(\"ntfs2refs.exe\")",
-            "sync_staged(&directory)",
+            "sync_staged(&directory, &[SESSION_FILE])",
         ] {
             assert!(at(step) < armed, "{step} comes after arming");
         }
@@ -3585,13 +3701,79 @@ timeout                 10
     #[test]
     fn a_staged_file_that_is_not_there_stops_the_run_before_it_is_armed() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["winre.wim", "boot.sdi", "ntfs2refs.exe"] {
+        for name in ["winre.wim", "ntfs2refs.exe"] {
             fs::write(dir.path().join(name), b"x").unwrap();
         }
-        let error = sync_staged(dir.path()).unwrap_err();
-        assert!(format!("{error:#}").contains(SESSION_FILE));
+        let names = ["winre.wim", "boot.sdi", "ntfs2refs.exe"];
+        let error = sync_staged(dir.path(), &names).unwrap_err();
+        assert!(format!("{error:#}").contains("boot.sdi"));
+        fs::write(dir.path().join("boot.sdi"), b"x").unwrap();
+        sync_staged(dir.path(), &names).unwrap();
+    }
+
+    /// A run ended while it staged left a folder that refused every later
+    /// run there, though nothing had started from it (#578).
+    #[test]
+    fn a_staging_cut_short_is_told_from_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let only = |session| holds_only_staging(dir.path(), session).unwrap();
+        assert!(only(false));
+        fs::create_dir(dir.path().join("mount")).unwrap();
+        for name in [
+            "winre.wim",
+            "BOOT.SDI",
+            "ntfs2refs.exe",
+            "QUALIFICATION.json",
+        ] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert!(only(false));
+        // Its last file: the restart may have followed.
         fs::write(dir.path().join(SESSION_FILE), b"{}").unwrap();
-        sync_staged(dir.path()).unwrap();
+        assert!(!only(false));
+        assert!(only(true));
+        for name in [RESULT_FILE, COMPLETION_FILE, RECOVER_FILE, RECOVERED_FILE] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"{}").unwrap();
+            assert!(!only(true), "{name}");
+            fs::remove_file(path).unwrap();
+        }
+        assert!(holds_only_staging(&dir.path().join("missing"), true).is_err());
+    }
+
+    #[test]
+    fn a_second_run_cannot_stage_beside_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staging.lock");
+        // One that a power cut left does not count.
+        fs::write(&path, b"").unwrap();
+        let held = lock_file(&path).unwrap();
+        let error = format!("{:#}", lock_file(&path).unwrap_err());
+        assert!(
+            error.starts_with("another ntfs2refs is preparing"),
+            "{error}"
+        );
+        drop(held);
+        assert!(!path.exists());
+        drop(lock_file(&path).unwrap());
+    }
+
+    /// The carve's record says that the restart is next before the boot
+    /// order does: the other way round, a power cut in between would let
+    /// Windows remove the partition of a session that had begun.
+    #[test]
+    fn the_record_changes_before_the_boot_order() {
+        let source = include_str!("running_windows.rs");
+        let stage = &source[source.find("pub fn stage_and_restart").unwrap()..];
+        let stage = &stage[..stage.find("\nconst REPORT_AT_LOGON").unwrap()];
+        for armed in [".arm()", "\"/addfirst\""] {
+            assert_eq!(stage.matches(armed).count(), 1, "{armed}");
+            let before = &stage[..stage.find(armed).unwrap()];
+            let recorded = before.rfind("restart_is_next()?").unwrap();
+            assert!(!before[recorded..].contains("sync_staged"), "{armed}");
+        }
+        assert_eq!(stage.matches("restart_is_next()?").count(), 2);
+        assert_eq!(stage.matches("restart_called_off(recorded);").count(), 2);
     }
 
     #[test]

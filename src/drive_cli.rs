@@ -1110,6 +1110,12 @@ mod windows {
             )
         })?;
         crate::running_windows::check_source_route(selected, letter)?;
+        // Named before the partitions are counted: an earlier run's is one
+        // too many there, which says nothing of whose it is (#578).
+        let left_behind = crate::same_disk_carve::left_behind()?;
+        if let (None, Some(left)) = (&args.scratch_directory, &left_behind) {
+            anyhow::bail!("{left} Nothing was changed.");
+        }
         if let Some(storage) = args.scratch_directory.as_deref() {
             crate::running_windows::require_readable_storage(
                 inventory,
@@ -1125,7 +1131,11 @@ mod windows {
                 .into_iter()
                 .chain(boot.as_deref().map(std::path::Path::new))
                 .collect();
-            crate::running_windows::require_windows_disk(inventory, &selected.partition, &storage)?;
+            crate::running_windows::require_windows_disk(inventory, &selected.partition, &storage)
+                .map_err(|error| match left_behind {
+                    Some(left) => error.context(left),
+                    None => error,
+                })?;
         }
         if data_volume {
             // This is also the donor when no separate working disk was

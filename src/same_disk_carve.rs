@@ -544,14 +544,25 @@ fn letter_of(volume: &str) -> Option<char> {
 /// What the task that starts with Windows runs: the run's records kept on
 /// the Windows volume, the working and boot partitions removed, the Windows
 /// volume grown back. Nothing while the run has not ended.
-pub(crate) fn give_back() -> Result<u8> {
-    give_back_inner(false)
+///
+/// `called_off`: a person says that the run staged here was called off
+/// (`--yes`, which the task never gives). Working storage nothing is left in
+/// is then given back without the end of a session.
+pub(crate) fn give_back(called_off: bool) -> Result<u8> {
+    give_back_inner(false, called_off)
 }
 
 /// Only the process that made this partition and is returning before
 /// staging a restart can release it without a completed session.
 pub(crate) fn give_back_unstarted() -> Result<u8> {
-    give_back_inner(true)
+    give_back_inner(true, false)
+}
+
+fn nothing_in(runs: &Path) -> Result<bool> {
+    Ok(fs::read_dir(runs)
+        .with_context(|| format!("checking working storage {}", runs.display()))?
+        .next()
+        .is_none())
 }
 
 fn releasable(runs: &Path, before_restart: bool) -> Result<bool> {
@@ -580,7 +591,7 @@ fn releasable(runs: &Path, before_restart: bool) -> Result<bool> {
     Ok(before_restart || found)
 }
 
-fn give_back_inner(before_restart: bool) -> Result<u8> {
+fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
     let windows = n2r_win32::current_windows_directory()?;
     let os_root = format!(
         "{}\\",
@@ -642,7 +653,7 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
             path.display()
         );
         let runs = PathBuf::from(format!("{letter}:\\ntfs2refs-runs"));
-        if !releasable(&runs, before_restart)? {
+        if !releasable(&runs, before_restart)? && !(called_off && nothing_in(&runs)?) {
             say(format!(
                 "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.",
                 runs.display()
@@ -775,6 +786,9 @@ mod tests {
         let runs = tempfile::tempdir().unwrap();
         assert!(super::releasable(runs.path(), true).unwrap());
         assert!(!super::releasable(runs.path(), false).unwrap());
+        // What a person who called the run off may release (#542).
+        assert!(super::nothing_in(runs.path()).unwrap());
+        assert!(super::nothing_in(&runs.path().join("missing")).is_err());
         let staging = runs.path().join(crate::running_windows::STAGING_DIRECTORY);
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(
@@ -785,6 +799,7 @@ mod tests {
         for earlier in [true, false] {
             assert!(!super::releasable(runs.path(), earlier).unwrap());
         }
+        assert!(!super::nothing_in(runs.path()).unwrap());
         std::fs::write(staging.join("recover-command.json"), "{").unwrap();
         assert!(super::releasable(runs.path(), false).is_err());
     }

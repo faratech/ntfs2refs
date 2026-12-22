@@ -94,6 +94,22 @@ pub struct Session {
     pub drop_origin_claims: bool,
 }
 
+impl Session {
+    /// The commands after which the machine starts Windows again.
+    fn start_windows_lines(&self) -> Vec<String> {
+        match &self.own_boot {
+            Some(own) => own.put_back_lines(),
+            None => vec![
+                format!(
+                    "bcdedit /set {{fwbootmgr}} displayorder {} /remove",
+                    self.firmware_entry
+                ),
+                format!("bcdedit /delete {}", self.firmware_entry),
+            ],
+        }
+    }
+}
+
 /// What a same-disk session knows of the run's own partitions.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -567,9 +583,10 @@ fn remove_firmware_entry(id: &str) {
     let _ = tool("bcdedit.exe", &["/delete", id]);
 }
 
-/// Removes the loader and ramdisk entries an earlier version of this route
-/// put into Windows' own store, found by their descriptions; this version
-/// does not touch that store otherwise.
+/// Removes the loader and ramdisk entries an earlier run left in Windows'
+/// own store, found by their descriptions. One the boot manager still starts
+/// is a run that was staged and neither made nor called off: deleting it
+/// would leave the boot manager without a default (#542).
 fn remove_stale_system_entries() -> Result<()> {
     let text = tool("bcdedit.exe", &["/enum", "all", "/v"])?;
     let mut identifier_of_block: Option<String> = None;
@@ -586,11 +603,50 @@ fn remove_stale_system_entries() -> Result<()> {
             }
         }
     }
+    let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
+    if let Some(armed) = still_started(&manager, &stale) {
+        bail!(
+            "Windows' boot manager still starts an earlier run of ntfs2refs by default (entry {armed}). Restart to let that run finish, or call it off with the commands it printed. `bcdedit /default {{current}}`, in a Command Prompt as administrator, makes this Windows the default again"
+        );
+    }
     for id in stale {
         let _ = tool("bcdedit.exe", &["/displayorder", &id, "/remove"]);
         let _ = tool("bcdedit.exe", &["/delete", &id, "/f"]);
     }
     Ok(())
+}
+
+/// The one of `entries` that `bcdedit /enum {bootmgr} /v` names as default.
+fn still_started<'a>(manager: &str, entries: &'a [String]) -> Option<&'a String> {
+    let default = bcd_value(manager, "default")?;
+    entries
+        .iter()
+        .find(|entry| entry.eq_ignore_ascii_case(&default))
+}
+
+/// The commands that call a staged run off, for a Command Prompt run as
+/// administrator. `shutdown /a` alone stops one restart, and the next start
+/// converts all the same (#542). `give_back`: this program, where the run
+/// works on a partition it may have made on the Windows disk.
+fn call_off_lines(
+    session: &Session,
+    directory: &Path,
+    report_opens: bool,
+    give_back: Option<&Path>,
+) -> Vec<String> {
+    let mut lines = vec!["shutdown /a".to_owned()];
+    lines.extend(session.start_windows_lines());
+    if report_opens {
+        lines.push(format!("reg delete {REPORT_AT_LOGON} /v ntfs2refs /f"));
+    }
+    lines.push(format!("rmdir /s /q \"{}\"", directory.display()));
+    if let Some(program) = give_back {
+        lines.push(format!(
+            "\"{}\" --give-back-working-storage --yes",
+            program.display()
+        ));
+    }
+    lines
 }
 
 /// In Windows: stages the recovery environment on the working disk and its
@@ -732,6 +788,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         }
     };
     let mut own_boot: Option<OwnBoot> = None;
+    let mut staged: Option<Session> = None;
     let armed = (|| -> Result<()> {
         println!(
             "Staging the Windows Recovery Environment ({}) on {}",
@@ -782,6 +839,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         };
         let session_json = serde_json::to_vec_pretty(&session)?;
         fs::write(directory.join(SESSION_FILE), &session_json)?;
+        staged = Some(session);
         let edited = (|| -> Result<()> {
             // Every disk arrives offline in the environment: nothing mounts
             // the Windows volume, half converted or not, before the run
@@ -965,7 +1023,16 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         discard_staging(&directory);
         return Err(error.context("requesting the WinRE restart"));
     }
-    println!("Restarting in 10 seconds. `shutdown /a` stops it.");
+    println!(
+        "Restarting in 10 seconds. `shutdown /a` stops this restart only: the next start is still the recovery environment. To call the run off, run all of these in a Command Prompt as administrator before that start:"
+    );
+    let program = std::env::current_exe()?;
+    for line in staged.iter().flat_map(|session| {
+        let give_back = session.same_disk.is_some().then_some(program.as_path());
+        call_off_lines(session, &directory, !request.diagnose, give_back)
+    }) {
+        println!("  {line}");
+    }
     Ok(())
 }
 
@@ -3361,6 +3428,49 @@ timeout                 10
         assert!(format!("{error:#}").contains(SESSION_FILE));
         fs::write(dir.path().join(SESSION_FILE), b"{}").unwrap();
         sync_staged(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_staged_run_is_called_off_with_all_that_it_changed() {
+        let mut session: Session = serde_json::from_str(
+            r#"{"volume_serial":"1234-5678","firmware_entry":"{f}","converter_args":[],
+                "scratch_disk_id":"a","windows_disk_id":"b","scratch_relative":""}"#,
+        )
+        .unwrap();
+        let directory = Path::new(r"E:\my runs\n2r-running");
+        assert_eq!(
+            call_off_lines(&session, directory, false, None),
+            [
+                "shutdown /a",
+                "bcdedit /set {fwbootmgr} displayorder {f} /remove",
+                "bcdedit /delete {f}",
+                r#"rmdir /s /q "E:\my runs\n2r-running""#,
+            ]
+        );
+        let own = OwnBoot {
+            previous_default: "{w}".into(),
+            previous_timeout: Some("30".into()),
+            loader: "{l}".into(),
+            options: "{o}".into(),
+        };
+        session.own_boot = Some(own.clone());
+        let lines = call_off_lines(&session, directory, true, Some(Path::new(r"D:\n2r.exe")));
+        assert_eq!(lines[1..6], own.put_back_lines());
+        assert!(lines[6].starts_with("reg delete HKLM"));
+        assert_eq!(
+            lines.last().unwrap(),
+            r#""D:\n2r.exe" --give-back-working-storage --yes"#
+        );
+    }
+
+    #[test]
+    fn an_earlier_run_that_is_still_started_is_not_cleared_away() {
+        let entries = ["{aa}".to_owned(), "{bb}".to_owned()];
+        let manager =
+            |default: &str| format!("identifier  {{x}}\ndefault  {default}\ntimeout  0\n");
+        assert_eq!(still_started(&manager("{BB}"), &entries), Some(&entries[1]));
+        assert_eq!(still_started(&manager("{cc}"), &entries), None);
+        assert_eq!(still_started("identifier  {aa}", &entries), None);
     }
 
     #[test]

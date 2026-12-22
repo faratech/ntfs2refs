@@ -151,7 +151,8 @@ pub struct DriveArgs {
     pub winre_converter: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
-    /// partitions and grows the Windows volume back over them.
+    /// partitions and grows the Windows volume back over them. With --yes, a
+    /// run that was called off before its restart is given back too.
     #[arg(long, hide = true, conflicts_with_all = ["drive", "recover", "list"])]
     pub give_back_working_storage: bool,
     /// How Windows formats the new file system: dev-drive or standard. The
@@ -638,7 +639,7 @@ fn run_worker(args: DriveArgs, file: Option<image::Paths>) -> Result<u8> {
         crate::panic_report::install();
         crate::explain::set(args.explain);
         if args.give_back_working_storage {
-            return crate::same_disk_carve::give_back();
+            return crate::same_disk_carve::give_back(args.yes);
         }
         if args.plain_wof_files {
             crate::plain_consent::agree_wof_only();

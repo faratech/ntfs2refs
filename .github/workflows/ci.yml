@@ -136,6 +136,36 @@ jobs:
       binaries: ntfs2refs-${{ github.sha }}
       quick: true
 
+  vhdx:
+    name: VHDX cases on x64
+    needs: release-build
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ntfs2refs-${{ github.sha }}
+          path: C:/n2r-tools
+
+      - name: Convert MBR images and attached MBR disks
+        run: ./.github/scripts/Invoke-VhdxCases.ps1 -Binaries C:\n2r-tools -Records C:\n2r-records -Images C:\n2r-images
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: vhdx-x64
+          path: C:/n2r-records
+          retention-days: 14
+
   arm64-build:
     name: Windows ARM64 build
     runs-on: windows-11-arm
@@ -211,3 +241,33 @@ jobs:
       quick: true
       runner: windows-11-arm
       evidence: arm64-native
+
+  vhdx-arm64:
+    name: VHDX cases on ARM64
+    needs: arm64-build
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ntfs2refs-arm64-${{ github.sha }}
+          path: C:/n2r-tools
+
+      - name: Convert MBR images and attached MBR disks
+        run: ./.github/scripts/Invoke-VhdxCases.ps1 -Binaries C:\n2r-tools -Records C:\n2r-records -Images C:\n2r-images
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: vhdx-arm64
+          path: C:/n2r-records
+          retention-days: 14

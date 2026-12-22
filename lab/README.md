@@ -1468,6 +1468,7 @@ disk number is an argument.
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case5 -ImageDirectory C:\images5 -Style MBR -LogicalDrives -Siblings -Refusals -CompareListing
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case6 -ImageDirectory C:\images6 -Style MBR -LogicalDrives -Siblings -PartitionMiB 2051 -Check -CompareListing
 .\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case7 -ImageDirectory C:\images7 -ListingMismatch -HoldTemporary
+.\guest\Test-VhdxConversion.ps1 -Tools S:\build -Records S:\case8 -ImageDirectory C:\images8 -Style MBR -LogicalDrives -Siblings -PartitionMiB 2051 -Attached
 ```
 
 For `-BlankTemplate`, supply a **new, detached, unpartitioned** VHDX with
@@ -1500,6 +1501,13 @@ logical drive as the source. The converter must refuse it by that reason
 before it makes a private image. Each of these refusals takes about 15
 seconds. Case 5 covers the direct export, if the guest's C: is NTFS. Case 6
 shrinks the MBR partition and takes the private copy.
+
+`-Attached` converts the partition as one of a disk that is in use: it
+attaches a copy of the image and runs `--drive` on it. The partitions beside
+the source and the listing are compared as for a VHDX job. Case 8 does this
+beside an extended partition, with a source that has to be shrunk.
+
+CI runs cases 5 to 8 on the hosted runners (`Invoke-VhdxCases.ps1`).
 
 `-ListingMismatch` first runs a job with `--compare-listing` and changes one
 digest in that job's listing of the original while it works. The job must

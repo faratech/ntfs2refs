@@ -27,6 +27,11 @@ worktree of its own, for a machine without the hosted runners.
 | `workflows/soak.yml` | every night at 03:17 UTC, by hand | real conversions on the runners, round after round (below) |
 | `workflows/release.yml` | dispatch from main for an existing version tag | builds, signs, qualifies, packages and optionally publishes, for x64 and for ARM64, each qualified on its own executables on a runner of its own architecture |
 
+CI also runs cases 5 to 8 of the lab's `Test-VhdxConversion.ps1` on both
+architectures (`scripts/Invoke-VhdxCases.ps1`): MBR images and an attached MBR
+disk with an extended partition, an output withheld for a difference, and a
+temporary child that cannot be deleted. They make their own images.
+
 Clippy uses the repository's lint severities: warnings stay visible, an
 error fails the job. It is not a zero-warning gate.
 

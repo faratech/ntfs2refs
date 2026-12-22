@@ -62,6 +62,7 @@ logical sectors, a Dev Drive and ReFS 3.14 with 4 KiB clusters. Run
 | 4096-byte NTFS file records created with `format /L` on a 512-byte-sector disk, to both ReFS cluster sizes | `large-records-to-4k` and `large-records-to-64k` require measured record sizes and matching independent listings. Signed-candidate results are pending. |
 | A preformatted NTFS data volume with 2 KiB index records, 512-byte sectors, 4 KiB clusters and 1 KiB file records. Windows Server 2025 build 26100 (SKU 79) converted it to standard ReFS 3.14 with 4 KiB clusters. All 1,029 objects compared identically. The converted volume mounted read-only after a guest restart. | `index184-2k`, with `index184-4k` as the control. [Native verdicts](https://github.com/faratech/ntfs2refs/issues/184#issuecomment-7142377380) |
 | A volume that is the one partition of an MBR disk, and a working directory on an MBR disk; both together, interrupted half way through the writes and resumed; a volume that shares its MBR disk with another NTFS volume, which goes offline with it | `mbr-src`, `mbr-work`, `mbr-apply-mid-resume`, `mbr-beside` |
+| A primary partition of an MBR disk that also holds an extended partition with two logical drives and a second primary one: through `--drive`, and as a standalone VHDX through the direct export and a private copy | `Test-VhdxConversion.ps1` cases 5, 6 and 8, on the hosted runners |
 | A volume that shares its GPT disk with other partitions: an EFI system partition, an NTFS volume, a write-protected NTFS volume and a partition of another operating system. The volume converts; the NTFS volume beside it lists exactly as before, and the bytes of the other three are the same. Also to 64 KiB clusters, as an administrator, with a partition that is shrunk first, interrupted and then resumed or rolled back, and on Windows Server 2025 to standard ReFS | `shared` and its variants (`-Siblings`) |
 | A Windows boot volume with its short names, 25 nested directories and 320 object IDs | `used-windows-fixture40` (boot harness, `-ShapeSource Add-UsedWindowsObjects.ps1`) |
 | The converted Windows afterwards: used and serviced (`sfc`, DISM, a feature), its recovery environment started, and repaired in place by Windows Setup from the installation media of its build | `rc3-use-1013` (boot harness, `-Acceptance`, then `setup.exe /Auto Upgrade`) |
@@ -160,11 +161,6 @@ independent lab evidence.
   take those sectors and their tests cover them, but the disk checks admit
   only 512- and 4096-byte sectors: the working shadow is a VHDX, which has
   no other sizes, and Hyper-V cannot present such a disk to the lab.
-- A standalone MBR image that holds logical drives beside the partition to
-  convert. Tests with synthetic partition tables and bytes cover which
-  overlaps are admitted and what is compared and restored. No image with an
-  extended partition has been converted yet, neither through the fresh
-  output nor through a private copy.
 - An NTFS 3.0 volume. It is read as it is: FILE records in both header
   forms (the 3.0 form, update sequence array at 0x2A and no record number,
   and the 3.1 form Windows XP and later write to it) are read, and every

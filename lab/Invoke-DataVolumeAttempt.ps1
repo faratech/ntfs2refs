@@ -84,7 +84,9 @@ param(
     # convert with -AcceptPlain; without it a run stops before it changes
     # anything), and efs, wof, casesensitive, snapshot, bitlocker (which are
     # refused). dirstream converts (named streams on directories). quota
-    # converts: the quotas are recorded, not carried over.
+    # converts: the quotas are recorded, not carried over. names, streamnames,
+    # compressed-sparse and compressed-folder-list convert (the last two need
+    # -ClusterBytes 4096 or less, on which NTFS compresses).
     # cloud and cloud-down: a sync root of lab-cloud-provider.exe with
     # placeholders fully present, partly present, not present and pinned;
     # with -AcceptPlain 'cloud' converts (its provider runs, and the run

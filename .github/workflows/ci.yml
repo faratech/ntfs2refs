@@ -156,6 +156,9 @@ jobs:
           name: ntfs2refs-${{ github.sha }}
           path: C:/n2r-tools
 
+      - name: Keep the BitLocker service off the test volumes
+        run: ./.github/scripts/Stop-BitLockerService.ps1
+
       - name: Convert MBR images and attached MBR disks
         run: ./.github/scripts/Invoke-VhdxCases.ps1 -Binaries C:\n2r-tools -Records C:\n2r-records -Images C:\n2r-images
 
@@ -261,6 +264,9 @@ jobs:
         with:
           name: ntfs2refs-arm64-${{ github.sha }}
           path: C:/n2r-tools
+
+      - name: Keep the BitLocker service off the test volumes
+        run: ./.github/scripts/Stop-BitLockerService.ps1
 
       - name: Convert MBR images and attached MBR disks
         run: ./.github/scripts/Invoke-VhdxCases.ps1 -Binaries C:\n2r-tools -Records C:\n2r-records -Images C:\n2r-images

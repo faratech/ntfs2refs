@@ -1005,17 +1005,26 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
     }
 }
 
-/// Whether a segment of a DATA stream has its leader's form. A continuation
-/// of a compressed stream may also carry the sparse bit: a compressed
-/// stream already has its holes, and NTFS keeps its form on the leader.
-/// (`FSCTL_SET_SPARSE` sets and clears the bit on every segment, so a leader
-/// that has it alone was not seen, and is not taken.)
+/// Whether a segment of a DATA stream has its leader's form, or one NTFS
+/// leaves on a continuation of it.
+///
+/// `FSCTL_SET_SPARSE` and `FSCTL_SET_COMPRESSION` change the marks of the
+/// segment that starts the stream only. A continuation keeps those the
+/// stream had when NTFS wrote it, so they say what the stream was and the
+/// leader's what it is. Of a stream that is compressed and sparse, Windows 11
+/// 26300 wrote continuations with 0x1 (compressed, then marked sparse),
+/// 0x8000 (sparse, then compressed) and 0x8001, and with two of them in one
+/// file (#560). The merged stream is held to the leader's form in every run
+/// and size, whatever a continuation's marks.
 fn segment_form_matches(leader: &AttributeInventory, segment: &AttributeInventory) -> bool {
     segment.flags == leader.flags
-        || leader.flags == 1
-            && segment.flags == COMPRESSED_SPARSE
-            && segment.lowest_vcn > 0
+        || segment.lowest_vcn > 0
             && segment.compression_unit == 0
+            && match leader.flags {
+                1 => segment.flags == COMPRESSED_SPARSE,
+                COMPRESSED_SPARSE => matches!(segment.flags, 1 | SPARSE),
+                _ => false,
+            }
 }
 
 fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Result<()> {

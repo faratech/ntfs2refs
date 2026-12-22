@@ -34,8 +34,9 @@ const CHUNK: usize = 4096;
 /// Whether a stream's attribute flags say it is stored with LZNT1: the
 /// compression method alone (0x1), or marked sparse as well (0x8001), as
 /// `FSCTL_SET_SPARSE` leaves a compressed file whichever was asked first
-/// (Windows 11 26300, on the segments of its attribute list as well; a small
-/// file keeps its bytes in its record with the same flags. #560).
+/// (Windows 11 26300; a small file keeps its bytes in its record with the
+/// same flags, and of a file in several records the first segment of the data
+/// has them, which gives the stream its form. #560).
 pub(crate) fn is_lznt1(flags: u16) -> bool {
     matches!(flags, 1 | 0x8001)
 }

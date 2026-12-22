@@ -241,9 +241,9 @@ fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
         (Some(2040), 1),
         (None, 15),
     ];
-    let segment = |lowest_vcn, runs: &[(Option<u64>, u64)], instance| {
+    let segment = |flags, lowest_vcn, runs: &[(Option<u64>, u64)], instance| {
         Segment {
-            flags: 0x8001,
+            flags,
             unit: if lowest_vcn == 0 { 4 } else { 0 },
             lowest_vcn,
             runs,
@@ -264,7 +264,7 @@ fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
         disk
     };
     let disk = with_data(&|disk, mut big| {
-        big.attributes.push(segment(0, &runs, 3));
+        big.attributes.push(segment(0x8001, 0, &runs, 3));
         disk.write(BIG, &big);
     });
     let one_record = seen(&disk, BIG);
@@ -278,22 +278,42 @@ fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
         file.streams[0].logical_sha256.as_deref(),
         Some(n2r_win32::content_digest::of(&expected).as_str())
     );
-    // In two records, as Windows leaves a longer one: both segments marked.
-    let disk = with_data(&|disk, big| {
-        disk.write_split(
-            BIG,
-            &big,
-            &[
-                (FIRST_FREE, vec![segment(0, &runs[..2], 0)]),
-                (FIRST_FREE + 1, vec![segment(32, &runs[2..], 0)]),
-            ],
+    // In three records, as Windows leaves a longer one: the first segment
+    // has both marks, each of the others those the file had when it was
+    // written; and a segment may begin inside a unit.
+    let split = |second, third| {
+        with_data(&|disk, big| {
+            disk.write_split(
+                BIG,
+                &big,
+                &[
+                    (FIRST_FREE, vec![segment(0x8001, 0, &runs[..1], 0)]),
+                    (FIRST_FREE + 1, vec![segment(second, 1, &runs[1..3], 0)]),
+                    (FIRST_FREE + 2, vec![segment(third, 48, &runs[3..], 0)]),
+                ],
+            );
+        })
+    };
+    for (second, third) in [
+        (0x8001, 0x8001),
+        (0x1, 0x1),
+        (0x8000, 0x8000),
+        (0x1, 0x8001),
+    ] {
+        assert_eq!(
+            seen(&split(second, third), BIG),
+            one_record,
+            "{second:#x} {third:#x}"
         );
-    });
-    assert_eq!(seen(&disk, BIG), one_record);
+    }
+    // Marks Windows did not write there, and an encrypted stream's, are not.
+    for other in [0, 0x4000, 0xc000] {
+        assert!(inspect(&split(0x8001, other)).is_err(), "{other:#x}");
+    }
 
     // The other reader, and the plan for the new stream.
     let disk = with_data(&|disk, mut big| {
-        big.attributes.push(segment(0, &runs, 3));
+        big.attributes.push(segment(0x8001, 0, &runs, 3));
         disk.write(BIG, &big);
     });
     let raw = super::inspect(&mut Cursor::new(&disk.image), disk.image.len() as u64).unwrap();

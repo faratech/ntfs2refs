@@ -159,6 +159,24 @@ pub fn supported(a: &AttributeInventory, g: &NtfsGeometry) -> Result<()> {
     Ok(())
 }
 
+/// Whether none of these runs can be of an encoded unit. LZNT1 keeps a unit
+/// in fewer clusters than it has, with a hole behind them, and a unit it
+/// cannot make smaller as it is, in all of them; so data and a hole meet
+/// inside a unit only where one is encoded. On these clusters NTFS allocates
+/// and frees a sparse stream in whole units: also where a part of one is
+/// zeroed, and the last one of a plain file when it is marked sparse (Windows
+/// 11 26300). On larger clusters it compresses nothing, and a sparse stream's
+/// holes may begin at any cluster.
+pub(crate) fn no_unit_encoded(extents: &[Extent], cluster: u64) -> bool {
+    cluster > u64::from(MAX_CLUSTER)
+        || extents.windows(2).all(|pair| {
+            pair[0].physical_offset.is_some() == pair[1].physical_offset.is_some()
+                || pair[1]
+                    .logical_offset
+                    .is_multiple_of(UNIT_CLUSTERS * cluster)
+        })
+}
+
 /// The logical ranges `(start, end)` of the units of a checked compressed
 /// stream that hold a cluster, in order, those that touch joined: what the
 /// stream allocates. A unit without one is a hole; the clusters missing
@@ -456,4 +474,50 @@ pub fn decode_lznt1(input: &[u8], output: &mut [u8]) -> Result<usize> {
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hole_that_begins_inside_a_unit_is_an_encoded_unit_s() {
+        // Runs as (clusters, whether they are data) from the first cluster on.
+        let runs = |cluster: u64, runs: &[(u64, bool)]| -> Vec<Extent> {
+            let mut at = 0;
+            runs.iter()
+                .map(|&(clusters, data)| {
+                    let extent = Extent {
+                        logical_offset: at * cluster,
+                        physical_offset: data.then_some((1000 + at) * cluster),
+                        length: clusters * cluster,
+                    };
+                    at += clusters;
+                    extent
+                })
+                .collect()
+        };
+        // Plain: data in runs of any length, holes of whole units, and an end
+        // anywhere.
+        for plain in [
+            &[(5, true), (11, true), (16, false), (3, true)][..],
+            &[(16, false), (37, true)],
+            &[(16, false), (7, false), (9, false), (16, true)],
+            &[(48, true), (5, false)],
+            &[],
+        ] {
+            assert!(no_unit_encoded(&runs(4096, plain), 4096), "{plain:?}");
+            assert!(no_unit_encoded(&runs(512, plain), 512), "{plain:?}");
+        }
+        // Encoded into 1 and into 15 clusters, and a hole before data.
+        for encoded in [
+            &[(1, true), (15, false), (16, true)][..],
+            &[(16, true), (15, true), (17, false)],
+            &[(20, false), (12, true)],
+        ] {
+            assert!(!no_unit_encoded(&runs(4096, encoded), 4096), "{encoded:?}");
+            // Nothing is compressed on these clusters.
+            assert!(no_unit_encoded(&runs(65536, encoded), 65536));
+        }
+    }
 }

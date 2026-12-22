@@ -84,10 +84,41 @@ fn take(parts: &mut Parts, type_code: u32) -> Vec<Vec<u8>> {
 /// The whole of a file's inventory, and what is held against it.
 fn seen(disk: &Disk, record: u64) -> (serde_json::Value, Vec<String>) {
     let inspected = inspect(disk).unwrap_or_else(|error| panic!("FILE {record}: {error:#}"));
+    seen_in(&inspected, record)
+}
+
+fn seen_in(inspected: &Inspected, record: u64) -> (serde_json::Value, Vec<String>) {
     (
         serde_json::to_value(inspected.file(record)).unwrap(),
         inspected.blockers(record),
     )
+}
+
+/// What a conversion does with a file's contents.
+fn planned(inspected: &Inspected, record: u64) -> crate::ntfs_stream_plan::StreamDecision {
+    let source = &inspected.source;
+    let file = inspected.file(record);
+    let ram = 256u64 << 20;
+    let admission = n2r_win32::tree_resources::SourceResourceAdmission::new(
+        [1; 32],
+        source.header().mft_record_count,
+        source.file_count(),
+        source.file_count() - 2,
+        2,
+        source.file_count(),
+        ResourceBudget {
+            schema_version: 1,
+            ram_bytes: ram,
+            scratch_bytes: 1 << 30,
+            page_bytes: 65536,
+            max_row_bytes: ram / 64,
+            retained_index_bytes: ram / 4,
+            handle_slots: ram / 1024,
+        },
+    )
+    .unwrap();
+    crate::ntfs_stream_plan::classify_stream_domain(source, &file, &file.streams[0], admission)
+        .unwrap_or_else(|error| panic!("FILE {record}: {error:#}"))
 }
 
 /// A compressed folder's $I30 index root carries the compression flag. With
@@ -298,7 +329,9 @@ fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
         (0x8001, 0x8001),
         (0x1, 0x1),
         (0x8000, 0x8000),
+        (0x0, 0x0),
         (0x1, 0x8001),
+        (0x1, 0x0),
     ] {
         assert_eq!(
             seen(&split(second, third), BIG),
@@ -306,8 +339,8 @@ fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
             "{second:#x} {third:#x}"
         );
     }
-    // Marks Windows did not write there, and an encrypted stream's, are not.
-    for other in [0, 0x4000, 0xc000] {
+    // An encrypted stream's marks are another matter.
+    for other in [0x4000, 0xc000] {
         assert!(inspect(&split(0x8001, other)).is_err(), "{other:#x}");
     }
 
@@ -349,4 +382,145 @@ fn a_compressed_and_sparse_file_is_read_and_planned_with_its_holes() {
         .map(|hole| (hole.offset, hole.length))
         .collect();
     assert_eq!(holes, [(UNIT, UNIT), (3 * UNIT, UNIT)]);
+}
+
+/// NTFS changes the marks of a stream's first segment only, so the others say
+/// what the file was. A file is what its first segment says: compressed
+/// again, expanded, marked sparse or no longer (#574). Each is the file it is
+/// with one record; one that is plain or sparse now may stay where it is, and
+/// one that is compressed is decoded.
+#[test]
+fn a_file_is_what_the_first_segment_of_its_data_says() {
+    use crate::ntfs_stream_plan::Disposition::{MaterializeCandidate, RetainCandidate};
+    const UNIT: u64 = 16 * 4096;
+    let bytes: Vec<u8> = (0..3 * UNIT).map(|n| (n % 251) as u8).collect();
+    let encoded = [0x03, 0xb0, 0b10, b'a', 0xfc, 0x0f].repeat(UNIT as usize / 4096);
+    // Runs that begin and end inside units, all allocated; the same with the
+    // unit in the middle a hole; and with that unit encoded in one cluster.
+    let full = [(Some(2000), 20), (Some(2030), 10), (Some(2050), 18)];
+    let hole = [(Some(2000), 16), (None, 16), (Some(2052), 16)];
+    let packed = [
+        (Some(2000), 16),
+        (Some(2100), 1),
+        (None, 15),
+        (Some(2052), 16),
+    ];
+    let volume_with = |mark: u16, runs: &[(Option<u64>, u64)], later: Option<[u16; 2]>| {
+        let mut disk = volume();
+        let mut big = disk.record(BIG);
+        disk.release(&take(&mut big, 0x80)[0]);
+        let mut vcn = 0;
+        for &(lcn, clusters) in runs {
+            if let Some(lcn) = lcn {
+                let from = vcn as usize * 4096;
+                let content = if clusters == 1 {
+                    &encoded[..]
+                } else {
+                    &bytes[from..from + clusters as usize * 4096]
+                };
+                disk.put(lcn, clusters, content);
+            }
+            vcn += clusters;
+        }
+        let attributes = [(1, 0x800), (0x8000, 0x200)]
+            .iter()
+            .filter(|(bit, _)| mark & bit != 0)
+            .fold(0x20, |sum, (_, attribute)| sum | attribute);
+        set_file_attributes(&mut big, attributes);
+        let held = 4096
+            * runs
+                .iter()
+                .filter(|r| r.0.is_some())
+                .map(|r| r.1)
+                .sum::<u64>();
+        let segment = |flags, lowest_vcn, runs: &[(Option<u64>, u64)], instance| {
+            let segment = Segment {
+                flags,
+                unit: if lowest_vcn == 0 && flags != 0 { 4 } else { 0 },
+                lowest_vcn,
+                runs,
+                sizes: [3 * UNIT; 3],
+                instance,
+            };
+            if lowest_vcn == 0 && flags != 0 {
+                segment.holding(held)
+            } else {
+                segment.build()
+            }
+        };
+        if let Some([second, third]) = later {
+            let vcn = |n: usize| runs[..n].iter().map(|r| r.1).sum::<u64>();
+            disk.write_split(
+                BIG,
+                &big,
+                &[
+                    (FIRST_FREE, vec![segment(mark, 0, &runs[..1], 0)]),
+                    (
+                        FIRST_FREE + 1,
+                        vec![segment(second, vcn(1), &runs[1..2], 0)],
+                    ),
+                    (FIRST_FREE + 2, vec![segment(third, vcn(2), &runs[2..], 0)]),
+                ],
+            );
+        } else {
+            big.attributes.push(segment(mark, 0, runs, 3));
+            disk.write(BIG, &big);
+        }
+        disk
+    };
+    let with_hole =
+        |unit: &[u8]| [&bytes[..UNIT as usize], unit, &bytes[2 * UNIT as usize..]].concat();
+    let decoded = with_hole(&vec![b'a'; UNIT as usize]);
+    let empty = with_hole(&vec![0; UNIT as usize]);
+    // The first segment's mark, the runs, the contents, and what becomes of them.
+    let cases = [
+        (0u16, &full[..], &bytes, RetainCandidate),
+        (0x8000, &full[..], &bytes, RetainCandidate),
+        (
+            0x8000,
+            &hole[..],
+            &empty,
+            crate::ntfs_stream_plan::Disposition::MixedCandidate,
+        ),
+        (0x1, &full[..], &bytes, MaterializeCandidate),
+        (0x1, &packed[..], &decoded, MaterializeCandidate),
+        (0x8001, &packed[..], &decoded, MaterializeCandidate),
+    ];
+    for (mark, runs, expected, disposition) in cases {
+        let one = inspect(&volume_with(mark, runs, None)).unwrap();
+        let one_record = seen_in(&one, BIG);
+        assert_eq!(one_record.1, Vec::<String>::new(), "{mark:#x}");
+        let plan = planned(&one, BIG);
+        assert_eq!(plan.disposition, disposition, "{mark:#x}: {}", plan.reason);
+        assert_eq!(
+            plan.logical_sha256.as_deref(),
+            Some(n2r_win32::content_digest::of(expected).as_str()),
+            "{mark:#x}"
+        );
+        for later in [[0, 0x1], [0x8000, 0x8001]] {
+            let what = format!("{mark:#x}, then {later:x?}");
+            let split = inspect(&volume_with(mark, runs, Some(later)))
+                .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(seen_in(&split, BIG), one_record, "{what}");
+            assert_eq!(
+                serde_json::to_value(planned(&split, BIG)).unwrap(),
+                serde_json::to_value(&plan).unwrap(),
+                "{what}"
+            );
+        }
+    }
+    // No form of plain data, so never taken for it: an encoded unit behind a
+    // first segment that says plain, or sparse; and an encrypted segment.
+    for (mark, runs, later, why) in [
+        (0, &packed[..], [1, 1], "neither sparse nor compressed"),
+        (0x8000, &packed[..], [1, 1], "partly allocated"),
+        (0x8000, &packed[..], [0, 0], "partly allocated"),
+        (0, &full[..], [0x4000, 0], "form differs"),
+    ] {
+        let Err(error) = inspect(&volume_with(mark, runs, Some(later))) else {
+            panic!("{mark:#x} was assembled with {later:x?}");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains(why) && error.contains("BIG.BIN"), "{error}");
+    }
 }

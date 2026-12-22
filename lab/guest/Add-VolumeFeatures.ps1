@@ -110,9 +110,17 @@ public static class N2RLabForms {
     public static void Compress(string path) {
         using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x0009C040, new byte[] { 1, 0 }, 0, "setting NTFS compression on " + path + " (NTFS compresses on clusters of 4 KiB and smaller only)");
     }
+    // The same with no compression: NTFS writes the file out in full.
+    public static void Expand(string path) {
+        using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x0009C040, new byte[] { 0, 0 }, 0, "removing NTFS compression from " + path);
+    }
     // FSCTL_SET_SPARSE.
     public static void MakeSparse(string path) {
         using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x000900C4, new byte[] { 1 }, 0, "marking " + path + " sparse");
+    }
+    // The same with SetSparse FALSE: NTFS allocates the holes of a file that is not compressed.
+    public static void RemoveSparse(string path) {
+        using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x000900C4, new byte[] { 0 }, 0, "removing the sparse mark of " + path);
     }
     // The attributes in one MFT record, as type:flags in hexadecimal
     // ("80:8001" is compressed and sparse data, "20:0" an attribute list),
@@ -1241,7 +1249,33 @@ public static class N2RLabWsl {
                     if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
                 }
             }
-            $made[$feature] = "five compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list"
+            # Files that lost a mark when they had an attribute list. Their
+            # later segments keep it, and the first says what the file is
+            # now: plain, sparse, or compressed (#574).
+            foreach ($order in @(
+                @{ file = 'expanded.bin'; before = @('Compress'); after = @('Expand'); now = '80:0'; kept = '80:1' }
+                @{ file = 'expanded-then-sparse.bin'; before = @('Compress'); after = @('Expand', 'MakeSparse'); now = '80:8000'; kept = '80:1' }
+                @{ file = 'expanded-with-holes.bin'; before = @('Compress', 'MakeSparse'); after = @('Expand'); now = '80:8000'; kept = '80:8001' }
+                @{ file = 'compressed-not-sparse.bin'; before = @('MakeSparse'); after = @('Compress', 'RemoveSparse'); now = '80:1'; kept = '80:8000' }
+                @{ file = 'filled.bin'; before = @('MakeSparse'); after = @('RemoveSparse'); now = '80:0'; kept = '80:8000' })) {
+                $path = "$dir\$($order.file)"; [IO.File]::WriteAllBytes($path, [byte[]]@())
+                foreach ($step in $order.before) { [N2RLabForms]::$step($path) }
+                $file = [IO.File]::Open($path, 'Open', 'Write')
+                try {
+                    for ($i = 0; $i -lt 400; $i++) { $file.Position = [long]$i * 131072; $file.Write($island, 0, $island.Length) }
+                    $file.Flush($true)
+                } finally { $file.Dispose() }
+                Assert-StoredForm $path '20:0' 'attribute list before its marks change'
+                foreach ($step in $order.after) { [N2RLabForms]::$step($path) }
+                $attributes = [int](Get-Item -LiteralPath $path).Attributes -band 0xA00
+                $expected = @{ '80:0' = 0; '80:1' = 0x800; '80:8000' = 0x200 }[$order.now]
+                if ($attributes -ne $expected) { throw "$path has the compressed and sparse attributes 0x$($attributes.ToString('x')), expected 0x$($expected.ToString('x'))" }
+                $found = [N2RLabForms]::AllRecords("\\.\$drive", $path)
+                foreach ($form in $order.now, $order.kept) {
+                    if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
+                }
+            }
+            $made[$feature] = "five compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list; and five of 400 islands that lost a mark then: two expanded, one expanded with its holes, one compressed and no longer sparse, one no longer sparse"
         }
         'compressed-folder-list' {
             # A compressed folder (new files in it are compressed) whose

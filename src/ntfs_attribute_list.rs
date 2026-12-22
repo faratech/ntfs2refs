@@ -979,11 +979,8 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
         (_, 0) => unit == 0,
         // Compressed DATA, marked sparse as well or not, has a unit of
         // sixteen clusters on the segment that starts the stream and none
-        // on a continuation. A continuation may carry the sparse bit where
-        // its leader does not: NTFS keeps the stream's form on the leader.
-        // Seen on a file WOF had kept in a compressed folder and that was
-        // expanded: leader 0x1, continuations 0x8001 (2026-12-05). The merge
-        // holds it to a compressed leader.
+        // on a continuation. A continuation may have these marks where the
+        // stream no longer has them (see `segment_form_matches`).
         (0x80, 1 | COMPRESSED_SPARSE) => {
             if attribute.resident {
                 unit == 0
@@ -1011,20 +1008,34 @@ pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
 /// `FSCTL_SET_SPARSE` and `FSCTL_SET_COMPRESSION` change the marks of the
 /// segment that starts the stream only. A continuation keeps those the
 /// stream had when NTFS wrote it, so they say what the stream was and the
-/// leader's what it is. Of a stream that is compressed and sparse, Windows 11
-/// 26300 wrote continuations with 0x1 (compressed, then marked sparse),
-/// 0x8000 (sparse, then compressed) and 0x8001, and with two of them in one
-/// file (#560). The merged stream is held to the leader's form in every run
-/// and size, whatever a continuation's marks.
+/// leader's what it is. Windows 11 26300 left each of the four forms (plain,
+/// compressed, sparse, both) behind a leader of each, and several in one file
+/// (#560, #574): 0x0 behind 0x1 is a fragmented file that was compressed, 0x1
+/// behind 0x0 one that was compressed and expanded.
+///
+/// So the merged stream is held to the leader's form in every run and size,
+/// and a stream whose leader is plain or sparse is plain data in all its
+/// segments, which may stay where it is like any other. The last of these
+/// reasons is checked here and is enough by itself:
+/// - expanding a stream, NTFS takes the compressed mark off the leader after
+///   the last unit is written out. While it ran, the leader had the mark as
+///   long as one unit was encoded, so a stream whose expansion was cut short
+///   is a compressed one and is decoded;
+/// - the clusters of such streams, read from the volume, were the files'
+///   contents, behind every mark;
+/// - an encoded unit lacks a cluster. A plain leader's stream may have no
+///   hole at all, and behind a sparse one the merge refuses a unit that is
+///   partly allocated ([`crate::ntfs_compression::no_unit_encoded`]).
+///
+/// The marks of an encrypted stream are no part of this: each of its segments
+/// has them.
 fn segment_form_matches(leader: &AttributeInventory, segment: &AttributeInventory) -> bool {
+    let unencrypted = |flags| matches!(flags, 0 | 1 | SPARSE | COMPRESSED_SPARSE);
     segment.flags == leader.flags
         || segment.lowest_vcn > 0
             && segment.compression_unit == 0
-            && match leader.flags {
-                1 => segment.flags == COMPRESSED_SPARSE,
-                COMPRESSED_SPARSE => matches!(segment.flags, 1 | SPARSE),
-                _ => false,
-            }
+            && unencrypted(leader.flags)
+            && unencrypted(segment.flags)
 }
 
 fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Result<()> {
@@ -1409,6 +1420,12 @@ fn assemble_attributes_inner(
             ensure!(
                 compressed || next == leader.allocated_size,
                 "ordinary DATA segments do not cover allocation"
+            );
+            ensure!(
+                compressed
+                    || segments.iter().all(|(_, s)| s.flags == leader.flags)
+                    || crate::ntfs_compression::no_unit_encoded(&extents, cluster),
+                "DATA with other marks on its later segments has a compression unit that is partly allocated, as an encoded one is, and is not marked compressed"
             );
             merged.extents = extents;
         }

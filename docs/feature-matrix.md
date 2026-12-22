@@ -33,7 +33,7 @@ logical sectors, a Dev Drive and ReFS 3.14 with 4 KiB clusters. Run
 | Feature | Lab case |
 |---|---|
 | Files of every size around the resident, cluster and megabyte boundaries; nested and empty directories; names outside ASCII; a 200-character name | `mixed` (every data-volume case that is not `minimal`) |
-| Named data streams on files, small and larger than the file | `mixed` |
+| Named data streams on files, small and larger than the file. Every stream name both file systems take is carried over, among them the ones Windows writes with a control character (`\u0005SummaryInformation`), with `<`, `>`, `|`, `?`, `*` or a quotation mark, and with a space or a dot at the end; tests cover these names, and their lab result is pending | `mixed` |
 | Named data streams on directories, as the same directory's named streams on ReFS: one of 31 bytes, and one of 1,115,200 bytes that ends inside a cluster. Converted with identical listings and passed acceptance alone (`ds3-dirstream-minimal`) and with a lived-in volume (`ds3-dirstream-lived-in`), each with `-Check -Acceptance`. One on the root directory, on a reparse-point directory, or one that is encrypted, compressed or sparse is still refused, by name | `dirstream` |
 | Hard links, in one directory and across two | `mixed` |
 | Sparse files, up to 70,000 separately allocated islands | `mixed`, `many` |

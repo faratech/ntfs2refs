@@ -19,20 +19,15 @@ pub const ORDINARY_PROFILE: &str = "ordinary-data-tree-v2";
 /// Source sparse metadata can be modeled before the native sparse graph is
 /// connected; that does not make a sparse source eligible for conversion.
 
-/// Conservative Win32 DATA-stream names, preserved as their exact UTF-16.
-/// Device basenames are not relevant after the file's stream separator, but
-/// path separators, stream separators, wildcards and normalization tails are.
+/// The DATA-stream names both file systems take, preserved as their exact
+/// UTF-16: 1 to 255 units, without NUL, `\`, `/` or `:` ([MS-FSCC] 2.1.5.3).
+/// The rest of what a file's name may not hold is allowed in a stream's:
+/// control characters (`\u{5}SummaryInformation`, which Windows itself
+/// writes), `< > " | ? *`, and a space or a dot at the end. Every stream is
+/// opened by a path below `\\?\`, which nothing normalizes.
 pub fn valid_named_stream_name(name: &[u16]) -> bool {
-    if name.is_empty() || name.len() > 255 {
-        return false;
-    }
-    let Ok(text) = String::from_utf16(name) else {
-        return false;
-    };
-    !text.ends_with([' ', '.'])
-        && text
-            .chars()
-            .all(|c| !c.is_control() && !"<>:\"/\\|?*".contains(c))
+    (1..=255).contains(&name.len())
+        && String::from_utf16(name).is_ok_and(|text| !text.contains(['\0', '\\', '/', ':']))
 }
 
 /// Encoded bytes are never retained as ReFS payload. This recognizes only a
@@ -1044,9 +1039,9 @@ mod refusal_tests {
         pointed_folder(point, streams)
     }
 
-    /// A folder with the reparse point `point` and the given named streams.
-    fn pointed_folder(point: Vec<u8>, streams: &[&str]) -> FileInventory {
-        let attribute = |type_code: u32, name: &str, value: &[u8]| ntfs::AttributeInventory {
+    /// A plain resident attribute with `value`.
+    fn attribute(type_code: u32, name: &str, value: &[u8]) -> AttributeInventory {
+        AttributeInventory {
             type_code,
             instance: 0,
             name_utf16: name.encode_utf16().collect(),
@@ -1061,7 +1056,11 @@ mod refusal_tests {
             extents: vec![],
             resident_sha256: Some(n2r_win32::content_digest::of(value)),
             resident_metadata_hex: (type_code == 0xc0).then(|| hex::encode(value)),
-        };
+        }
+    }
+
+    /// A folder with the reparse point `point` and the given named streams.
+    fn pointed_folder(point: Vec<u8>, streams: &[&str]) -> FileInventory {
         let mut folder = directory_with_stream("x", 0);
         folder.record_number = 38;
         folder.streams = streams
@@ -1192,6 +1191,71 @@ mod refusal_tests {
         root.is_directory = true;
         root.streams.clear();
         assert_eq!(admission_issues(&root), Vec::<String>::new());
+    }
+
+    /// The names Windows' own programs and others give streams (#554), on a
+    /// file and on a directory, and what neither file system takes in one.
+    #[test]
+    fn a_stream_name_both_file_systems_take_is_admitted() {
+        let with_stream = |name: &str, directory: bool| {
+            let mut file = named_file("report.doc");
+            file.is_directory = directory;
+            if directory {
+                file.streams.clear();
+            }
+            let mut stream = directory_with_stream("", 0).streams.remove(0);
+            stream.name = name.to_owned();
+            stream.name_utf16 = name.encode_utf16().collect();
+            file.streams.push(stream);
+            file.attributes = std::iter::once(attribute(0x80, name, &[7; 5])).collect();
+            file
+        };
+        let longest = "s".repeat(255);
+        for name in [
+            "\u{5}SummaryInformation",
+            "\u{5}DocumentSummaryInformation",
+            "a<b>c",
+            "\"quoted\"",
+            "x|y?z*",
+            "trailing ",
+            "trailing.",
+            "\u{1f}\u{7f}\u{81}",
+            "con",
+            longest.as_str(),
+        ] {
+            assert!(valid_named_stream_name(
+                &name.encode_utf16().collect::<Vec<_>>()
+            ));
+            for directory in [false, true] {
+                assert_eq!(
+                    admission_issues(&with_stream(name, directory)),
+                    Vec::<String>::new(),
+                    "{name:?} directory={directory}"
+                );
+            }
+        }
+        for name in ["a:b", "a/b", "a\\b", "nul\0", &"s".repeat(256)] {
+            assert!(!valid_named_stream_name(
+                &name.encode_utf16().collect::<Vec<_>>()
+            ));
+            for directory in [false, true] {
+                assert!(
+                    !admission_issues(&with_stream(name, directory)).is_empty(),
+                    "{name:?} directory={directory}"
+                );
+            }
+        }
+        assert!(!valid_named_stream_name(&[]));
+        assert!(!valid_named_stream_name(&[0xd800]));
+        // Two names that differ only by case are still one name too many.
+        let mut twice = with_stream("Note\u{5}", false);
+        twice.streams.push({
+            let mut stream = twice.streams[1].clone();
+            stream.name = "nOTE\u{5}".into();
+            stream.name_utf16 = "nOTE\u{5}".encode_utf16().collect();
+            stream
+        });
+        assert!(!admission_issues(&twice).is_empty());
     }
 
     #[test]

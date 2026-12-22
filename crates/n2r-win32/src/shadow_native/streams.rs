@@ -25,10 +25,13 @@ impl StreamKey {
     }
 }
 
+/// What both file systems take as a data stream's name: 1 to 255 units,
+/// without NUL, `/`, `:` or `\`. The source's admission
+/// (`valid_named_stream_name`) holds a stream to the same.
 pub(super) fn valid_name(name: &[u16]) -> bool {
     (1..=255).contains(&name.len())
-        && String::from_utf16(name).is_ok_and(|text| !text.chars().any(|c| c.is_control()))
-        && name.iter().all(|c| ![47, 58, 92].contains(c))
+        && String::from_utf16(name).is_ok()
+        && name.iter().all(|c| ![0, 47, 58, 92].contains(c))
 }
 pub(super) fn path(root: &str, components: &[String], name: &[u16]) -> io::Result<String> {
     let base = format!("{}\\{}", root.trim_end_matches('\\'), components.join("\\"));
@@ -665,6 +668,45 @@ mod tests {
         let file = input(&components, false, vec![note(&name)]);
         exact_list(&list(&[("", 10), ("note", 5)]), &file).unwrap();
         assert!(exact_list(&list(&[("note", 5)]), &file).is_err());
+    }
+
+    /// A stream of these names is constructed, opened by exactly the path
+    /// its name gives, and read back from Windows' list as that name (#554).
+    #[test]
+    fn a_stream_name_both_file_systems_take_is_carried_as_it_is() {
+        fn with_stream<'a>(components: &'a [String], name: &'a [u16]) -> Input<'a> {
+            Input {
+                expected_sha256: Some("00000000000000000000000000000000"),
+                ..input(components, false, vec![note(name)])
+            }
+        }
+        let components = ["report.doc".to_owned()];
+        for text in [
+            "\u{5}SummaryInformation",
+            "a<b>c|?*\"",
+            "trailing ",
+            "trailing.",
+            "\u{1f}\u{81}",
+        ] {
+            let name: Vec<u16> = text.encode_utf16().collect();
+            let file = with_stream(&components, &name);
+            validate(std::slice::from_ref(&file), 1 << 30).unwrap();
+            assert_eq!(
+                path(r"\\?\Volume{x}\", &components, &name).unwrap(),
+                format!(r"\\?\Volume{{x}}\report.doc:{text}:$DATA")
+            );
+            exact_list(&list(&[("", 10), (text, 5)]), &file).unwrap();
+        }
+        for text in ["", "a:b", "a/b", "a\\b", "nul\0"] {
+            let name: Vec<u16> = text.encode_utf16().collect();
+            let file = with_stream(&components, &name);
+            assert!(!valid_name(&name));
+            let error = validate(std::slice::from_ref(&file), 1 << 30).unwrap_err();
+            assert!(
+                error.to_string().contains("named stream identity"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

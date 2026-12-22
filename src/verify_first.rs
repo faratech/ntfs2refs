@@ -261,6 +261,16 @@ pub(crate) fn failed_before_handoff(
     )
 }
 
+/// The same for the private image of a `vhdx` job. The job deletes that
+/// image when it stops, so there is nothing to verify again or to roll back.
+/// The job itself says what became of its output and its input.
+pub(crate) fn failed_in_image_job(cause: &anyhow::Error) -> String {
+    format!(
+        "the converted private image did not pass its verification, or the verification could not \
+         be completed: {cause:#}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

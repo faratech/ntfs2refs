@@ -182,7 +182,10 @@ a logical drive is refused as a source, in an image as on a disk.
 **Never attach both images at once.** Their on-disk identities match.
 
 **After a stop** start a new `vhdx` job from the unchanged input. The
-drive recovery command does not apply to private image jobs. A normal
+drive recovery command does not apply to private image jobs, and a job that
+fails prints none: it says that the output was not published and names the
+input to start again from. The run's folder under scratch stays, for its
+logs. It holds nothing to recover and can be deleted. A normal
 refusal or cancellation retires the temporary output. A terminated process
 can leave a scratch folder and files ending in `.partial.vhdx`. Keep the
 log. After the process has ended, verify that Windows has detached the

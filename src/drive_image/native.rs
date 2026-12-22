@@ -280,7 +280,19 @@ fn check_serial(args: &DriveArgs, selected: &PartitionSelection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
+pub(crate) fn execute(args: DriveArgs, paths: Paths) -> Result<u8> {
+    let publishes = !(args.check || args.diagnose);
+    let staged = Cell::new(false);
+    let result = job(args, &paths, &staged);
+    // A refusal before anything was staged says enough itself.
+    if publishes && staged.get() && result.is_err() {
+        eprintln!("{}", super::stopped(&paths));
+    }
+    result
+}
+
+/// `staged` is set once a private image exists, which goes with the job.
+fn job(mut args: DriveArgs, paths: &Paths, staged: &Cell<bool>) -> Result<u8> {
     windows::require_elevation("a VHDX job")?;
     windows::require_windows_build("a VHDX job")?;
     let read_only = args.check || args.diagnose;
@@ -424,6 +436,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
         );
         image
     };
+    staged.set(true);
     println!(
         "Temporary VHDX {}. A stopped image job restarts from the detached original.",
         private.path().display()
@@ -500,7 +513,7 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             private.publish(output)?;
             println!(
                 "Published independent VHDX {}. Attach only one copy of the disk at a time.",
-                paths.output.context("no output path")?.display()
+                paths.output.as_ref().context("no output path")?.display()
             );
             Ok(0)
         }

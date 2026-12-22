@@ -99,6 +99,36 @@ pub(super) fn refuse_drive_recovery(directory: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// What a run says of its own files when an image job is done with them. A
+/// drive run names them as recovery files. Here they belong to a private
+/// image that ends with the job, and `refuse_drive_recovery` turns them away.
+#[cfg(windows)]
+pub(super) fn abandoned_work(run: &std::path::Path) -> String {
+    format!(
+        "This VHDX job's working files in {} cannot be used for recovery. After the job has ended they can be deleted once you have collected any logs you want to keep.",
+        run.display()
+    )
+}
+
+/// What a conversion job says when it stops, whatever stopped it.
+#[cfg(windows)]
+fn stopped(paths: &Paths) -> String {
+    let output = paths
+        .output
+        .as_ref()
+        .map_or("the output".into(), |path| path.display().to_string());
+    format!(
+        "The VHDX job stopped. It did not publish {output}, and it wrote nothing to the input {}. There is nothing to recover: start a new VHDX job from that input.",
+        paths.input.display()
+    )
+}
+
+/// What to do about an image job whose worker panicked. The job may have
+/// published its image already, so nothing is said of the output.
+#[cfg(windows)]
+pub(super) const AFTER_A_PANIC: &str =
+    "the input image was only read, and a new VHDX job can start from it";
+
 impl ImageArgs {
     pub fn route(&self) -> &'static str {
         if self.check {
@@ -142,5 +172,54 @@ impl ImageArgs {
                 partition: self.partition,
             }),
         )
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// No instruction that a private image job then refuses, and none to
+    /// keep files that serve nothing.
+    fn offers_no_recovery(text: &str) {
+        for word in ["--recover", "--rollback", "reserve"] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_job_names_its_output_and_input_and_says_to_start_again() {
+        let text = stopped(&Paths {
+            input: r"D:\in.vhdx".into(),
+            output: Some(r"E:\out.vhdx".into()),
+            partition: 2,
+        });
+        offers_no_recovery(&text);
+        for said in [
+            r"did not publish E:\out.vhdx",
+            r"wrote nothing to the input D:\in.vhdx",
+            "start a new VHDX job",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+        offers_no_recovery(AFTER_A_PANIC);
+    }
+
+    #[test]
+    fn the_files_a_job_leaves_are_those_that_recovery_refuses() {
+        let run = tempfile::tempdir().unwrap();
+        let text = abandoned_work(run.path());
+        offers_no_recovery(&text);
+        assert!(text.contains(&run.path().display().to_string()), "{text}");
+        // The refusal this text answers for: the run and its records.
+        let records = run.path().join("conversion");
+        std::fs::create_dir(&records).unwrap();
+        refuse_drive_recovery(&records).unwrap();
+        std::fs::write(run.path().join(IMAGE_JOB), b"{}").unwrap();
+        for named in [run.path(), records.as_path() as &Path] {
+            let refused = refuse_drive_recovery(named).unwrap_err().to_string();
+            assert!(refused.contains("Drive recovery cannot use"), "{refused}");
+        }
     }
 }

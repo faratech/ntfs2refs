@@ -127,13 +127,20 @@ pub(crate) fn reconcile_online_terminal<O: PreparationObserver>(
 
 #[derive(Debug)]
 pub(crate) struct CommittedFinalizationError {
+    /// The volume is the private image of a `vhdx` job, which is deleted.
+    private_image: bool,
     cause: anyhow::Error,
 }
 impl std::fmt::Display for CommittedFinalizationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ReFS conversion is committed and online; finalization is incomplete: {:#}",
+            "{}; finalization is incomplete: {:#}",
+            if self.private_image {
+                "the private image was converted"
+            } else {
+                "ReFS conversion is committed and online"
+            },
             self.cause
         )
     }
@@ -155,12 +162,18 @@ impl std::error::Error for CommittedFinalizationError {
 /// it a second time, after the two commands.
 #[derive(Debug)]
 pub(crate) struct UncommittedVerificationError {
+    /// The volume is the private image of a `vhdx` job. The job deletes it,
+    /// and `--recover` refuses its records: neither way on is open.
+    private_image: bool,
     directory: std::path::PathBuf,
     publication_sha256: [u8; 32],
     cause: anyhow::Error,
 }
 impl std::fmt::Display for UncommittedVerificationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.private_image {
+            return f.write_str(&crate::verify_first::failed_in_image_job(&self.cause));
+        }
         f.write_str(&crate::verify_first::failed_before_handoff(
             &self.directory,
             &hex::encode(self.publication_sha256),
@@ -228,6 +241,7 @@ pub(crate) fn finalize_resource_handoff_with_windows_aliases_observer<O: Prepara
     // verification (its apply step wrote no handoff), else once the records
     // are reopened. Cleared just before the handoff is written.
     let before_handoff = std::cell::Cell::new(crate::verify_first::chosen());
+    let private_image = observer.private_image();
     let finalized = finalize_reopened(
         pair,
         journal,
@@ -244,6 +258,7 @@ pub(crate) fn finalize_resource_handoff_with_windows_aliases_observer<O: Prepara
     n2r_win32::lab_hold::verifying_before_handoff(false);
     match finalized {
         Err(cause) if before_handoff.get() => Err(UncommittedVerificationError {
+            private_image,
             directory: publication.parent().unwrap_or(publication).to_path_buf(),
             publication_sha256,
             cause,
@@ -266,6 +281,7 @@ fn finalize_reopened<O: PreparationObserver>(
     >,
     before_handoff: &std::cell::Cell<bool>,
 ) -> Result<serde_json::Value> {
+    let private_image = observer.private_image();
     resources.validate()?;
     ensure!(
         output.is_absolute() && !output.exists(),
@@ -507,12 +523,7 @@ fn finalize_reopened<O: PreparationObserver>(
                 budget.scratch_bytes,
                 &mut events,
             )
-            .context(
-                "finalization: writing the handoff after the converted volume passed its \
-                 verification; the handoff may or may not be durable. Run the recovery command \
-                 this run printed: it finishes the conversion, and while no handoff is written \
-                 the same command with --rollback still puts NTFS back",
-            )?;
+            .context(handoff_not_written(private_image))?;
         events.checkpoint()?;
         // The same state as a handoff written in the apply step and sealed.
         n2r_win32::lab_hold::reached("handoff-sealed");
@@ -599,11 +610,96 @@ fn finalize_reopened<O: PreparationObserver>(
         }
         Ok(receipt)
     })();
-    finish_online.map_err(|cause| CommittedFinalizationError { cause }.into())
+    finish_online.map_err(|cause| {
+        CommittedFinalizationError {
+            private_image,
+            cause,
+        }
+        .into()
+    })
+}
+
+/// What stopped a handoff that follows a verification that passed.
+fn handoff_not_written(private_image: bool) -> &'static str {
+    if private_image {
+        "finalization: writing the handoff in the private image after its converted volume passed \
+         its verification"
+    } else {
+        "finalization: writing the handoff after the converted volume passed its \
+         verification; the handoff may or may not be durable. Run the recovery command \
+         this run printed: it finishes the conversion, and while no handoff is written \
+         the same command with --rollback still puts NTFS back"
+    }
 }
 
 /// Whether a mount path is a drive-letter root such as `v:\`.
 pub(crate) fn is_drive_letter_root(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+#[cfg(test)]
+mod private_image_messages {
+    use super::*;
+
+    fn cause() -> anyhow::Error {
+        anyhow::anyhow!("Access is denied. (os error 5)").context("reading \\a.txt")
+    }
+
+    #[test]
+    fn a_failed_verification_offers_recovery_only_where_there_is_something_to_recover() {
+        let said = |private_image| {
+            UncommittedVerificationError {
+                private_image,
+                directory: r"S:\runs\0123\conversion".into(),
+                publication_sha256: [0xab; 32],
+                cause: cause(),
+            }
+            .to_string()
+        };
+        for private_image in [false, true] {
+            let first = said(private_image);
+            let first = first.lines().next().unwrap();
+            assert!(
+                first.contains("did not pass its verification")
+                    && first.ends_with("reading \\a.txt: Access is denied. (os error 5)"),
+                "{first}"
+            );
+        }
+        let drive = said(false);
+        assert!(
+            drive.contains(r#"--recover "S:\runs\0123\conversion" --recovery-sha256 abab"#)
+                && drive.contains("--rollback"),
+            "{drive}"
+        );
+        let image = said(true);
+        for word in ["--recover", "--rollback", "NTFS", "runs"] {
+            assert!(!image.contains(word), "{word}: {image}");
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_verification_names_no_recovery_for_a_private_image() {
+        let committed = |private_image| {
+            CommittedFinalizationError {
+                private_image,
+                cause: cause(),
+            }
+            .to_string()
+        };
+        assert!(committed(false).starts_with("ReFS conversion is committed and online; "));
+        for (drive, image) in [
+            (committed(false), committed(true)),
+            (
+                handoff_not_written(false).to_owned(),
+                handoff_not_written(true).to_owned(),
+            ),
+        ] {
+            assert_ne!(drive, image);
+            for word in ["recover", "--rollback", "committed", "online"] {
+                assert!(!image.contains(word), "{word}: {image}");
+            }
+        }
+        assert!(handoff_not_written(false).contains("--rollback"));
+    }
 }

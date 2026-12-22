@@ -104,7 +104,9 @@ pub(crate) fn is_extended(kind: u8) -> bool {
 pub fn partition_count(raw: &[u8]) -> usize {
     raw.get(48..)
         .unwrap_or_default()
-        .chunks_exact(144)
+        .as_chunks::<144>()
+        .0
+        .iter()
         .filter(|row| row[32] != 0 && !is_extended(row[32]))
         .count()
 }

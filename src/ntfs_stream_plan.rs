@@ -90,9 +90,7 @@ fn sparse_candidate(
     stream: &StreamInventory,
 ) -> Result<SparseCandidate> {
     ensure!(
-        !stream.resident
-            && stream.flags == 0x8000
-            && stream.initialized_size <= stream.logical_size,
+        stream.flags == 0x8000 && stream.initialized_size <= stream.logical_size,
         "unsupported sparse source form"
     );
     let attributes: Vec<_> = file
@@ -105,12 +103,9 @@ fn sparse_candidate(
     };
     ensure!(
         attribute.flags == stream.flags
-            && !attribute.resident
+            && attribute.resident == stream.resident
             && attribute.lowest_vcn == 0
-            && crate::ntfs_inspect::sparse_unit_supported(
-                attribute.compression_unit,
-                geometry.cluster_size,
-            )
+            && crate::ntfs_inspect::sparse_data_supported(attribute, geometry.cluster_size)
             && attribute.extents == stream.extents
             && attribute.logical_size == stream.logical_size
             && attribute.initialized_size == stream.initialized_size
@@ -127,6 +122,30 @@ fn sparse_candidate(
         .logical_size
         .checked_next_multiple_of(target)
         .context("sparse EOF overflow")?;
+    if stream.resident {
+        // The bytes are in the file's MFT record: none of them has a cluster
+        // that could stay, and there is no hole. The new stream keeps the mark.
+        let allocated = if rounded == 0 {
+            Vec::new()
+        } else {
+            vec![LogicalRange {
+                offset: 0,
+                length: rounded,
+            }]
+        };
+        return Ok(SparseCandidate {
+            layout: SparseLayout::from_allocated(
+                stream.logical_size,
+                stream.initialized_size,
+                allocated,
+            )?,
+            initialized_extents: Vec::new(),
+            retained: 0,
+            materialized: stream.logical_size,
+            zero_logical: 0,
+            allocated: rounded,
+        });
+    }
     let initialized_end = stream.initialized_size / target * target;
     let mut coverage = 0u64;
     let mut physical_bytes = 0u64;
@@ -255,6 +274,68 @@ fn sparse_candidate(
         materialized: initialized_data
             .checked_sub(retained)
             .context("sparse initialized accounting differs")?,
+        zero_logical: stream
+            .logical_size
+            .checked_sub(initialized_data)
+            .context("sparse zero accounting differs")?,
+        allocated,
+    })
+}
+
+/// A stream that is compressed and marked sparse (0x8001). Its data is
+/// decoded and written anew, as every compressed stream's is, so nothing of
+/// it stays where it is; and the new stream is as sparse as this one was: a
+/// compression unit without a cluster is a hole and stays one. (On clusters
+/// smaller than the target's, a target cluster a unit shares is written in
+/// full, as [`sparse_candidate`] has it.)
+fn compressed_sparse_candidate(
+    geometry: &crate::ntfs_inspect::NtfsGeometry,
+    file: &FileInventory,
+    stream: &StreamInventory,
+) -> Result<SparseCandidate> {
+    let mut attributes = file
+        .attributes
+        .iter()
+        .filter(|a| a.type_code == 0x80 && a.name_utf16 == stream.name_utf16);
+    let (Some(attribute), None) = (attributes.next(), attributes.next()) else {
+        anyhow::bail!("compressed sparse stream attribute is ambiguous or missing");
+    };
+    let target = target_cluster();
+    let rounded = stream
+        .logical_size
+        .checked_next_multiple_of(target)
+        .context("sparse EOF overflow")?;
+    let mut allocated: Vec<LogicalRange> = Vec::new();
+    let mut initialized_data = 0u64;
+    for (start, end) in crate::ntfs_compression::allocated_units(attribute, geometry)? {
+        initialized_data = initialized_data
+            .checked_add(end.min(stream.initialized_size).saturating_sub(start))
+            .context("sparse initialized byte overflow")?;
+        // Units kept beyond the end of the file are not carried over.
+        if start >= rounded {
+            break;
+        }
+        let start = start / target * target;
+        let end = end
+            .checked_next_multiple_of(target)
+            .context("sparse allocation overflow")?
+            .min(rounded);
+        match allocated.last_mut() {
+            Some(last) if last.offset + last.length >= start => last.length = end - last.offset,
+            _ => allocated.push(LogicalRange {
+                offset: start,
+                length: end - start,
+            }),
+        }
+    }
+    let layout =
+        SparseLayout::from_allocated(stream.logical_size, stream.initialized_size, allocated)?;
+    let allocated = layout.allocated_bytes()?;
+    Ok(SparseCandidate {
+        layout,
+        initialized_extents: Vec::new(),
+        retained: 0,
+        materialized: initialized_data,
         zero_logical: stream
             .logical_size
             .checked_sub(initialized_data)
@@ -410,14 +491,24 @@ fn candidate_source(
 ) -> PreparedCandidate {
     let limits = resources.limits();
     let named = !stream.name_utf16.is_empty();
-    let sparse_requested = stream.flags == 0x8000;
-
-    let (sparse, sparse_refusal) =
-        match sparse_requested.then(|| sparse_candidate(geometry, file, stream)) {
-            Some(Ok(candidate)) => (Some(candidate), None),
-            Some(Err(error)) => (None, Some(format!("{error:#}"))),
-            None => (None, None),
-        };
+    let planned = match stream.flags {
+        0x8000 => Some(sparse_candidate(geometry, file, stream)),
+        0x8001 => Some(compressed_sparse_candidate(geometry, file, stream)),
+        _ => None,
+    };
+    let (sparse, sparse_refusal) = match planned {
+        Some(Ok(candidate)) => (Some(candidate), None),
+        Some(Err(error)) => (None, Some(format!("{error:#}"))),
+        None => (None, None),
+    };
+    // A stream marked sparse needs its layout, a compressed one its
+    // decoder, and one that is both needs both.
+    let encoding_supported = match stream.flags {
+        0 => true,
+        0x8000 => sparse.is_some(),
+        0x8001 => compressed && sparse.is_some(),
+        _ => compressed,
+    };
 
     let single = stream.extents.first().filter(|_| stream.extents.len() == 1);
     let physical = single.and_then(|e| e.physical_offset);
@@ -457,7 +548,7 @@ fn candidate_source(
                 })
                 && physical_runs;
     let (disposition, reason) = if !resources.supports_source_geometry(geometry)
-        || (stream.flags != 0 && sparse.is_none() && !compressed)
+        || !encoding_supported
         || (named && !crate::ntfs_admission::valid_named_stream_name(&stream.name_utf16))
         || !within_counts
         || !complete
@@ -471,6 +562,11 @@ fn candidate_source(
         (
             Disposition::MaterializeCandidate,
             "NTFS LZNT1 is decoded and rewritten as ordinary ReFS data; compressed physical bytes cannot be adopted",
+        )
+    } else if sparse.is_some() && stream.resident {
+        (
+            Disposition::MaterializeCandidate,
+            "a small stream marked sparse has its bytes in the MFT record; the new stream has them in a cluster of its own, and the mark",
         )
     } else if let Some(sparse) = &sparse {
         (
@@ -553,7 +649,7 @@ pub(crate) fn estimate_stream_bytes(
     );
     let logical = stream.logical_size;
     Ok(match (candidate.disposition, &candidate.sparse) {
-        (Disposition::Reject | Disposition::MaterializeCandidate, _) => (0, logical),
+        (Disposition::Reject, _) | (Disposition::MaterializeCandidate, None) => (0, logical),
         (_, Some(sparse)) => (sparse.retained, sparse.materialized),
         (Disposition::RetainCandidate, None) => (logical, 0),
         (_, None) => (
@@ -864,6 +960,142 @@ mod sparse_tests {
             reparse: None,
         };
         (geometry, file, stream)
+    }
+
+    /// A stream that is compressed and marked sparse is decoded and written
+    /// anew, and keeps its holes: the units without a cluster, not the
+    /// clusters missing behind an encoded unit's own.
+    #[test]
+    fn a_compressed_and_sparse_stream_is_written_anew_and_keeps_its_holes() {
+        // 512-byte clusters, 8 KiB units: unit 0 encoded into one cluster,
+        // units 1 to 3 empty, unit 4 stored in full, unit 5 encoded (the
+        // file ends in it), unit 6 kept past the end.
+        const UNIT: u64 = 8192;
+        let (geometry, mut file, mut stream) = small_cluster_sparse_file();
+        let run = |logical_offset, physical_offset, length| Extent {
+            logical_offset,
+            physical_offset,
+            length,
+        };
+        stream.flags = 0x8001;
+        stream.extents = vec![
+            run(0, Some(40 * 4096), 512),
+            run(512, None, 4 * UNIT - 512),
+            run(4 * UNIT, Some(50 * 4096), UNIT),
+            run(5 * UNIT, Some(60 * 4096), 512),
+            run(5 * UNIT + 512, None, UNIT - 512),
+            run(6 * UNIT, Some(70 * 4096), 512),
+            run(6 * UNIT + 512, None, UNIT - 512),
+        ];
+        stream.logical_size = 5 * UNIT + 100;
+        stream.initialized_size = stream.logical_size;
+        stream.allocated_size = 7 * UNIT;
+        let attribute = &mut file.attributes[0];
+        attribute.flags = 0x8001;
+        attribute.extents = stream.extents.clone();
+        attribute.logical_size = stream.logical_size;
+        attribute.initialized_size = stream.initialized_size;
+        attribute.allocated_size = stream.allocated_size;
+        attribute.total_allocated_size = Some(UNIT + 3 * 512);
+        file.streams = vec![stream.clone()];
+        let planned = |file: &FileInventory, stream: &StreamInventory| {
+            candidate_source(
+                &geometry,
+                file,
+                stream,
+                // It takes every NTFS cluster size.
+                ResourceProfile::ExperimentalStreamingTreeV2,
+                true,
+                crate::ntfs_admission::compressed_stream_supported_with_geometry(
+                    &geometry, file, stream,
+                ),
+                true,
+                1024,
+            )
+        };
+        let plan = planned(&file, &stream);
+        assert_eq!(
+            plan.disposition,
+            Disposition::MaterializeCandidate,
+            "{:?}: {:?}",
+            plan.reason,
+            plan.sparse_refusal
+        );
+        let decision = finish_candidate(
+            &file,
+            &stream,
+            plan.disposition,
+            plan.reason,
+            &plan.sparse,
+            plan.full_prefix,
+            plan.physical,
+            plan.has_single,
+        );
+        // Nothing stays where it is, whatever lies on target clusters.
+        assert_eq!(decision.source_offset, None);
+        assert!(decision.source_extents.is_empty());
+        let range = |offset, length| LogicalRange { offset, length };
+        let layout = decision.sparse.unwrap();
+        assert_eq!(
+            layout.allocated,
+            [range(0, UNIT), range(4 * UNIT, UNIT + 4096)]
+        );
+        assert_eq!(layout.holes, [range(UNIT, 3 * UNIT)]);
+        let sparse = plan.sparse.unwrap();
+        assert_eq!(sparse.retained, 0);
+        assert_eq!(sparse.materialized, 2 * UNIT + 100);
+        assert_eq!(sparse.zero_logical, 3 * UNIT);
+
+        // A 64 KiB target holds the whole of it in one cluster.
+        n2r_win32::target_cluster::with(65536, || {
+            let layout = planned(&file, &stream).sparse.unwrap().layout;
+            assert_eq!(layout.allocated, [range(0, 65536)]);
+            assert!(layout.holes.is_empty());
+        });
+
+        // Compressed only: written in full, with no holes.
+        let (mut plain_file, mut plain) = (file.clone(), stream.clone());
+        plain.flags = 1;
+        plain_file.attributes[0].flags = 1;
+        plain_file.streams = vec![plain.clone()];
+        let plan = planned(&plain_file, &plain);
+        assert_eq!(plan.disposition, Disposition::MaterializeCandidate);
+        assert!(plan.sparse.is_none());
+
+        // A small one, whose bytes are in its record: sparse, without holes.
+        let (mut small_file, mut small) = (file.clone(), stream.clone());
+        small.resident = true;
+        small.extents.clear();
+        (
+            small.logical_size,
+            small.initialized_size,
+            small.allocated_size,
+        ) = (5, 5, 5);
+        let attribute = &mut small_file.attributes[0];
+        attribute.resident = true;
+        attribute.extents.clear();
+        attribute.compression_unit = 0;
+        attribute.total_allocated_size = None;
+        (
+            attribute.logical_size,
+            attribute.initialized_size,
+            attribute.allocated_size,
+        ) = (5, 5, 5);
+        small_file.streams = vec![small.clone()];
+        let plan = planned(&small_file, &small);
+        assert_eq!(plan.disposition, Disposition::MaterializeCandidate);
+        let layout = plan.sparse.unwrap().layout;
+        assert_eq!(layout.allocated, [range(0, 4096)]);
+        assert!(layout.holes.is_empty());
+
+        // A map the decoder does not take is no plan: data behind padding.
+        let (mut torn_file, mut torn) = (file.clone(), stream.clone());
+        torn.extents[1].length = 1024;
+        torn.extents.insert(2, run(1536, Some(80 * 4096), 512));
+        torn.extents.insert(3, run(2048, None, 4 * UNIT - 2048));
+        torn_file.attributes[0].extents = torn.extents.clone();
+        torn_file.streams = vec![torn.clone()];
+        assert_eq!(planned(&torn_file, &torn).disposition, Disposition::Reject);
     }
 
     #[test]

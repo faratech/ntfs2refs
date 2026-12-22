@@ -680,10 +680,10 @@ mod compressed_continuation_tests {
     }
 
     #[test]
-    fn only_a_continuation_of_a_compressed_leader_may_carry_the_sparse_bit() {
+    fn encoded_units_behind_a_leader_that_is_not_compressed_are_refused() {
         let (_, list, mut extensions, base) = parts();
-        // The same leader marked sparse only: not the form of its
-        // continuations' 0x8001.
+        // The same leader marked sparse only. Its units are encoded all the
+        // same, each in a part of its clusters: not a sparse file's.
         let leader = extensions[0]
             .attributes
             .iter_mut()
@@ -691,9 +691,12 @@ mod compressed_continuation_tests {
             .unwrap();
         leader.flags = 0x8000;
         let limits = lists::AssemblyLimits::from_working_bytes(64 << 20, 1024).unwrap();
-        assert!(
+        let error =
             lists::assemble_attributes_resource(base, extensions, &list, &geometry(), limits)
-                .is_err()
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("partly allocated"),
+            "{error:#}"
         );
     }
 }

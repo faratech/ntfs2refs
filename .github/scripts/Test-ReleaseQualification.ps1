@@ -656,11 +656,13 @@ try {
             $row.dedup_content[$phase] = @(foreach ($i in 1..4) { @{ path = "\feature-dedup\dedup-$i.bin"; sha256 = $seedDigest } })
         }
     }
-    $wofAlgorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3 }
+    $wofAlgorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3; downloaded = 0 }
     foreach ($row in $cases | Where-Object case_id -in 'wof-plain', 'wof-report-resume', 'wof-report-rollback') {
         $row.wof_content = @{
             source = @(foreach ($name in $wofAlgorithms.Keys) {
-                @{ path = "\feature-wof\wof-$name.bin"; wof_algorithm = $wofAlgorithms[$name]; bytes = 721234; sha256 = '9' * 64 }
+                $file = @{ path = "\feature-wof\wof-$name.bin"; wof_algorithm = $wofAlgorithms[$name]; bytes = 721234; sha256 = '9' * 64 }
+                if ($name -eq 'downloaded') { $file.streams = @(@{ name = ':Zone.Identifier:$DATA'; bytes = 28; sha256 = '8' * 64 }) }
+                $file
             })
         }
         $row.wof_content.returned_volume = @(foreach ($file in $row.wof_content.source) {
@@ -734,6 +736,12 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'wof-rollback-returned-a-different-algorithm' 'Incomplete WOF algorithm or content evidence for Hyper-V case wof-report-rollback'
     $wofRollback.wof_content.returned_volume[0].wof_algorithm = 0
+    $wofPlain = $cases | Where-Object case_id -CEQ 'wof-plain'
+    $zone = $wofPlain.wof_content.returned_volume[4].streams
+    $wofPlain.wof_content.returned_volume[4].streams = @()
+    Save-Json $lab $labPath
+    Invoke-Gate 'wof-downloaded-file-lost-its-zone' 'Incomplete Zone.Identifier evidence for Hyper-V case wof-plain'
+    $wofPlain.wof_content.returned_volume[4].streams = $zone
     Save-Json $lab $labPath
     foreach ($test in @(
         @('resume', 'hold_at', '', 'Invalid interruption evidence'),

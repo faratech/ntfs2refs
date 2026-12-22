@@ -83,6 +83,14 @@ and checks that `--diagnose` leaves the working image attached before
 when the working partition has no file system yet. The original NTFS
 listing must match exactly in both.
 
+`stored-forms` converts the forms of files that the seeded content lacks,
+made by the lab's `Add-VolumeFeatures.ps1`: names in many scripts and names
+Win32 refuses, stream names, compressed and sparse data with and without
+attribute lists, WSL's files and, on ARM64, files `compact /exe` compressed
+(the hosted Windows Server image does not take that on the test volume).
+`--check` must refuse none of them, and the WOF files are made plain with the
+agreement to the list it prints.
+
 The runner reads the Windows System log twice, two seconds apart, because
 a warning can reach the log after the disk has gone. It keeps the original
 XML for each distinct storage event. The runner and the release check both

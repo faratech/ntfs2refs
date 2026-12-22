@@ -952,7 +952,30 @@ pub fn output_held() -> Option<Duration> {
         .filter(|held| *held >= HELD_AFTER)
 }
 
+/// What is printed of `text`: its control characters but for line ends and
+/// tabs as `\u0081`. A name both file systems hold can have DEL or a C1
+/// control in it (U+007F to U+009F), some of which a console takes as a
+/// command, and a name a refusal quotes can have any. A JSON row keeps its
+/// meaning: its strings hold no control character below a space, and the
+/// others read back from this form as they were.
+fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    let kept = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t');
+    if text.chars().all(kept) {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if kept(c) {
+            shown.push(c);
+        } else {
+            shown.push_str(&format!("\\u{:04x}", u32::from(c)));
+        }
+    }
+    shown.into()
+}
+
 fn emit(what: What, text: &str) {
+    let text = &printable(text);
     match PUMP.get() {
         Some(pump) => {
             pump.offer(what, text);
@@ -1004,6 +1027,7 @@ pub fn err(text: &str) {
 /// off until the next whole line. Returns once it is written; whoever asks
 /// needs the window anyway.
 pub fn prompt(text: &str) {
+    let text = &printable(text);
     match PUMP.get() {
         Some(pump) => pump.ask(text),
         None => write_here(What::Prompt, text),
@@ -2050,6 +2074,26 @@ mod pump_tests {
         // Windows ignores the flag without the extended ones beside it.
         assert_eq!(without_selection(0x0047), 0x0087);
         assert_eq!(without_selection(0x01b7), 0x01b7);
+    }
+
+    #[test]
+    fn a_name_s_control_characters_do_not_reach_the_console_as_commands() {
+        // U+009B starts a console command; U+0001 is quoted by a refusal.
+        assert_eq!(
+            printable("\\r\u{81}\u{9b}2J\u{7f}\u{1}.txt"),
+            "\\r\\u0081\\u009b2J\\u007f\\u0001.txt"
+        );
+        for plain in ["", "one\r\ntwo\tthree", "\u{6587}\u{e9}\u{a0}"] {
+            assert!(matches!(printable(plain), std::borrow::Cow::Borrowed(text) if text == plain));
+        }
+        // A JSON row says the same.
+        let row = serde_json::json!({"path": "\\r\u{81}\u{7f}\n"});
+        let shown = printable(&row.to_string()).into_owned();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&shown).unwrap(),
+            row
+        );
     }
 
     #[test]

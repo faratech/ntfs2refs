@@ -54,6 +54,32 @@ fn key(number: u64) -> [u8; 16] {
     k
 }
 
+/// The name a base record gives its file, for a refusal made before the
+/// volume's paths are known: a file with an attribute list may keep its name
+/// in another record, and then this says nothing.
+fn own_name(record: &Record) -> String {
+    record
+        .attributes
+        .iter()
+        .filter(|a| a.report.type_code == 0x30)
+        .filter_map(|a| a.resident_value.as_deref())
+        .find_map(|value| {
+            let units = value.get(66..66 + usize::from(*value.get(64)?) * 2)?;
+            let units: Vec<u16> = units
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|unit| u16::from_le_bytes(*unit))
+                .collect();
+            let folder = u64le(value, 0).ok()? & 0x0000_ffff_ffff_ffff;
+            Some(format!(
+                " ({:?}, in the folder of record {folder})",
+                String::from_utf16_lossy(&units)
+            ))
+        })
+        .unwrap_or_default()
+}
+
 /// Pins locate complete ordinary metadata. They confer no source or write authority.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,7 +305,7 @@ impl PagedMftResolver {
         record: &Record,
     ) -> Result<()> {
         ensure!(
-            number >= 16
+            lists::may_extend(number, record.base & 0x0000_ffff_ffff_ffff)
                 && self.allocated(number)?
                 && matches!(record.flags, 1 | 3 | 9)
                 && record.sequence != 0
@@ -311,18 +337,12 @@ impl PagedMftResolver {
                 && record.base == 0
                 && super::list_base_flags_admitted(record.flags)
                 && record.links > 0
-                && record.attributes.iter().all(|a| a.report.flags == 0
-                    && a.report.compression_unit == 0
-                    || a.report.type_code == 0x80
-                        && a.report.flags == 1
-                        && matches!(a.report.compression_unit, 0 | 4)
-                    // Sparse DATA: its unit is checked against the cluster
-                    // size when the stream is assembled.
-                    || a.report.type_code == 0x80
-                        && a.report.flags == 0x8000
-                        && !a.report.resident
-                        && a.report.compression_unit <= 4),
-            "unsupported resource-bound attribute-list FILE {number}, flags={:#x}, attributes={:?}",
+                && record
+                    .attributes
+                    .iter()
+                    .all(|a| lists::listed_form_supported(&a.report)),
+            "unsupported resource-bound attribute-list FILE {number}{}, flags={:#x}, attributes={:?}",
+            own_name(record),
             record.flags,
             record
                 .attributes
@@ -453,7 +473,12 @@ impl PagedMftResolver {
             &self.geometry,
             limits,
         )
-        .with_context(|| format!("assembling complete attributes of NTFS FILE {number}"))?;
+        .with_context(|| {
+            format!(
+                "assembling complete attributes of NTFS FILE {number}{}",
+                own_name(record)
+            )
+        })?;
         let origins = assembly
             .canonical_origins
             .as_ref()

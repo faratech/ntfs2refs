@@ -798,17 +798,52 @@ Windows subsequently reported it enabled. A failed request retains its
 exit code even if querying the feature again also fails.
 
 `temporary`, `offline` and `wof` (four `compact /exe` files, one per WOF
-algorithm, listed before the run in `wof-listed-before.jsonl`) convert with
-`-AcceptPlain`; without it a run stops before it changes anything. So does
-`efs`, with `-RunAs administrator` as well: the file is encrypted by the
-guest account the harness works as, and only that account holds its key. The
-converter runs as SYSTEM otherwise, which holds none, and is then refused by
-name with the source unchanged (`efs-nokey`). These are refused, each by
-name: `shortnames` with `-RefuseShortNames`, `casesensitive` (two names in one
-directory that differ only by case), `snapshot`,
-and `bitlocker`. `dirstream` (named streams on two directories, one of about
+algorithm, and one with a `Zone.Identifier` stream, listed before the run in
+`wof-listed-before.jsonl`) convert with `-AcceptPlain`; without it a run stops
+before it changes anything. (The fifth file is made plain like the others and
+keeps its `Zone.Identifier`: a comparison that finds it gone is a failure.)
+`efs` converts the same way, with `-RunAs administrator` as well: the file is
+encrypted by the guest account the harness works as, and only that account
+holds its key. The converter runs as SYSTEM otherwise, which holds none, and
+is then refused by name with the source unchanged (`efs-nokey`). These are
+refused, each by name: `shortnames` with `-RefuseShortNames`, `casesensitive`
+(two names in one directory that differ only by case), `snapshot`, and
+`bitlocker`. `dirstream` (named streams on two directories, one of about
 1 MiB) converts since `ds3-dirstream-minimal` and `ds3-dirstream-lived-in`
-showed it. A feature that cannot be made ends the attempt as
+showed it. Four more are to convert without `-AcceptPlain`, each with a listing
+that differs in nothing but the compressed mark, which the converted files and
+folders lose (written for #553, #554, #556 and #560; not run yet). The gate
+round runs the first as `names` and the others together as `stored-forms`:
+
+- `names` has a file name with the control character U+0081 among its others.
+- `streamnames`: one file with streams named `\u0005SummaryInformation`,
+  `\u0005DocumentSummaryInformation`, `a<b`, `c"d|e?f*g>`, `trailing ` (with
+  its space) and `dot.`.
+- `compressed-sparse`: a 32 MiB file with three islands and two holes, one of
+  200 bytes in its MFT record, an empty one, one of 2,000 islands whose data is
+  described in several records, and two that were marked sparse, or compressed,
+  only when they had such records, which then keep the older marks. The
+  converted files are sparse and no longer compressed; the listing counts that
+  as `NTFS compression flag removed`.
+  Five more, of 400 islands, lost a mark when they had such records
+  (expanded, or no longer sparse), and are converted as what they are now
+  (#574): before, the check and the run ended with an inspection error for them.
+  And three are small and marked sparse only, so that the marked data is in the
+  MFT record (#575): a file of 200 bytes, an empty one, and a file with a
+  named stream of 60 bytes. They were refused before; the marks stay.
+- `compressed-folder-list`: a compressed folder with seven named streams, so
+  that its attributes need an attribute list. Before #556 the check and the
+  run ended with an inspection error for such a folder.
+
+The last two need clusters of 4 KiB or smaller, on which NTFS compresses:
+with `-ClusterBytes 65536` they end as `feature-not-made`. Each reads the
+MFT record back (`FSCTL_GET_NTFS_FILE_RECORD`) and ends the same way if NTFS
+did not store the form it is there to show. An encrypted file with an
+attribute list, and a `$MFT` whose own extensions lie in records 12 to 15
+(#557), are not made here: the second takes a `$MFT` in some hundred runs,
+grown on a nearly full volume.
+
+A feature that cannot be made ends the attempt as
 `feature-not-made`: it is never skipped silently. A volume with shadow copies
 or BitLocker holds files of Windows' own that nothing may open; when those are
 the only differences of a refused volume, as many before as after, the attempt

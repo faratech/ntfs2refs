@@ -1085,15 +1085,18 @@ fn derive_profile(
         ];
         let has_verified_eas = crate::ntfs_attestation::has_verified_nonempty_eas(f);
         let reparse = crate::ntfs_reparse::file_point(f)?;
-        let ntfs_compression_normalized =
-            ordinary && (si.file_attributes & 0x800 != 0 || f.streams.iter().any(|s| s.flags == 1));
+        let ntfs_compression_normalized = ordinary
+            && (si.file_attributes & 0x800 != 0
+                || f.streams
+                    .iter()
+                    .any(|s| crate::ntfs_compression::is_lznt1(s.flags)));
         let projected_attributes = crate::ntfs_file_attributes::project_user(f)?;
         ensure!(
             times.iter().all(|t| *t > 0 && *t < i64::MAX as u64)
                 && projected_attributes.source_attributes
                     & !(0x2027
                         | if reparse.is_some() { 0x400 } else { 0 }
-                        | if f.streams.iter().any(|s| s.flags == 0x8000) {
+                        | if f.streams.iter().any(|s| ntfs::marked_sparse(s.flags)) {
                             0x200
                         } else {
                             0
@@ -1106,7 +1109,9 @@ fn derive_profile(
                         }
                         | crate::plain_projection::admitted_attributes(reparse.is_some()))
                     == 0,
-            "unsupported basic metadata"
+            "MFT record {}: unsupported stored times {times:x?} or file attributes {:#x}",
+            f.record_number,
+            projected_attributes.source_attributes
         );
         // As `source_pages::object`: what a conversion to plain takes off.
         let plain_cleared = crate::plain_projection::cleared_on_target(f)?;
@@ -1567,6 +1572,37 @@ mod tests {
             assert!(plain(200_000, &[]).tail_requires_materialization());
             assert!(!plain(196_608, &[]).tail_requires_materialization());
         });
+    }
+
+    /// The expected tree takes a small stream marked sparse whose bytes are
+    /// in the source's MFT record (#575), an empty one too: nothing of it
+    /// stays in place, and it has no hole.
+    #[test]
+    fn a_small_sparse_stream_stands_in_the_tree_without_a_source_run() {
+        for unit in [4096, 65536] {
+            n2r_win32::target_cluster::with(unit, || {
+                for length in [0, 5, 400] {
+                    let whole = (length != 0).then_some(n2r_win32::sparse_layout::LogicalRange {
+                        offset: 0,
+                        length: unit,
+                    });
+                    let layout =
+                        SparseLayout::from_allocated(length, length, whole.into_iter().collect())
+                            .unwrap();
+                    let digest = n2r_win32::content_digest::of(&vec![7; length as usize]);
+                    let stream = StreamRef {
+                        sha256: Some(&digest),
+                        source_evidence: None,
+                        sparse: Some(&layout),
+                        ..plain(length, &[])
+                    };
+                    let mut physical = Vec::new();
+                    validate_stream_source(stream, &mut physical).unwrap();
+                    assert!(physical.is_empty() && layout.holes.is_empty());
+                    assert_eq!(stream.tail_requires_materialization(), length != 0);
+                }
+            });
+        }
     }
 
     #[test]

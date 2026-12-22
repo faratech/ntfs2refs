@@ -345,12 +345,21 @@ pub fn parse_with_limit(bytes: &[u8], maximum: usize) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn record_identity(record: &RecordEvidence, mft_base: bool) -> Result<()> {
+/// Whether MFT record `number` may hold attributes of the file whose base
+/// record is `base`. Records 0 to 11 are files of NTFS's own. It keeps 12 to
+/// 15 for $MFT itself and puts the first extensions of a $MFT in many runs
+/// there; no other file may have one. (They were refused for $MFT as well,
+/// which left such a volume without a conversion. #557)
+pub(crate) fn may_extend(number: u64, base: u64) -> bool {
+    (16..=RECORD_MASK).contains(&number) || base == 0 && (12..16).contains(&number)
+}
+
+fn record_identity(record: &RecordEvidence, number_allowed: bool) -> Result<()> {
     ensure!(
-        ((mft_base && record.record_number == 0)
-            || (16..=RECORD_MASK).contains(&record.record_number))
-            && record.sequence_number != 0,
-        "unsupported attribute-list record identity"
+        number_allowed && record.sequence_number != 0,
+        "unsupported attribute-list record identity: FILE {}, sequence {}",
+        record.record_number,
+        record.sequence_number
     );
     ensure!(
         record.raw_record_sha256.len() == 64
@@ -568,14 +577,23 @@ fn assemble_profile(
     );
     let entries = parse_with_limit(list_value, limits.list_bytes)?;
     ensure!(
+        // Five and, before $Secure, the file's own security descriptor; a
+        // file other than $MFT has no bitmap.
         if mft {
-            base.attributes.len() == 5
+            (5..=6).contains(&base.attributes.len())
         } else {
             (4..=5).contains(&base.attributes.len())
         },
         "unsupported base attribute count"
     );
-    record_identity(&base, mft)?;
+    record_identity(
+        &base,
+        if mft {
+            base.record_number == 0
+        } else {
+            (16..=RECORD_MASK).contains(&base.record_number)
+        },
+    )?;
     ensure!(
         !base.is_directory
             && base.base_file_reference == 0
@@ -594,7 +612,7 @@ fn assemble_profile(
                 attribute.resident && attribute.lowest_vcn == 0 && attribute.extents.is_empty(),
                 "base metadata must be resident and standalone"
             ),
-            0x50 if !mft => ensure!(
+            0x50 => ensure!(
                 attribute.resident && attribute.lowest_vcn == 0 && attribute.extents.is_empty(),
                 "legacy security must be resident and standalone"
             ),
@@ -687,7 +705,10 @@ fn assemble_profile(
             extension.attributes.len() == 1,
             "extension must contain exactly one DATA attribute"
         );
-        record_identity(extension, false)?;
+        record_identity(
+            extension,
+            may_extend(extension.record_number, base.record_number),
+        )?;
         ensure!(
             records.insert(extension.record_number),
             "duplicate or self extension record"
@@ -932,18 +953,93 @@ pub fn parse_stream_entries_with_limit(bytes: &[u8], maximum: usize) -> Result<V
     Ok(entries)
 }
 
-/// The flags of a DATA attribute that is compressed and marked sparse.
+/// The flags of a DATA attribute marked sparse, and of one that is
+/// compressed and marked sparse.
+const SPARSE: u16 = 0x8000;
 const COMPRESSED_SPARSE: u16 = 0x8001;
+/// The flag of a DATA attribute whose bytes EFS encrypted.
+const ENCRYPTED: u16 = 0x4000;
+const ENCRYPTED_SPARSE: u16 = 0xc000;
 
-/// Whether a segment of a DATA stream has its leader's form. A continuation
-/// of a compressed stream may also carry the sparse bit: a compressed
-/// stream already has its holes, and NTFS keeps its form on the leader.
+/// Whether the attributes of a file that has an attribute list can be put
+/// together with this one among them: the form it is stored in is one whose
+/// runs and sizes this assembly checks as they are. It says nothing about
+/// whether the file is converted. The admission decides that on the whole
+/// file, by its name, as it does for a file with one record: an encrypted
+/// file is made plain or refused there, and a compressed directory is held
+/// there to its own standard information.
+///
+/// The one rule for the base record, whose attributes are looked at before
+/// its list is read, and for every record the list names. (There were two,
+/// and neither knew the index root of a compressed directory or encrypted
+/// DATA: one such file with an attribute list ended the inspection of the
+/// whole volume, with a record number for its name. #556)
+pub(crate) fn listed_form_supported(attribute: &AttributeInventory) -> bool {
+    let unit = attribute.compression_unit;
+    let continuation = !attribute.resident && attribute.lowest_vcn > 0;
+    match (attribute.type_code, attribute.flags) {
+        (_, 0) => unit == 0,
+        // Compressed DATA, marked sparse as well or not, has a unit of
+        // sixteen clusters on the segment that starts the stream and none
+        // on a continuation. A continuation may have these marks where the
+        // stream no longer has them (see `segment_form_matches`).
+        (0x80, 1 | COMPRESSED_SPARSE) => {
+            if attribute.resident {
+                unit == 0
+            } else {
+                unit == 4 || continuation && unit == 0
+            }
+        }
+        // Sparse DATA carries its allocation granule as a unit on the
+        // segment that starts the stream and none on a continuation; the
+        // unit is checked against the cluster size when the stream is merged.
+        // A small file's bytes are in a record, with the sparse mark alone.
+        (0x80, SPARSE) if attribute.resident => unit == 0,
+        (0x80, SPARSE | ENCRYPTED_SPARSE) => !attribute.resident && unit <= 4,
+        (0x80, ENCRYPTED) => unit == 0,
+        // The policy of a compressed directory (new files in it are
+        // compressed), kept on its index root. The index is not compressed.
+        (0x90, 1) => {
+            attribute.resident && unit == 0 && crate::ntfs_namespace::is_i30(&attribute.name_utf16)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a segment of a DATA stream has its leader's form, or one NTFS
+/// leaves on a continuation of it.
+///
+/// `FSCTL_SET_SPARSE` and `FSCTL_SET_COMPRESSION` change the marks of the
+/// segment that starts the stream only. A continuation keeps those the
+/// stream had when NTFS wrote it, so they say what the stream was and the
+/// leader's what it is. Windows 11 26300 left each of the four forms (plain,
+/// compressed, sparse, both) behind a leader of each, and several in one file
+/// (#560, #574): 0x0 behind 0x1 is a fragmented file that was compressed, 0x1
+/// behind 0x0 one that was compressed and expanded.
+///
+/// So the merged stream is held to the leader's form in every run and size,
+/// and a stream whose leader is plain or sparse is plain data in all its
+/// segments, which may stay where it is like any other. The last of these
+/// reasons is checked here and is enough by itself:
+/// - expanding a stream, NTFS takes the compressed mark off the leader after
+///   the last unit is written out. While it ran, the leader had the mark as
+///   long as one unit was encoded, so a stream whose expansion was cut short
+///   is a compressed one and is decoded;
+/// - the clusters of such streams, read from the volume, were the files'
+///   contents, behind every mark;
+/// - an encoded unit lacks a cluster. A plain leader's stream may have no
+///   hole at all, and behind a sparse one the merge refuses a unit that is
+///   partly allocated ([`crate::ntfs_compression::no_unit_encoded`]).
+///
+/// The marks of an encrypted stream are no part of this: each of its segments
+/// has them.
 fn segment_form_matches(leader: &AttributeInventory, segment: &AttributeInventory) -> bool {
+    let unencrypted = |flags| matches!(flags, 0 | 1 | SPARSE | COMPRESSED_SPARSE);
     segment.flags == leader.flags
-        || leader.flags == 1
-            && segment.flags == COMPRESSED_SPARSE
-            && segment.lowest_vcn > 0
+        || segment.lowest_vcn > 0
             && segment.compression_unit == 0
+            && unencrypted(leader.flags)
+            && unencrypted(segment.flags)
 }
 
 fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Result<()> {
@@ -957,40 +1053,10 @@ fn stream_record_identity(record: &RecordEvidence, complete_file: bool) -> Resul
     );
     let mut instances = BTreeSet::new();
     for attribute in &record.attributes {
-        let encoded_data = complete_file
-            && attribute.type_code == 0x80
-            && attribute.flags == 1
-            && if attribute.resident {
-                attribute.compression_unit == 0
-            } else {
-                attribute.compression_unit == 4
-                    || attribute.lowest_vcn > 0 && attribute.compression_unit == 0
-            };
-        // Sparse DATA carries its allocation granule as a unit on the
-        // segment that starts the stream and none on a continuation; the
-        // unit is checked against the cluster size when the stream is merged.
-        let sparse_data = complete_file
-            && attribute.type_code == 0x80
-            && attribute.flags == 0x8000
-            && !attribute.resident
-            && attribute.compression_unit <= 4;
-        // A continuation of a compressed stream that still carries the
-        // sparse bit (0x8001, no unit): NTFS keeps the stream's form on its
-        // leader. Seen on a file WOF had kept in a compressed folder and
-        // that was expanded: leader 0x1, continuations 0x8001 (2026-12-05).
-        // The merge holds it to a compressed leader.
-        let compressed_continuation = complete_file
-            && attribute.type_code == 0x80
-            && attribute.flags == COMPRESSED_SPARSE
-            && !attribute.resident
-            && attribute.lowest_vcn > 0
-            && attribute.compression_unit == 0;
         ensure!(
             instances.insert(attribute.instance)
                 && (attribute.flags == 0 && attribute.compression_unit == 0
-                    || encoded_data
-                    || sparse_data
-                    || compressed_continuation)
+                    || complete_file && listed_form_supported(attribute))
                 && (attribute.type_code == 0x80
                     || complete_file && matches!(attribute.type_code, 0x90 | 0xa0 | 0xb0 | 0x100)
                     || attribute.name_utf16.is_empty()),
@@ -1274,9 +1340,18 @@ fn assemble_attributes_inner(
             "ordinary DATA has no VCN-zero leader"
         );
         let mut merged: AttributeInventory = (**leader).clone();
-        let compressed = complete_file && leader.type_code == 0x80 && leader.flags == 1;
-        let sparse =
-            complete_file && leader.type_code == 0x80 && leader.flags == 0x8000 && !leader.resident;
+        let compressed = complete_file
+            && leader.type_code == 0x80
+            && crate::ntfs_compression::is_lznt1(leader.flags);
+        let sparse = complete_file
+            && leader.type_code == 0x80
+            && matches!(leader.flags, SPARSE | ENCRYPTED_SPARSE)
+            && !leader.resident;
+        ensure!(
+            leader.type_code != 0x90 || leader.flags == 0 || base.is_directory,
+            "FILE {} is not a directory and has an index root with a directory's compression mark",
+            base.record_number
+        );
         ensure!(
             !sparse
                 || crate::ntfs_inspect::sparse_unit_supported(
@@ -1349,6 +1424,12 @@ fn assemble_attributes_inner(
             ensure!(
                 compressed || next == leader.allocated_size,
                 "ordinary DATA segments do not cover allocation"
+            );
+            ensure!(
+                compressed
+                    || segments.iter().all(|(_, s)| s.flags == leader.flags)
+                    || crate::ntfs_compression::no_unit_encoded(&extents, cluster),
+                "DATA with other marks on its later segments has a compression unit that is partly allocated, as an encoded one is, and is not marked compressed"
             );
             merged.extents = extents;
         }

@@ -68,6 +68,108 @@ public static class N2RLabObjectId {
     }
     [N2RLabObjectId]::Create($path)
 }
+# Forms NTFS stores a file in that Windows PowerShell has no way to ask for,
+# and what NTFS then wrote of them: the fixture's own check that it has them.
+function Use-StoredForms {
+    if ('N2RLabForms' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class N2RLabForms {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, byte[] information);
+    static SafeFileHandle Open(string path, uint access, uint disposition) {
+        // Share all; FILE_FLAG_BACKUP_SEMANTICS, for a directory.
+        SafeFileHandle handle = CreateFileW(path, access, 7, IntPtr.Zero, disposition, 0x02000000, IntPtr.Zero);
+        if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "opening " + path);
+        return handle;
+    }
+    static byte[] Control(SafeFileHandle handle, uint code, byte[] input, int outputSize, string what) {
+        byte[] output = new byte[outputSize]; int returned;
+        if (!DeviceIoControl(handle, code, input, input.Length, output, outputSize, out returned, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), what);
+        Array.Resize(ref output, returned);
+        return output;
+    }
+    // A stream under exactly this name: Win32's own reading of a path would
+    // drop a trailing space, so the path has to begin with \\?\.
+    public static void WriteStream(string path, byte[] bytes) {
+        using (FileStream file = new FileStream(Open(path, 0x40000000, 1), FileAccess.Write)) file.Write(bytes, 0, bytes.Length);
+    }
+    // The same into one that is there: its marks stay.
+    public static void FillStream(string path, byte[] bytes) {
+        using (FileStream file = new FileStream(Open(path, 0x40000000, 3), FileAccess.Write)) { file.Write(bytes, 0, bytes.Length); file.Flush(true); }
+    }
+    public static byte[] ReadStream(string path) {
+        using (FileStream file = new FileStream(Open(path, 0x80000000, 3), FileAccess.Read)) {
+            byte[] bytes = new byte[file.Length]; int at = 0, n;
+            while (at < bytes.Length && (n = file.Read(bytes, at, bytes.Length - at)) > 0) at += n;
+            return bytes;
+        }
+    }
+    // FSCTL_SET_COMPRESSION, the default format; for a directory: new files in it.
+    public static void Compress(string path) {
+        using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x0009C040, new byte[] { 1, 0 }, 0, "setting NTFS compression on " + path + " (NTFS compresses on clusters of 4 KiB and smaller only)");
+    }
+    // The same with no compression: NTFS writes the file out in full.
+    public static void Expand(string path) {
+        using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x0009C040, new byte[] { 0, 0 }, 0, "removing NTFS compression from " + path);
+    }
+    // FSCTL_SET_SPARSE.
+    public static void MakeSparse(string path) {
+        using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x000900C4, new byte[] { 1 }, 0, "marking " + path + " sparse");
+    }
+    // The same with SetSparse FALSE: NTFS allocates the holes of a file that is not compressed.
+    public static void RemoveSparse(string path) {
+        using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x000900C4, new byte[] { 0 }, 0, "removing the sparse mark of " + path);
+    }
+    // The attributes in one MFT record, as type:flags in hexadecimal
+    // ("80:8001" is compressed and sparse data, "20:0" an attribute list;
+    // data whose bytes are there too is also named "80:0 in the record"),
+    // read with FSCTL_GET_NTFS_FILE_RECORD; and the records its attribute
+    // list names, where the list is in the record.
+    static void ReadRecord(SafeFileHandle volume, long number, List<string> found, List<long> listed) {
+        byte[] output = Control(volume, 0x00090068, BitConverter.GetBytes(number), 12 + 65536, "reading MFT record " + number);
+        if ((BitConverter.ToInt64(output, 0) & 0xFFFFFFFFFFFF) != number) throw new IOException("MFT record " + number + " is not in use");
+        int at = 12 + BitConverter.ToUInt16(output, 12 + 20);
+        while (BitConverter.ToUInt32(output, at) != 0xFFFFFFFF) {
+            uint type = BitConverter.ToUInt32(output, at);
+            found.Add(type.ToString("x") + ":" + BitConverter.ToUInt16(output, at + 12).ToString("x"));
+            if (type == 0x80 && output[at + 8] == 0) found.Add("80:" + BitConverter.ToUInt16(output, at + 12).ToString("x") + " in the record");
+            if (type == 0x20 && output[at + 8] == 0) {
+                int entry = at + BitConverter.ToUInt16(output, at + 20), end = entry + BitConverter.ToInt32(output, at + 16);
+                for (; entry < end; entry += BitConverter.ToUInt16(output, entry + 4)) {
+                    long record = BitConverter.ToInt64(output, entry + 16) & 0xFFFFFFFFFFFF;
+                    if (record != number && !listed.Contains(record)) listed.Add(record);
+                }
+            }
+            at += BitConverter.ToInt32(output, at + 4);
+        }
+    }
+    static string[] Records(string volume, string path, bool all) {
+        byte[] information = new byte[52];
+        using (SafeFileHandle handle = Open(path, 0x80, 3))
+            if (!GetFileInformationByHandle(handle, information)) throw new Win32Exception(Marshal.GetLastWin32Error(), "asking for the file ID of " + path);
+        long number = ((long)BitConverter.ToUInt32(information, 44) << 32 | BitConverter.ToUInt32(information, 48)) & 0xFFFFFFFFFFFF;
+        List<string> found = new List<string>(); List<long> listed = new List<long>();
+        using (SafeFileHandle handle = Open(volume, 0x80000000, 3)) {
+            ReadRecord(handle, number, found, listed);
+            if (all) foreach (long record in listed) ReadRecord(handle, record, found, new List<long>());
+        }
+        return found.ToArray();
+    }
+    public static string[] BaseRecord(string volume, string path) { return Records(volume, path, false); }
+    public static string[] AllRecords(string volume, string path) { return Records(volume, path, true); }
+}
+'@
+}
+function Assert-StoredForm([string]$Path, [string]$Attribute, [string]$What) {
+    $found = [N2RLabForms]::BaseRecord("\\.\$drive", $Path)
+    if ($Attribute -notin $found) { throw "$Path has no $What ($Attribute) in its MFT record: $($found -join ', ')" }
+}
 function Write-DenseFixture([string]$Path, [long]$Bytes, [switch]$Compressed) {
     if (-not ('N2RLabDenseFile' -as [type])) {
         # Windows PowerShell's .NET File.Open rejects named stream paths.
@@ -533,8 +635,17 @@ public static class N2RLabManyFiles {
                 $stored.Add("$($algorithm): $([regex]::Match($compacted, '[\d,]+ total bytes of data are stored in [\d,]+ bytes').Value)")
                 $plain.Add([ordered]@{ kind = 'wof_expanded'; path = "\feature-$feature\wof-$algorithm.bin" })
             }
+            # And a downloaded one: a program with the stream a browser gives
+            # it. The file is made plain and keeps that stream (#555).
+            $file = "$dir\wof-downloaded.bin"
+            [IO.File]::WriteAllBytes($file, [Text.Encoding]::ASCII.GetBytes(('a downloaded program ' * 20000)))
+            Set-Content -LiteralPath $file -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" -Encoding ASCII
+            $compacted = (Run 'compact.exe' @('/c', '/exe:xpress4k', $file)) -replace '\s+', ' '
+            if ($compacted -notmatch '1 files within 1 directories were compressed') { throw "compact /exe:xpress4k did not compress the file: $compacted" }
+            if ("$(Get-Content -LiteralPath $file -Stream 'Zone.Identifier' -Raw)" -notmatch 'ZoneId=3') { throw "$file lost its Zone.Identifier stream when compact /exe compressed it" }
+            $plain.Add([ordered]@{ kind = 'wof_expanded'; path = "\feature-$feature\wof-downloaded.bin" })
             # Made plain once agreed (wof_expanded): the ledger has to name each.
-            $made[$feature] = [ordered]@{ what = "four files compressed by compact /exe ($($stored -join '; '))"; plain = $plain.ToArray() }
+            $made[$feature] = [ordered]@{ what = "four files compressed by compact /exe ($($stored -join '; ')), and one with a Zone.Identifier stream"; plain = $plain.ToArray() }
         }
         { $_ -in 'cloud', 'cloud-down' } {
             # A Cloud Files API sync root of the lab's own provider
@@ -1012,6 +1123,7 @@ public static class N2RLabWsl {
                 'Turkish dotless and dotted i' = "$([char]0x0131)$([char]0x0130)-turkish.txt"
                 'German sharp s and its capital' = "stra$([char]0x00DF)e-$([char]0x1E9E).txt"
                 'a zero-width joiner' = "zero$([char]0x200D)width.txt"
+                'a C1 control character (U+0081)' = "c1-$([char]0x81)-control.txt"
                 'spaces and a leading dot' = '.  leading dot and  double spaces.txt'
                 'characters cmd treats specially' = 'percent%TEMP% caret^ amp& paren(1) bang! semi;comma,equals=.txt'
             }
@@ -1046,6 +1158,160 @@ public static class N2RLabWsl {
                 $done.Add('a 255-unit Cyrillic name in Cyrillic and Greek directories')
             } catch { $failed.Add("a 255-unit Cyrillic name ($($_.Exception.GetBaseException().Message))") }
             $made[$feature] = "$($done.Count) names made: $($done -join '; ')$(if ($failed.Count) { ". NOT made: $($failed -join '; ')" })"
+        }
+        'streamnames' {
+            # Names of streams that Win32 does not take in a file's name and
+            # both file systems take in a stream's: what OLE structured
+            # storage and Explorer's file properties write (they begin with
+            # U+0005), and others. Each is read back under its own name.
+            Use-StoredForms
+            $null = New-Item -ItemType Directory -Path $dir -Force
+            $file = "\\?\$dir\document.doc"
+            [IO.File]::WriteAllBytes($file, (Bytes 5000))
+            $streams = [ordered]@{
+                'U+0005 and SummaryInformation' = "$([char]5)SummaryInformation"
+                'U+0005 and DocumentSummaryInformation' = "$([char]5)DocumentSummaryInformation"
+                'a less-than sign' = 'a<b'
+                'a quote, a bar, a question mark and an asterisk' = 'c"d|e?f*g>'
+                'a trailing space' = 'trailing '
+                'a trailing dot' = 'dot.'
+            }
+            $written = 0
+            foreach ($what in $streams.Keys) {
+                # The last one past a cluster of any size, not ending on one.
+                $content = if (++$written -eq $streams.Count) { Bytes 150001 } else { Bytes (300 + $written) }
+                [N2RLabForms]::WriteStream("${file}:$($streams[$what])", $content)
+                $back = [N2RLabForms]::ReadStream("${file}:$($streams[$what])")
+                if ([Convert]::ToBase64String($back) -cne [Convert]::ToBase64String($content)) { throw "the stream with $what in its name did not read back" }
+            }
+            $made[$feature] = "a file with $($streams.Count) named streams: $(@($streams.Keys) -join '; ')"
+        }
+        'compressed-sparse' {
+            # Files that are compressed and marked sparse: NTFS gives their
+            # data both marks (0x8001) and leaves out the compression units
+            # (sixteen clusters) that hold nothing.
+            Use-StoredForms
+            $null = New-Item -ItemType Directory -Path $dir -Force
+            $text = [Text.Encoding]::ASCII.GetBytes(('compressible text ' * 8000))
+            $both = {
+                param([string]$path)
+                [IO.File]::WriteAllBytes($path, [byte[]]@())
+                [N2RLabForms]::Compress($path); [N2RLabForms]::MakeSparse($path)
+            }
+            $checked = {
+                param([string]$path)
+                $attributes = (Get-Item -LiteralPath $path).Attributes
+                if (-not ($attributes -band [IO.FileAttributes]::Compressed) -or -not ($attributes -band [IO.FileAttributes]::SparseFile)) { throw "$path is not both compressed and sparse: $attributes" }
+            }
+            # Text, a hole, bytes that do not compress, a hole of 32 MiB, and
+            # an end inside a unit.
+            $path = "$dir\holes.bin"; & $both $path
+            $file = [IO.File]::Open($path, 'Open', 'Write')
+            try {
+                $file.Write($text, 0, $text.Length)
+                $file.Position = 1MB; $noise = Bytes 200000; $file.Write($noise, 0, $noise.Length)
+                $file.Position = 32MB + 4096; $file.Write($text, 0, 100001)
+                $file.Flush($true)
+            } finally { $file.Dispose() }
+            & $checked $path
+            Assert-StoredForm $path '80:8001' 'compressed and sparse data'
+            $ranges = @((Run 'fsutil.exe' @('sparse', 'queryrange', $path)) -split "`r?`n" | Where-Object { $_ -match 'Offset' })
+            if ($ranges.Count -ne 3) { throw "$path has $($ranges.Count) allocated ranges, expected 3: $($ranges -join '; ')" }
+            # One whose bytes are in its MFT record.
+            $path = "$dir\small.txt"; & $both $path
+            $file = [IO.File]::Open($path, 'Open', 'Write'); try { $file.Write($text, 0, 200); $file.Flush($true) } finally { $file.Dispose() }
+            & $checked $path
+            Assert-StoredForm $path '80:8001' 'compressed and sparse data'
+            # And an empty one.
+            $path = "$dir\empty.txt"; & $both $path
+            & $checked $path
+            Assert-StoredForm $path '80:8001 in the record' 'compressed and sparse data in its record'
+            # The same marked sparse only (#575).
+            $path = "$dir\small-sparse.txt"; [IO.File]::WriteAllBytes($path, [byte[]]@()); [N2RLabForms]::MakeSparse($path)
+            $file = [IO.File]::Open($path, 'Open', 'Write'); try { $file.Write($text, 0, 200); $file.Flush($true) } finally { $file.Dispose() }
+            Assert-StoredForm $path '80:8000 in the record' 'sparse data in its record'
+            # An empty one, and a small named stream that has the mark.
+            $path = "$dir\empty-sparse.txt"; [IO.File]::WriteAllBytes($path, [byte[]]@()); [N2RLabForms]::MakeSparse($path)
+            Assert-StoredForm $path '80:8000 in the record' 'sparse data in its record'
+            $path = "$dir\sparse-stream.txt"; [IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3))
+            [N2RLabForms]::WriteStream("${path}:marked", [byte[]]@()); [N2RLabForms]::MakeSparse("${path}:marked")
+            [N2RLabForms]::FillStream("${path}:marked", (Bytes 60))
+            Assert-StoredForm $path '80:8000 in the record' 'a sparse named stream in its record'
+            # One in more runs than an MFT record holds: an island in every
+            # second unit, so its data is described in several records.
+            $path = "$dir\islands.bin"; & $both $path
+            $island = Bytes 700; $islands = 2000
+            $file = [IO.File]::Open($path, 'Open', 'Write')
+            try {
+                for ($i = 0; $i -lt $islands; $i++) { $file.Position = [long]$i * 131072; $file.Write($island, 0, $island.Length) }
+                $file.Flush($true)
+            } finally { $file.Dispose() }
+            & $checked $path
+            Assert-StoredForm $path '20:0' 'attribute list'
+            # The second mark on a file that has its attribute list already:
+            # NTFS changes the first segment of the data only, and the others
+            # keep the mark they were written with (#560). Few enough islands
+            # that the list stays in the base record, to be read here.
+            foreach ($order in @(
+                @{ file = 'sparse-later.bin'; first = 'Compress'; then = 'MakeSparse'; kept = '80:1' }
+                @{ file = 'compressed-later.bin'; first = 'MakeSparse'; then = 'Compress'; kept = '80:8000' })) {
+                $path = "$dir\$($order.file)"; [IO.File]::WriteAllBytes($path, [byte[]]@())
+                [N2RLabForms]::($order.first)($path)
+                $file = [IO.File]::Open($path, 'Open', 'Write')
+                try {
+                    for ($i = 0; $i -lt 700; $i++) { $file.Position = [long]$i * 131072; $file.Write($island, 0, $island.Length) }
+                    $file.Flush($true)
+                } finally { $file.Dispose() }
+                Assert-StoredForm $path '20:0' 'attribute list before its second mark'
+                [N2RLabForms]::($order.then)($path)
+                & $checked $path
+                $found = [N2RLabForms]::AllRecords("\\.\$drive", $path)
+                foreach ($form in '80:8001', $order.kept) {
+                    if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
+                }
+            }
+            # Files that lost a mark when they had an attribute list. Their
+            # later segments keep it, and the first says what the file is
+            # now: plain, sparse, or compressed (#574).
+            foreach ($order in @(
+                @{ file = 'expanded.bin'; before = @('Compress'); after = @('Expand'); now = '80:0'; kept = '80:1' }
+                @{ file = 'expanded-then-sparse.bin'; before = @('Compress'); after = @('Expand', 'MakeSparse'); now = '80:8000'; kept = '80:1' }
+                @{ file = 'expanded-with-holes.bin'; before = @('Compress', 'MakeSparse'); after = @('Expand'); now = '80:8000'; kept = '80:8001' }
+                @{ file = 'compressed-not-sparse.bin'; before = @('MakeSparse'); after = @('Compress', 'RemoveSparse'); now = '80:1'; kept = '80:8000' }
+                @{ file = 'filled.bin'; before = @('MakeSparse'); after = @('RemoveSparse'); now = '80:0'; kept = '80:8000' })) {
+                $path = "$dir\$($order.file)"; [IO.File]::WriteAllBytes($path, [byte[]]@())
+                foreach ($step in $order.before) { [N2RLabForms]::$step($path) }
+                $file = [IO.File]::Open($path, 'Open', 'Write')
+                try {
+                    for ($i = 0; $i -lt 400; $i++) { $file.Position = [long]$i * 131072; $file.Write($island, 0, $island.Length) }
+                    $file.Flush($true)
+                } finally { $file.Dispose() }
+                Assert-StoredForm $path '20:0' 'attribute list before its marks change'
+                foreach ($step in $order.after) { [N2RLabForms]::$step($path) }
+                $attributes = [int](Get-Item -LiteralPath $path).Attributes -band 0xA00
+                $expected = @{ '80:0' = 0; '80:1' = 0x800; '80:8000' = 0x200 }[$order.now]
+                if ($attributes -ne $expected) { throw "$path has the compressed and sparse attributes 0x$($attributes.ToString('x')), expected 0x$($expected.ToString('x'))" }
+                $found = [N2RLabForms]::AllRecords("\\.\$drive", $path)
+                foreach ($form in $order.now, $order.kept) {
+                    if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
+                }
+            }
+            $made[$feature] = "six compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, an empty one, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list; and five of 400 islands that lost a mark then: two expanded, one expanded with its holes, one compressed and no longer sparse, one no longer sparse; and, marked sparse only, one of 200 bytes, an empty one and a named stream of 60 bytes"
+        }
+        'compressed-folder-list' {
+            # A compressed folder (new files in it are compressed) whose
+            # attributes do not fit one MFT record: NTFS keeps the folder's
+            # compression mark on its index root, and may move that to
+            # another record. Named streams with long names fill the record.
+            Use-StoredForms
+            $folder = "$dir\compressed folder"
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            [N2RLabForms]::Compress($folder)
+            [IO.File]::WriteAllBytes("$folder\inherits.txt", [Text.Encoding]::ASCII.GetBytes(('compressible text ' * 8000)))
+            foreach ($i in 1..7) { [N2RLabForms]::WriteStream("\\?\${folder}:a stream with a name of some length $i", (Bytes 60)) }
+            if (-not ((Get-Item -LiteralPath $folder).Attributes -band [IO.FileAttributes]::Compressed)) { throw "$folder is not compressed" }
+            Assert-StoredForm $folder '20:0' 'attribute list'
+            $made[$feature] = "a compressed folder with seven named streams and an attribute list (its base MFT record: $([N2RLabForms]::BaseRecord("\\.\$drive", $folder) -join ', '))"
         }
         'lonesurrogates' {
             # Names that are not valid UTF-16: half of a surrogate pair by

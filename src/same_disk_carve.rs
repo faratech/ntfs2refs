@@ -130,6 +130,9 @@ pub(crate) struct LeftBehind {
     /// until then no run is staged on any disk. That run's restart would be
     /// written into this record, and the partition kept for good.
     pub unstarted: bool,
+    /// Its volume, which no other run works on: Windows removes it when the
+    /// earlier run has ended, whatever else is there. Empty: not made yet.
+    pub volume: String,
 }
 
 pub(crate) fn left_behind() -> Result<Option<LeftBehind>> {
@@ -145,6 +148,7 @@ pub(crate) fn left_behind() -> Result<Option<LeftBehind>> {
     Ok(Some(LeftBehind {
         said: what_is_left(&record, &path, in_the_way.as_ref()),
         unstarted: record.unarmed,
+        volume: record.working_volume,
     }))
 }
 

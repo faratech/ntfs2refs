@@ -1119,7 +1119,10 @@ mod windows {
         // too many there, which says nothing of whose it is (#578).
         let left_behind = crate::same_disk_carve::left_behind()?;
         if let Some(left) = &left_behind
-            && (args.scratch_directory.is_none() || left.unstarted)
+            && (left.unstarted
+                || args.scratch_directory.as_deref().is_none_or(|storage| {
+                    crate::running_windows::is_on_volume(inventory, storage, &left.volume)
+                }))
         {
             anyhow::bail!("{} Nothing was changed.", left.said);
         }

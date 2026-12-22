@@ -1073,7 +1073,8 @@ confirmation. A diagnosis requires existing working storage.
 - If the recovery environment stops with a message that Windows is not
   started, it prints the commands that start Windows without a conversion.
   The first one makes the volume writable again. It refuses where a
-  conversion had begun: restart into the environment, which recovers it.
+  conversion had begun, or where it cannot tell: restart into the
+  environment, which recovers it.
 - If the power fails in the moment between the making of that partition and
   the record of it, nothing tells it from one you made. It is kept, and the
   message says which partition to delete if it is not yours.

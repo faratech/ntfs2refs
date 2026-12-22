@@ -192,6 +192,18 @@ impl OwnBoot {
                 .all(|entry| !everything.contains(&entry.to_ascii_lowercase()))
     }
 
+    /// Whether the boot manager still starts the run. Where it does not say,
+    /// it is taken to.
+    fn starts_next(&self) -> bool {
+        tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])
+            .map_or(true, |manager| self.is_default(&manager))
+    }
+
+    fn is_default(&self, manager: &str) -> bool {
+        bcd_value(manager, "default")
+            .is_none_or(|default| default.eq_ignore_ascii_case(&self.loader))
+    }
+
     /// Puts Windows' boot store back; the first error, if any.
     fn restore(&self) -> Result<()> {
         let mut first = None;
@@ -1474,6 +1486,19 @@ fn partition_of<'a>(
         })
 }
 
+/// Whether `path` lies on the volume with the GUID path `volume`.
+pub(crate) fn is_on_volume(
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    path: &Path,
+    volume: &str,
+) -> bool {
+    partition_of(inventory, path).is_some_and(|part| {
+        part.volume_guid_paths
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(volume))
+    })
+}
+
 /// The FAT32 volumes with a drive letter on the disk that holds `storage`:
 /// where there is one, it is the run's boot partition without being named.
 pub(crate) fn boot_partitions_beside(
@@ -1581,11 +1606,11 @@ fn confirmed_end(code: u8) -> bool {
 }
 
 /// What the script does after a session. A boot order that could not be put
-/// back is tried once more by the script itself. A start that had only that
-/// left to do, and could not, would come back here again and again: it waits
-/// for a person.
-fn session_exit(code: u8, restored: bool, only_the_order_was_left: bool) -> u8 {
-    match (restored, only_the_order_was_left) {
+/// back is tried once more by the script itself. `comes_back`: a start that
+/// had only that left to do could not, and the next one is this environment
+/// once more, without end. It waits for a person.
+fn session_exit(code: u8, restored: bool, comes_back: bool) -> u8 {
+    match (restored, comes_back) {
         (true, _) => code,
         (false, true) => NEEDS_ATTENTION,
         (false, false) => code.max(1),
@@ -2859,8 +2884,8 @@ fn finished_volume_writable(number: u32, offset: u64) -> Result<()> {
 }
 
 /// For a person who leaves the recovery environment without a conversion:
-/// what `guard_session` did is taken back (#586). Refused where a recovery
-/// command says that the volume may be half converted.
+/// what `guard_session` did is taken back (#586). Refused where the volume
+/// may be half converted: a recovery command is there, or it cannot be told.
 pub fn writable_session(session_path: &Path) -> Result<u8> {
     let session_bytes =
         fs::read(session_path).with_context(|| format!("reading {}", session_path.display()))?;
@@ -2869,18 +2894,22 @@ pub fn writable_session(session_path: &Path) -> Result<u8> {
     let (Some(_), Some(offset)) = (&session.same_disk, session.windows_partition_offset) else {
         return Ok(0);
     };
-    match find_staging(&session, &session_bytes) {
-        Ok(directory) => ensure!(
-            pending_command(&directory)?.is_none(),
-            "the conversion had begun: {} says how to recover it. Restart into this environment, which does that. The volume stays read-only",
-            directory.join(RECOVER_FILE).display()
-        ),
-        Err(error) => println!(
-            "ntfs2refs: the run's folder cannot be read ({error:#}), so this goes by your word that no conversion was started."
-        ),
-    }
     let number = n2r_win32::same_disk::disk_by_guid(&session.scratch_disk_id)
         .context("finding the disk of the volume")?;
+    // Only the run's folder says whether a conversion had begun. The disk
+    // may still be offline: it comes online with the volume read-only.
+    let directory = find_staging(&session, &session_bytes)
+        .or_else(|_| {
+            n2r_win32::same_disk::read_only_before_online(number, offset)?;
+            online_disk(&session.scratch_disk_id)?;
+            find_staging(&session, &session_bytes)
+        })
+        .context("the volume stays read-only: whether its conversion had begun cannot be told without the run's folder. Restart into this environment to try again")?;
+    ensure!(
+        pending_command(&directory)?.is_none(),
+        "the volume stays read-only: its conversion had begun. {} says how to recover it, and this environment does that when it starts again",
+        directory.join(RECOVER_FILE).display()
+    );
     finished_volume_writable(number, offset)?;
     println!("ntfs2refs: the volume is writable again.");
     Ok(0)
@@ -3128,7 +3157,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         }
     }
     // Windows' boot store as it was, where the run's entries are in it.
-    let restored_ok = if let Some(own) = &session.own_boot {
+    let (restored_ok, comes_back) = if let Some(own) = &session.own_boot {
         let restored = own.restore();
         note(match &restored {
             Ok(()) => "Windows' boot manager starts Windows by default again.".to_owned(),
@@ -3137,7 +3166,7 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
                 own.put_back_lines().join("; ")
             ),
         });
-        restored.is_ok()
+        (restored.is_ok(), restored.is_err() && own.starts_next())
     } else {
         // The firmware's boot order as it was: Windows' own entry first again.
         let restored = remove_firmware_entry(&session.firmware_entry);
@@ -3147,10 +3176,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
                 "The firmware's boot order could not be put back ({error:#}). Choose Windows in the firmware's boot menu, or disconnect the boot partition."
             ),
         });
-        restored.is_ok()
+        // An error says that the run's entry is still in the order.
+        (restored.is_ok(), restored.is_err())
     };
     let _ = save_report(&directory, &report.borrow());
-    Ok(session_exit(code, restored_ok, finishing))
+    Ok(session_exit(code, restored_ok, finishing && comes_back))
 }
 
 fn dism_discard_unmount_args(mount_dir: &Path) -> [String; 3] {
@@ -3556,11 +3586,22 @@ pub(crate) mod tests {
         let paths = |guid: &str| vec![format!(r"\\?\Volume{{{guid}}}\")];
         inventory.disks[0].partitions[0].volume_guid_paths = paths("a");
         inventory.disks[0].partitions[3].volume_guid_paths = paths("b");
+        inventory.disks[0].partitions[4].volume_guid_paths = paths("c");
         assert_eq!(
             volume_at(&inventory, 2, 4 << 30).as_deref(),
             Some(r"\\?\Volume{b}")
         );
         assert_eq!(volume_at(&inventory, 2, 3 << 30), None);
+        let on = |path: &str, guid: &str| {
+            is_on_volume(
+                &inventory,
+                Path::new(path),
+                &format!(r"\\?\Volume{{{guid}}}\"),
+            )
+        };
+        assert!(on(r"E:\runs", "C"));
+        assert!(!on(r"E:\runs", "a"));
+        assert!(!on(r"X:\runs", "c"));
         assert_eq!(volume_at(&inventory, 1, 4 << 30), None);
     }
 
@@ -3892,6 +3933,13 @@ timeout                 10
         let no_wait = manager.replace("timeout                 10", "timeout                 0");
         assert!(!own.is_put_back(&no_wait, manager));
         assert!(!own.is_put_back("", ""));
+        // What the machine starts next, whatever else is still there. Where
+        // the store does not say, it is taken to be the run.
+        assert!(!own.is_default(&no_wait));
+        assert!(
+            own.is_default(&manager.replace("{9CCC4005-fc73-11ef-b167-645d86f72929}", &own.loader))
+        );
+        assert!(own.is_default(""));
         let none = OwnBoot {
             previous_timeout: None,
             ..own

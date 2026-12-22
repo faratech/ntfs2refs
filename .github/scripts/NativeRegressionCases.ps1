@@ -23,6 +23,7 @@ $NativeRegressionCases = [ordered]@{
     'tails-64k' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 65536 }; Outcome = 'converted' }
     'tails-4k-limited' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 4096; MemoryLimitMiB = 4096; WriteTailsSingly = $true }; Outcome = 'converted' }
     'tails-64k-limited' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 65536; MemoryLimitMiB = 4096; WriteTailsSingly = $true }; Outcome = 'converted' }
+    'stored-forms' = @{ Soak = @{ Scenario = 'stored-forms'; TargetClusterBytes = 4096 }; NtfsClusterBytes = 4096; Outcome = 'converted' }
 }
 
 function Assert-NativeRegressionVerdict([string]$Case, $Row) {

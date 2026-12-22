@@ -27,6 +27,11 @@ worktree of its own, for a machine without the hosted runners.
 | `workflows/soak.yml` | every night at 03:17 UTC, by hand | real conversions on the runners, round after round (below) |
 | `workflows/release.yml` | dispatch from main for an existing version tag | builds, signs, qualifies, packages and optionally publishes, for x64 and for ARM64, each qualified on its own executables on a runner of its own architecture |
 
+CI also runs cases 5 to 8 of the lab's `Test-VhdxConversion.ps1` on both
+architectures (`scripts/Invoke-VhdxCases.ps1`): MBR images and an attached MBR
+disk with an extended partition, an output withheld for a difference, and a
+temporary child that cannot be deleted. They make their own images.
+
 Clippy uses the repository's lint severities: warnings stay visible, an
 error fails the job. It is not a zero-warning gate.
 
@@ -82,6 +87,14 @@ and checks that `--diagnose` leaves the working image attached before
 `--list` releases it. `abandoned-partition` does the same one step earlier,
 when the working partition has no file system yet. The original NTFS
 listing must match exactly in both.
+
+`stored-forms` converts the forms of files that the seeded content lacks,
+made by the lab's `Add-VolumeFeatures.ps1`: names in many scripts and names
+Win32 refuses, stream names, compressed and sparse data with and without
+attribute lists, WSL's files and, on ARM64, files `compact /exe` compressed
+(the hosted Windows Server image does not take that on the test volume).
+`--check` must refuse none of them, and the WOF files are made plain with the
+agreement to the list it prints.
 
 The runner reads the Windows System log twice, two seconds apart, because
 a warning can reach the log after the disk has gone. It keeps the original

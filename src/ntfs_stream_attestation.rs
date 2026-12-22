@@ -391,7 +391,7 @@ fn check_file_inner(
             r.code == layout::GET_RETRIEVAL && r.input == [0; 8],
             "unexpected retrieval input"
         );
-        let compressed = if s.flags == 1 {
+        let compressed = if crate::ntfs_compression::is_lznt1(s.flags) {
             let mut attributes = file
                 .attributes
                 .iter()

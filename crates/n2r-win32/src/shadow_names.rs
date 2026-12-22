@@ -9,8 +9,11 @@
 //! for Linux, a source tree unpacked there). Every path the converter opens
 //! begins with `\\?\`, which passes a name to the file system as it is.
 //! Refused are what neither file system takes in a name: nothing, more than
-//! 255 units, a control character, one of `< > : " / \ | ? *`, and the two
-//! names that mean a directory itself and its parent.
+//! 255 units, a control character below a space (U+0000 to U+001F), one of
+//! `< > : " / \ | ? *`, and the two names that mean a directory itself and
+//! its parent. DEL and the C1 controls (U+007F to U+009F) are ordinary
+//! characters to both ([MS-FSCC] 2.1.5.2; seen on Windows 11 build 26300),
+//! which text in an old code page unpacked as Latin-1 leaves in names.
 pub fn valid_unicode_component(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -18,7 +21,12 @@ pub fn valid_unicode_component(name: &str) -> bool {
         && name.encode_utf16().count() <= 255
         && name
             .chars()
-            .all(|character| !character.is_control() && !"<>:\"/\\|?*".contains(character))
+            .all(|character| !refused_control(character) && !"<>:\"/\\|?*".contains(character))
+}
+
+/// A control character that neither file system takes in a file's name.
+fn refused_control(character: char) -> bool {
+    character < ' '
 }
 
 /// Why a name is not carried over, for a refusal that names the file.
@@ -29,7 +37,7 @@ pub fn component_refusal(name: &str) -> &'static str {
         "a name that means a directory itself or its parent"
     } else if name.encode_utf16().count() > 255 {
         "a name longer than 255 characters"
-    } else if name.chars().any(char::is_control) {
+    } else if name.chars().any(refused_control) {
         "a control character in the name"
     } else {
         "a character in the name that neither file system takes (one of < > : \" / \\ | ? *)"
@@ -59,6 +67,12 @@ mod tests {
             "\u{6587}\u{4ef6}",
             "\u{1f389}",
             "report-\u{202e}txt.exe",
+            // DEL and the C1 controls, the first and the last of them.
+            "del-\u{7f}",
+            "\u{80}",
+            "r\u{81}sum\u{82}.txt",
+            "next-line-\u{85}",
+            "\u{9f}",
         ] {
             assert!(valid_unicode_component(name), "{name:?}");
         }
@@ -72,6 +86,8 @@ mod tests {
             ("a:b", "neither file system"),
             ("tab\there", "control"),
             ("nul\0", "control"),
+            ("\u{1}", "control"),
+            ("last-\u{1f}", "control"),
         ] {
             assert!(!valid_unicode_component(name), "{name:?}");
             assert!(component_refusal(name).contains(why), "{name:?}");

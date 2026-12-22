@@ -65,6 +65,19 @@ if ($neverMade.action -ne 'wait' -or $neverMadeAgain.action -ne 'ready' -or
     $long.action -ne 'confirm' -or $confirmed.action -ne 'ready' -or $failed.action -ne 'timeout') {
     throw 'Hosted baseline requires two consistent initialized inventories, including slow captures'
 }
+# A storage service that runs writes the file sooner or later, so no baseline
+# without it before 150 seconds. The file came 61 seconds after the first
+# mount in run 50992222016, 11 seconds after a baseline without it (#576).
+$late = @(foreach ($at in @(20, 20, 1), @(43, 18, 2), @(50, 25, 2), @(84, 59, 2), @(85, 60, 2), @(151, 60, 3)) {
+    (Get-SoakBaselineState @($svi) $false $at[0] $at[1] $at[2] $false $null $false $true).action
+})
+$arrived = Get-SoakBaselineState @($svi,$fullWp) $false 62 37 2 $false $null $false $true
+$arrivedAgain = Get-SoakBaselineState @($svi,$fullWp) $false 64 39 2 $true $arrived.current $false $true
+$none = Get-SoakBaselineState @($svi) $false 153 62 3 $false $neverMade.current $true $true
+if (($late -join ' ') -cne 'remount wait wait wait remount confirm' -or $arrived.action -ne 'wait' -or
+    $arrivedAgain.action -ne 'ready' -or $none.action -ne 'ready') {
+    throw "A running storage service was not waited for: $($late -join ' '), $($arrived.action), $($arrivedAgain.action), $($none.action)"
+}
 
 foreach ($duration in 165, 254) {
     $absent = @($svi, $database)
@@ -646,11 +659,13 @@ try {
             $row.dedup_content[$phase] = @(foreach ($i in 1..4) { @{ path = "\feature-dedup\dedup-$i.bin"; sha256 = $seedDigest } })
         }
     }
-    $wofAlgorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3 }
+    $wofAlgorithms = [ordered]@{ xpress4k = 0; lzx = 1; xpress8k = 2; xpress16k = 3; downloaded = 0 }
     foreach ($row in $cases | Where-Object case_id -in 'wof-plain', 'wof-report-resume', 'wof-report-rollback') {
         $row.wof_content = @{
             source = @(foreach ($name in $wofAlgorithms.Keys) {
-                @{ path = "\feature-wof\wof-$name.bin"; wof_algorithm = $wofAlgorithms[$name]; bytes = 721234; sha256 = '9' * 64 }
+                $file = @{ path = "\feature-wof\wof-$name.bin"; wof_algorithm = $wofAlgorithms[$name]; bytes = 721234; sha256 = '9' * 64 }
+                if ($name -eq 'downloaded') { $file.streams = @(@{ name = ':Zone.Identifier:$DATA'; bytes = 28; sha256 = '8' * 64 }) }
+                $file
             })
         }
         $row.wof_content.returned_volume = @(foreach ($file in $row.wof_content.source) {
@@ -724,6 +739,12 @@ try {
     Save-Json $lab $labPath
     Invoke-Gate 'wof-rollback-returned-a-different-algorithm' 'Incomplete WOF algorithm or content evidence for Hyper-V case wof-report-rollback'
     $wofRollback.wof_content.returned_volume[0].wof_algorithm = 0
+    $wofPlain = $cases | Where-Object case_id -CEQ 'wof-plain'
+    $zone = $wofPlain.wof_content.returned_volume[4].streams
+    $wofPlain.wof_content.returned_volume[4].streams = @()
+    Save-Json $lab $labPath
+    Invoke-Gate 'wof-downloaded-file-lost-its-zone' 'Incomplete Zone.Identifier evidence for Hyper-V case wof-plain'
+    $wofPlain.wof_content.returned_volume[4].streams = $zone
     Save-Json $lab $labPath
     foreach ($test in @(
         @('resume', 'hold_at', '', 'Invalid interruption evidence'),

@@ -654,8 +654,10 @@ function Guard($state,[long]$bytes){
  # provider. Preserve that raw observation; these siblings are never resized.
  # The actual source partition and physical disk must be positively writable.
  # Of an MBR disk the extended partitions are not counted, as in the request.
+ # Windows gives null for whether one of those is offline: it is no volume.
  $counted=@($state.parts|Where-Object{!$mbr-or$_.mbr_type-notin@(0,5,15,133)})
- if($counted.Count-ne[int]$request.partitions-or@($state.parts|Where-Object{$_.is_boot-ne$false-or$_.is_system-ne$false-or$_.is_offline-ne$false}).Count){throw 'Source sibling or critical partition roles changed'}
+ $online={$_.is_offline-eq$false-or($mbr-and$null-eq$_.is_offline-and$_.number-eq0-and$_.mbr_type-in@(5,15,133))}
+ if($counted.Count-ne[int]$request.partitions-or@($state.parts|Where-Object{$_.is_boot-ne$false-or$_.is_system-ne$false-or!(&$online)}).Count){throw 'Source sibling or critical partition roles changed'}
  $selected=@($state.parts|Where-Object{$_.number-eq$s.identity.partition_number})
  if($selected.Count-ne1-or$selected[0].is_readonly-ne$false){throw 'Selected NTFS partition is not positively writable'}
  if(($mbr-and$p.mbr_type-ne7)-or(!$mbr-and[guid]$p.guid-ne[guid]$s.identity.partition_guid)-or$p.offset-ne$s.identity.partition_offset-or$p.size-ne$bytes-or$p.filesystem-cne'NTFS'-or$p.health-cne'Healthy'-or$p.paths-notcontains$request.volume_guid_path){throw 'Healthy mounted source NTFS binding changed'}
@@ -1321,7 +1323,9 @@ mod tests {
                     None => format!("Guid=$null;GptType=$null;MbrType=[uint16]{kind};IsActive=$false"),
                 };
                 let paths = if *number == 1 { format!("'V:\\','{VOLUME}'") } else { String::new() };
-                format!("[pscustomobject]@{{DiskNumber={DISK};PartitionNumber=[uint32]{number};Offset=[uint64]{offset};Size=[uint64]{length};IsBoot=$false;IsSystem=$false;IsReadOnly=$false;IsOffline=$false;IsHidden=$false;NoDefaultDriveLetter=$false;AccessPaths=@({paths});{identity}}}")
+                // An extended partition has none of the marks of a volume.
+                let mark = if *number == 0 { "$null" } else { "$false" };
+                format!("[pscustomobject]@{{DiskNumber={DISK};PartitionNumber=[uint32]{number};Offset=[uint64]{offset};Size=[uint64]{length};IsBoot=$false;IsSystem=$false;IsReadOnly={mark};IsOffline={mark};IsHidden={mark};NoDefaultDriveLetter={mark};AccessPaths=@({paths});{identity}}}")
             })
             .collect();
         format!(
@@ -1441,6 +1445,16 @@ function Resize-Partition{[CmdletBinding(SupportsShouldProcess)]param($DiskNumbe
                 "Source sibling",
             ),
             ("$global:parts[4].IsSystem=$true", "Source sibling"),
+            // Only an extended partition may leave it open.
+            ("$global:parts[4].IsOffline=$null", "Source sibling"),
+            (
+                "@($global:parts|Where-Object PartitionNumber -eq 0)[0].IsOffline=$true",
+                "Source sibling",
+            ),
+            (
+                "@($global:parts|Where-Object PartitionNumber -eq 0)[0].IsSystem=$true",
+                "Source sibling",
+            ),
         ];
         let after = [
             "$global:resized={$global:parts[4].Size-=512}",

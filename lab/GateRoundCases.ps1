@@ -154,6 +154,10 @@ $dataCases = @(
     # not carried over, each object recorded in the ledger.
     'svi-deep|-Content minimal -Features svi-deep -Check'
     'names|-Content minimal -Features names -Check'
+    # Stream names Win32 does not take in a file's name (#554), files that
+    # are compressed and sparse (#560), and a compressed folder with an
+    # attribute list (#556). NTFS compresses on clusters of 4 KiB or less.
+    'stored-forms|-Content minimal -Features streamnames,compressed-sparse,compressed-folder-list -ClusterBytes 4096 -Check'
     # MBR disks: the volume alone on one, the working directory on one, both
     # with a run interrupted half way through the writes and resumed; and a
     # volume that shares an MBR disk, which converts with the volume beside

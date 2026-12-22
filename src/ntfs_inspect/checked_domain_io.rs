@@ -785,8 +785,8 @@ pub(super) fn checked_data_attribute_domain<R: Read + Seek>(
         .context("requested DATA stream absent")?;
     let expected = unnamed_inventory_data(file, name)?;
     let geometry = &source.header().geometry;
-    let compressed =
-        stream.flags == 1 && crate::ntfs_compression::supported(expected, geometry).is_ok();
+    let compressed = crate::ntfs_compression::is_lznt1(stream.flags)
+        && crate::ntfs_compression::supported(expected, geometry).is_ok();
     let evidence = match stream.logical_hash_status {
         LogicalHashStatus::Complete => stream
             .logical_sha256
@@ -835,12 +835,7 @@ pub(super) fn checked_data_attribute_domain<R: Read + Seek>(
             && data.report == *expected
             && ((data.report.flags == 0 && data.report.compression_unit == 0)
                 || (allow_sparse
-                    && data.report.flags == 0x8000
-                    && !data.report.resident
-                    && super::sparse_unit_supported(
-                        data.report.compression_unit,
-                        geometry.cluster_size,
-                    ))
+                    && super::sparse_data_supported(&data.report, geometry.cluster_size))
                 || (compressed
                     && crate::ntfs_compression::supported(&data.report, geometry).is_ok()))
             && data.report.logical_size == stream.logical_size,

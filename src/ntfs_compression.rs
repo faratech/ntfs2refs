@@ -5,6 +5,10 @@
 //! as ordinary ReFS payload. The reader materializes initialized logical bytes
 //! and returns zero for the NTFS uninitialized tail.
 //!
+//! A compressed stream may also be marked sparse. It is encoded the same way;
+//! a unit of it that holds no cluster is a hole, as it is in any compressed
+//! stream, and there the new stream has one too ([`allocated_units`]).
+//!
 //! Independently implemented from Microsoft's public MS-XCA 2.5 description:
 //! https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-xca/124d9696-a69c-409a-a055-2562fbe255f9
 //! https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-xca/cba0fa15-bd62-4eda-8838-8fc7ab406df1
@@ -27,6 +31,16 @@ const MAX_CLUSTER: u32 = 4096;
 /// An LZNT1 chunk decodes to 4096 bytes whatever the cluster size.
 const CHUNK: usize = 4096;
 
+/// Whether a stream's attribute flags say it is stored with LZNT1: the
+/// compression method alone (0x1), or marked sparse as well (0x8001), as
+/// `FSCTL_SET_SPARSE` leaves a compressed file whichever was asked first
+/// (Windows 11 26300; a small file keeps its bytes in its record with the
+/// same flags, and of a file in several records the first segment of the data
+/// has them, which gives the stream its form. #560).
+pub(crate) fn is_lznt1(flags: u16) -> bool {
+    matches!(flags, 1 | 0x8001)
+}
+
 fn unit_bytes(g: &NtfsGeometry) -> Result<u64> {
     ensure!(
         g.cluster_size.is_power_of_two() && (512..=MAX_CLUSTER).contains(&g.cluster_size),
@@ -40,7 +54,7 @@ fn unit_bytes(g: &NtfsGeometry) -> Result<u64> {
 /// any logical byte is accepted. This is not source-volume admission.
 pub fn supported(a: &AttributeInventory, g: &NtfsGeometry) -> Result<()> {
     ensure!(a.type_code == 0x80, "compression reader supports DATA only");
-    ensure!(a.flags == 1, "unsupported NTFS compression encoding");
+    ensure!(is_lznt1(a.flags), "unsupported NTFS compression encoding");
     let unit = unit_bytes(g)?;
     let cluster = u64::from(g.cluster_size);
     ensure!(a.lowest_vcn == 0, "LZNT1 mapping must start at VCN zero");
@@ -145,6 +159,53 @@ pub fn supported(a: &AttributeInventory, g: &NtfsGeometry) -> Result<()> {
     Ok(())
 }
 
+/// Whether none of these runs can be of an encoded unit. LZNT1 keeps a unit
+/// in fewer clusters than it has, with a hole behind them, and a unit it
+/// cannot make smaller as it is, in all of them; so data and a hole meet
+/// inside a unit only where one is encoded. On these clusters NTFS allocates
+/// and frees a sparse stream in whole units: also where a part of one is
+/// zeroed, and the last one of a plain file when it is marked sparse (Windows
+/// 11 26300). On larger clusters it compresses nothing, and a sparse stream's
+/// holes may begin at any cluster.
+pub(crate) fn no_unit_encoded(extents: &[Extent], cluster: u64) -> bool {
+    cluster > u64::from(MAX_CLUSTER)
+        || extents.windows(2).all(|pair| {
+            pair[0].physical_offset.is_some() == pair[1].physical_offset.is_some()
+                || pair[1]
+                    .logical_offset
+                    .is_multiple_of(UNIT_CLUSTERS * cluster)
+        })
+}
+
+/// The logical ranges `(start, end)` of the units of a checked compressed
+/// stream that hold a cluster, in order, those that touch joined: what the
+/// stream allocates. A unit without one is a hole; the clusters missing
+/// behind an encoded unit's are that unit's padding. (The same ranges
+/// Windows gives for `FSCTL_QUERY_ALLOCATED_RANGES`.) A resident stream's
+/// bytes are one range.
+pub(crate) fn allocated_units(a: &AttributeInventory, g: &NtfsGeometry) -> Result<Vec<(u64, u64)>> {
+    supported(a, g)?;
+    if a.resident {
+        return Ok((a.logical_size != 0)
+            .then_some((0, a.logical_size))
+            .into_iter()
+            .collect());
+    }
+    let unit = unit_bytes(g)?;
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for e in a.extents.iter().filter(|e| e.physical_offset.is_some()) {
+        let start = e.logical_offset / unit * unit;
+        let end = (e.logical_offset + e.length)
+            .checked_next_multiple_of(unit)
+            .context("compressed unit end overflow")?;
+        match ranges.last_mut() {
+            Some(last) if last.1 >= start => last.1 = last.1.max(end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    Ok(ranges)
+}
+
 /// Bounded random-access decoder. The run map is validated once, then a binary
 /// lookup locates each requested unit. Only one decoded unit is cached.
 #[derive(Debug)]
@@ -222,6 +283,36 @@ impl Reader {
                 .copy_from_slice(&self.decoded[within..within + length]);
             offset += length as u64;
         }
+        Ok(())
+    }
+
+    /// That the bytes `offset..end` lie in holes: no unit that any of them is
+    /// in holds a cluster, or they are past the initialized bytes. Clusters
+    /// missing behind an encoded unit's own are its padding, and no hole.
+    pub(crate) fn require_hole(&self, offset: u64, end: u64) -> Result<()> {
+        ensure!(
+            offset <= end && end <= self.logical_size,
+            "compressed hole {offset}..{end} exceeds the stream's {} bytes",
+            self.logical_size
+        );
+        let end = end.min(self.initialized_size);
+        if offset >= end {
+            return Ok(());
+        }
+        let first = offset / self.unit * self.unit;
+        let last = end
+            .checked_next_multiple_of(self.unit)
+            .context("compressed hole end overflow")?;
+        let run = self
+            .extents
+            .partition_point(|e| e.logical_offset + e.length <= first);
+        ensure!(
+            self.extents[run..]
+                .iter()
+                .take_while(|e| e.logical_offset < last)
+                .all(|e| e.physical_offset.is_none()),
+            "a compression unit in {offset}..{end} holds data of the source"
+        );
         Ok(())
     }
 
@@ -383,4 +474,50 @@ pub fn decode_lznt1(input: &[u8], output: &mut [u8]) -> Result<usize> {
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hole_that_begins_inside_a_unit_is_an_encoded_unit_s() {
+        // Runs as (clusters, whether they are data) from the first cluster on.
+        let runs = |cluster: u64, runs: &[(u64, bool)]| -> Vec<Extent> {
+            let mut at = 0;
+            runs.iter()
+                .map(|&(clusters, data)| {
+                    let extent = Extent {
+                        logical_offset: at * cluster,
+                        physical_offset: data.then_some((1000 + at) * cluster),
+                        length: clusters * cluster,
+                    };
+                    at += clusters;
+                    extent
+                })
+                .collect()
+        };
+        // Plain: data in runs of any length, holes of whole units, and an end
+        // anywhere.
+        for plain in [
+            &[(5, true), (11, true), (16, false), (3, true)][..],
+            &[(16, false), (37, true)],
+            &[(16, false), (7, false), (9, false), (16, true)],
+            &[(48, true), (5, false)],
+            &[],
+        ] {
+            assert!(no_unit_encoded(&runs(4096, plain), 4096), "{plain:?}");
+            assert!(no_unit_encoded(&runs(512, plain), 512), "{plain:?}");
+        }
+        // Encoded into 1 and into 15 clusters, and a hole before data.
+        for encoded in [
+            &[(1, true), (15, false), (16, true)][..],
+            &[(16, true), (15, true), (17, false)],
+            &[(20, false), (12, true)],
+        ] {
+            assert!(!no_unit_encoded(&runs(4096, encoded), 4096), "{encoded:?}");
+            // Nothing is compressed on these clusters.
+            assert!(no_unit_encoded(&runs(65536, encoded), 65536));
+        }
+    }
 }

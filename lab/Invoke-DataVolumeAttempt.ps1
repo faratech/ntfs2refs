@@ -84,7 +84,9 @@ param(
     # convert with -AcceptPlain; without it a run stops before it changes
     # anything), and efs, wof, casesensitive, snapshot, bitlocker (which are
     # refused). dirstream converts (named streams on directories). quota
-    # converts: the quotas are recorded, not carried over.
+    # converts: the quotas are recorded, not carried over. names, streamnames,
+    # compressed-sparse and compressed-folder-list convert (the last two need
+    # -ClusterBytes 4096 or less, on which NTFS compresses).
     # cloud and cloud-down: a sync root of lab-cloud-provider.exe with
     # placeholders fully present, partly present, not present and pinned;
     # with -AcceptPlain 'cloud' converts (its provider runs, and the run
@@ -3528,8 +3530,8 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
             $wofReturned = @(Get-Content -LiteralPath (Join-Path $records 'manifest-after.jsonl') -Encoding UTF8 |
                 Where-Object { $_ -match '"path":"\\\\feature-wof\\\\' })
             $verdict.wof_content = @{
-                source = @($wofListed | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256)
-                returned_volume = @($wofReturned | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256)
+                source = @($wofListed | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256, streams)
+                returned_volume = @($wofReturned | ConvertFrom-Json | Where-Object { !$_.directory } | Select-Object path, wof_algorithm, bytes, sha256, streams)
             }
         }
         $verdict.manifest = [ordered]@{ result = $listing; exact = (-not $converted); baseline = $compared.baseline; stage = $compared.stage; exit = $compared.exit; differences = $compared.differences; listed = $compared.listed; summary = $compared.summary }

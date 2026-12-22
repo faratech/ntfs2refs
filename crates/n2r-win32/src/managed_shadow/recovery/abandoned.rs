@@ -44,6 +44,77 @@ fn left_in_observation(disk: &DiskInventory) -> io::Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+enum Unformatted<'a> {
+    /// Anything else: left to [`working_partition`] and its refusals.
+    No,
+    /// The shadow's partition is there and Windows has not published its
+    /// volume yet.
+    NoVolume,
+    /// Its volume holds no file system Windows recognizes.
+    Volume(&'a PartitionInventory),
+}
+
+/// A run that ended between partitioning its working disk and the end of
+/// format.com (#536). Only that is recognized: the converter's own partition
+/// beside at most a reserved one, no file system, no label, no mount path,
+/// and the volume's only complaint that it is not formatted.
+fn unformatted<'a>(disk: &'a DiskInventory, inventory: &DriveInventory) -> Unformatted<'a> {
+    const ERROR_UNRECOGNIZED_VOLUME: i32 = 1005;
+    if disk.contains_running_windows != Some(false)
+        || disk.is_system == Some(true)
+        || disk.offline != Some(false)
+        || disk.read_only != Some(false)
+        || !disk.errors.is_empty()
+        || disk.partition_style.as_deref() != Some("GPT")
+    {
+        return Unformatted::No;
+    }
+    let mut target = None;
+    for part in &disk.partitions {
+        if part.partition_type_guid.as_deref() == Some(MSR) && part.volume_guid_paths.is_empty() {
+            continue;
+        }
+        if target.is_some()
+            || !is_unowned(disk, part)
+            || !is_shadow_partition(disk, part)
+            || part.filesystem.is_some()
+            || part.label.is_some()
+        {
+            return Unformatted::No;
+        }
+        target = Some(part);
+    }
+    let Some(part) = target else {
+        return Unformatted::No;
+    };
+    let mut volumes = inventory
+        .volumes
+        .iter()
+        .filter(|v| v.extents.iter().any(|e| e.disk_number == disk.disk_number));
+    match (part.volume_guid_paths.as_slice(), volumes.next()) {
+        ([], None) => Unformatted::NoVolume,
+        ([path], Some(volume))
+            if volumes.next().is_none()
+                && volume.volume_guid_path.eq_ignore_ascii_case(path)
+                && volume.mount_paths.is_empty()
+                && volume.filesystem.is_none()
+                && volume.label.is_none()
+                && volume.extents.len() == 1
+                && Some(volume.extents[0].offset_bytes) == part.offset_bytes
+                && Some(volume.extents[0].length_bytes) == part.size_bytes
+                && !volume.errors.is_empty()
+                && volume.errors.iter().all(|error| {
+                    error.os_error == Some(ERROR_UNRECOGNIZED_VOLUME)
+                        && !error.enumeration_incomplete
+                }) =>
+        {
+            Unformatted::Volume(part)
+        }
+        _ => Unformatted::No,
+    }
+}
+
 fn working_partition(disk: &DiskInventory) -> io::Result<Option<&PartitionInventory>> {
     if disk.contains_running_windows != Some(false) || disk.is_system == Some(true) {
         return Err(invalid("cannot exclude the Windows disk"));
@@ -186,6 +257,40 @@ fn exposes_volume(inventory: &DriveInventory, number: u32) -> bool {
         .any(|v| v.extents.iter().any(|e| e.disk_number == number))
 }
 
+/// The binding of a working partition without a file system, from its GPT
+/// identity and the provider's geometry. Its volume is found by the extents,
+/// as the run itself finds it before it formats it.
+fn bind_unformatted(
+    provider: &RecoveryHandle,
+    disk: &DiskInventory,
+    part: &PartitionInventory,
+) -> io::Result<GeneralDiskBinding> {
+    let size = query(provider, GET_VIRTUAL_DISK_INFO_SIZE)?;
+    let physical = query(provider, GET_VIRTUAL_DISK_INFO_VHD_PHYSICAL_SECTOR_SIZE)?;
+    let (Some(disk_guid), Some(partition_guid), Some(partition_bytes)) =
+        (&disk.disk_guid, &part.partition_guid, part.size_bytes)
+    else {
+        return Err(invalid("unformatted working partition has no GPT identity"));
+    };
+    let binding = GeneralDiskBinding {
+        layout_profile: Default::default(),
+        disk_number: disk.disk_number,
+        // Replaced by the volume whose extents are this partition.
+        volume_guid: partition_guid.clone(),
+        identity: PartitionIdentity {
+            disk_guid: disk_guid.clone(),
+            partition_guid: partition_guid.clone(),
+            partition_number: part.partition_number,
+            disk_bytes: layout::u64_at(&size, 8)?,
+            partition_offset: OFFSET,
+            partition_bytes,
+            logical_sector_bytes: layout::u32_at(&size, 28)?,
+            physical_sector_bytes: layout::u32_at(&physical, 8)?,
+        },
+    };
+    native::rediscover_general_volume(binding, &mut Vec::new())
+}
+
 /// Waits until Windows no longer has a volume on the frozen working disk.
 fn wait_until_closed(
     provider: &RecoveryHandle,
@@ -225,7 +330,7 @@ fn dismount(
     expected: Option<&GeneralDiskBinding>,
 ) -> io::Result<Option<GeneralDiskBinding>> {
     backing.observe()?;
-    let inventory = drive_inventory::inventory_drives_readonly()?;
+    let mut inventory = drive_inventory::inventory_drives_readonly()?;
     if let Some(pin) = expected
         && left_in_observation(working_disk_in(&inventory, number)?)?
     {
@@ -241,6 +346,47 @@ fn dismount(
             .map_err(|e| operation_error("freeze the shadow left online and read-only", e))?;
         wait_until_closed(provider, pin, number, &(pin.volume_path()? + "\\"))?;
         return Ok(Some(pin.clone()));
+    }
+    if expected.is_none() {
+        // Windows publishes the volume of a new partition by itself, whether
+        // or not the run that made it still exists.
+        let mut wait = native::PublicationWait::begin_for(STAGE_PUBLICATION_SECONDS);
+        while matches!(
+            unformatted(working_disk_in(&inventory, number)?, &inventory),
+            Unformatted::NoVolume
+        ) {
+            if !wait.pause() {
+                if provider.physical_number()? != number || inventory.volumes.is_empty() {
+                    return Err(invalid("working disk changed while its volume was awaited"));
+                }
+                // No volume, so nothing is mounted, as on a RAW disk.
+                return Ok(None);
+            }
+            inventory = drive_inventory::inventory_drives_readonly()?;
+        }
+        let disk = working_disk_in(&inventory, number)?;
+        if let Unformatted::Volume(part) = unformatted(disk, &inventory) {
+            let root = &part.volume_guid_paths[0];
+            let frozen = bind_unformatted(provider, disk, part).and_then(|binding| {
+                verify(provider, id, &binding)?;
+                backing.observe()?;
+                if provider.physical_number()? != number {
+                    return Err(invalid("working image changed disks before lock"));
+                }
+                native::GeneralFrozenPartition::isolate(binding.clone(), &mut Vec::new())?;
+                Ok(binding)
+            });
+            let binding = frozen.map_err(|e| {
+                operation_error(
+                    &format!(
+                        "freeze the unformatted working volume {root} (if format.com still runs on it, run `ntfs2refs --list` again when it has ended)"
+                    ),
+                    e,
+                )
+            })?;
+            wait_until_closed(provider, &binding, number, root)?;
+            return Ok(Some(binding));
+        }
     }
     let disk = working_disk_in(&inventory, number)?;
     let Some(part) = working_partition(disk)? else {
@@ -445,6 +591,113 @@ mod tests {
         // Neither bit: a mounted, writable volume needs the guarded dismount.
         assert_eq!(admitted(Protects::PinnedPreparation), [1, 2]);
         assert_eq!(admitted(Protects::ReadOnlyAttachment), [0, 1, 2]);
+    }
+
+    fn unformatted_disk() -> (DiskInventory, DriveInventory) {
+        let mut disk = working_disk();
+        disk.partitions[0].filesystem = None;
+        disk.partitions[0].label = None;
+        let volume = drive_inventory::VolumeInventory {
+            volume_guid_path: "test-volume".into(),
+            mount_paths: vec![],
+            filesystem: None,
+            label: None,
+            filesystem_read_only: None,
+            volume_serial: None,
+            contains_running_windows: Some(false),
+            extents: vec![drive_inventory::VolumeExtent {
+                disk_number: 4,
+                offset_bytes: OFFSET,
+                length_bytes: 2 << 30,
+            }],
+            errors: vec![drive_inventory::InventoryError {
+                scope: "test-volume".into(),
+                operation: "filesystem/label".into(),
+                os_error: Some(1005),
+                message: "unrecognized".into(),
+                enumeration_incomplete: false,
+            }],
+        };
+        let inventory = DriveInventory {
+            schema_version: 1,
+            disks: vec![],
+            volumes: vec![volume],
+            logical_drive_roots: vec![],
+            errors: vec![],
+            enumeration_complete: true,
+            source_authorized: false,
+            mutation_authorized: false,
+        };
+        (disk, inventory)
+    }
+
+    #[test]
+    fn a_working_partition_that_was_never_formatted_is_recognized() {
+        let (mut disk, mut inventory) = unformatted_disk();
+        assert!(matches!(
+            unformatted(&disk, &inventory),
+            Unformatted::Volume(part) if std::ptr::eq(part, &disk.partitions[0])
+        ));
+        // It has no file system to close through the ordinary route.
+        assert!(working_partition(&disk).is_err());
+        // The reserved partition beside it changes nothing.
+        let mut reserved = disk.partitions[0].clone();
+        reserved.partition_type_guid = Some(MSR.into());
+        reserved.volume_guid_paths.clear();
+        disk.partitions.insert(0, reserved);
+        assert!(matches!(
+            unformatted(&disk, &inventory),
+            Unformatted::Volume(part) if std::ptr::eq(part, &disk.partitions[1])
+        ));
+        inventory.volumes.clear();
+        disk.partitions[1].volume_guid_paths.clear();
+        assert!(matches!(
+            unformatted(&disk, &inventory),
+            Unformatted::NoVolume
+        ));
+    }
+
+    #[test]
+    fn nothing_else_is_taken_for_an_unformatted_working_partition() {
+        let changes: &[fn(&mut DiskInventory, &mut DriveInventory)] = &[
+            |d, _| d.contains_running_windows = None,
+            |d, _| d.is_system = Some(true),
+            |d, _| d.offline = None,
+            |d, _| d.read_only = Some(true),
+            |d, _| d.partition_style = Some("MBR".into()),
+            |d, _| d.size_bytes = Some(3 << 30),
+            |d, _| d.partitions[0].gpt_name = Some("data".into()),
+            |d, _| d.partitions[0].offset_bytes = Some(1 << 20),
+            |d, _| d.partitions[0].partition_type_guid = Some(MSR.into()),
+            |d, _| d.partitions[0].mount_paths.push("D:\\".into()),
+            |d, _| d.partitions[0].filesystem = Some("NTFS".into()),
+            |d, _| d.partitions[0].label = Some("user".into()),
+            |d, _| d.partitions.push(d.partitions[0].clone()),
+            |d, _| d.partitions[0].volume_guid_paths = vec!["another".into()],
+            |d, _| d.partitions[0].volume_guid_paths.clear(),
+            |_, i| i.volumes[0].errors.clear(),
+            |_, i| i.volumes[0].errors[0].os_error = Some(5),
+            |_, i| i.volumes[0].errors[0].os_error = None,
+            |_, i| i.volumes[0].errors[0].enumeration_incomplete = true,
+            |_, i| {
+                let mut denied = i.volumes[0].errors[0].clone();
+                denied.os_error = Some(5);
+                i.volumes[0].errors.push(denied);
+            },
+            |_, i| i.volumes[0].filesystem = Some("ReFS".into()),
+            |_, i| i.volumes[0].mount_paths.push("C:\\work\\".into()),
+            |_, i| i.volumes[0].extents[0].length_bytes -= 4096,
+            |_, i| i.volumes.push(i.volumes[0].clone()),
+            |_, i| i.volumes.clear(),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let (mut disk, mut inventory) = unformatted_disk();
+            change(&mut disk, &mut inventory);
+            assert!(
+                matches!(unformatted(&disk, &inventory), Unformatted::No),
+                "accepted change {i}"
+            );
+        }
     }
 
     #[test]

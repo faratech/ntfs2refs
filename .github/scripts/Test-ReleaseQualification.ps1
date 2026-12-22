@@ -308,9 +308,9 @@ try {
                 if (Test-SoakRollbackProof $proof $row.event_observation.target) { throw "Accepted invalid rollback evidence for $($bad[0])" }
             }
         }
-        if ($case -in 'abandoned-shadow','cancel','cancel-preparation') {
+        if ($case -in 'abandoned-shadow','abandoned-partition','cancel','cancel-preparation','cancel-observation') {
             $image = 'C:/test/0123456789abcdef0123456789abcdef/shadow.vhdx'
-            if ($case -eq 'abandoned-shadow') {
+            if ($case -like 'abandoned-*') {
                 $row.attached_before_cleanup = @($image)
                 $row.working_image_probe = @{ image=$image; disk_number=6; disk_id='working-six'; exit=0; remained_attached=$true }
             } else {
@@ -1183,9 +1183,13 @@ try {
         @('cancel-preparation', 'attached_before_cleanup', @('shadow.vhdx'), 'cancellation lacks proof'),
         @('cancel', 'events', @(@{provider='disk'; id=51; time_utc='2026-11-26T00:00:54Z'; storage_device='\Device\Harddisk6\DR3'}), 'during working image detach'),
         @('cancel-preparation', 'events', @(@{provider='ReFS'; id=50; phase='manifest comparison'; attribution='unresolved'; time_utc='2026-11-26T00:00:55.240Z'}), 'Unattributed ReFS event 50'),
+        @('cancel-observation', 'attached_before_recovery', @(), 'cancellation lacks proof'),
+        @('cancel-observation', 'hold_at', 'preparation-shadow-built', 'missed its interruption'),
         @('handled-preparation', 'attached_before_cleanup', @('shadow.vhdx'), 'shadow detached before cleanup'),
         @('abandoned-shadow', 'attached_before_cleanup', @(), 'working image detach is missing'),
         @('abandoned-shadow', 'working_image_probe', $null, 'diagnosis did not preserve'),
+        @('abandoned-partition', 'attached_before_cleanup', @(), 'working image detach is missing'),
+        @('abandoned-partition', 'working_image_probe', $null, 'diagnosis did not preserve'),
         @('abandoned-shadow', 'events', @(@{provider='disk'; id=51; time_utc='2026-11-26T00:00:54Z'; storage_device='\Device\Harddisk6\DR1'}), 'during working image detach'),
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 131; attribution = 'target'; volume = $targetVolume; phase = 'conversion'}), 'ReFS event 131'),
         @('many', 'events', @(@{provider = 'Microsoft-Windows-ReFS'; id = 134; attribution = 'unresolved'}), 'Unattributed ReFS event 134'),

@@ -140,31 +140,61 @@ fn require_write_protected(disk: &File, software_attributes: u64, phase: &str) -
     }
 }
 
+/// Whose shadow a missing protection bit is set on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protects {
+    /// An image attached read-only: its device has to be write-protected
+    /// already, and only the software attributes are brought up to that.
+    ReadOnlyAttachment,
+    /// The shadow the preparation record pins, attached writable by its run.
+    /// One of its two bits is still set: an observation takes OFFLINE off for
+    /// a while and the trust-label repair READ_ONLY, and a run that ended
+    /// inside either never put it back (#537). With neither bit it is an
+    /// ordinary mounted volume, which only a guarded dismount may close.
+    PinnedPreparation,
+}
+
+impl Protects {
+    fn admits(self, attributes: u64) -> bool {
+        match self {
+            Self::ReadOnlyAttachment => attributes <= 2,
+            Self::PinnedPreparation => matches!(attributes, 1 | 2),
+        }
+    }
+}
+
 impl RecoveryAttachment {
     fn require_offline_readonly(&self, expected: &GeneralDiskBinding) -> io::Result<()> {
-        let mut events = Vec::new();
-        // This checks actual device/GPT/geometry and excludes the Windows disk
-        // before any attribute control handle is opened.
-        let before = native::observe_general_disk_state_readonly(expected.clone(), &mut events)?;
-        match before.disk_attributes {
-            3 => return Ok(()),
-            0..=2 => {}
-            _ => {
-                return Err(invalid(&format!(
-                    "recovery shadow has unknown software attributes {:#x}; no attributes changed",
-                    before.disk_attributes
-                )));
-            }
+        set_missing_protection(self.number, expected, Protects::ReadOnlyAttachment)
+    }
+}
+
+/// Sets whichever of OFFLINE and READ_ONLY the shadow `expected` on disk
+/// `number` lacks, and proves the result. No bit is ever cleared.
+fn set_missing_protection(
+    number: u32,
+    expected: &GeneralDiskBinding,
+    protects: Protects,
+) -> io::Result<()> {
+    let mut events = Vec::new();
+    // This checks actual device/GPT/geometry and excludes the Windows disk
+    // before any attribute control handle is opened.
+    let before = native::observe_general_disk_state_readonly(expected.clone(), &mut events)?;
+    match before.disk_attributes {
+        3 => return Ok(()),
+        attributes if protects.admits(attributes) => {}
+        _ => {
+            return Err(invalid(&format!(
+                "recovery shadow has unknown software attributes {:#x}; no attributes changed",
+                before.disk_attributes
+            )));
         }
-        // The device path comes only from this owned, verified virtual-disk
-        // handle, and its exact recorded number was checked by the caller.
-        // GENERIC_WRITE is for the attribute IOCTL; no data writes are issued.
-        let disk = native::device_file(
-            &format!("\\\\.\\PhysicalDrive{}", self.number),
-            true,
-            false,
-        )
-        .map_err(|e| {
+    }
+    // The device path comes only from the owned, verified virtual-disk
+    // handle, and its exact recorded number was checked by the caller.
+    // GENERIC_WRITE is for the attribute IOCTL; no data writes are issued.
+    let disk = native::device_file(&format!("\\\\.\\PhysicalDrive{number}"), true, false).map_err(
+        |e| {
             operation_error(
                 &format!(
                     "open verified shadow for protection control: software_attributes={:#x}",
@@ -172,32 +202,35 @@ impl RecoveryAttachment {
                 ),
                 e,
             )
-        })?;
-        // A READ_ONLY virtual-disk attachment can report software attributes
-        // zero while its provider still write-protects the underlying device.
-        // Never turn an actually writable device read-only to pass this gate.
+        },
+    )?;
+    // A READ_ONLY virtual-disk attachment can report software attributes
+    // zero while its provider still write-protects the underlying device.
+    // Never turn an actually writable device read-only to pass this gate.
+    if protects == Protects::ReadOnlyAttachment {
         require_write_protected(&disk, before.disk_attributes, "before protection control")?;
-        if native::current_windows_disk(&mut events)? == self.number
-            || native::general_disk_state(&disk, expected, &mut events)? != before
-        {
-            return Err(invalid(
-                "verified recovery shadow changed before OFFLINE control",
-            ));
-        }
-        let mut attributes = [0u8; 40];
-        attributes[..4].copy_from_slice(&40u32.to_le_bytes());
-        attributes[4] = 1; // Persist the restriction across restart.
-        let missing = 3u64 & !before.disk_attributes;
-        attributes[8..16].copy_from_slice(&3u64.to_le_bytes());
-        attributes[16..24].copy_from_slice(&missing.to_le_bytes());
-        // Set only missing protection bits; no existing bit can be cleared.
-        let operation = format!(
-            "persist missing protection bits on verified protected shadow: software_attributes={:#x}, mask={missing:#x}, IOCTL_DISK_SET_DISK_ATTRIBUTES={IOCTL_DISK_SET_DISK_ATTRIBUTES:#x}",
-            before.disk_attributes
-        );
-        control(&disk, IOCTL_DISK_SET_DISK_ATTRIBUTES, &attributes, 0)
-            .map_err(|e| operation_error(&operation, e))?;
-        control(&disk, IOCTL_DISK_UPDATE_PROPERTIES, &[], 0)
+    }
+    if native::current_windows_disk(&mut events)? == number
+        || native::general_disk_state(&disk, expected, &mut events)? != before
+    {
+        return Err(invalid(
+            "verified recovery shadow changed before OFFLINE control",
+        ));
+    }
+    let mut attributes = [0u8; 40];
+    attributes[..4].copy_from_slice(&40u32.to_le_bytes());
+    attributes[4] = 1; // Persist the restriction across restart.
+    let missing = 3u64 & !before.disk_attributes;
+    attributes[8..16].copy_from_slice(&3u64.to_le_bytes());
+    attributes[16..24].copy_from_slice(&missing.to_le_bytes());
+    // Set only missing protection bits; no existing bit can be cleared.
+    let operation = format!(
+        "persist missing protection bits on verified protected shadow: software_attributes={:#x}, mask={missing:#x}, IOCTL_DISK_SET_DISK_ATTRIBUTES={IOCTL_DISK_SET_DISK_ATTRIBUTES:#x}",
+        before.disk_attributes
+    );
+    control(&disk, IOCTL_DISK_SET_DISK_ATTRIBUTES, &attributes, 0)
+        .map_err(|e| operation_error(&operation, e))?;
+    control(&disk, IOCTL_DISK_UPDATE_PROPERTIES, &[], 0)
             .map_err(|e| {
                 operation_error(
                     &format!(
@@ -207,24 +240,24 @@ impl RecoveryAttachment {
                     e,
                 )
             })?;
-        let mut required = before;
-        required.disk_attributes = 3;
-        if native::general_disk_state(&disk, expected, &mut events)? != required
-            || native::observe_general_disk_state_readonly(expected.clone(), &mut events)?
-                != required
-        {
-            return Err(invalid(
-                "recovery shadow did not retain exact OFFLINE|READ_ONLY state",
-            ));
-        }
-        require_write_protected(&disk, required.disk_attributes, "after protection control")?;
-        // Persist=1 lands in the SYSTEM hive, which Windows writes lazily. A
-        // power-off before that write would bring the shadow back without
-        // the bits just read back; do not report them until they are on disk.
-        native::flush_persisted_attributes(&mut events)
-            .map_err(|e| operation_error("flush the persisted shadow protection to disk", e))?;
-        Ok(())
+    let mut required = before;
+    required.disk_attributes = 3;
+    if native::general_disk_state(&disk, expected, &mut events)? != required
+        || native::observe_general_disk_state_readonly(expected.clone(), &mut events)? != required
+    {
+        return Err(invalid(
+            "recovery shadow did not retain exact OFFLINE|READ_ONLY state",
+        ));
     }
+    if protects == Protects::ReadOnlyAttachment {
+        require_write_protected(&disk, required.disk_attributes, "after protection control")?;
+    }
+    // Persist=1 lands in the SYSTEM hive, which Windows writes lazily. A
+    // power-off before that write would bring the shadow back without
+    // the bits just read back; do not report them until they are on disk.
+    native::flush_persisted_attributes(&mut events)
+        .map_err(|e| operation_error("flush the persisted shadow protection to disk", e))?;
+    Ok(())
 }
 
 /// Reattach a pinned existing VHDX read-only, then require the exact recorded

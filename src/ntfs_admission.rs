@@ -1125,6 +1125,105 @@ mod refusal_tests {
         .collect()
     }
 
+    /// An ordinary file as admission reads one, with the given name, and
+    /// nothing admission would refuse.
+    fn named_file(name: &str) -> FileInventory {
+        let mut file = directory_with_stream("", 0);
+        file.is_directory = false;
+        file.names = vec![ntfs::NameInventory {
+            name: name.to_owned(),
+            name_utf16: name.encode_utf16().collect(),
+            namespace: 1,
+            parent_record_number: 5,
+            parent_sequence_number: 5,
+        }];
+        file.standard_information = Some(ntfs::StandardInformation {
+            creation_time: 1,
+            modification_time: 2,
+            mft_change_time: 3,
+            access_time: 4,
+            file_attributes: 0x20,
+            security_id: None,
+        });
+        file
+    }
+
+    /// The check before the freeze and the admission at it ask the same
+    /// policy, so both name the file. It was found when the new tree was
+    /// built, once the volume was offline (#553).
+    #[test]
+    fn a_name_neither_file_system_takes_is_refused_by_the_policy_and_no_other() {
+        for name in ["r\u{81}sum\u{82}.txt", "\u{7f}", "\u{9f}", "a.", "con"] {
+            assert_eq!(
+                admission_issues(&named_file(name)),
+                Vec::<String>::new(),
+                "{name:?}"
+            );
+        }
+        for (name, why) in [
+            (
+                "bell\u{7}.txt",
+                "a control character in the name (\"bell\\u{7}.txt\")",
+            ),
+            ("last\u{1f}", "a control character in the name"),
+            ("what?", "neither file system takes"),
+        ] {
+            let issues = admission_issues(&named_file(name));
+            assert_eq!(issues.len(), 1, "{name:?}: {issues:?}");
+            assert!(
+                issues[0].contains(why) && issues[0].contains("rename it"),
+                "{issues:?}"
+            );
+        }
+        // One of several names is enough; a short name is not carried over
+        // as a name, and is dealt with on its own.
+        let mut linked = named_file("good.txt");
+        linked.names.extend(named_file("bad\u{1}").names);
+        assert_eq!(admission_issues(&linked).len(), 1);
+        linked.names[1].namespace = 2;
+        assert!(
+            admission_issues(&linked)
+                .iter()
+                .all(|issue| issue.starts_with("it has an 8.3 short name")),
+        );
+        // The root is named `.` on every volume.
+        let mut root = named_file(".");
+        root.record_number = 5;
+        root.is_directory = true;
+        root.streams.clear();
+        assert_eq!(admission_issues(&root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_time_no_new_file_can_be_given_is_refused_by_the_policy_and_named() {
+        type Set = fn(&mut ntfs::StandardInformation, u64);
+        let times: [(&str, Set); 4] = [
+            ("creation time", |si, time| si.creation_time = time),
+            ("last access time", |si, time| si.access_time = time),
+            ("last write time", |si, time| si.modification_time = time),
+            ("change time", |si, time| si.mft_change_time = time),
+        ];
+        for (what, set) in times {
+            for time in [0, i64::MAX as u64, u64::MAX] {
+                let mut file = named_file("file");
+                set(file.standard_information.as_mut().unwrap(), time);
+                let issues = admission_issues(&file);
+                assert_eq!(issues.len(), 1, "{what} {time:#x}: {issues:?}");
+                assert!(
+                    issues[0].starts_with(&format!("its {what} is not one"))
+                        && issues[0].contains(&format!("{time:#x}")),
+                    "{issues:?}"
+                );
+            }
+            let mut file = named_file("file");
+            set(
+                file.standard_information.as_mut().unwrap(),
+                i64::MAX as u64 - 1,
+            );
+            assert_eq!(admission_issues(&file), Vec::<String>::new());
+        }
+    }
+
     /// The lab (reference-b, MFT records 38 and 41): a sync root's folder,
     /// with the Cloud Files API's own stream, and a folder placeholder in
     /// it. A run that takes them plain settles every condition admission
@@ -2861,6 +2960,48 @@ fn attribute_meaning(file: &FileInventory, attribute: &ntfs::AttributeInventory)
     }
 }
 
+/// Why one of the object's own names is not carried over, if one is not: a
+/// name the raw volume holds and neither file system takes (another system
+/// can write one to NTFS). The construction of the new tree holds every
+/// component of a path to the same rule, once the volume is frozen; said
+/// here, the check before the freeze says it too. A name of a folder above
+/// the object is that folder's own, and an 8.3 short name is not carried
+/// over as a name. The root's name is `.`.
+fn name_refusal(f: &FileInventory) -> Option<String> {
+    if f.record_number == 5 {
+        return None;
+    }
+    f.names.iter().filter(|n| n.namespace != 2).find_map(|n| {
+        let name = String::from_utf16(&n.name_utf16).ok()?;
+        (!n2r_win32::shadow_names::valid_unicode_component(&name)).then(|| {
+            format!(
+                "it has {} ({name:?}), which the converter does not carry over: rename it",
+                n2r_win32::shadow_names::component_refusal(&name)
+            )
+        })
+    })
+}
+
+/// Why an object's stored times cannot be given to the new object, if one
+/// cannot: Windows takes a zero in `FILE_BASIC_INFO` as "leave this time as
+/// it is", and nothing above the signed range as a time.
+pub(crate) fn stored_time_refusal(si: &ntfs::StandardInformation) -> Option<String> {
+    [
+        ("creation time", si.creation_time, "CreationTime"),
+        ("last access time", si.access_time, "LastAccessTime"),
+        ("last write time", si.modification_time, "LastWriteTime"),
+        // Windows sets this one itself, with any change to the others.
+        ("change time", si.mft_change_time, "LastWriteTime"),
+    ]
+    .into_iter()
+    .find(|(_, time, _)| *time == 0 || *time >= i64::MAX as u64)
+    .map(|(what, time, property)| {
+        format!(
+            "its {what} is not one a new file can be given (the stored value is {time:#x}): set it, for example with PowerShell's `(Get-Item -Force -LiteralPath <path>).{property} = Get-Date`"
+        )
+    })
+}
+
 /// The true alias scope is supplied only after a held WindowsAliasDomain has
 /// conserved this record's DOS paths. Ordinary data callers use the wrapper.
 pub(crate) fn user_issues_with_context_alias_scope(
@@ -2888,6 +3029,14 @@ pub(crate) fn user_issues_with_context_alias_scope(
     {
         issues.push(
             "it is an NTFS-internal object in a state the converter does not take over".into(),
+        );
+    }
+    if ordinary {
+        issues.extend(name_refusal(f));
+        issues.extend(
+            f.standard_information
+                .as_ref()
+                .and_then(stored_time_refusal),
         );
     }
     let ea_supported = ordinary && crate::ntfs_extended_attributes::file_set(f).is_ok();

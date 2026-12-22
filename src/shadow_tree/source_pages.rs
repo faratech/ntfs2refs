@@ -1127,31 +1127,41 @@ fn build_object(
     let reparse = crate::ntfs_reparse::file_point(file)?;
     let normalized = si.file_attributes & 0x800 != 0 || file.streams.iter().any(|s| s.flags == 1);
     let projected = crate::ntfs_file_attributes::project_user(file)?;
+    // Both are refused by the admission first, with the object's path.
+    if let Some(refusal) = ntfs_admission::stored_time_refusal(si) {
+        anyhow::bail!(
+            "MFT record {} \\{}: {refusal}",
+            file.record_number,
+            path.join("\\")
+        );
+    }
+    let unsupported_attributes = projected.source_attributes
+        & !(0x2027
+            | if reparse.is_some() { 0x400 } else { 0 }
+            | if file.streams.iter().any(|s| s.flags == 0x8000) {
+                0x200
+            } else {
+                0
+            }
+            | if eas { 0x40000 } else { 0 }
+            | if normalized { 0x800 } else { 0 }
+            | crate::plain_projection::admitted_attributes(reparse.is_some())
+            | if crate::plain_projection::efs_taken(file) {
+                n2r_win32::plain_ledger::ENCRYPTED
+            } else {
+                0
+            }
+            | if crate::plain_projection::placeholder_taken(file) {
+                crate::plain_projection::PLACEHOLDER_CLEARED
+            } else {
+                0
+            });
     ensure!(
-        times.iter().all(|t| *t > 0 && *t < i64::MAX as u64)
-            && projected.source_attributes
-                & !(0x2027
-                    | if reparse.is_some() { 0x400 } else { 0 }
-                    | if file.streams.iter().any(|s| s.flags == 0x8000) {
-                        0x200
-                    } else {
-                        0
-                    }
-                    | if eas { 0x40000 } else { 0 }
-                    | if normalized { 0x800 } else { 0 }
-                    | crate::plain_projection::admitted_attributes(reparse.is_some())
-                    | if crate::plain_projection::efs_taken(file) {
-                        n2r_win32::plain_ledger::ENCRYPTED
-                    } else {
-                        0
-                    }
-                    | if crate::plain_projection::placeholder_taken(file) {
-                        crate::plain_projection::PLACEHOLDER_CLEARED
-                    } else {
-                        0
-                    })
-                == 0,
-        "unsupported basic metadata"
+        unsupported_attributes == 0,
+        "MFT record {} \\{} has file attributes the converter does not carry over: {}",
+        file.record_number,
+        path.join("\\"),
+        ntfs_admission::file_attribute_names(unsupported_attributes)
     );
     // TEMPORARY and OFFLINE of an object the user agreed to have made
     // plain: the new object is made without them, and held to that.

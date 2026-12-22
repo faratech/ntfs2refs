@@ -1106,7 +1106,9 @@ fn derive_profile(
                         }
                         | crate::plain_projection::admitted_attributes(reparse.is_some()))
                     == 0,
-            "unsupported basic metadata"
+            "MFT record {}: unsupported stored times {times:x?} or file attributes {:#x}",
+            f.record_number,
+            projected_attributes.source_attributes
         );
         // As `source_pages::object`: what a conversion to plain takes off.
         let plain_cleared = crate::plain_projection::cleared_on_target(f)?;

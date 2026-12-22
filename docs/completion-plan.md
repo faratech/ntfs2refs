@@ -5,10 +5,12 @@ Publication, licensing and expansion of supported profiles are owner decisions.
 
 ## Build and release status
 
-The [changes in 0.0.8](../CHANGELOG.md#008) since the
-[0.0.7 x64 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.7)
-include diagnostic safeguards, standalone VHDX conversion, the updater
-and ARM64 packaging. Each [0.0.8 archive](https://github.com/faratech/ntfs2refs/releases/tag/0.0.8)
+The [changes in 0.0.9](../CHANGELOG.md#009) since the
+[0.0.8 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.8)
+fix the bugs found in a review of the converter. The
+[changes in 0.0.8](../CHANGELOG.md#008) added diagnostic safeguards,
+standalone VHDX conversion, the updater and ARM64 packaging. Each
+[0.0.9 archive](https://github.com/faratech/ntfs2refs/releases/tag/0.0.9)
 contains the qualification report for its own signed binaries.
 Identify a build by its commit and executable hashes when interpreting
 the results below. A passing pull request does not qualify a signed release.

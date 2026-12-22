@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.0.8" src="https://img.shields.io/badge/version-0.0.8-0078D6">
+  <img alt="version 0.0.9" src="https://img.shields.io/badge/version-0.0.9-0078D6">
   <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
   <img alt="Windows 11 | Windows Server 2025" src="https://img.shields.io/badge/Windows-11%20%7C%20Server%202025-0078D6">
   <img alt="licence: evaluation only" src="https://img.shields.io/badge/licence-evaluation%20only-red">
@@ -25,14 +25,14 @@ ReFS can use it there, and only the file system around it is rebuilt. A
 drive conversion prints its recovery instructions. The file command keeps
 its input read-only and publishes a separate verified disk image.
 
-## Get 0.0.8
+## Get 0.0.9
 
-[Download the 0.0.8 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.8)
+[Download the 0.0.9 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.9)
 for **Windows x64 or ARM64**. Match the ZIP to your machine, verify its
 SHA-256 against the file beside it and extract the entire archive into
 a new folder. Keep the executables together. If you have 0.0.7 or
 earlier, upgrade this way. The `update` command starts with 0.0.8.
-See [what changed](CHANGELOG.md#008).
+See [what changed](CHANGELOG.md#009).
 
 In the extracted folder, open PowerShell as administrator. Check the
 version and the boot profiles before selecting a drive.
@@ -44,7 +44,7 @@ version and the boot profiles before selecting a drive.
 ```
 
 > [!IMPORTANT]
-> Use 0.0.8 for a [read-only rehearsal of C:](docs/cli-workflow.md#diagnose-before-conversion).
+> Use 0.0.8 or later for a [read-only rehearsal of C:](docs/cli-workflow.md#diagnose-before-conversion).
 > The published 0.0.7 build can change the source during `--diagnose`.
 
 ## What it converts
@@ -195,5 +195,5 @@ in the repository.
 
 ## Licence
 
-Version 0.0.8 · © 2026 Fara Technologies LLC · temporary evaluation licence,
+Version 0.0.9 · © 2026 Fara Technologies LLC · temporary evaluation licence,
 all rights reserved: see [LICENSE](LICENSE). Not affiliated with Microsoft.

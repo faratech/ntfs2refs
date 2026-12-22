@@ -111,6 +111,19 @@ fn known_mapping_resource(
     Ok(())
 }
 
+/// The attributes of $MFT's base record where it has an attribute list: each
+/// of them once, and on NTFS 1.2, which has no $Secure, the file's own
+/// security descriptor (#580).
+fn has_listed_mft_attributes(record: &Record) -> bool {
+    let mut types: Vec<_> = record
+        .attributes
+        .iter()
+        .map(|a| a.report.type_code)
+        .collect();
+    types.sort_unstable();
+    types == [0x10, 0x20, 0x30, 0x80, 0xb0] || types == [0x10, 0x20, 0x30, 0x50, 0x80, 0xb0]
+}
+
 fn reachable(data: &AttributeInventory, start: u64, bytes: u64) -> bool {
     let Some(end) = start.checked_add(bytes) else {
         return false;
@@ -153,17 +166,11 @@ pub(super) fn read<R: Read + Seek>(reader: &mut R, geometry: &NtfsGeometry) -> R
     );
     let list_present = record.attributes.iter().any(|a| a.report.type_code == 0x20);
     if list_present {
-        let types: BTreeSet<_> = record
-            .attributes
-            .iter()
-            .map(|a| a.report.type_code)
-            .collect();
         ensure!(
             record.flags == 1
                 && record.links == 1
                 && record.sequence != 0
-                && record.attributes.len() == 5
-                && types == BTreeSet::from([0x10, 0x20, 0x30, 0x80, 0xb0]),
+                && has_listed_mft_attributes(&record),
             "MFT attribute-list assembly is unsupported for this base-record profile"
         );
     }
@@ -421,17 +428,11 @@ pub(super) fn read_paged<R: Read + Seek>(
     );
     let list_present = record.attributes.iter().any(|a| a.report.type_code == 0x20);
     if list_present {
-        let types: BTreeSet<_> = record
-            .attributes
-            .iter()
-            .map(|a| a.report.type_code)
-            .collect();
         ensure!(
             record.flags == 1
                 && record.links == 1
                 && record.sequence != 0
-                && record.attributes.len() == 5
-                && types == BTreeSet::from([0x10, 0x20, 0x30, 0x80, 0xb0]),
+                && has_listed_mft_attributes(&record),
             "unsupported MFT bootstrap attribute-list base profile"
         );
     }
@@ -773,13 +774,15 @@ mod working_ram_tests {
     /// A synthetic volume whose $MFT is in three runs, the second and the
     /// third named by its attribute list in FILE records of their own, as
     /// NTFS leaves a $MFT with more runs than its record holds. The
-    /// extensions are records `at`, whose base is record `base`.
-    fn volume_with_extended_mft(at: [u64; 2], base: u64) -> Disk {
+    /// extensions are records `at`, whose base is record `base`. The $MFT
+    /// has its own security descriptor on NTFS 1.2 (`own_security`), and has
+    /// it in $Secure on 3.x.
+    fn volume_with_extended_mft(at: [u64; 2], base: u64, own_security: bool) -> Disk {
         let mut disk = Disk::new(ntfs12::volume(16 << 20, 2048, (1, 2)).image());
         let mut mft = disk.record(0);
-        // As on NTFS 3.x, where the MFT's security is in $Secure.
-        mft.attributes
-            .retain(|a| records::type_of(a) != 0x50 && records::type_of(a) != 0x80);
+        mft.attributes.retain(|a| {
+            records::type_of(a) != 0x80 && (own_security || records::type_of(a) != 0x50)
+        });
         let bytes = ntfs12::MFT_RECORDS as u64 * 1024;
         let segment = |lowest_vcn, lcn, clusters| {
             records::Segment {
@@ -795,7 +798,10 @@ mod working_ram_tests {
         // The first twelve clusters stay where the $MFT begins, records 12
         // to 15 among them; the last four, unused records, go elsewhere.
         let tail = disk.mft_lcn() + 12;
-        mft.attributes.insert(2, segment(0, disk.mft_lcn(), 12));
+        let data = mft
+            .attributes
+            .partition_point(|a| records::type_of(a) < 0x80);
+        mft.attributes.insert(data, segment(0, disk.mft_lcn(), 12));
         let extensions = [(12, 2000, 2), (14, 2010, 2)]
             .iter()
             .zip(at)
@@ -865,15 +871,62 @@ mod working_ram_tests {
                 length: clusters * 4096,
             });
         for at in [[24, 25], [12, 13], [12, 24]] {
-            let (older, paged) = read(&volume_with_extended_mft(at, 0));
-            assert_eq!(older.unwrap(), expected, "{at:?}");
-            assert_eq!(paged.unwrap(), expected, "{at:?}");
+            for own_security in [false, true] {
+                let (older, paged) = read(&volume_with_extended_mft(at, 0, own_security));
+                assert_eq!(older.unwrap(), expected, "{at:?} {own_security}");
+                assert_eq!(paged.unwrap(), expected, "{at:?} {own_security}");
+            }
         }
         // Not a file of NTFS's own, and not another file's record.
         for (at, base) in [([11, 24], 0), ([12, 13], 17), ([24, 25], 17)] {
-            let (older, paged) = read(&volume_with_extended_mft(at, base));
+            let (older, paged) = read(&volume_with_extended_mft(at, base, false));
             assert!(older.is_err(), "{at:?} of {base}");
             assert!(paged.is_err(), "{at:?} of {base}");
+        }
+    }
+
+    /// The $MFT of NTFS 1.2 keeps its security descriptor in its own record,
+    /// once: that is one attribute more than on 3.x (#580).
+    #[test]
+    fn a_fragmented_mft_of_ntfs_1_2_keeps_its_own_security_descriptor() {
+        let bootstrap = |change: &dyn Fn(&mut records::Parts)| {
+            let mut disk = volume_with_extended_mft([12, 13], 0, true);
+            let mut mft = disk.record(0);
+            change(&mut mft);
+            disk.write(0, &mft);
+            let geometry =
+                inspect_boot_sector(&disk.image[..512], disk.image.len() as u64).unwrap();
+            let mut reader = std::io::Cursor::new(&disk.image);
+            let older = super::read(&mut reader, &geometry).map(|b| b.record);
+            let directory = tempfile::tempdir().unwrap();
+            let paged = super::read_paged(&mut reader, &geometry, directory.path(), &scratch())
+                .map(|b| b.record);
+            [older, paged]
+        };
+        for record in bootstrap(&|_| {}) {
+            let record = record.unwrap();
+            let security = unnamed(&record, 0x50).unwrap();
+            assert!(security.report.resident && security.resident_value.is_some());
+        }
+        // Twice, and one the list does not name.
+        let security = |mft: &records::Parts| {
+            mft.attributes
+                .iter()
+                .position(|a| records::type_of(a) == 0x50)
+                .unwrap()
+        };
+        for record in bootstrap(&|mft| {
+            let at = security(mft);
+            let again = mft.attributes[at].clone();
+            mft.attributes.insert(at, again);
+        }) {
+            assert!(record.is_err());
+        }
+        for record in bootstrap(&|mft| {
+            let at = security(mft);
+            mft.attributes[at][14] ^= 0x40;
+        }) {
+            assert!(record.is_err());
         }
     }
 

@@ -577,8 +577,10 @@ fn assemble_profile(
     );
     let entries = parse_with_limit(list_value, limits.list_bytes)?;
     ensure!(
+        // Five and, before $Secure, the file's own security descriptor; a
+        // file other than $MFT has no bitmap.
         if mft {
-            base.attributes.len() == 5
+            (5..=6).contains(&base.attributes.len())
         } else {
             (4..=5).contains(&base.attributes.len())
         },
@@ -610,7 +612,7 @@ fn assemble_profile(
                 attribute.resident && attribute.lowest_vcn == 0 && attribute.extents.is_empty(),
                 "base metadata must be resident and standalone"
             ),
-            0x50 if !mft => ensure!(
+            0x50 => ensure!(
                 attribute.resident && attribute.lowest_vcn == 0 && attribute.extents.is_empty(),
                 "legacy security must be resident and standalone"
             ),

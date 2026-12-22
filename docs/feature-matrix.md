@@ -178,12 +178,10 @@ independent lab evidence.
   place of `$Secure`, and the 48-byte `$STANDARD_INFORMATION`. A file with
   NT 4.0's attribute 0x40 ($VOLUME_VERSION) or 0xC0 ($SYMBOLIC_LINK) is
   refused. Inspection tests read a synthetic NT 4.0-layout volume
-  (`tests/support/ntfs12.rs`). Whether Windows 11 mounts such a volume at
-  all, and so whether a conversion's native observations can be made of
-  it, is not yet shown: the lab cases `ntfs12` (that synthetic volume
-  written over the partition) and `ntfs12-version` (`$Volume` of a volume
-  Windows formatted stating 1.2) find out, and no conversion of one has
-  been run.
+  (`tests/support/ntfs12.rs`). Windows 11 mounts that volume in the lab
+  (case `ntfs12`), leaves it at 1.2 and adds `$Extend` with a transaction
+  log to it; `chkdsk` upgrades it to 3.1. It was converted at version 1.2
+  (`n12-image-6`). No volume that Windows NT 4.0 formatted has been.
 - An NTFS log in the LFS 2.0 format, or with restart or log pages other
   than 4 KiB. The restart-page reader takes both formats Windows writes
   (1.1 and 2.0) and pages of 4 to 64 KiB, under the same clean-dismount

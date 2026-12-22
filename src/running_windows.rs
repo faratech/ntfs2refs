@@ -113,13 +113,30 @@ pub struct OwnBoot {
 }
 
 impl OwnBoot {
+    /// Makes the run's loader what the boot manager starts, without a menu:
+    /// the last step of staging, when everything that loader reads is on the
+    /// disk (#538).
+    fn arm(&self) -> Result<()> {
+        // The boot manager starts only an entry of its display order (lab
+        // ns2-c-plain: the default alone was passed over, and Windows
+        // started), so the loader goes first there too.
+        tool("bcdedit.exe", &["/displayorder", &self.loader, "/addfirst"])?;
+        tool("bcdedit.exe", &["/default", &self.loader])?;
+        tool("bcdedit.exe", &["/timeout", "0"])?;
+        Ok(())
+    }
+
     /// The commands that put Windows' boot store back, for the start script
     /// and for a person.
     fn put_back(&self) -> Vec<Vec<String>> {
         let mut commands = vec![vec!["/default".to_owned(), self.previous_default.clone()]];
-        if let Some(timeout) = &self.previous_timeout {
-            commands.push(vec!["/timeout".to_owned(), timeout.clone()]);
-        }
+        commands.push(match &self.previous_timeout {
+            Some(timeout) => vec!["/timeout".to_owned(), timeout.clone()],
+            // None was set: the run's own 0 would leave no menu.
+            None => ["/deletevalue", "{bootmgr}", "timeout"]
+                .map(str::to_owned)
+                .to_vec(),
+        });
         commands.push(vec![
             "/displayorder".to_owned(),
             self.loader.clone(),
@@ -135,6 +152,16 @@ impl OwnBoot {
             .iter()
             .map(|args| format!("bcdedit {}", args.join(" ")))
             .collect()
+    }
+
+    /// What to say when staging failed and `restore` did too: the machine
+    /// may still start the environment kept in `directory`.
+    fn left_changed(&self, step: &str, error: &anyhow::Error, directory: &Path) -> String {
+        format!(
+            "{step} failed, and Windows' boot store could not be put back ({error:#}). Before the next restart, run in a Command Prompt as administrator: {}. The staged recovery environment is kept in {}",
+            self.put_back_lines().join("; "),
+            directory.display()
+        )
     }
 
     /// Puts Windows' boot store back; the first error, if any.
@@ -402,8 +429,8 @@ fn previous_default_by_identifier(default: &str) -> Result<()> {
 
 /// Adds the run's ramdisk options and loader to Windows' own boot store,
 /// for an image at `\\<relative>\\n2r-running\\winre.wim` on the working
-/// volume `scratch`, and makes the loader the boot manager's default with no
-/// wait. What it replaced is answered, to be put back.
+/// volume `scratch`. Nothing starts them before [`OwnBoot::arm`]; what that
+/// replaces is answered with them, to be put back.
 fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
     // With /v: the default by its identifier. Without it bcdedit shows the
     // running Windows' loader as `{current}`, which the recovery environment
@@ -427,6 +454,7 @@ fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
         loader: String::new(),
         options: options.clone(),
     };
+    let mut entries = vec![options.clone()];
     let made = (|| -> Result<String> {
         tool(
             "bcdedit.exe",
@@ -446,6 +474,7 @@ fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
                 "osloader",
             ],
         )?)?;
+        entries.push(loader.clone());
         let device = format!("ramdisk=[{scratch}:]{wim_path},{options}");
         for (name, value) in [
             ("device", device.as_str()),
@@ -462,23 +491,29 @@ fn own_boot_entries(scratch: char, relative: &str) -> Result<OwnBoot> {
     let loader = match made {
         Ok(loader) => loader,
         Err(error) => {
-            let _ = tool("bcdedit.exe", &["/delete", &options]);
+            // Nothing starts these; one that stays is cleared by the next run.
+            for entry in entries.iter().rev() {
+                let _ = tool("bcdedit.exe", &["/delete", entry]);
+            }
             return Err(error);
         }
     };
-    let own = OwnBoot { loader, ..own };
-    // Last: the loader becomes the default, started without a menu. The boot
-    // manager starts only an entry of its display order (lab ns2-c-plain: the
-    // default alone was passed over, and Windows started), so it goes first
-    // there too.
-    let armed = tool("bcdedit.exe", &["/displayorder", &own.loader, "/addfirst"])
-        .and_then(|_| tool("bcdedit.exe", &["/default", &own.loader]))
-        .and_then(|_| tool("bcdedit.exe", &["/timeout", "0"]));
-    if let Err(error) = armed {
-        let _ = own.restore();
-        return Err(error);
+    Ok(OwnBoot { loader, ..own })
+}
+
+/// Writes what the next start reads through to the disk: that start is
+/// armed after this, and a power cut must not leave it an image that is
+/// only in memory.
+fn sync_staged(directory: &Path) -> Result<()> {
+    for name in ["winre.wim", "boot.sdi", "ntfs2refs.exe", SESSION_FILE] {
+        let path = directory.join(name);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("writing {} through to the disk", path.display()))?;
     }
-    Ok(own)
+    Ok(())
 }
 
 /// The description of the firmware entry this program makes.
@@ -785,11 +820,15 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             );
         }
 
-        // The boot partition's own store: the recovery environment first and
-        // the default, Windows second. (From the machine's own EFI partition
-        // the entries are in Windows' store already, made above.)
+        sync_staged(&directory)?;
         let Some(store) = &store else {
-            return Ok(());
+            // From the machine's own EFI partition the entries are in
+            // Windows' store already, made above. Last: they are started.
+            return own_boot
+                .as_ref()
+                .context("the run's entries in Windows' boot store are missing")?
+                .arm()
+                .context("making the recovery environment the next start");
         };
         // The boot partition's own store: the recovery environment first and
         // the default, Windows second.
@@ -846,9 +885,13 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     if let Err(error) = armed {
         if let Some(own) = &own_boot {
             if let Err(restore) = own.restore() {
-                return Err(error.context(format!("WinRE staging failed and the boot store could not be restored: {restore:#}. Keep {}", directory.display())));
+                return Err(error.context(own.left_changed(
+                    "Staging the recovery environment",
+                    &restore,
+                    &directory,
+                )));
             }
-        } else {
+        } else if store.is_some() {
             remove_firmware_entry(&firmware_entry);
         }
         discard_staging(&directory);
@@ -888,7 +931,11 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     if let Err(error) = tool("shutdown.exe", &["/r", "/t", "10", "/c", reason]) {
         if let Some(own) = &own_boot {
             if let Err(restore) = own.restore() {
-                return Err(error.context(format!("requesting restart failed and the boot store could not be restored: {restore:#}. Keep {}", directory.display())));
+                return Err(error.context(own.left_changed(
+                    "Requesting the restart",
+                    &restore,
+                    &directory,
+                )));
             }
         } else {
             remove_firmware_entry(&firmware_entry);
@@ -3003,6 +3050,26 @@ pub(crate) mod tests {
             assert!(at > failed, "{line}");
         }
         assert!(!text.contains("fwbootmgr"));
+        // Where the boot manager had no timeout, the run's own goes.
+        let without = OwnBoot {
+            previous_timeout: None,
+            ..own.clone()
+        };
+        assert!(
+            without
+                .put_back_lines()
+                .contains(&"bcdedit /deletevalue {bootmgr} timeout".to_owned())
+        );
+        // A failure that leaves the store changed says so and how to undo it.
+        let said = own.left_changed(
+            "Requesting the restart",
+            &anyhow::anyhow!("denied"),
+            Path::new(r"E:\n2r-running"),
+        );
+        assert!(said.contains("could not be put back (denied)"));
+        for line in own.put_back_lines() {
+            assert!(said.contains(&line), "{line} not in {said}");
+        }
         // A session written before the own EFI partition was used is read.
         let earlier: Session = serde_json::from_str(
             r#"{"volume_serial":"1234-5678","firmware_entry":"{x}","converter_args":[],
@@ -3010,6 +3077,48 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(earlier.own_boot.is_none());
+    }
+
+    /// Interrupted while the image is made, the machine has to start Windows
+    /// (#538): what the next start reads is complete before it is armed.
+    #[test]
+    fn the_next_start_is_armed_after_everything_it_reads_is_staged() {
+        let source = include_str!("running_windows.rs");
+        let from = source.find("pub fn stage_and_restart(").unwrap();
+        let staging = &source[from..];
+        let staging = &staging[..staging.find("\n}\n").unwrap()];
+        let at = |text: &str| {
+            assert_eq!(staging.matches(text).count(), 1, "{text}");
+            staging.find(text).unwrap()
+        };
+        let armed = at(".arm()");
+        for step in [
+            "own_boot_entries(",
+            "\"/Mount-Image\"",
+            "\"/Unmount-Image\"",
+            "directory.join(\"boot.sdi\")",
+            "directory.join(\"ntfs2refs.exe\")",
+            "sync_staged(&directory)",
+        ] {
+            assert!(at(step) < armed, "{step} comes after arming");
+        }
+        let created = &source[source.find("fn own_boot_entries(").unwrap()..];
+        let created = &created[..created.find("\n}\n").unwrap()];
+        for change in ["/displayorder", "/default", "/timeout"] {
+            assert!(!created.contains(&format!("\"{change}\"")), "{change}");
+        }
+    }
+
+    #[test]
+    fn a_staged_file_that_is_not_there_stops_the_run_before_it_is_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["winre.wim", "boot.sdi", "ntfs2refs.exe"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let error = sync_staged(dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains(SESSION_FILE));
+        fs::write(dir.path().join(SESSION_FILE), b"{}").unwrap();
+        sync_staged(dir.path()).unwrap();
     }
 
     #[test]

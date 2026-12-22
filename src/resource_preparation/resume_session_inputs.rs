@@ -8,7 +8,7 @@ use crate::{
     general_source_admission::resource::{SourceCacheFilePin, SourceCacheOriginPins},
     preparation_resume::{
         ArtifactPin, DurableResume, FormatProfiles, HeldArtifact, Limits, Origin, ResumeIntent,
-        Stage, parse_name,
+        Stage, names_checkpoint, parse_name,
     },
     selected_capacity::SelectedCapacityPolicy,
     selected_journal::SelectedMarkerProfile,
@@ -498,6 +498,61 @@ fn actual_checkpoint_sha(path: &Path, maximum: u64, group: &ArtifactGroupPermit)
     Ok(hex::encode(sha))
 }
 
+/// The checkpoints of an epoch, adopted and charged as they lie in its
+/// directory.
+pub(crate) struct AdoptedCheckpoints {
+    pub files: Vec<HeldArtifact>,
+    pub owners: Vec<ArtifactLease>,
+    pub payments: Vec<ArenaRamLease>,
+}
+/// Every file of `directory` that has a checkpoint's name. What else is there,
+/// a record whose writing was cut short among it, is passed over.
+pub(crate) fn adopt_checkpoints(
+    directory: &Path,
+    limits: Limits,
+    group: &ArtifactGroupPermit,
+) -> Result<AdoptedCheckpoints> {
+    let mut found = AdoptedCheckpoints {
+        files: Vec::new(),
+        owners: Vec::new(),
+        payments: Vec::new(),
+    };
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Unicode resume leaf required")?;
+        if !names_checkpoint(name) {
+            continue;
+        }
+        ensure!(
+            (found.files.len() as u64)
+                < limits
+                    .max_checkpoints
+                    .checked_mul(2)
+                    .context("checkpoint count overflow")?,
+            "checkpoint discovery exceeds actual index bound"
+        );
+        let (sequence, copy, _filename_sha) = parse_name(&path, directory)?;
+        found.payments.push(group.arena().reserve_ram(8192)?);
+        // Keep a torn replica as authenticated ACTUAL bytes. DurableResume
+        // compares its filename/body SHA and retains uncertainty when only
+        // the other replica is valid; this loader does not waive it.
+        let sha = actual_checkpoint_sha(&path, limits.max_checkpoint_bytes, group)?;
+        let held = adopt(
+            &path,
+            &sha,
+            limits.max_checkpoint_bytes,
+            &format!("checkpoint-{sequence:016x}-{copy}"),
+            group,
+        )?;
+        found.owners.push(group.arena().retained_artifact(&path)?);
+        found.files.push(held);
+    }
+    Ok(found)
+}
+
 /// Routing facts only. Presence/delegation is never cancellation or replay authority.
 pub(crate) struct ResumeSessionProbe {
     pub intent: ResumeIntent,
@@ -860,46 +915,17 @@ impl ResumeSessionInputs {
             "resume-intent",
             group,
         )?;
-        let mut checkpoints = Vec::new();
-        let mut payments = Vec::new();
         let mut metadata_owners = vec![
             group
                 .arena()
                 .retained_artifact(intent.pin().path.as_path())?,
         ];
-        for entry in fs::read_dir(directory)? {
-            let path = entry?.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .context("Unicode resume leaf required")?;
-            if !name.starts_with("checkpoint-") {
-                continue;
-            }
-            ensure!(
-                (checkpoints.len() as u64)
-                    < limits
-                        .max_checkpoints
-                        .checked_mul(2)
-                        .context("checkpoint count overflow")?,
-                "checkpoint discovery exceeds actual index bound"
-            );
-            let (sequence, copy, _filename_sha) = parse_name(&path, directory)?;
-            payments.push(group.arena().reserve_ram(8192)?);
-            // Keep a torn replica as authenticated ACTUAL bytes. DurableResume
-            // compares its filename/body SHA and retains uncertainty when only
-            // the other replica is valid; this loader does not waive it.
-            let sha = actual_checkpoint_sha(&path, limits.max_checkpoint_bytes, group)?;
-            let held = adopt(
-                &path,
-                &sha,
-                limits.max_checkpoint_bytes,
-                &format!("checkpoint-{sequence:016x}-{copy}"),
-                group,
-            )?;
-            metadata_owners.push(group.arena().retained_artifact(&path)?);
-            checkpoints.push(held);
-        }
+        let AdoptedCheckpoints {
+            files: checkpoints,
+            owners,
+            payments,
+        } = adopt_checkpoints(directory, limits, group)?;
+        metadata_owners.extend(owners);
         let journal = DurableResume::reopen(
             directory,
             group.clone(),

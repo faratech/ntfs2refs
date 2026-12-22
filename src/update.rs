@@ -16,7 +16,8 @@
 //!   checks above; one failure and nothing is replaced.
 //! - **Where.** The folder this executable is in. The three executables are
 //!   replaced first, renamed aside and the new ones renamed in, then the
-//!   documents; a failure puts back everything replaced so far.
+//!   documents; a failure puts back everything replaced so far, and names
+//!   whatever could not be put back.
 //! - **When not.** While another ntfs2refs process runs (a conversion or a
 //!   recovery may be under way), and in the recovery environment.
 use anyhow::{Context, Result, bail, ensure};
@@ -262,11 +263,43 @@ struct Placed {
     previous: Option<PathBuf>,
 }
 
+impl Placed {
+    /// How this file's place was left when putting it back failed with
+    /// `error`, and what puts it back. `ren` is a command of both cmd and
+    /// PowerShell.
+    fn stranded(&self, error: &io::Error) -> String {
+        let target = self.target.display();
+        let Some(previous) = &self.previous else {
+            return format!(
+                "{target} is the new release's, there was none before it, and deleting it failed ({error}). To undo it, delete it."
+            );
+        };
+        let leaf = self.target.file_name().unwrap_or_default();
+        let rename = format!(
+            "ren \"{}\" \"{}\"",
+            previous.display(),
+            leaf.to_string_lossy()
+        );
+        if self.target.exists() {
+            format!(
+                "{target} is the new release's; the earlier one is at {}, and putting it back failed ({error}). To put it back, delete {target} and run: {rename}",
+                previous.display()
+            )
+        } else {
+            format!(
+                "{target} is missing; the earlier one is at {}, and putting it back failed ({error}). To put it back, run: {rename}",
+                previous.display()
+            )
+        }
+    }
+}
+
 /// Put each prepared file at its target in `folder`, in order: what is there
 /// is renamed aside first (a running executable can be renamed, not
 /// replaced). Any failure puts back everything placed so far, the newest
-/// first, and says if that did not work. On success the names set aside are
-/// returned, to be deleted when they can be.
+/// first; what cannot be put back is named, with where it is and how to put
+/// it back by hand. On success the names set aside are returned, to be
+/// deleted when they can be.
 fn place_all(
     folder: &Path,
     prepared: &[(PathBuf, PathBuf)],
@@ -287,11 +320,12 @@ fn place_all(
             break;
         }
         if let Err(error) = rename(source, &target) {
-            // This one first: its old file is aside and its place empty.
-            if let Some(previous) = &previous {
-                let _ = rename(previous, &target);
-            }
             failure = Some(format!("putting {} in place: {error}", target.display()));
+            // Its old file is aside and its place empty: it is put back with
+            // the others, before them.
+            if previous.is_some() {
+                placed.push(Placed { target, previous });
+            }
             break;
         }
         placed.push(Placed { target, previous });
@@ -309,39 +343,60 @@ fn place_all(
             None => fs::remove_file(&placed.target),
         };
         if let Err(error) = put_back {
-            stranded.push(format!(
-                "{} (the earlier one is at {}): {error}",
-                placed.target.display(),
-                placed
-                    .previous
-                    .as_deref()
-                    .map_or("nowhere".into(), |path| path.display().to_string())
-            ));
+            stranded.push(placed.stranded(&error));
         }
     }
     if stranded.is_empty() {
         bail!("nothing was changed: {failure}, and everything replaced before it was put back")
     }
     bail!(
-        "{failure}; putting back what was replaced before it failed for: {}",
-        stranded.join("; ")
+        "{failure}. Not everything could be put back:\n{}",
+        stranded.join("\n")
     )
 }
 
-/// Files of earlier updates in `folder`: replaced executables a running
-/// process held, and staging a stopped update left.
-fn clear_leftovers(folder: &Path) {
+/// Staging and new executables a stopped update left in `folder`.
+fn clear_staging(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".ntfs2refs-old-") || name.starts_with(".ntfs2refs-new-") {
+        if name.starts_with(".ntfs2refs-new-") {
             let _ = fs::remove_file(entry.path());
         } else if name.starts_with(".ntfs2refs-update-") {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// What earlier updates set aside in `folder`: executables a running process
+/// held, or that could not be put back. One whose own place is empty can be
+/// the only copy there is, so it stays. Only once the update has succeeded:
+/// until then these are what an earlier failure told the user to put back.
+fn clear_set_aside(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if set_aside_from(&name).is_some_and(|original| folder.join(original).is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The name a file had before an update set it aside as `leaf`, which
+/// [`unique`] made; `None` for any other name.
+fn set_aside_from(leaf: &str) -> Option<&str> {
+    let mut parts = leaf.strip_prefix(".ntfs2refs-old-")?.splitn(3, '-');
+    for _ in ["process", "time"] {
+        let number = parts.next()?;
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+    }
+    parts.next().filter(|original| !original.is_empty())
 }
 
 fn get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -373,7 +428,8 @@ pub struct Request {
 }
 
 /// `ntfs2refs update`. Exit codes: 0 done or nothing to do, 1 refused or
-/// failed (nothing changed, or everything put back).
+/// failed (nothing changed, everything put back, or the error names what
+/// could not be).
 pub fn run(request: Request) -> Result<u8> {
     if n2r_win32::offline_environment::in_recovery_environment() {
         bail!("not in the recovery environment: update ntfs2refs in Windows");
@@ -433,7 +489,7 @@ pub fn run(request: Request) -> Result<u8> {
         .context("finding the folder of this executable")?
         .to_path_buf();
     let _lock = n2r_win32::update_native::UpdateLock::acquire()?;
-    clear_leftovers(&folder);
+    clear_staging(&folder);
 
     println!("Downloading ntfs2refs {} ({kind}).", release.version);
     let stated = stated_sha256(&get(&release.checksum_url, MAX_CHECKSUM_BYTES)?)?;
@@ -456,6 +512,7 @@ pub fn run(request: Request) -> Result<u8> {
         // clears it.
         let _ = fs::remove_file(previous);
     }
+    clear_set_aside(&folder);
     println!(
         "ntfs2refs {} is installed in {} (it was {RUNNING}).",
         release.version,
@@ -871,8 +928,146 @@ mod tests {
                     .starts_with(".ntfs2refs-old-")
             );
         }
-        clear_leftovers(folder.path());
+        clear_set_aside(folder.path());
         assert!(aside.iter().all(|previous| !previous.exists()));
+    }
+
+    /// `ntfs2refs.exe` and `ntfs2refs-recovery.exe` of an earlier release in
+    /// a folder, and new ones to put in their places.
+    fn two_to_replace() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Vec<(PathBuf, PathBuf)>,
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let prepared = ["ntfs2refs.exe", "ntfs2refs-recovery.exe"]
+            .iter()
+            .map(|name| {
+                fs::write(folder.path().join(name), format!("old {name}")).unwrap();
+                let source = staging.path().join(name);
+                fs::write(&source, format!("new {name}")).unwrap();
+                (PathBuf::from(name), source)
+            })
+            .collect();
+        (folder, staging, prepared)
+    }
+    /// The files set aside in `folder`.
+    fn set_aside_in(folder: &Path) -> Vec<PathBuf> {
+        fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with(".ntfs2refs-old-")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_executable_that_cannot_be_put_back_is_named_and_its_only_copy_kept() {
+        let (folder, _staging, prepared) = two_to_replace();
+        let folder = folder.path();
+        let missing = folder.join("ntfs2refs-recovery.exe");
+        // The second is set aside; nothing can then take its place.
+        let error = place_all(folder, &prepared, |from, to| {
+            if to == missing {
+                return Err(io::Error::from_raw_os_error(32));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!missing.exists());
+        let aside = set_aside_in(folder);
+        let [earlier] = aside.as_slice() else {
+            panic!("{aside:?}");
+        };
+        assert_eq!(
+            fs::read_to_string(earlier).unwrap(),
+            "old ntfs2refs-recovery.exe"
+        );
+        assert!(!error.contains("nothing was changed"), "{error}");
+        for part in [
+            format!("{} is missing", missing.display()),
+            format!("the earlier one is at {}", earlier.display()),
+            "os error 32".to_owned(),
+            format!("ren \"{}\" \"ntfs2refs-recovery.exe\"", earlier.display()),
+        ] {
+            assert!(error.contains(&part), "{part}: {error}");
+        }
+        // The first was put back, and is not named.
+        assert_eq!(
+            fs::read_to_string(folder.join("ntfs2refs.exe")).unwrap(),
+            "old ntfs2refs.exe"
+        );
+        assert!(
+            !error.contains(&folder.join("ntfs2refs.exe").display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_later_update_deletes_what_was_set_aside_only_where_its_place_is_filled() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let earlier = folder.join(unique("old", "ntfs2refs-recovery.exe"));
+        fs::write(&earlier, "the only copy").unwrap();
+        fs::write(folder.join("ntfs2refs.exe"), "in its place").unwrap();
+        clear_staging(folder);
+        clear_set_aside(folder);
+        assert_eq!(fs::read_to_string(&earlier).unwrap(), "the only copy");
+        // Its name says where it belongs; there again, a copy left aside goes.
+        let missing = folder.join("ntfs2refs-recovery.exe");
+        fs::copy(&earlier, &missing).unwrap();
+        clear_staging(folder);
+        assert!(earlier.exists(), "not before the update has succeeded");
+        clear_set_aside(folder);
+        assert!(!earlier.exists() && missing.exists());
+    }
+
+    #[test]
+    fn a_new_executable_left_in_place_is_not_called_missing() {
+        let (folder, _staging, prepared) = two_to_replace();
+        let folder = folder.path();
+        let (first, second) = (
+            folder.join("ntfs2refs.exe"),
+            folder.join("ntfs2refs-recovery.exe"),
+        );
+        // The second cannot be set aside, and the first not put back.
+        let error = place_all(folder, &prepared, |from, to| {
+            let puts_back = to == first && from.starts_with(folder);
+            if from == second || puts_back {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fs::read_to_string(&first).unwrap(), "new ntfs2refs.exe");
+        assert!(
+            error.contains(&format!("{} is the new release's", first.display()))
+                && error.contains(&format!("delete {} and run: ren ", first.display()))
+                && !error.contains("is missing")
+                && !error.contains("nothing was changed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_a_name_an_update_gave_says_what_was_set_aside() {
+        let given = unique("old", "ntfs2refs-recovery.exe");
+        assert_eq!(set_aside_from(&given), Some("ntfs2refs-recovery.exe"));
+        for other in [
+            "ntfs2refs.exe",
+            ".ntfs2refs-new-12-34-ntfs2refs.exe",
+            ".ntfs2refs-old-ntfs2refs.exe",
+            ".ntfs2refs-old-12-ntfs2refs.exe",
+            ".ntfs2refs-old-12-34-",
+            ".ntfs2refs-old-12-34",
+        ] {
+            assert_eq!(set_aside_from(other), None, "{other}");
+        }
     }
 
     #[test]

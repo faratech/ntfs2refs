@@ -1339,7 +1339,8 @@ before it writes anything. It stops, having changed nothing, when either is not
 what the run left:
 
 - **A byte in a journaled range that is neither the old nor the new content.**
-  Resume and rollback both stop, naming the range and the byte's offset. The
+  Resume and rollback both stop, naming the range and the byte's offset. Any
+  mix of old and new bytes is accepted where the journal holds the old ones. The
   converter writes only old or new bytes into those ranges, and only while the
   disk is offline, so a third value means something else wrote to the disk or
   the storage returned different data. Recovery cannot know what else around
@@ -1347,6 +1348,19 @@ what the run left:
   what is left. This is deliberate, and there is no switch to override it: the
   disk stays offline and untouched. Repairing the named range is a manual
   matter outside this tool; recovery can be run again afterwards.
+- **A 4 KiB block of formerly unused space that is neither all old nor all
+  new.** For ranges that were free on NTFS, the journal of a `--verify fast`
+  run holds a checksum of each 4 KiB block in place of its old bytes
+  ([what that saves](#experimental-and-older-options)). A checksum proves only
+  a whole block, so a block that is part old and part new is refused as well,
+  even if nothing but the converter wrote to it. Resume and rollback both
+  stop, naming the range and the block's offset. This can happen when a power
+  cut falls inside the write of such a block on a disk with 512-byte physical
+  sectors: some of its eight sectors are then new and the rest old. It has not
+  been observed. The refusal is deliberate: recovery cannot tell such a block
+  from one that something else wrote to. Where the journal keeps the old bytes
+  of unused space, as with `--verify thorough` on a whole disk, a block like
+  this is recovered as any other mix is.
 - **A lifecycle marker that is not one of this journal's.** Refused.
 - **A lifecycle marker that was being written when the run stopped.** A power
   loss or host crash in the middle of a marker write can leave the marker
@@ -1418,9 +1432,13 @@ These are the checks htop-win's updater makes, from the same publisher.
 Then the three executables are put in place, the one running included: what
 is there is renamed aside (`.ntfs2refs-old-...`) and the new one renamed in.
 The documents of the release follow. If one of these steps fails, everything
-replaced before it is put back. Files that are not the release's, such as a
+replaced before it is put back. If a file cannot be put back, the error says
+whether it is missing or the new release's, where the earlier one is, and the
+command that puts it back. Files that are not the release's, such as a
 trial's folder or a run's working storage, are not touched. A file set aside
-that is still in use is deleted by the next `update`.
+that is still in use is deleted by the next `update` that succeeds. An
+executable set aside whose own place is empty is kept: it can be the only
+copy.
 
 `update` refuses in the recovery environment, and while another
 `ntfs2refs.exe`, `ntfs2refs-recovery.exe` or `lab-volume-manifest.exe` runs on

@@ -1418,9 +1418,13 @@ These are the checks htop-win's updater makes, from the same publisher.
 Then the three executables are put in place, the one running included: what
 is there is renamed aside (`.ntfs2refs-old-...`) and the new one renamed in.
 The documents of the release follow. If one of these steps fails, everything
-replaced before it is put back. Files that are not the release's, such as a
+replaced before it is put back. If a file cannot be put back, the error says
+whether it is missing or the new release's, where the earlier one is, and the
+command that puts it back. Files that are not the release's, such as a
 trial's folder or a run's working storage, are not touched. A file set aside
-that is still in use is deleted by the next `update`.
+that is still in use is deleted by the next `update` that succeeds. An
+executable set aside whose own place is empty is kept: it can be the only
+copy.
 
 `update` refuses in the recovery environment, and while another
 `ntfs2refs.exe`, `ntfs2refs-recovery.exe` or `lab-volume-manifest.exe` runs on

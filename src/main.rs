@@ -97,6 +97,7 @@ fn run(started: std::time::Instant) -> Result<u8> {
         if cli.drive.list
             || cli.drive.give_back_working_storage
             || cli.drive.running_windows_guard.is_some()
+            || cli.drive.running_windows_writable.is_some()
         {
             return ntfs2refs::drive_cli::run(cli.drive);
         }

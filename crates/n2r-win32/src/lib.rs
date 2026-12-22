@@ -189,6 +189,8 @@ pub use native::partition_lifecycle;
 pub use native::partition_restoration;
 pub use native::restore_writer_state_in_recovery_environment;
 #[cfg(windows)]
+pub use native::return_finished_disk_online_in_recovery_environment;
+#[cfg(windows)]
 pub use native::{
     AscendingRanges, BorrowedPagedWriter, DriveLetterRestore, GeneralAllocationPhase,
     GeneralAllocationSnapshot, GeneralDiskState, GeneralExclusiveRecoveryTarget,

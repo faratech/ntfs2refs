@@ -1014,6 +1014,15 @@ decrypted and confirm WinRE is enabled with `reagentc /info`. Review
 [preparation changes](#what-can-change-before-restart) before you approve
 them. Omit `--windows-boot-volume` and `--restart-media` for this route.
 
+The run checks these in Windows, before it changes anything:
+
+- **The disk holds exactly three partitions beside a reserved one:** EFI,
+  Windows and recovery. A disk with a data partition, a second recovery
+  partition or no recovery partition is refused. The run's own working and
+  boot partitions are not counted.
+- **The working volume is not encrypted with BitLocker.** The machine reads
+  the recovery environment from it before anything can unlock it.
+
 #### With no second disk
 
 ```powershell
@@ -1038,8 +1047,12 @@ confirmation. A diagnosis requires existing working storage.
 - It starts the recovery environment from the machine's own EFI partition:
   two entries in Windows' boot store (the environment's image on the working
   partition, and a loader for it as the boot manager's default, with no
-  wait). Windows' boot files are not touched. When the run ends, and if the
-  converter fails, the store is put back; the report names the commands.
+  wait). They are selected last, when the environment is complete. Windows'
+  boot files are not touched. When the run ends, and if the converter fails,
+  the store is put back; the report names the commands.
+- After you confirm, the restart follows in 10 seconds. `shutdown /a` stops
+  that restart only: the next start still converts. The run prints every
+  command that calls it off. Run them all before the machine starts again.
 - When Windows returns, a startup task checks the disk and partition
   identities, verifies `session-completed.json` against the staged session
   and checks for pending recovery. It keeps the reports under
@@ -1048,6 +1061,23 @@ confirmation. A diagnosis requires existing working storage.
   If a session still needs attention or an older record lacks the required
   identity evidence, the task preserves the working partition. A run
   cancelled before staging can give the space back immediately.
+- A run that is closed or loses power before its restart, even while it
+  shrinks `C:`, leaves the boot order as it was. Nothing has begun on its
+  working partition, so the startup task returns the space when Windows
+  next starts. `ntfs2refs --give-back-working-storage` returns it at once.
+  The same holds for a run that was staged to the end and never started,
+  once the next start is Windows' again. While it is still the run's, the
+  command refuses and says what changes that. Files of your own on that
+  partition keep it. Until the space is back, a new run is refused, with a
+  second disk too, and names the command.
+- If the recovery environment stops with a message that Windows is not
+  started, it prints the commands that start Windows without a conversion.
+  The first one makes the volume writable again. It refuses where a
+  conversion had begun, or where it cannot tell: restart into the
+  environment, which recovers it.
+- If the power fails in the moment between the making of that partition and
+  the record of it, nothing tells it from one you made. It is kept, and the
+  message says which partition to delete if it is not yours.
 
 In the single-disk lab case `runc-convert3`, Windows 11 build 26300
 returned with a healthy ReFS C: drive. SFC and DISM found no errors.
@@ -1138,6 +1168,10 @@ or rollback. The temporary partition has its own cleanup checks described
   is not converted. Before it changes anything the run says so and asks to
   turn hibernation off (`powercfg /hibernate off`, which deletes the file);
   `powercfg /hibernate on` turns it on again afterwards.
+- **A length that is not a whole number of MiB** (C: extended to its maximum
+  can have one): WinRE can shrink a partition only by whole MiB. The run
+  says so and asks to shrink the partition to a multiple of 64 MiB first,
+  by less than 64 MiB.
 
 #### Reports and recovery in WinRE
 
@@ -1704,6 +1738,13 @@ volume not mounted. Verifying again makes the same checks; it helps where
 what stopped the first attempt was the machine (memory, a device that went
 away), not the volume. The run records the seal in `verification-seal.json`
 beside the recovery envelope. Keep it with the other records.
+
+Just before the finished volume goes online for good, as ReFS or after a
+rollback as NTFS, the run records that in `finished-online.json` in the
+same place. From then on Windows may change the volume, so recovery must
+not compare it with the journal. WinRE starts every disk offline: after a
+power cut there, this record is what tells recovery to put the disk back
+online and restore what was still missing, such as the drive letter.
 
 For a whole-disk run that verifies before handoff, rollback checks the
 restored NTFS fingerprint while the disk is still offline. This applies

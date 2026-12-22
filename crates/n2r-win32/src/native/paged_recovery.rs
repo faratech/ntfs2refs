@@ -1597,6 +1597,7 @@ impl GeneralFrozenPartition {
         policy: &HeldPagedWritePolicy,
         journal: &mut File,
         pins: &PagedRecoveryPins<'_>,
+        before_online: impl FnOnce() -> io::Result<()>,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<()> {
         let before = self.state(events)?;
@@ -1640,6 +1641,8 @@ impl GeneralFrozenPartition {
             }
             self.file = gate;
         }
+        // Every check has passed; from here on Windows may change the volume.
+        before_online()?;
         self.freeze_observation = None;
         GeneralJournaledPartition {
             inner: self,
@@ -1927,6 +1930,7 @@ impl GeneralFrozenPartition {
         journal: &mut File,
         pins: &PagedRecoveryPins<'_>,
         observation: &GeneralLiveConvertedObservation,
+        before_online: impl FnOnce() -> io::Result<()>,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<()> {
         let before = self.state(events)?;
@@ -1981,6 +1985,8 @@ impl GeneralFrozenPartition {
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => (),
             Err(error) => return Err(error),
         }
+        // Every check has passed; from here on Windows may change the volume.
+        before_online()?;
         self.file = gate;
         self.freeze_observation = None;
         GeneralJournaledPartition {
@@ -2602,6 +2608,7 @@ impl GeneralExclusiveRecoveryTarget {
         policy: &HeldPagedWritePolicy,
         journal: &mut File,
         pins: &PagedRecoveryPins<'_>,
+        before_online: impl FnOnce() -> io::Result<()>,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<()> {
         if self.inner.write_poisoned
@@ -2612,9 +2619,13 @@ impl GeneralExclusiveRecoveryTarget {
                 "rollback mount requires an unarmed recovery target",
             ));
         }
-        self.inner
-            .inner
-            .bring_online_after_paged_abort(policy, journal, pins, events)
+        self.inner.inner.bring_online_after_paged_abort(
+            policy,
+            journal,
+            pins,
+            before_online,
+            events,
+        )
     }
 
     /// The same beside the apply intent alone, for a run whose authenticated

@@ -151,7 +151,8 @@ pub struct DriveArgs {
     pub winre_converter: bool,
     /// Run by the task a same-disk run schedules: once the run has ended,
     /// keeps its records on the Windows volume, removes its working and boot
-    /// partitions and grows the Windows volume back over them.
+    /// partitions and grows the Windows volume back over them. With --yes, a
+    /// run that was called off before its restart is given back too.
     #[arg(long, hide = true, conflicts_with_all = ["drive", "recover", "list"])]
     pub give_back_working_storage: bool,
     /// How Windows formats the new file system: dev-drive or standard. The
@@ -224,6 +225,10 @@ pub struct DriveArgs {
     /// makes the converted volume read-only on its own disk.
     #[arg(long, hide = true, conflicts_with_all = ["list", "drive", "recover", "running_windows_session"])]
     pub running_windows_guard: Option<PathBuf>,
+    /// For a person who leaves that environment without a conversion: takes
+    /// back what the option above did.
+    #[arg(long, hide = true, conflicts_with_all = ["list", "drive", "recover", "running_windows_session", "running_windows_guard"])]
+    pub running_windows_writable: Option<PathBuf>,
     /// The checksum printed with that directory (the SHA-256 of its
     /// recovery-envelope.json), or the preparation SHA-256 printed at the
     /// start of a run that had not yet written to the volume.
@@ -484,6 +489,7 @@ impl DriveArgs {
             || self.recover.is_some()
             || self.running_windows_session.is_some()
             || self.running_windows_guard.is_some()
+            || self.running_windows_writable.is_some()
     }
 
     /// What `--diagnose` cannot be combined with, and why. Diagnose never
@@ -638,7 +644,7 @@ fn run_worker(args: DriveArgs, file: Option<image::Paths>) -> Result<u8> {
         crate::panic_report::install();
         crate::explain::set(args.explain);
         if args.give_back_working_storage {
-            return crate::same_disk_carve::give_back();
+            return crate::same_disk_carve::give_back(args.yes);
         }
         if args.plain_wof_files {
             crate::plain_consent::agree_wof_only();
@@ -1109,6 +1115,50 @@ mod windows {
             )
         })?;
         crate::running_windows::check_source_route(selected, letter)?;
+        // Named before the partitions are counted: an earlier run's is one
+        // too many there, which says nothing of whose it is (#578).
+        let left_behind = crate::same_disk_carve::left_behind()?;
+        if let Some(left) = &left_behind
+            && (left.unstarted
+                || args.scratch_directory.as_deref().is_none_or(|storage| {
+                    crate::running_windows::is_on_volume(inventory, storage, &left.volume)
+                }))
+        {
+            anyhow::bail!("{} Nothing was changed.", left.said);
+        }
+        if let Some(storage) = args.scratch_directory.as_deref() {
+            crate::running_windows::require_readable_storage(
+                inventory,
+                storage,
+                drive_inventory::probe_partition_bitlocker,
+            )?;
+        }
+        if !data_volume {
+            // Named, or found by itself as further below.
+            let beside = args
+                .scratch_directory
+                .as_deref()
+                .map(|storage| crate::running_windows::boot_partitions_beside(inventory, storage))
+                .unwrap_or_default();
+            let boot = args
+                .boot_partition
+                .or(match beside.as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                })
+                .map(|boot| format!("{boot}:\\"));
+            let storage: Vec<&std::path::Path> = args
+                .scratch_directory
+                .as_deref()
+                .into_iter()
+                .chain(boot.as_deref().map(std::path::Path::new))
+                .collect();
+            crate::running_windows::require_windows_disk(inventory, &selected.partition, &storage)
+                .map_err(|error| match left_behind {
+                    Some(left) => error.context(left.said),
+                    None => error,
+                })?;
+        }
         if data_volume {
             // This is also the donor when no separate working disk was
             // supplied. It has to start again after staging.
@@ -1283,12 +1333,13 @@ mod windows {
             );
             println!("Hibernation is off; {} is gone.", hibernation.display());
         }
-        // A partition that is not a whole number of 4 KiB units long (C:
-        // extended to its maximum can be) is refused in the recovery
-        // environment, before the conversion's own geometry shrink (#361,
-        // lab ns48-c-10tb): it is shrunk here to whole 64 MiB units, at most
-        // 64 MiB, after a question of its own. The carve shrinks by whole
-        // megabytes, which keeps the remainder.
+        // A partition that is not a whole number of MiB long (C: extended
+        // to its maximum can be) is refused in the recovery environment:
+        // before the conversion's own geometry shrink where it is not whole
+        // 4 KiB units (#361, lab ns48-c-10tb), and by that shrink otherwise,
+        // which has only diskpart there (#541). It is shrunk here to whole
+        // 64 MiB units, by less than 64 MiB, after a question of its own.
+        // The carve shrinks by whole megabytes, which keeps the remainder.
         if let Some(aligned) = selected
             .partition
             .size_bytes
@@ -1296,10 +1347,12 @@ mod windows {
         {
             let size = selected.partition.size_bytes.unwrap_or(aligned);
             println!(
-                "{letter}: is {size} bytes long, which is not a whole number of 4 KiB units; the conversion needs whole units. The run shrinks {letter}: by {} bytes (under 64 MiB) to {aligned} bytes with Windows' Resize-Partition.",
+                "{letter}: is {size} bytes long, which is not a whole number of MiB; the recovery environment can only shrink by whole MiB. The run shrinks {letter}: by {} bytes (under 64 MiB) to {aligned} bytes with Windows' Resize-Partition.",
                 size - aligned
             );
-            if !confirm(&format!("Shrink {letter}: to whole units? [y/N]"))? {
+            if !confirm(&format!(
+                "Shrink {letter}: to a whole number of 64 MiB units? [y/N]"
+            ))? {
                 println!("Nothing was changed.");
                 return Ok(0);
             }
@@ -1494,26 +1547,10 @@ mod windows {
         // letter on the working directory's disk, if there is exactly one:
         // a single USB drive with an NTFS and a FAT32 partition needs no
         // second argument.
-        let on_scratch_disk: Vec<char> = inventory
-            .disks
-            .iter()
-            .filter(|disk| {
-                disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&scratch_root))
-                })
-            })
-            .flat_map(|disk| disk.partitions.iter())
-            .filter(|part| part.filesystem.as_deref() == Some("FAT32"))
-            .filter_map(|part| {
-                part.mount_paths.iter().find_map(|path| {
-                    let bytes = path.as_bytes();
-                    (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && &path[1..] == ":\\")
-                        .then(|| (bytes[0] as char).to_ascii_uppercase())
-                })
-            })
-            .collect();
+        let on_scratch_disk = crate::running_windows::boot_partitions_beside(
+            inventory,
+            std::path::Path::new(&scratch_root),
+        );
         // A run that carved its working partition from this volume starts
         // the recovery environment from the machine's own EFI partition, by
         // entries in Windows' boot store that the run takes out again.
@@ -1696,6 +1733,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
         if let Some(session) = &args.running_windows_guard {
             return crate::running_windows::guard_session(session);
+        }
+        if let Some(session) = &args.running_windows_writable {
+            return crate::running_windows::writable_session(session);
         }
         let mode = args.execution_mode()?;
         // Refuses contradictory verification options before anything is opened.

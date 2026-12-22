@@ -290,6 +290,11 @@ $runningCases = @(
     # screen stood still for two while the changed ranges were written, and
     # the power went there, not at the hold (g2i-c-cut-verify).
     @{ Name = 'c-cut-verify'; Expected = 'CUT-RECOVERED-TO-REFS'; Arguments = @{ HoldAt = 'verify-source-readonly'; HoldAfterMinutes = 25; CutAfterMinutes = 75; AwayMinutes = 180 } }
+    # The power goes just after the converted volume went online for good and
+    # Windows may write to it (#550). The recovery environment starts the disk
+    # offline again; the run's record of that step brings it back online, and
+    # the next start restores what was missing: ReFS, healthy.
+    @{ Name = 'c-cut-online'; Expected = 'CUT-RECOVERED-TO-REFS'; Arguments = @{ HoldAt = 'finalize-online'; HoldAfterMinutes = 25; CutAfterMinutes = 75; AwayMinutes = 180 } }
 )
 
 function Get-GateRoundExpectations([string[]]$Sets, [string]$Prefix = '') {

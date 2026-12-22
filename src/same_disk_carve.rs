@@ -13,6 +13,11 @@
 //! space again, whether it is ReFS (converted) or NTFS (rolled back). A run
 //! that has no matching completion receipt is left as it is, and the task
 //! stays for the next start.
+//!
+//! The record of the carve is written before the shrink and says until the
+//! run makes the recovery environment the next start that it has not
+//! (`CarveRecord::unarmed`). Nothing can have begun on the working partition
+//! of a run that ended before that, so it is given back too (#578).
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 mod layout;
@@ -48,6 +53,155 @@ pub(crate) struct CarveRecord {
     layout: Option<Layout>,
     #[serde(default)]
     returning: bool,
+    /// The run has not made the recovery environment the next start: nothing
+    /// can have begun on its working partition. A record without this (a run
+    /// that went on, or one of an earlier version) says that a session may
+    /// have, and its partition stays until that session's end is confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unarmed: bool,
+}
+
+const RUNS_DIRECTORY: &str = "ntfs2refs-runs";
+
+/// Writes the carve record. The caller holds the staging lock, so a
+/// `.next` file is what a cut left of an earlier write, and the record
+/// beside it is whole: it goes, or no later write would succeed.
+fn save(path: &Path, record: &CarveRecord) -> Result<()> {
+    let left = path.with_extension("json.next");
+    match fs::remove_file(&left) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("removing {}", left.display()));
+        }
+        _ => {}
+    }
+    crate::running_windows::write_record(path, record)
+}
+
+fn read_record(path: &Path) -> Result<Option<CarveRecord>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("reading {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The root of the volume Windows runs from (`C:\`).
+fn os_root() -> Result<String> {
+    let windows = n2r_win32::current_windows_directory()?;
+    let text = windows.to_string_lossy();
+    Ok(format!("{}\\", text.get(..2).context("no Windows drive")?))
+}
+
+fn record_path() -> Result<PathBuf> {
+    Ok(home(&os_root()?).join("carve.json"))
+}
+
+/// Called right before the recovery environment is made the next start: from
+/// then on a session may begin on the working partition. True where this
+/// changed the record of this run's carve; where the environment was then
+/// not made the next start after all, [`restart_put_back`] says so.
+pub(crate) fn restart_is_next() -> Result<bool> {
+    set_unarmed(&record_path()?, false)
+}
+
+pub(crate) fn restart_put_back() -> Result<()> {
+    set_unarmed(&record_path()?, true).map(|_| ())
+}
+
+fn set_unarmed(path: &Path, unarmed: bool) -> Result<bool> {
+    let Some(mut record) = read_record(path)? else {
+        return Ok(false);
+    };
+    if record.unarmed == unarmed {
+        return Ok(false);
+    }
+    record.unarmed = unarmed;
+    save(path, &record)?;
+    Ok(true)
+}
+
+/// An earlier run's working partition on this disk, whose record is still
+/// there.
+pub(crate) struct LeftBehind {
+    pub said: String,
+    /// Nothing has begun on it: Windows takes it back at its next start, and
+    /// until then no run is staged on any disk. That run's restart would be
+    /// written into this record, and the partition kept for good.
+    pub unstarted: bool,
+    /// Its volume, which no other run works on: Windows removes it when the
+    /// earlier run has ended, whatever else is there. Empty: not made yet.
+    pub volume: String,
+}
+
+pub(crate) fn left_behind() -> Result<Option<LeftBehind>> {
+    let path = record_path()?;
+    let Some(record) = read_record(&path)? else {
+        return Ok(None);
+    };
+    let donor = n2r_win32::drive_inventory::parse_drive_letter(&os_root()?)?;
+    let in_the_way = match (&record.layout, record.unarmed) {
+        (Some(layout), true) => layout.observe(donor).err(),
+        _ => None,
+    };
+    Ok(Some(LeftBehind {
+        said: what_is_left(&record, &path, in_the_way.as_ref()),
+        unstarted: record.unarmed,
+        volume: record.working_volume,
+    }))
+}
+
+/// `in_the_way`: why Windows cannot give the space back at its next start.
+fn what_is_left(record: &CarveRecord, path: &Path, in_the_way: Option<&anyhow::Error>) -> String {
+    if let (true, Some(error)) = (record.unarmed, in_the_way) {
+        format!(
+            "The working space of an earlier run, which ended before its restart, is still taken from this disk ({}), and Windows cannot give it back by itself: {error:#}. Once that is settled, `ntfs2refs --give-back-working-storage` does it.",
+            path.display()
+        )
+    } else if record.unarmed {
+        format!(
+            "The working partition of an earlier run, which ended before its restart, is still on this disk ({}). Windows gives its space back at the next start; `ntfs2refs --give-back-working-storage` does it at once.",
+            path.display()
+        )
+    } else {
+        format!(
+            "An earlier run's working storage on this disk is still there ({}). Check that run before creating another working partition.",
+            path.display()
+        )
+    }
+}
+
+/// Whether a volume holds nothing but what a run puts there before its
+/// restart. Whatever else is there is somebody's, and stays.
+fn only_staged(root: &Path) -> Result<bool> {
+    let only = |directory: &Path, known: &[&str]| -> Result<bool> {
+        for entry in fs::read_dir(directory)
+            .with_context(|| format!("checking working storage {}", directory.display()))?
+        {
+            let name = entry?.file_name();
+            if !known.iter().any(|known| name.eq_ignore_ascii_case(known)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let runs = root.join(RUNS_DIRECTORY);
+    let staging = runs.join(crate::running_windows::STAGING_DIRECTORY);
+    Ok(only(
+        root,
+        &["System Volume Information", "$RECYCLE.BIN", RUNS_DIRECTORY],
+    )? && (!runs.try_exists()? || only(&runs, &[crate::running_windows::STAGING_DIRECTORY])?)
+        && (!staging.try_exists()? || crate::running_windows::holds_only_staging(&staging, true)?))
+}
+
+/// Whether the file was written since Windows started.
+fn written_since_start(path: &Path) -> Result<bool> {
+    let age = fs::metadata(path)?.modified()?.elapsed();
+    // A time in the future: the clock was set back, and nothing is known.
+    Ok(age.map_or(true, |age| {
+        age <= n2r_win32::run_environment::time_since_start()
+    }))
 }
 
 /// The folder of the carve record and of the copy of ntfs2refs.exe that the
@@ -285,10 +439,13 @@ pub(crate) fn room_for_refs(volume: u64, records: u64) -> u64 {
 }
 
 /// The length, in whole 64 MiB units, a partition of `size` bytes is shrunk
-/// to when it is not a whole number of 4 KiB units (#361); none where it is.
+/// to when it is not a whole number of MiB; none where it is. The recovery
+/// environment refuses a length that is not whole 4 KiB units (#361), and
+/// shrinks others to whole 64 MiB with diskpart, which takes only whole MiB
+/// away (#541).
 pub(crate) fn aligned_length(size: u64) -> Option<u64> {
     const UNIT: u64 = 64 << 20;
-    (!size.is_multiple_of(4096) && size >= UNIT).then_some(size / UNIT * UNIT)
+    (!size.is_multiple_of(1 << 20) && size >= UNIT).then_some(size / UNIT * UNIT)
 }
 
 /// How much the Windows volume would be shrunk for a run with `working`
@@ -312,9 +469,13 @@ pub(crate) fn shrinkable(letter: char) -> Result<u64> {
 }
 
 /// The bytes in diskpart's "The maximum number of reclaimable bytes is:
-/// 38 GB (39712 MB)".
+/// 38 GB (39712 MB)", or the same in Windows' own language: it is the last
+/// line that ends in a figure (#544).
 fn reclaimable(text: &str) -> Option<u64> {
-    let line = text.lines().find(|line| line.contains("reclaimable"))?;
+    text.lines().rev().find_map(figure)
+}
+
+fn figure(line: &str) -> Option<u64> {
     // "38 GB (39712 MB)", or below 10 GB "5070 MB" alone: the figure in MB
     // where there is one, else the figure with its unit.
     if let Some(megabytes) = line
@@ -324,17 +485,22 @@ fn reclaimable(text: &str) -> Option<u64> {
     {
         return Some(megabytes << 20);
     }
-    let after = line.rsplit_once(':')?.1;
+    let after = line.rsplit_once([':', '\u{ff1a}'])?.1;
     let mut words = after.split_whitespace();
     let figure: u64 = words.next()?.parse().ok()?;
-    let shift = match words.next()? {
-        "B" => 0,
-        "KB" => 10,
-        "MB" => 20,
-        "GB" => 30,
-        "TB" => 40,
+    // "MB", "Mo" and their Cyrillic letters: the first one says it.
+    let unit = words.next()?;
+    let shift = match unit.chars().next()? {
+        'K' | '\u{41a}' => 10,
+        'M' | '\u{41c}' => 20,
+        'G' | '\u{413}' => 30,
+        'T' | '\u{422}' => 40,
+        _ if unit == "B" || figure == 0 => 0,
         _ => return None,
     };
+    if words.next().is_some() {
+        return None;
+    }
     figure.checked_mul(1 << shift)
 }
 
@@ -369,62 +535,38 @@ pub(crate) fn carve(
     mut layout: Layout,
     os_root: &str,
 ) -> Result<PathBuf> {
+    crate::running_windows::hold_staging()?;
     let home = home(os_root);
     let path = home.join("carve.json");
-    ensure!(
-        !path.try_exists()?,
-        "an earlier run's working storage on this disk is still there ({}). Check that run before creating another working partition.",
-        home.display()
-    );
+    if let Some(left) = read_record(&path)? {
+        bail!("{}", what_is_left(&left, &path, None));
+    }
     let shrink = layout.bytes >> 20;
     let working_letter = free_letter('C')?;
     ensure!(
         !layout.observe(letter)?.shrunk,
         "the donor {letter}: changed after confirmation"
     );
-    // Shrinking a full volume moves what is in the way: minutes to hours,
-    // and Windows says nothing until it ends. Its time is estimated as every
-    // byte of the shrunk part read and written once at the disk's measured
-    // speed, which is what the most it moves takes.
-    let label = format!("Shrinking {letter}: by {shrink} MB for the working partition");
-    let shown = match read_speed(letter, layout.original_bytes) {
-        Some(speed) => n2r_win32::progress::estimated(
-            label,
-            shrink_estimate(shrink.saturating_mul(1 << 20), speed),
-        ),
-        None => n2r_win32::progress::activity(label, n2r_win32::progress::Unit::Operations, None),
+    let run_directory = PathBuf::from(format!("{working_letter}:\\{RUNS_DIRECTORY}"));
+    let mut record = CarveRecord {
+        schema_version: 2,
+        kind: RECORD_KIND.to_owned(),
+        windows_letter: letter,
+        working_volume: String::new(),
+        boot_volume: None,
+        run_directory: run_directory.clone(),
+        layout: Some(layout.clone()),
+        returning: false,
+        unarmed: true,
     };
-    diskpart(&format!(
-        "select volume {letter}\r\nshrink desired={shrink} minimum={shrink}\r\n"
-    ))
-    .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
-    drop(shown);
-    let _shown = n2r_win32::progress::activity(
-        "Creating and formatting the working partition",
-        n2r_win32::progress::Unit::Operations,
-        None,
-    );
-    let mut recorded = false;
-    let finish = (|| -> Result<PathBuf> {
-        layout.create(letter, working_letter)?;
-        let volume = layout.volume(letter, working_letter)?;
-        let run_directory = PathBuf::from(format!("{working_letter}:\\ntfs2refs-runs"));
-        fs::create_dir(&run_directory)?;
-        let record = CarveRecord {
-            schema_version: 2,
-            kind: RECORD_KIND.to_owned(),
-            windows_letter: letter,
-            working_volume: volume,
-            boot_volume: None,
-            run_directory: run_directory.clone(),
-            layout: Some(layout.clone()),
-            returning: false,
-        };
-        fs::create_dir_all(&home)?;
-        crate::running_windows::write_record(&path, &record)?;
-        recorded = true;
+    fs::create_dir_all(&home)?;
+    let made = (|| -> Result<PathBuf> {
+        // The record and the task that reads it first: whenever this run
+        // ends from here on, Windows' next start gives the space back.
+        save(&path, &record)?;
         let exe = home.join("ntfs2refs.exe");
-        fs::copy(std::env::current_exe()?, &exe)?;
+        fs::copy(std::env::current_exe()?, &exe)
+            .with_context(|| format!("copying this program to {}", exe.display()))?;
         crate::running_windows::tool(
             "schtasks.exe",
             &[
@@ -443,24 +585,63 @@ pub(crate) fn carve(
             ],
         )
         .context("scheduling the return of the working storage")?;
-        Ok(run_directory)
+        shrink_donor(letter, &layout, shrink)?;
+        let _shown = n2r_win32::progress::activity(
+            "Creating and formatting the working partition",
+            n2r_win32::progress::Unit::Operations,
+            None,
+        );
+        layout.create(letter)?;
+        record.layout = Some(layout.clone());
+        save(&path, &record)?;
+        layout.format(letter, working_letter)?;
+        record.working_volume = layout.volume(letter, working_letter)?;
+        save(&path, &record)?;
+        fs::create_dir(&run_directory)
+            .with_context(|| format!("creating {}", run_directory.display()))?;
+        Ok(run_directory.clone())
     })();
-    if let Err(error) = finish {
+    if let Err(error) = made {
         if let Err(cleanup) = layout.remove_and_restore(letter) {
             return Err(error.context(format!(
                 "preparing the working partition for {letter}: failed, and its return could not be verified: {cleanup:#}"
             )));
         }
-        if recorded {
-            fs::remove_file(&path).with_context(|| {
-                format!("retiring {} after restoring {letter}:", path.display())
-            })?;
+        match fs::remove_file(&path) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.context(format!(
+                    "retiring {} after restoring {letter}: failed: {left}",
+                    path.display()
+                )));
+            }
+            _ => {}
         }
         return Err(error.context(format!(
-            "making the working partition failed. Restored {letter}: to its original length"
+            "making the working partition failed. {letter}: has its original length"
         )));
     }
-    finish
+    made
+}
+
+fn shrink_donor(letter: char, layout: &Layout, shrink: u64) -> Result<()> {
+    // Shrinking a full volume moves what is in the way: minutes to hours,
+    // and Windows says nothing until it ends. Its time is estimated as every
+    // byte of the shrunk part read and written once at the disk's measured
+    // speed, which is what the most it moves takes.
+    let label = format!("Shrinking {letter}: by {shrink} MB for the working partition");
+    let shown = match read_speed(letter, layout.original_bytes) {
+        Some(speed) => n2r_win32::progress::estimated(
+            label,
+            shrink_estimate(shrink.saturating_mul(1 << 20), speed),
+        ),
+        None => n2r_win32::progress::activity(label, n2r_win32::progress::Unit::Operations, None),
+    };
+    diskpart(&format!(
+        "select volume {letter}\r\nshrink desired={shrink} minimum={shrink}\r\n"
+    ))
+    .with_context(|| format!("shrinking {letter}: to make room for the working storage"))?;
+    drop(shown);
+    Ok(())
 }
 
 /// The shrink, in MiB, that makes room for `working_mb` and leaves a volume
@@ -541,14 +722,40 @@ fn letter_of(volume: &str) -> Option<char> {
 /// What the task that starts with Windows runs: the run's records kept on
 /// the Windows volume, the working and boot partitions removed, the Windows
 /// volume grown back. Nothing while the run has not ended.
-pub(crate) fn give_back() -> Result<u8> {
-    give_back_inner(false)
+///
+/// `called_off`: a person says that the run staged here was called off
+/// (`--yes`, which the task never gives). Working storage nothing is left in
+/// is then given back without the end of a session.
+pub(crate) fn give_back(called_off: bool) -> Result<u8> {
+    let given = give_back_inner(false, called_off);
+    // Windows' startup task runs this where nobody sees what it prints.
+    if let (Err(error), Ok(root)) = (&given, os_root()) {
+        log(&home(&root), &format!("{error:#}"));
+    }
+    given
+}
+
+fn log(home: &Path, line: &str) {
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("give-back.log"))
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, format!("{line}\r\n").as_bytes())
+        });
 }
 
 /// Only the process that made this partition and is returning before
 /// staging a restart can release it without a completed session.
 pub(crate) fn give_back_unstarted() -> Result<u8> {
-    give_back_inner(true)
+    give_back_inner(true, false)
+}
+
+fn nothing_in(runs: &Path) -> Result<bool> {
+    Ok(fs::read_dir(runs)
+        .with_context(|| format!("checking working storage {}", runs.display()))?
+        .next()
+        .is_none())
 }
 
 fn releasable(runs: &Path, before_restart: bool) -> Result<bool> {
@@ -577,37 +784,18 @@ fn releasable(runs: &Path, before_restart: bool) -> Result<bool> {
     Ok(before_restart || found)
 }
 
-fn give_back_inner(before_restart: bool) -> Result<u8> {
-    let windows = n2r_win32::current_windows_directory()?;
-    let os_root = format!(
-        "{}\\",
-        windows
-            .to_string_lossy()
-            .get(..2)
-            .context("no Windows drive")?
-    );
+fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
+    crate::running_windows::hold_staging()?;
+    let os_root = os_root()?;
     let home = home(&os_root);
-    let log = home.join("give-back.log");
     let say = |line: String| {
         println!("{line}");
-        let _ = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .and_then(|mut file| {
-                std::io::Write::write_all(&mut file, format!("{line}\r\n").as_bytes())
-            });
+        log(&home, &line);
     };
     let path = home.join("carve.json");
-    let mut record: CarveRecord = match fs::read(&path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
-            return Ok(0);
-        }
-        Err(error) => return Err(error.into()),
+    let Some(mut record) = read_record(&path)? else {
+        let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
+        return Ok(0);
     };
     ensure!(
         matches!(record.schema_version, 1 | 2) && record.kind == RECORD_KIND,
@@ -623,7 +811,56 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
         path.display()
     );
     let located = layout.observe(donor)?;
-    if located.working.is_some() {
+    let unstarted = !before_restart
+        && (record.unarmed
+            || match &located.working {
+                Some(part) => match unstarted_root(&record, part)? {
+                    Some(root) => never_started(&root, called_off, || {
+                        Ok(crate::running_windows::next_start_is_a_run()?.is_some())
+                    })?,
+                    None => false,
+                },
+                None => false,
+            });
+    if unstarted {
+        if !located.shrunk && written_since_start(&path)? {
+            say(format!(
+                "Windows may still be shrinking {donor}: for a run that ended before its restart, and goes on without it. Restart Windows: it gives the space back when it starts. Keeping {}.",
+                path.display()
+            ));
+            return Ok(crate::running_windows::NEEDS_ATTENTION);
+        }
+        let staging = match &located.working {
+            Some(part) => match unstarted_root(&record, part)? {
+                Some(root) if !only_staged(&root)? => {
+                    say(format!(
+                        "The working partition of a run that ended before its restart holds files that are not the run's ({}). Keeping it. Move them away and run this again.",
+                        root.display()
+                    ));
+                    return Ok(crate::running_windows::NEEDS_ATTENTION);
+                }
+                root => root.map(|root| {
+                    root.join(RUNS_DIRECTORY)
+                        .join(crate::running_windows::STAGING_DIRECTORY)
+                }),
+            },
+            None => None,
+        };
+        if let Some(Err(error)) = staging
+            .as_deref()
+            .map(crate::running_windows::unstarted_volume_writable)
+        {
+            say(format!(
+                "Whether that run's volume is still read-only could not be checked ({error:#})."
+            ));
+        }
+        crate::running_windows::discard_unstarted(staging.as_deref(), false)?;
+        say(format!(
+            "A run ended before it made its restart, so nothing began on its working partition. Giving the space back to {donor}:."
+        ));
+        record.returning = true;
+        save(&path, &record)?;
+    } else if located.working.is_some() {
         let letter = letter_of(&record.working_volume).with_context(|| {
             format!(
                 "the working volume {} has no mounted letter. Keeping {}",
@@ -638,15 +875,23 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
             "the working volume at {letter}: differs from {}",
             path.display()
         );
-        let runs = PathBuf::from(format!("{letter}:\\ntfs2refs-runs"));
+        let runs = PathBuf::from(format!("{letter}:\\{RUNS_DIRECTORY}"));
         if !releasable(&runs, before_restart)? {
+            // Where that is why: the way out.
+            let next = match crate::running_windows::next_start_is_a_run()? {
+                Some(next) => format!(" Also, {next}."),
+                None => String::new(),
+            };
             say(format!(
-                "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.",
+                "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.{next}",
                 runs.display()
             ));
             return Ok(crate::running_windows::NEEDS_ATTENTION);
         }
         if !before_restart {
+            // The receipt comes before the boot order was put back: cut off
+            // in between, the next start may still read this partition.
+            crate::running_windows::remove_stale_system_entries(false)?;
             let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
             copy_records(&runs, &kept)?;
             say(format!("The run's records are kept in {}.", kept.display()));
@@ -660,7 +905,7 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
         // If the deletion succeeds and the extend fails, a later start can
         // finish the exact extension without guessing why the volume is gone.
         record.returning = true;
-        crate::running_windows::write_record(&path, &record)?;
+        save(&path, &record)?;
     } else {
         ensure!(
             record.returning,
@@ -677,6 +922,60 @@ fn give_back_inner(before_restart: bool) -> Result<u8> {
     fs::remove_file(&path)?;
     let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
     Ok(0)
+}
+
+/// Whether a run that was staged to the end never started: its folder holds
+/// only what staging put there, though a session writes into it before
+/// anything of the volume is written, and the next start is not that run's
+/// (#582). An empty
+/// folder says nothing by itself; `called_off` (`--yes`) does, and the
+/// caller then asks the boot order itself.
+fn never_started(
+    root: &Path,
+    called_off: bool,
+    is_next: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let runs = root.join(RUNS_DIRECTORY);
+    if !runs.try_exists()? {
+        return Ok(false);
+    }
+    if nothing_in(&runs)? {
+        return Ok(called_off);
+    }
+    let session = runs
+        .join(crate::running_windows::STAGING_DIRECTORY)
+        .join("session.json");
+    Ok(session.try_exists()? && only_staged(root)? && !is_next()?)
+}
+
+/// Where the working partition of a run that ended before its restart is
+/// read: by its letter, or by its volume where it has none. `None`: the run
+/// ended before it was formatted, and nothing is in it.
+fn unstarted_root(
+    record: &CarveRecord,
+    part: &n2r_win32::drive_inventory::PartitionInventory,
+) -> Result<Option<PathBuf>> {
+    if part.filesystem.is_none() && record.working_volume.is_empty() {
+        return Ok(None);
+    }
+    let volume = match part.volume_guid_paths.as_slice() {
+        [only]
+            if part.filesystem.as_deref() == Some("NTFS")
+                && (record.working_volume.is_empty()
+                    || only.eq_ignore_ascii_case(&record.working_volume)) =>
+        {
+            only
+        }
+        _ => bail!(
+            "partition {} of disk {} is where a run made its working volume, and is not that volume now. It is kept",
+            part.partition_number,
+            part.disk_number
+        ),
+    };
+    Ok(Some(match letter_of(volume) {
+        Some(letter) => PathBuf::from(format!("{letter}:\\")),
+        None => PathBuf::from(volume),
+    }))
 }
 
 /// The records of every run under `from` (its JSON, text and log files, not
@@ -772,6 +1071,9 @@ mod tests {
         let runs = tempfile::tempdir().unwrap();
         assert!(super::releasable(runs.path(), true).unwrap());
         assert!(!super::releasable(runs.path(), false).unwrap());
+        // What a person who called the run off may release (#542).
+        assert!(super::nothing_in(runs.path()).unwrap());
+        assert!(super::nothing_in(&runs.path().join("missing")).is_err());
         let staging = runs.path().join(crate::running_windows::STAGING_DIRECTORY);
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(
@@ -782,8 +1084,142 @@ mod tests {
         for earlier in [true, false] {
             assert!(!super::releasable(runs.path(), earlier).unwrap());
         }
+        assert!(!super::nothing_in(runs.path()).unwrap());
         std::fs::write(staging.join("recover-command.json"), "{").unwrap();
         assert!(super::releasable(runs.path(), false).is_err());
+    }
+
+    fn record(more: &str) -> super::CarveRecord {
+        serde_json::from_str(&format!(
+            r#"{{"schema_version":2,"kind":"{}","windows_letter":"C",
+                "working_volume":"","run_directory":"D:\\ntfs2refs-runs"{more}}}"#,
+            super::RECORD_KIND
+        ))
+        .unwrap()
+    }
+
+    /// Only a record that says so lets a partition go without a session's
+    /// end: one of 0.0.8 says nothing, and its session may have begun.
+    #[test]
+    fn a_record_that_says_nothing_of_the_restart_keeps_its_partition() {
+        assert!(!record("").unarmed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("carve.json");
+        assert!(!super::set_unarmed(&path, true).unwrap());
+        assert!(!path.exists());
+        // What a power cut left of an earlier write does not stop a later one.
+        std::fs::write(path.with_extension("json.next"), b"{").unwrap();
+        super::save(&path, &record(r#","unarmed":true"#)).unwrap();
+        assert!(!path.with_extension("json.next").exists());
+        assert!(!super::set_unarmed(&path, true).unwrap());
+        assert!(super::set_unarmed(&path, false).unwrap());
+        // An earlier version reads this one: it has no field it lacks.
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("unarmed"));
+        let said = |error: Option<&anyhow::Error>| {
+            super::what_is_left(&super::read_record(&path).unwrap().unwrap(), &path, error)
+        };
+        assert!(said(None).contains("Check that run"), "{}", said(None));
+        assert!(super::set_unarmed(&path, true).unwrap());
+        assert!(said(None).contains("gives its space back at the next start"));
+        // Not promised where the partition there is not known as the run's.
+        let other = anyhow::anyhow!("partition 4 of disk 0 is not the run's");
+        let kept = said(Some(&other));
+        assert!(kept.contains("partition 4") && !kept.contains("at the next start"));
+        assert!(kept.contains("--give-back-working-storage"), "{kept}");
+        std::fs::write(&path, b"{").unwrap();
+        assert!(super::read_record(&path).is_err());
+    }
+
+    /// A cut between the record that the restart is next and the boot order
+    /// itself left a partition that was kept for good (#582).
+    #[test]
+    fn a_staged_run_that_never_started_is_told_from_a_session() {
+        let volume = tempfile::tempdir().unwrap();
+        let root = volume.path();
+        let began = |called_off, next| super::never_started(root, called_off, || Ok(next)).unwrap();
+        assert!(!began(true, false), "no folder of runs");
+        let runs = root.join(super::RUNS_DIRECTORY);
+        std::fs::create_dir(&runs).unwrap();
+        // Emptied by hand: only a person can say that nothing began.
+        assert!(!began(false, false));
+        assert!(began(true, false));
+        let staging = runs.join(crate::running_windows::STAGING_DIRECTORY);
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("winre.wim"), b"x").unwrap();
+        assert!(!began(true, false), "no session file");
+        std::fs::write(staging.join("session.json"), b"{}").unwrap();
+        assert!(began(false, false));
+        assert!(!began(false, true), "the next start is the run's");
+        assert!(!began(true, true));
+        std::fs::write(staging.join("converter-output.txt"), b"").unwrap();
+        assert!(!began(true, false), "a session wrote into the folder");
+    }
+
+    #[test]
+    fn a_working_volume_with_anything_but_a_staging_is_kept() {
+        let volume = tempfile::tempdir().unwrap();
+        let root = volume.path();
+        let only = || super::only_staged(root).unwrap();
+        assert!(only());
+        std::fs::create_dir(root.join("System Volume Information")).unwrap();
+        let runs = root.join(super::RUNS_DIRECTORY);
+        std::fs::create_dir(&runs).unwrap();
+        assert!(only());
+        let staging = runs.join(crate::running_windows::STAGING_DIRECTORY);
+        std::fs::create_dir_all(staging.join("mount")).unwrap();
+        std::fs::write(staging.join("session.json"), b"{}").unwrap();
+        assert!(only());
+        for other in [
+            root.join("mine.txt"),
+            runs.join("conversion"),
+            staging.join("recover-command.json"),
+        ] {
+            std::fs::write(&other, b"x").unwrap();
+            assert!(!only(), "{}", other.display());
+            std::fs::remove_file(other).unwrap();
+        }
+        assert!(super::only_staged(&root.join("missing")).is_err());
+    }
+
+    /// Windows finishes a shrink whose caller has gone, so C: at its
+    /// original size says nothing until Windows has started again.
+    #[test]
+    fn a_record_of_this_start_is_told_from_one_of_an_earlier_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("carve.json");
+        let file = std::fs::File::create(&path).unwrap();
+        assert!(super::written_since_start(&path).unwrap());
+        let up = n2r_win32::run_environment::time_since_start();
+        let hour = std::time::Duration::from_secs(3600);
+        file.set_modified(std::time::SystemTime::now() - up - hour)
+            .unwrap();
+        assert!(!super::written_since_start(&path).unwrap());
+        file.set_modified(std::time::SystemTime::now() + hour)
+            .unwrap();
+        assert!(super::written_since_start(&path).unwrap());
+    }
+
+    #[test]
+    fn only_the_volume_a_run_made_is_read_as_its_working_storage() {
+        let inventory = crate::running_windows::tests::data_inventory();
+        let mut part = inventory.disks[0].partitions[1].clone();
+        let known = || {
+            let mut known = record("");
+            known.working_volume = r"\\?\Volume{a}\".to_owned();
+            known
+        };
+        part.volume_guid_paths = vec![r"\\?\Volume{a}\".to_owned()];
+        part.filesystem = None;
+        // Ended before the format, or formatted and unreadable now.
+        assert!(super::unstarted_root(&record(""), &part).unwrap().is_none());
+        assert!(super::unstarted_root(&known(), &part).is_err());
+        part.filesystem = Some("NTFS".to_owned());
+        assert!(super::unstarted_root(&known(), &part).unwrap().is_some());
+        assert!(super::unstarted_root(&record(""), &part).unwrap().is_some());
+        part.volume_guid_paths = vec![r"\\?\Volume{b}\".to_owned()];
+        assert!(super::unstarted_root(&known(), &part).is_err());
+        part.filesystem = Some("ReFS".to_owned());
+        assert!(super::unstarted_root(&record(""), &part).is_err());
     }
 
     /// The records kept of a run whose refusal outgrew the copy limit
@@ -822,14 +1258,21 @@ mod tests {
     }
 
     #[test]
-    fn a_partition_not_whole_4_kib_units_is_shrunk_to_whole_64_mib_units() {
+    fn a_partition_that_is_not_whole_mib_is_shrunk_to_whole_64_mib_units() {
         // Lab ns48-c-10tb: C: extended to its maximum less 2 GB.
         let size = 10_992_637_427_200u64;
         let aligned = super::aligned_length(size).unwrap();
         assert_eq!(aligned, 10_992_633_249_792);
         assert!(aligned.is_multiple_of(64 << 20) && size - aligned < 64 << 20);
-        // Whole 4 KiB units already: nothing.
-        assert_eq!(super::aligned_length(61_689_000_000 / 4096 * 4096), None);
+        // Whole 4 KiB units are not enough for diskpart (#541).
+        let size = 61_689_000_000u64 / 4096 * 4096;
+        assert!(!size.is_multiple_of(1 << 20));
+        assert_eq!(
+            super::aligned_length(size),
+            Some(size / (64 << 20) * (64 << 20))
+        );
+        // Whole MiB already: nothing.
+        assert_eq!(super::aligned_length(61_689 << 20), None);
         assert_eq!(super::aligned_length(512), None);
     }
 
@@ -851,6 +1294,23 @@ The maximum number of reclaimable bytes is: 5070 MB
             Some(0)
         );
         assert_eq!(super::reclaimable("There is no volume selected."), None);
+        // Other languages (#544), and lines of diskpart's own around it.
+        let banner = "Copyright (C) Microsoft Corporation.\r\nOn computer: 7 PC\r\n\r\n";
+        assert_eq!(super::reclaimable(banner), None);
+        for (said, bytes) in [
+            (
+                "Die maximale Anzahl freizugebender Bytes ist:   38 GB (39712 MB)",
+                39712 << 20,
+            ),
+            ("Le nombre maximal d'octets est : 5070 Mo", 5070 << 20),
+            ("Le nombre maximal d'octets est : 0 octets", 0),
+        ] {
+            assert_eq!(
+                super::reclaimable(&format!("{banner}{said}\r\n\r\n")),
+                Some(bytes)
+            );
+        }
+        assert_eq!(super::reclaimable("Le nombre est : 12 octets"), None);
     }
 
     #[test]

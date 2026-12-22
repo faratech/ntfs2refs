@@ -1181,6 +1181,40 @@ pub fn restore_writer_state_in_recovery_environment(disk_number: u32) -> io::Res
     Ok(())
 }
 
+/// Puts a disk back online in a recovery environment, which starts every
+/// disk offline, where a run had put its finished volume online for good
+/// before a power cut (#550). The caller holds the run's record of that.
+/// `source` is the volume's partition as the run bound it: the disk is held
+/// to that identity, which no disk of the running system has.
+pub fn return_finished_disk_online_in_recovery_environment(
+    source: &GeneralDiskBinding,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<()> {
+    if !offline_environment::in_recovery_environment() {
+        return Err(invalid(
+            "a finished volume's disk is put back online by its record only in a recovery environment",
+        ));
+    }
+    let before = observe_general_disk_state_readonly(source.clone(), events)?;
+    let number = source.disk_number;
+    let file = device_file(&format!("\\\\.\\PhysicalDrive{number}"), true, true)
+        .map_err(|e| io::Error::new(e.kind(), format!("opening disk {number}: {e}")))?;
+    if general_disk_state(&file, source, events)? != before {
+        return Err(invalid(
+            "the finished volume's disk changed before it was put online",
+        ));
+    }
+    set_attributes(&file, 0, events).map_err(|e| {
+        io::Error::new(e.kind(), format!("bringing disk {number} back online: {e}"))
+    })?;
+    match attributes(&file, events)? {
+        0 => Ok(()),
+        left => Err(invalid(&format!(
+            "disk {number} still has attributes {left:#x} after it was brought online"
+        ))),
+    }
+}
+
 /// The recovery environment of the running-Windows route starts with every
 /// disk offline (its SAN policy). This brings one disk online and writable,
 /// as `diskpart online disk` and `attributes disk clear readonly` would, so

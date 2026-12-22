@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::CreateDirectoryW,
     System::{
         Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
-        SystemInformation::{GetProductInfo, OSVERSIONINFOEXW, OSVERSIONINFOW},
+        SystemInformation::{GetProductInfo, GetTickCount64, OSVERSIONINFOEXW, OSVERSIONINFOW},
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
@@ -62,6 +62,13 @@ pub fn create_private_working_directory(path: &Path) -> io::Result<()> {
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> i32;
+}
+
+/// How long the kernel that runs now has been up. A shutdown with fast
+/// startup keeps it: its services go on where they were.
+pub fn time_since_start() -> std::time::Duration {
+    // SAFETY: the call takes nothing and only returns a counter.
+    std::time::Duration::from_millis(unsafe { GetTickCount64() })
 }
 
 /// The running Windows as (major, minor, build), which a compatibility

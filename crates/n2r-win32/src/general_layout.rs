@@ -118,6 +118,19 @@ impl GeneralSourceShadowBinding {
     }
 }
 
+/// What the recovery environment can take out of use around an installed
+/// Windows: exactly its three file systems. `others` leaves out a reserved
+/// partition and a run's own. Asked in the running Windows, before anything
+/// is changed, and again where the volumes are dismounted (#540).
+pub fn require_windows_file_systems(disk: u32, others: usize) -> io::Result<()> {
+    if others == 3 {
+        return Ok(());
+    }
+    Err(invalid(&format!(
+        "disk {disk} has {others} partitions beside a reserved one, and an installed Windows is converted only where there are exactly three: EFI, Windows and recovery"
+    )))
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -337,10 +350,10 @@ impl GeneralDiskBinding {
                     // A shared data disk may hold partitions of any kind:
                     // none of them is written to, and each one that
                     // carries a volume is dismounted before the exclusion.
-                    // So may a Windows disk (a maker's tools partition, a
-                    // second recovery partition, a data partition): the
-                    // recovery environment takes the disk or the Windows
-                    // volume alone out of use, and writes to nothing else.
+                    // So may a Windows disk here (a maker's tools partition,
+                    // a second recovery partition, a data partition), but
+                    // one is converted only with three file systems:
+                    // `require_windows_file_systems`.
                     kind == msr || windows || shared,
                     "other data, EFI or system partitions exclude whole-disk isolation",
                 )?;
@@ -394,6 +407,19 @@ mod pair_tests {
                 logical_sector_bytes: 512,
                 physical_sector_bytes: 4096,
             },
+        }
+    }
+
+    #[test]
+    fn an_installed_windows_has_exactly_its_three_file_systems() {
+        assert!(require_windows_file_systems(0, 3).is_ok());
+        for others in [0, 1, 2, 4, 5] {
+            let error = require_windows_file_systems(7, others).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("disk 7 has {others} partitions")),
+                "{said}"
+            );
         }
     }
 

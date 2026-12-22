@@ -143,37 +143,39 @@ pub(crate) fn record_seal(
         return Ok(());
     }
     let record = Seal::new(publication_sha256, source, new_selected_sha256);
-    let bytes = serde_json::to_vec_pretty(&record)?;
-    let written = (|| -> Result<()> {
-        let partial = path.with_extension("json.partial");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&partial)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        // Over a withdrawn record, if one is there.
-        std::fs::rename(&partial, path)?;
-        // Flushing the renamed file commits the file system's log, the
-        // rename with it.
-        OpenOptions::new().write(true).open(path)?.sync_all()?;
-        let mut back = Vec::new();
-        File::open(path)?.read_to_end(&mut back)?;
-        ensure!(
-            back == bytes,
-            "the record read back differs from what was written"
-        );
-        Ok(())
-    })();
-    written.with_context(|| {
+    write_through(path, &serde_json::to_vec_pretty(&record)?).with_context(|| {
         format!(
             "verification before the handoff: recording the seal in {}",
             path.display()
         )
     })
+}
+
+/// Writes a whole record or none, whatever a power cut does, and reads it
+/// back.
+pub(crate) fn write_through(path: &Path, bytes: &[u8]) -> Result<()> {
+    let partial = path.with_extension("json.partial");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    // Over a withdrawn record, if one is there.
+    std::fs::rename(&partial, path)?;
+    // Flushing the renamed file commits the file system's log, the
+    // rename with it.
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
+    let mut back = Vec::new();
+    File::open(path)?.read_to_end(&mut back)?;
+    ensure!(
+        back == bytes,
+        "the record read back differs from what was written"
+    );
+    Ok(())
 }
 
 /// Withdraws the record before the source is made writable again: emptied

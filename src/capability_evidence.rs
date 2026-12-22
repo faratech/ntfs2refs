@@ -114,7 +114,7 @@ pub fn release_qualification() -> Result<ReleaseQualification> {
     read_release_qualification(&std::env::current_exe()?, env!("CARGO_PKG_VERSION"))
 }
 
-const RELEASE_QUALIFICATION_FILE: &str = "QUALIFICATION.json";
+pub(crate) const RELEASE_QUALIFICATION_FILE: &str = "QUALIFICATION.json";
 const MAX_REPORT_BYTES: u64 = 32 * 1024 * 1024;
 
 fn read_release_qualification(exe: &Path, version: &str) -> Result<ReleaseQualification> {

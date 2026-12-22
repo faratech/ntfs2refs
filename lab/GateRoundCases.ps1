@@ -162,6 +162,9 @@ $dataCases = @(
     'mbr-work|-WorkingMbr -Check'
     'mbr-apply-mid-resume|-SourceMbr -WorkingMbr -InterruptAt apply-mid-ranges'
     'mbr-beside|-SourceMbr -MbrBeside -Check'
+    # Every other MBR source is a whole number of 64 MiB units long. This
+    # one is 37 MiB over, so Windows shrinks it before the conversion (#569).
+    'mbr-odd-size|-SourceMbr -MbrBeside -PartitionMB 8229 -Check'
     # The machine turned off while the converter prepares, then the
     # cancellation in the Windows that starts again.
     "power-off-supply-cancel|$lived -StopDuringPreparation payload_supply -PowerOffDuringPreparation"

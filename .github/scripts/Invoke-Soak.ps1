@@ -54,7 +54,7 @@ param(
     [string]$Scratch,
     # Where each round's records go.
     [string]$Records = (Join-Path ([IO.Path]::GetTempPath()) 'n2r-soak-records'),
-    [ValidateSet('seeded', 'handled-preparation', 'cancel-preparation', 'abandoned-shadow', 'tail-boundaries')][string]$Scenario = 'seeded',
+    [ValidateSet('seeded', 'handled-preparation', 'cancel-preparation', 'cancel-observation', 'abandoned-shadow', 'abandoned-partition', 'tail-boundaries')][string]$Scenario = 'seeded',
     [ValidateSet(4096, 65536)][int]$TargetClusterBytes,
     [int]$MemoryLimitMiB,
     [switch]$WriteTailsSingly,
@@ -532,8 +532,13 @@ for ($round = 1; ; $round++) {
     $verify = $plan.verify
     $hold = $plan.hold_at
     $endAfter = $plan.end_after_seconds
-    if ($Scenario -ne 'seeded') { $verify = 'fast'; $endAfter = 0; $hold = if ($Scenario -eq 'cancel-preparation') { 'preparation-shadow-built' } else { '' } }
-    if ($Scenario -eq 'abandoned-shadow') { $hold = 'preparation-shadow-formatted' }
+    if ($Scenario -ne 'seeded') { $verify = 'fast'; $endAfter = 0; $hold = '' }
+    switch ($Scenario) {
+        'cancel-preparation' { $hold = 'preparation-shadow-built' }
+        'cancel-observation' { $hold = 'preparation-shadow-observed' }
+        'abandoned-shadow' { $hold = 'preparation-shadow-formatted' }
+        'abandoned-partition' { $hold = 'preparation-shadow-partitioned' }
+    }
     if ($CancelAtPreparation) { $hold = 'preparation-shadow-built'; $endAfter = 0 }
     $name = 'r{0:d3}-{1}-{2}' -f $round, $kind, $roundSeed
     $dir = Join-Path $Records $name
@@ -600,7 +605,7 @@ for ($round = 1; ; $round++) {
         if ($Scenario -eq 'handled-preparation') {
             if ($run.exit -eq 0 -or $run.stderr -notmatch 'laboratory failure after shadow construction, before publication' -or $run.stderr -notmatch 'unchanged original NTFS restored') { throw 'the handled preparation failure did not restore NTFS' }
             $expect = 'NTFS'
-        } elseif ($Scenario -eq 'abandoned-shadow') {
+        } elseif ($Scenario -in $AbandonedScenarios) {
             if (!$run.ended -or !$run.held -or $run.said -match $cancelLine -or $run.said -match $recoverLine) {
                 throw 'Expected interruption before the first recovery record'
             }
@@ -609,7 +614,7 @@ for ($round = 1; ; $round++) {
             if ($images.Count -ne 1) { throw 'Expected a single abandoned working VHDX' }
             $image = $images[0].FullName
             $prior = Get-SoakWorkingDisk $image $work $result.event_observation.target
-            if ($prior.IsOffline -or $prior.IsReadOnly) { throw 'Expected the newly formatted online working image' }
+            if ($prior.IsOffline -or $prior.IsReadOnly) { throw 'Expected the new online working image' }
             $phases.Add(@{ name = 'diagnosis before cleanup'; at = Get-Date })
             $probe = Invoke-Converter $worker @('--drive', $letter, '--diagnose', '--scratch-directory', $work,
                 '--target-cluster-bytes', "$refsCluster") (Join-Path $dir 'diagnose')
@@ -623,7 +628,7 @@ for ($round = 1; ; $round++) {
         } elseif ($run.ended) {
             $recover = [regex]::Match($run.said, $recoverLine, 'Multiline')
             $cancel = [regex]::Match($run.said, $cancelLine)
-            if ($hold -eq 'preparation-shadow-built') {
+            if ($hold -in $CancellationHolds) {
                 $intent = if ($cancel.Success) { Join-Path $cancel.Groups[1].Value 'preparation-intent.json' }
                 if ($recover.Success -or -not $intent -or -not (Test-Path -LiteralPath $intent)) {
                     throw 'The interrupted preparation must preserve its unpublished guard'
@@ -645,7 +650,7 @@ for ($round = 1; ; $round++) {
                         (Get-DiskImage -ImagePath $image -ErrorAction Stop).Attached) {
                         $result.attached_before_recovery = @($image)
                         $others = Start-SoakWorkingDetach $result $work $image
-                    } elseif ($hold -eq 'preparation-shadow-built') {
+                    } elseif ($hold -in $CancellationHolds) {
                         throw "Expected an attached working disk at $image before cancellation"
                     }
                 }

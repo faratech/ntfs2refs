@@ -16,7 +16,9 @@ $NativeRegressionCases = [ordered]@{
     cancel = @{ Soak = @{ Profile = 'cancel'; Seed = 315785001; CancelAtPreparation = $true }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-built'; Recovery = 'rollback' }
     'handled-preparation' = @{ Soak = @{ Scenario = 'handled-preparation' }; Outcome = 'ntfs-as-before' }
     'cancel-preparation' = @{ Soak = @{ Scenario = 'cancel-preparation' }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-built'; Recovery = 'rollback' }
+    'cancel-observation' = @{ Soak = @{ Scenario = 'cancel-observation' }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-observed'; Recovery = 'rollback' }
     'abandoned-shadow' = @{ Soak = @{ Scenario = 'abandoned-shadow'; Profile = 'cancel'; Seed = 113125001 }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-formatted' }
+    'abandoned-partition' = @{ Soak = @{ Scenario = 'abandoned-partition'; Profile = 'cancel'; Seed = 113125001 }; Outcome = 'ntfs-as-before'; Hold = 'preparation-shadow-partitioned' }
     'tails-4k' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 4096 }; Outcome = 'converted' }
     'tails-64k' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 65536 }; Outcome = 'converted' }
     'tails-4k-limited' = @{ Soak = @{ Scenario = 'tail-boundaries'; TargetClusterBytes = 4096; MemoryLimitMiB = 4096; WriteTailsSingly = $true }; Outcome = 'converted' }

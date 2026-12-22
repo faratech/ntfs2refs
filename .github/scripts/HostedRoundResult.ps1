@@ -93,6 +93,12 @@ function Get-HostedRoundFailures([Collections.IDictionary]$Row, [switch]$BeforeC
     if ($Row.retention -eq 'failed') { 'failure evidence retention failed' }
 }
 
+# Ended at one of these holds, a run has a guard and a working disk that its
+# own cancellation has to detach.
+$CancellationHolds = 'preparation-shadow-built', 'preparation-shadow-observed'
+# Ended in one of these, it has a working disk and no guard.
+$AbandonedScenarios = 'abandoned-shadow', 'abandoned-partition'
+
 # Recovery can remove a recorded shadow. Only a run stopped before its
 # guard was written relies on --list to remove the abandoned image.
 function Get-WorkingImageDetachFailures([Collections.IDictionary]$Row) {
@@ -103,8 +109,8 @@ function Get-WorkingImageDetachFailures([Collections.IDictionary]$Row) {
         'Handled preparation lacks proof that the shadow detached before cleanup'
         return
     }
-    $expected = $Row['scenario'] -eq 'abandoned-shadow'
-    $cancelled = $Row['hold_at'] -eq 'preparation-shadow-built' -or $Row.Contains('attached_before_recovery')
+    $expected = $Row['scenario'] -in $AbandonedScenarios
+    $cancelled = $Row['hold_at'] -in $CancellationHolds -or $Row.Contains('attached_before_recovery')
     if ($cancelled) {
         if ($expected -or $images -isnot [Collections.IList] -or $images.Count -or
             $Row['recovery_mode'] -ne 'rollback' -or $Row['outcome'] -ne 'ntfs-as-before' -or

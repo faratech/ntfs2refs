@@ -260,6 +260,20 @@ fn read_new(
     }
 }
 
+/// The refusal of the granule at `within` of a source-free range, with where
+/// both are on the volume.
+fn free_granule(what: &str, row: &super::super::PagedPolicyIndexRow, within: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{what}: range_offset={}, range_length={}, granule_offset={}",
+            row.offset,
+            row.length,
+            row.offset.saturating_add(within)
+        ),
+    )
+}
+
 /// SAME per-byte OLD-or-NEW rule as the selected replay engine for allocated
 /// rows; source-free rows use complete 4 KiB OLD digest-or-exact-NEW granules.
 /// COPY comes solely from authenticated prior OLD literal/zero records above.
@@ -322,8 +336,10 @@ fn verify_mixed<R: Read + Seek>(
                                     && xxhash_rust::xxh3::xxh3_128(actual).to_le_bytes().as_slice()
                                         != before
                                 {
-                                    return Err(invalid(
+                                    return Err(free_granule(
                                         "partition MIXED source-free granule is foreign/torn",
+                                        &row,
+                                        within.saturating_add(i as u64 * GRANULE),
                                     ));
                                 }
                             }
@@ -401,7 +417,11 @@ fn verify_free_after_abort<R: Read + Seek>(
                 if (abandoned || current != new)
                     && xxhash_rust::xxh3::xxh3_128(&current).to_le_bytes() != old
                 {
-                    return Err(invalid("closed ABT source-free granule is foreign"));
+                    return Err(free_granule(
+                        "closed ABT source-free granule is foreign",
+                        &row,
+                        within,
+                    ));
                 }
                 within += GRANULE;
             }

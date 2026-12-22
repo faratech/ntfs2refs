@@ -12,11 +12,17 @@ use std::{
 
 /// Every place a hold can be put, in the order a conversion reaches them.
 pub const POINTS: &[&str] = &[
+    // The working disk has its partition, which has no file system yet. No
+    // record of the run exists; the image is left for --list (#536).
+    "preparation-shadow-partitioned",
     // The working ReFS is mounted. No source shrink or preparation
     // intent yet. Terminating the process leaves the test image for --list.
     "preparation-shadow-formatted",
     // The shadow is built and the preparation guard is live; no publication.
     "preparation-shadow-built",
+    // The frozen shadow is online and read-only for its own observation,
+    // no longer offline as before and after it (#537); no publication.
+    "preparation-shadow-observed",
     // A run on the source's own disk has given its shadow up after the
     // capture; no journal yet, no publication.
     "preparation-shadow-released",

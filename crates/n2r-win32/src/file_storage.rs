@@ -7,14 +7,14 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::Path,
+    path::{Component, Path, Prefix},
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, SetLastError},
     Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FILE_STANDARD_INFO, FileAllocationInfo, FileDispositionInfo,
-        FileStandardInfo, GetCompressedFileSizeW, GetFileInformationByHandleEx,
-        SetFileInformationByHandle,
+        FILE_DISPOSITION_INFO, FILE_RENAME_INFO, FILE_STANDARD_INFO, FileAllocationInfo,
+        FileDispositionInfo, FileRenameInfo, FileStandardInfo, GetCompressedFileSizeW,
+        GetFileInformationByHandleEx, SetFileInformationByHandle,
     },
 };
 
@@ -597,6 +597,57 @@ fn duplicate_readonly_with(file: &std::fs::File, bracket: bool) -> io::Result<Re
     })
 }
 
+/// Rename this already-held file to `destination`, a path on its own volume
+/// where nothing may be: a file that is there is never replaced, and the
+/// rename fails. The caller owns DELETE access. FileRenameInfo, with both the
+/// root and ReplaceIfExists fields zero, renames this exact held object. The
+/// name is given in its verbatim form, so that one longer than MAX_PATH works
+/// here as it does where `std::fs` opened the file.
+pub fn rename_new(file: &std::fs::File, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(destination)?;
+    let on_a_drive = matches!(
+        absolute.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    let name: Vec<u16> = if on_a_drive { r"\\?\" } else { "" }
+        .encode_utf16()
+        .chain(absolute.as_os_str().encode_wide())
+        .collect();
+    if name.contains(&0) || name.len() > 32760 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the new name of a file holds a NUL or is longer than Windows allows",
+        ));
+    }
+    let bytes = std::mem::size_of_val(name.as_slice());
+    // The header ends with the first unit of the name, so there is room for
+    // the terminating NUL the buffer already holds.
+    let size = (std::mem::size_of::<FILE_RENAME_INFO>() + bytes).next_multiple_of(8);
+    let mut buffer = vec![0u64; size / 8];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the zero-filled, aligned buffer has room for the complete
+    // header and UTF-16 name. The live handle grants DELETE on our file.
+    let ok = unsafe {
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            size as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Mark only this already-held ordinary file for deletion when its owner
 /// closes it. The caller owns DELETE access and must already have verified its
 /// registered scratch identity, path, full pin and exclusion from live refs.
@@ -701,6 +752,31 @@ mod tests {
             .custom_flags(0x0200_0000)
             .open(path)
             .unwrap()
+    }
+
+    #[test]
+    fn a_held_file_takes_a_free_name_past_max_path_and_never_one_that_is_taken() {
+        let directory = tempfile::tempdir().unwrap();
+        let deep = (0..4).fold(directory.path().to_owned(), |path, _| {
+            path.join("a-directory-name-of-sixty-characters-so-that-four-pass-the-limit")
+        });
+        std::fs::create_dir_all(&deep).unwrap();
+        let (first, taken, free) = (deep.join("first"), deep.join("taken"), deep.join("free"));
+        assert!(free.as_os_str().len() > 260);
+        std::fs::write(&first, b"held").unwrap();
+        std::fs::write(&taken, b"there before").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x4000_0000 | 0x0001_0000)
+            .share_mode(0)
+            .open(&first)
+            .unwrap();
+        assert!(rename_new(&file, &taken).is_err());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"there before");
+        assert!(first.exists());
+        rename_new(&file, &free).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&free).unwrap(), b"held");
+        assert!(!first.exists());
     }
 
     #[test]

@@ -4385,7 +4385,10 @@ impl GeneralFrozenPartition {
                 "protected ReFS observation is not the frozen shadow",
             ));
         }
-        self.with_readonly_refs_binding_observation(events, observe)
+        self.with_readonly_refs_binding_observation(events, |protected| {
+            crate::lab_hold::reached("preparation-shadow-observed");
+            observe(protected)
+        })
     }
 
     /// Physical READ_ONLY lease shared by pair-bound observers and this

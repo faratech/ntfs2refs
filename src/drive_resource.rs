@@ -530,7 +530,9 @@ pub(crate) fn convert_owned_with_provider_commitment(
     // continue to recover using their recorded apply-time handoff lifecycle.
     if mode == crate::execution_mode::ExecutionMode::Convert && export.is_none() {
         crate::verify_first::choose();
-        if crate::explain::on() {
+        // An image job prints no recovery command: its private image goes
+        // with the job.
+        if crate::explain::on() && !hints.private_image {
             println!(
                 "The conversion is committed only after the converted volume has passed its \
                  verification; until then the recovery command this run prints can also put \
@@ -750,9 +752,11 @@ pub(crate) fn convert_owned_with_provider_commitment(
                 {
                     error
                 } else {
-                    error.context(
-                        "finalizing the applied conversion (the source already holds the ReFS image)",
-                    )
+                    error.context(if hints.private_image {
+                        "finalizing the converted private image"
+                    } else {
+                        "finalizing the applied conversion (the source already holds the ReFS image)"
+                    })
                 }
             })?;
         if let Err(error) = observer.note(&finalized) {
@@ -1118,7 +1122,7 @@ fn detach_working_volumes(
                 }
             }
             Err(error) => eprintln!(
-                "Note: the volume the run built could not be detached ({error}): {}",
+                "Note: the volume the run built could not be detached ({error}): {}. NTFS is back and does not depend on it. Running the same command again tries the detach again.",
                 shadow.display()
             ),
         }

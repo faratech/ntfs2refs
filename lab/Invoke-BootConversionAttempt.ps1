@@ -129,6 +129,7 @@ param(
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 . "$PSScriptRoot/WindowsAcceptance.ps1"
 . "$PSScriptRoot/BootObservation.ps1"
+. "$PSScriptRoot/GuestPassword.ps1"
 $workspace = Split-Path -Parent $PSScriptRoot
 $Recover = [bool]$RecoverFrom
 if ($NoInstallMedia -and $Acceptance) { throw '-Acceptance requires installation media' }
@@ -527,7 +528,7 @@ function Get-GuestCredential {
 }
 function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
     $deadline = (Get-Date).AddMinutes($Minutes); $credential = Get-GuestCredential; $tick = 0
-    $script:lastGuestError = $null
+    $script:lastGuestError = $null; $renewal = New-GuestPasswordRenewal
     while ((Get-Date) -lt $deadline) {
         $probe = $null
         try {
@@ -537,6 +538,9 @@ function Wait-Guest([int]$Minutes, [scriptblock]$EachMinute) {
         } catch {
             $script:lastGuestError = $_.Exception.Message
             if ($probe) { Remove-PSSession $probe -ErrorAction SilentlyContinue }
+            if (Update-ExpiredGuestPassword $renewal $vmId $credential $script:lastGuestError { param($text) Say $text }) {
+                $deadline = @($deadline, (Get-Date).AddMinutes(10)) | Sort-Object | Select-Object -Last 1
+            }
             Start-Sleep -Seconds 10
         }
         $tick++

@@ -252,11 +252,12 @@ pub fn resolve_selection(
             "selected GPT disk/partition identities are incomplete",
         ));
     }
-    if row.unsupported_reason.is_some()
-        || row.offset_bytes.is_none()
-        || row.size_bytes.is_none()
-        || row.volume_guid_paths.len() != 1
-    {
+    if let Some(reason) = &row.unsupported_reason {
+        return Err(invalid(&format!(
+            "disk {disk_number} partition {number}: {reason}"
+        )));
+    }
+    if row.offset_bytes.is_none() || row.size_bytes.is_none() || row.volume_guid_paths.len() != 1 {
         return Err(invalid(
             "partition lacks one supported volume route; list its inventory for details",
         ));

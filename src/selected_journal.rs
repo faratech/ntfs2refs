@@ -2452,7 +2452,14 @@ fn check_free_granules<J: Read + Seek>(
         });
         ensure!(
             is_new || xxhash_rust::xxh3::xxh3_128(actual).to_le_bytes().as_slice() == old,
-            "source-free target granule is neither original nor new"
+            "source-free target granule is neither original nor new: range_offset={}, range_length={}, granule_offset={}",
+            record.range.offset,
+            record.range.length,
+            record
+                .range
+                .offset
+                .saturating_add(within)
+                .saturating_add(index as u64 * GRANULE)
         );
     }
     Ok(())
@@ -3433,6 +3440,60 @@ mod interrupted_marker_tests {
         foreign[5] ^= 0x40;
         assert!(resume(&mut memory(&foreign), &mut journal, &run.plan, &run.ticket).is_err());
         assert_eq!(journal.0.get_ref(), &run.applied);
+    }
+
+    #[test]
+    fn a_block_part_old_and_part_new_is_recovered_only_where_the_old_bytes_were_kept() {
+        type Recover =
+            fn(&mut Memory, &mut Memory, &SelectedPlan, &SelectedTicket) -> Result<SelectedResult>;
+        const BLOCK: usize = GRANULE as usize;
+        let old: Vec<u8> = (0..16 * BLOCK).map(|index| (index % 251) as u8).collect();
+        let mut new = old.clone();
+        new[..2 * BLOCK].fill(0x72);
+        new[4 * BLOCK..6 * BLOCK].fill(0x52);
+        // The write of the last block stopped after its first sector.
+        let mut torn = new.clone();
+        torn[5 * BLOCK + SECTOR..6 * BLOCK].copy_from_slice(&old[5 * BLOCK + SECTOR..6 * BLOCK]);
+        let range = |first: u64| SelectedRange {
+            offset: first * GRANULE,
+            length: 2 * GRANULE,
+        };
+        for unused in [false, true] {
+            let plan = SelectedPlan {
+                image_length: old.len() as u64,
+                ranges: vec![range(0), range(4)],
+                max_selected_bytes: old.len() as u64,
+                max_journal_bytes: 1 << 24,
+                new_zero_ranges: vec![],
+                new_copy_ranges: vec![],
+                old_zero_ranges: vec![],
+                source_free_ranges: if unused { vec![range(4)] } else { vec![] },
+            };
+            let mut journal = memory(&[]);
+            let ticket =
+                prepare(&mut memory(&old), &mut memory(&new), &mut journal, &plan).unwrap();
+            apply(&mut memory(&old), &mut journal, &plan, &ticket).unwrap();
+            let applied = journal.0.into_inner();
+            for (recover, whole) in [(resume as Recover, &new), (rollback as Recover, &old)] {
+                let (mut target, mut journal) = (memory(&torn), memory(&applied));
+                let recovered = recover(&mut target, &mut journal, &plan, &ticket);
+                if !unused {
+                    recovered.unwrap();
+                    assert_eq!(target.0.get_ref(), whole);
+                    continue;
+                }
+                let said = format!("{:#}", recovered.unwrap_err());
+                assert!(
+                    said.contains("neither original nor new")
+                        && said.contains(&format!("range_offset={}", 4 * GRANULE))
+                        && said.contains(&format!("range_length={}", 2 * GRANULE))
+                        && said.contains(&format!("granule_offset={}", 5 * GRANULE)),
+                    "{said}"
+                );
+                assert_eq!(target.0.get_ref(), &torn, "nothing was written");
+                assert_eq!(journal.0.get_ref(), &applied, "nothing was recorded");
+            }
+        }
     }
 
     #[test]

@@ -949,14 +949,16 @@ impl JournalObservation<'_> {
                         None,
                     )?;
                 } else if expected.is_none() {
-                    let nothing_to_write = self.classify_chunk(
-                        row,
-                        ordinal,
-                        done,
-                        count,
-                        &mut buffers,
-                        replay.as_ref().map(|replay| replay.forward),
-                    )?;
+                    let nothing_to_write = self
+                        .classify_chunk(
+                            row,
+                            ordinal,
+                            done,
+                            count,
+                            &mut buffers,
+                            replay.as_ref().map(|replay| replay.forward),
+                        )
+                        .context("recovery: comparing the volume with the journal")?;
                     if let Some(remembered) = replay
                         .as_mut()
                         .and_then(|replay| replay.remembered.as_deref_mut())

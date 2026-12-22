@@ -5,9 +5,8 @@ use crate::{file_storage, perf};
 use std::io::{Read, Seek, SeekFrom};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileRenameInfo, GetDiskFreeSpaceW, GetDriveTypeW,
-    GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetDiskFreeSpaceW, GetDriveTypeW, GetVolumeInformationByHandleW,
 };
 
 mod contents;
@@ -484,6 +483,11 @@ pub struct PrivateImage {
     geometry: Geometry,
     sealed: Option<(u64, u64)>,
 }
+/// How often, and how far apart, the exclusive open of a detached private
+/// image is tried again: for a minute, as the volume lock before a freeze is.
+const FINISH_RETRIES: u32 = 120;
+const FINISH_PAUSE: Duration = Duration::from_millis(500);
+
 impl PrivateImage {
     fn enroll(
         path: PathBuf,
@@ -566,12 +570,47 @@ impl PrivateImage {
         id: [u8; 24],
         sealed: Option<(u64, u64)>,
     ) -> io::Result<File> {
-        let held = OpenOptions::new()
-            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|e| context("opening detached private VHDX for completion", path, e))?;
+        Self::reopen_within(path, id, sealed, FINISH_RETRIES, FINISH_PAUSE)
+    }
+    /// Opens the detached image for this process alone, to publish or to
+    /// delete it. Anything that has the file open for a moment (an on-access
+    /// scanner, the indexer) refuses that with error 5 or 32, and only that
+    /// is waited for. The open never shares the file instead, and the
+    /// checks below are made once, of the file as it is after the wait: one
+    /// that was replaced or written to meanwhile is refused.
+    fn reopen_within(
+        path: &Path,
+        id: [u8; 24],
+        sealed: Option<(u64, u64)>,
+        retries: u32,
+        pause: Duration,
+    ) -> io::Result<File> {
+        let mut attempts = 0;
+        let held = loop {
+            match OpenOptions::new()
+                .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            {
+                Ok(file) => break file,
+                Err(error)
+                    if attempts < retries && matches!(error.raw_os_error(), Some(5 | 32)) =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(pause);
+                }
+                Err(error) => {
+                    return Err(context(
+                        &format!(
+                            "opening for completion, after {attempts} retries, the detached private VHDX"
+                        ),
+                        path,
+                        error,
+                    ));
+                }
+            }
+        };
         attributes(&held)?;
         let metadata = held.metadata()?;
         if file_storage::file_id_bytes(&held)? != id
@@ -600,7 +639,7 @@ impl PrivateImage {
             destination.require_absent()?;
             file.sync_all()
                 .map_err(|e| context("flushing verified VHDX", &path, e))?;
-            rename_new(&file, &destination.path)
+            file_storage::rename_new(&file, &destination.path)
                 .map_err(|e| context("publishing verified VHDX", &destination.path, e))
         })
     }
@@ -638,36 +677,6 @@ fn clean_if_failed<T>(
         },
         result => result,
     }
-}
-
-// The destination must remain absent. FileRenameInfo, with both the root
-// and ReplaceIfExists fields zero, renames this exact held object.
-fn rename_new(file: &File, path: &Path) -> io::Result<()> {
-    let name = path_wide(path)?;
-    let bytes = (name.len() - 1) * 2;
-    let size = (mem::size_of::<FILE_RENAME_INFO>() + bytes).next_multiple_of(8);
-    let mut buffer = vec![0u64; size / 8];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: the zero-filled, aligned buffer has room for the complete
-    // header and UTF-16 name. The live handle grants DELETE on our file.
-    let ok = unsafe {
-        (*info).FileNameLength = bytes as u32;
-        ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
-            name.len(),
-        );
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileRenameInfo,
-            info.cast(),
-            size as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -735,6 +744,89 @@ mod tests {
         }
     }
 
+    /// What a scanner does: reads the file and shares no deletion.
+    fn scanner(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_detached_image_is_finished_once_a_scanner_lets_go_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.partial.vhdx");
+        fs::write(&path, b"finished").unwrap();
+        let id = file_storage::file_id_bytes(&backing(&path).unwrap()).unwrap();
+        let reading = scanner(&path);
+        let held = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(reading);
+            });
+            PrivateImage::reopen_for_finish(&path, id, None)
+        })
+        .unwrap();
+        // The open that succeeded is as exclusive as the first try was.
+        assert_eq!(
+            File::open(&path).unwrap_err().raw_os_error(),
+            Some(32),
+            "the finished image is shared"
+        );
+        file_storage::mark_delete_on_close(&held).unwrap();
+        drop(held);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_image_that_stays_in_use_or_changes_meanwhile_is_not_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.partial.vhdx");
+        fs::write(&path, b"finished").unwrap();
+        let state = |file: &File| {
+            let data = file.metadata().unwrap();
+            (data.len(), data.last_write_time())
+        };
+        let pause = Duration::from_millis(10);
+        let reading = scanner(&path);
+        let id = file_storage::file_id_bytes(&reading).unwrap();
+        let sealed = Some(state(&reading));
+        let error = PrivateImage::reopen_within(&path, id, sealed, 3, pause)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("after 3 retries")
+                && error.contains("job.partial.vhdx")
+                && error.contains("os error 32"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"finished");
+        // A program that writes to it while it is waited for.
+        let error = std::thread::scope(|scope| {
+            let path = &path;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(b"!")
+                    .unwrap();
+                drop(reading);
+            });
+            PrivateImage::reopen_within(path, id, sealed, 1000, pause)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("identity changed"), "{error}");
+        // Nothing but a sharing refusal is waited for.
+        let gone = dir.path().join("gone.vhdx");
+        let error = PrivateImage::reopen_within(&gone, id, None, 1000, pause).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("after 0 retries"), "{error}");
+    }
+
     #[test]
     fn publication_cannot_replace_an_output_created_after_admission() {
         let dir = tempfile::tempdir().unwrap();
@@ -749,10 +841,10 @@ mod tests {
             .unwrap();
         file.write_all(b"candidate").unwrap();
         fs::write(&final_name, b"existing").unwrap();
-        assert!(rename_new(&file, &final_name).is_err());
+        assert!(file_storage::rename_new(&file, &final_name).is_err());
         assert_eq!(fs::read(&final_name).unwrap(), b"existing");
         let other = dir.path().join("another.vhdx");
-        rename_new(&file, &other).unwrap();
+        file_storage::rename_new(&file, &other).unwrap();
         drop(file);
         assert_eq!(fs::read(other).unwrap(), b"candidate");
         assert!(!private.exists());

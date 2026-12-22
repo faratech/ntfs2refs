@@ -90,6 +90,34 @@ pub fn is_mbr_layout(raw: &[u8]) -> bool {
     raw.len() >= 48 && u32_at(raw, 0).is_ok_and(|style| style == 0)
 }
 
+/// Whether an MBR entry of this type is an extended partition: a container
+/// for logical drives, not a volume. Windows gives it partition number 0,
+/// and so it does the entry that leads from one logical drive to the next.
+pub(crate) fn is_extended(kind: u8) -> bool {
+    matches!(kind, 0x05 | 0x0f | 0x85)
+}
+
+/// How many partitions of an MBR disk could hold a volume: its primary
+/// partitions and its logical drives. The reply has a row for each unused
+/// table entry too, and one for each extended partition and each entry that
+/// leads from one logical drive to the next. Those are not counted.
+pub fn partition_count(raw: &[u8]) -> usize {
+    raw.get(48..)
+        .unwrap_or_default()
+        .as_chunks::<144>()
+        .0
+        .iter()
+        .filter(|row| row[32] != 0 && !is_extended(row[32]))
+        .count()
+}
+
+/// Whether two layouts of an MBR disk are the same but for the checksum of
+/// its boot record. That record holds the partition table, so its checksum
+/// changes with every change to the table and says nothing more.
+pub fn same_table(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.len() >= 48 && a[..12] == b[..12] && a[16..] == b[16..]
+}
+
 /// Find the primary partition at exactly `offset` and `length`.
 ///
 /// Refused: a disk without a signature; a partition inside an extended
@@ -116,8 +144,6 @@ pub fn mbr_partition(
         signature != 0,
         "the MBR disk has no signature to identify it by",
     )?;
-    // An extended partition: a container for logical drives, not a volume.
-    let extended = |kind: u8| matches!(kind, 0x05 | 0x0f | 0x85);
     let mut containers = Vec::<(u64, u64)>::new();
     let mut seen = Vec::<(u32, u64, u64)>::new();
     let mut target = None;
@@ -145,7 +171,7 @@ pub fn mbr_partition(
                 && end <= disk_bytes,
             "malformed MBR entry",
         )?;
-        if extended(kind) {
+        if is_extended(kind) {
             containers.push((start, end));
             continue;
         }

@@ -681,6 +681,11 @@ fn run_worker(args: DriveArgs, file: Option<image::Paths>) -> Result<u8> {
             // when the program ends (`console::end`).
             n2r_win32::console::selection_off();
         }
+        let after_a_panic = if file.is_some() {
+            image::AFTER_A_PANIC
+        } else {
+            "preserve its recovery records"
+        };
         std::thread::Builder::new()
             .name("ntfs2refs-drive".to_owned())
             .stack_size(16 * 1024 * 1024)
@@ -696,11 +701,7 @@ fn run_worker(args: DriveArgs, file: Option<image::Paths>) -> Result<u8> {
             .context("could not create the drive worker stack")?
             .join()
             .map_err(|panic| {
-                crate::panic_report::worker_error(
-                    "ntfs2refs-drive",
-                    panic,
-                    "preserve its recovery records",
-                )
+                crate::panic_report::worker_error("ntfs2refs-drive", panic, after_a_panic)
             })?
     }
     #[cfg(not(windows))]
@@ -1798,10 +1799,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 std::path::absolute(&directory)
                     .with_context(|| format!("resolving the folder {}", directory.display()))?
             };
-            image::refuse_drive_recovery(&named)?;
             // Whatever the recovery finds: the Defender exclusion an
             // interrupted run added goes now, before anything can stop it.
-            crate::defender_exclusion::settle_interrupted(&named);
+            image::begin_drive_recovery(&named, crate::defender_exclusion::settle_interrupted)?;
             n2r_win32::zone_policy::follow_run(&named);
             if let Some(run) = crate::resource_partition_alpha::recognise_run(&named)? {
                 ensure!(
@@ -2339,7 +2339,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
             }
         }
-        super::boot::describe_geometry(geometry);
+        super::boot::describe_geometry(geometry, &before.binding);
         for line in beside
             .iter()
             .flatten()
@@ -3528,9 +3528,15 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     let retirement = staged.retire_after_successful_v4();
                     if !retirement.success() {
                         eprintln!(
-                            "Conversion completed; temporary shadow cleanup stopped at {}: {}. Preserve any remaining staging files. Raw rollback remains closed.",
+                            "Conversion completed; temporary shadow cleanup stopped at {}: {}. {}",
                             retirement.phase(),
-                            retirement.error().unwrap_or("cleanup incomplete")
+                            retirement.error().unwrap_or("cleanup incomplete"),
+                            if hints.private_image {
+                                image::abandoned_work(&run)
+                            } else {
+                                "Preserve any remaining staging files. Raw rollback remains closed."
+                                    .into()
+                            }
                         );
                     }
                     if let Err(error) = save_new(&run.join("shadow-retirement.json"), &retirement) {
@@ -3609,7 +3615,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     // content verdict, and left out of the listing's.
                     let plain_ledger = run.join(n2r_win32::plain_ledger::LEDGER_FILE);
                     let plain_ledger = plain_ledger.is_file().then_some(plain_ledger);
-                    match super::listing::after(root, &run, case_marks, plain_ledger.as_deref()) {
+                    match super::listing::after(
+                        root,
+                        &run,
+                        case_marks,
+                        plain_ledger.as_deref(),
+                        super::listing::Listed::Volume,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => return Ok(EXIT_LISTING_DIFFERS),
                         Err(error) => {
@@ -3635,27 +3647,36 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 // error, including committed-but-incomplete native
                 // finalization.
                 drop(staged);
-                if committed {
+                if committed && !hints.private_image {
                     eprintln!("{e:#}");
-                    eprintln!(
-                        "Preserve the recovery records at {}. Raw rollback is closed.",
-                        run.display()
-                    );
-                    return Err(e);
                 }
-                if mode == crate::execution_mode::ExecutionMode::Diagnose {
-                    eprintln!(
-                        "Diagnose could not finish. Its working files are at {}",
-                        run.display()
-                    );
-                } else {
-                    eprintln!(
-                        "Conversion stopped. Preserve all recovery files at {}",
-                        run.display()
-                    );
-                }
+                eprintln!(
+                    "{}",
+                    files_of_a_stopped_run(&run, mode, committed, hints.private_image)
+                );
                 Err(e)
             }
+        }
+    }
+
+    /// What becomes of the files of a run that stopped after it recorded
+    /// what it could be recovered from.
+    pub(super) fn files_of_a_stopped_run(
+        run: &std::path::Path,
+        mode: crate::execution_mode::ExecutionMode,
+        committed: bool,
+        private_image: bool,
+    ) -> String {
+        let at = run.display();
+        if mode == crate::execution_mode::ExecutionMode::Diagnose {
+            format!("Diagnose could not finish. Its working files are at {at}")
+        } else if private_image {
+            // Their disk is the job's private image, which goes with it.
+            image::abandoned_work(run)
+        } else if committed {
+            format!("Preserve the recovery records at {at}. Raw rollback is closed.")
+        } else {
+            format!("Conversion stopped. Preserve all recovery files at {at}")
         }
     }
 
@@ -3813,6 +3834,38 @@ The machine restarts, possibly more than once. Do not switch it off while the co
 mod tests {
     use super::*;
     use crate::execution_mode::ExecutionMode;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_image_job_is_not_told_to_keep_recovery_files() {
+        let run = std::path::Path::new(r"S:\runs\0123");
+        let said = |committed, private_image| {
+            windows::files_of_a_stopped_run(run, ExecutionMode::Convert, committed, private_image)
+        };
+        assert_eq!(
+            said(false, false),
+            r"Conversion stopped. Preserve all recovery files at S:\runs\0123"
+        );
+        assert_eq!(
+            said(true, false),
+            r"Preserve the recovery records at S:\runs\0123. Raw rollback is closed."
+        );
+        for committed in [false, true] {
+            let text = said(committed, true);
+            assert!(
+                !text.contains("Preserve")
+                    && text.contains("cannot be used for recovery")
+                    && text.contains(r"S:\runs\0123"),
+                "{text}"
+            );
+        }
+        for private_image in [false, true] {
+            assert!(
+                windows::files_of_a_stopped_run(run, ExecutionMode::Diagnose, false, private_image)
+                    .starts_with("Diagnose could not finish.")
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]

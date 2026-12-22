@@ -99,6 +99,55 @@ impl BatchingPass {
         }
     }
 }
+/// Memory paid for in steps as what it holds grows, for an index whose size
+/// is known only once it is made. A step is a quarter of what is paid where
+/// the ledger has room for that now, and otherwise the small first step, so
+/// that no more is asked for than is about to be used. It is paid until this
+/// is dropped. Without a payer nothing is counted.
+pub(super) struct SteppedLease<'a> {
+    payer: Option<&'a dyn ReportMemoryAccountant>,
+    leases: Vec<Box<dyn ReportMemoryLease>>,
+    paid: u64,
+    used: u64,
+}
+impl<'a> SteppedLease<'a> {
+    pub(super) const STEP: u64 = 64 * 1024;
+    pub(super) fn new(payer: Option<&'a dyn ReportMemoryAccountant>) -> Self {
+        Self {
+            payer,
+            leases: Vec::new(),
+            paid: 0,
+            used: 0,
+        }
+    }
+    /// Pays for `bytes` more, before they are allocated.
+    #[track_caller]
+    pub(super) fn take(&mut self, bytes: u64) -> io::Result<()> {
+        let overflow = || invalid("stepped reservation overflow");
+        let used = self.used.checked_add(bytes).ok_or_else(overflow)?;
+        if let Some(payer) = self.payer.filter(|_| used > self.paid) {
+            // A step pays for its own lease and the lease's place here too.
+            let own = payer.lease_heap_bytes()
+                + 3 * std::mem::size_of::<Box<dyn ReportMemoryLease>>() as u64;
+            let least = (used - self.paid)
+                .checked_add(own)
+                .and_then(|bytes| bytes.checked_next_multiple_of(Self::STEP))
+                .ok_or_else(overflow)?;
+            let ahead = (self.paid / 4).next_multiple_of(Self::STEP);
+            let (lease, step) = match (ahead > least)
+                .then(|| payer.reserve_if_room(ahead))
+                .and_then(Result::ok)
+            {
+                Some(lease) => (lease, ahead),
+                None => (payer.reserve(least)?, least),
+            };
+            self.leases.push(lease);
+            self.paid = self.paid.checked_add(step - own).ok_or_else(overflow)?;
+        }
+        self.used = used;
+        Ok(())
+    }
+}
 /// Working storage a payer offers ([`ReportMemoryAccountant::spill_source`]).
 pub trait SpillSource: Send + Sync {
     /// A new, empty working file. Refused once the storage is closed to new
@@ -851,6 +900,44 @@ pub(super) fn residual_retained_peak(page: u32, extra_report: u64) -> io::Result
     add(add(mul(u64::from(page), 3)?, 256 * 1024)?, extra_report)
 }
 /// A payer for tests: it counts what is held and refuses beyond a limit.
+#[cfg(test)]
+mod stepped_tests {
+    use super::{SteppedLease, test_payer::Counted};
+
+    #[test]
+    fn what_grows_is_paid_for_in_steps_before_it_is_held() {
+        let payer = Counted::with_limit(64 << 20);
+        let mut lease = SteppedLease::new(Some(&payer));
+        assert_eq!(payer.held(), 0);
+        let mut used = 0u64;
+        for _ in 0..100_000 {
+            lease.take(300).unwrap();
+            used += 300;
+            assert!(payer.held() >= used, "{} of {used}", payer.held());
+            // Never more than a quarter ahead, and the smallest step.
+            assert!(payer.held() <= used + used / 4 + 3 * SteppedLease::STEP);
+        }
+        // Not a lease an entry.
+        assert!(lease.leases.len() < 64, "{}", lease.leases.len());
+        drop(lease);
+        assert_eq!(payer.held(), 0);
+    }
+
+    #[test]
+    fn a_ledger_without_room_to_get_ahead_still_grants_what_is_needed() {
+        let payer = Counted::with_limit(2 << 20);
+        let mut lease = SteppedLease::new(Some(&payer));
+        let mut used = 0u64;
+        while lease.take(1000).is_ok() {
+            used += 1000;
+        }
+        // Refused only once the budget is used but for one step.
+        assert!(used + 2 * SteppedLease::STEP > 2 << 20, "{used}");
+        assert!(payer.held() <= 2 << 20);
+        // Without a payer nothing is asked.
+        SteppedLease::new(None).take(u64::MAX).unwrap();
+    }
+}
 #[cfg(test)]
 pub(crate) mod test_payer {
     use super::{ReportMemoryAccountant, ReportMemoryLease};

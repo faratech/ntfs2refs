@@ -78,7 +78,7 @@ fn complete_node(key: usize, value: usize) -> io::Result<u64> {
         mul(16, (key + value + mem::size_of::<usize>()) as u64)?,
     )
 }
-fn node(key: usize, value: usize) -> io::Result<u64> {
+pub(super) fn node(key: usize, value: usize) -> io::Result<u64> {
     Ok(complete_node(key, value)?.div_ceil(3))
 }
 /// Splits in flight and root nodes of every tree these plans pay for: far
@@ -99,7 +99,7 @@ fn joined(path: &[String]) -> u64 {
 fn folded_key(bytes: u64) -> io::Result<u64> {
     add(mul(bytes, 6)?, 64)
 }
-fn path_heap(path: &[String]) -> io::Result<u64> {
+pub(super) fn path_heap(path: &[String]) -> io::Result<u64> {
     path.iter().try_fold(
         mul(path.len() as u64, mem::size_of::<String>() as u64)?,
         |n, part| add(n, part.len() as u64),

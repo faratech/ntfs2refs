@@ -2132,14 +2132,39 @@ fn run_or_recover(
                 .map(|arg| format!(" \"{}\"", arg.to_string_lossy()))
                 .collect::<String>()
                 .replacen(" \"--same-disk-record\"", " --same-disk-record", 1);
-            note(format!(
-                "The recovery did not finish. Run `ntfs2refs --recover \"{}\" --recovery-sha256 {}{same_disk} --rollback` from a command prompt in this environment.",
-                rebased(&command.directory, directory),
-                command.sha256
+            note(recovery_by_hand(
+                directory,
+                &rebased(&command.directory, directory),
+                &command,
+                &same_disk,
             ));
             NEEDS_ATTENTION
         }
     })
+}
+
+/// What to type when a recovery did not finish. The program is on no path of
+/// the recovery environment, and `--rollback` is refused once the volume was
+/// handed over to ReFS (#545).
+fn recovery_by_hand(
+    directory: &Path,
+    output: &str,
+    command: &RecoverCommand,
+    same_disk: &str,
+) -> String {
+    let line = format!(
+        "\"{}\" --recover \"{output}\" --recovery-sha256 {}{same_disk}",
+        directory.join("ntfs2refs.exe").display(),
+        command.sha256
+    );
+    if command.rollback_only {
+        return format!(
+            "The recovery did not finish. To try again, type in this environment's command prompt: {line} --rollback"
+        );
+    }
+    format!(
+        "The recovery did not finish. To try again to finish the conversion, type in this environment's command prompt: {line}\nWith --rollback added, the same command puts NTFS back instead. That is possible only while the volume has not been handed over to ReFS, and is refused after that."
+    )
 }
 
 /// A disk's identity as `diskpart` prints it: its GPT GUID without braces,
@@ -2487,8 +2512,15 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
         // which may be half converted (the firmware entry stays first).
         Err(error) => {
             println!("ntfs2refs: {error:#}");
+            let start_windows = fs::read(session_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
+                .map_or_else(
+                    || "put the boot order back".to_owned(),
+                    |session| format!("`{}`", session.start_windows_lines().join("`, `")),
+                );
             println!(
-                "Whether the Windows volume was being converted is not known here, so Windows is not started. Bring the working disk back (or fix the cause above) and restart into this environment; or, if no conversion was started, take the boot partition out of the firmware's boot order."
+                "Whether the Windows volume was being converted is not known here, so Windows is not started. Bring the working disk back (or fix the cause above) and restart into this environment; or, if no conversion was started, {start_windows} and `wpeutil reboot` start Windows."
             );
             Ok(NEEDS_ATTENTION)
         }
@@ -2689,14 +2721,10 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
         }
     };
     if code == NEEDS_ATTENTION {
-        note(match &session.own_boot {
-            Some(own) => format!(
-                "This environment stays Windows' boot manager's default, so the next start is this environment again. When the volume is dealt with, `{}` and `wpeutil reboot` start Windows.",
-                own.put_back_lines().join("`, `")
-            ),
-            None => "The boot partition stays first in the firmware's boot order, so the next start is this environment again. When the volume is dealt with, `bcdedit /set {fwbootmgr} displayorder <entry> /remove` and `wpeutil reboot` start Windows."
-                .to_owned(),
-        });
+        note(format!(
+            "The next start is this environment again. When the volume is dealt with, `{}` and `wpeutil reboot` start Windows.",
+            session.start_windows_lines().join("`, `")
+        ));
         let _ = fs::write(directory.join(RESULT_FILE), &report);
         return Ok(code);
     }
@@ -3686,6 +3714,37 @@ REAGENTC.EXE: Operation Successful.
         assert_eq!(file_system_in(&inventory, 'C'), None);
         inventory.volumes.push(volume("D", Some("NTFS")));
         assert_eq!(file_system_in(&inventory, 'D'), None);
+    }
+
+    #[test]
+    fn a_recovery_by_hand_is_a_command_that_runs_there() {
+        let directory = Path::new(r"E:\my runs\n2r-running");
+        let mut command = RecoverCommand {
+            directory: r"C:\old".into(),
+            sha256: "5".repeat(64),
+            rollback_only: false,
+        };
+        let line = format!(
+            r#""E:\my runs\n2r-running\ntfs2refs.exe" --recover "E:\my runs\conversion" --recovery-sha256 {}"#,
+            command.sha256
+        );
+        let output = r"E:\my runs\conversion";
+        let said = recovery_by_hand(directory, output, &command, "");
+        let first = said.lines().next().unwrap();
+        assert!(
+            first.ends_with(&line) && !first.contains("--rollback"),
+            "{said}"
+        );
+        assert!(said.contains("is refused after that"));
+        // A run cut off while it prepared goes back to NTFS and nowhere else.
+        command.rollback_only = true;
+        let same_disk = r#" --same-disk-record "E:\r.json""#;
+        let said = recovery_by_hand(directory, output, &command, same_disk);
+        assert!(
+            said.ends_with(&format!("{line}{same_disk} --rollback")),
+            "{said}"
+        );
+        assert_eq!(said.lines().count(), 1);
     }
 
     #[test]

@@ -65,6 +65,19 @@ if ($neverMade.action -ne 'wait' -or $neverMadeAgain.action -ne 'ready' -or
     $long.action -ne 'confirm' -or $confirmed.action -ne 'ready' -or $failed.action -ne 'timeout') {
     throw 'Hosted baseline requires two consistent initialized inventories, including slow captures'
 }
+# A storage service that runs writes the file sooner or later, so no baseline
+# without it before 150 seconds. The file came 61 seconds after the first
+# mount in run 50992222016, 11 seconds after a baseline without it (#576).
+$late = @(foreach ($at in @(20, 20, 1), @(43, 18, 2), @(50, 25, 2), @(84, 59, 2), @(85, 60, 2), @(151, 60, 3)) {
+    (Get-SoakBaselineState @($svi) $false $at[0] $at[1] $at[2] $false $null $false $true).action
+})
+$arrived = Get-SoakBaselineState @($svi,$fullWp) $false 62 37 2 $false $null $false $true
+$arrivedAgain = Get-SoakBaselineState @($svi,$fullWp) $false 64 39 2 $true $arrived.current $false $true
+$none = Get-SoakBaselineState @($svi) $false 153 62 3 $false $neverMade.current $true $true
+if (($late -join ' ') -cne 'remount wait wait wait remount confirm' -or $arrived.action -ne 'wait' -or
+    $arrivedAgain.action -ne 'ready' -or $none.action -ne 'ready') {
+    throw "A running storage service was not waited for: $($late -join ' '), $($arrived.action), $($arrivedAgain.action), $($none.action)"
+}
 
 foreach ($duration in 165, 254) {
     $absent = @($svi, $database)

@@ -1778,10 +1778,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 std::path::absolute(&directory)
                     .with_context(|| format!("resolving the folder {}", directory.display()))?
             };
-            image::refuse_drive_recovery(&named)?;
             // Whatever the recovery finds: the Defender exclusion an
             // interrupted run added goes now, before anything can stop it.
-            crate::defender_exclusion::settle_interrupted(&named);
+            image::begin_drive_recovery(&named, crate::defender_exclusion::settle_interrupted)?;
             n2r_win32::zone_policy::follow_run(&named);
             if let Some(run) = crate::resource_partition_alpha::recognise_run(&named)? {
                 ensure!(

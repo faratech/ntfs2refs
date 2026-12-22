@@ -187,7 +187,10 @@ a logical drive is refused as a source, in an image as on a disk.
 drive recovery command does not apply to private image jobs, and a job that
 fails prints none: it says that the output was not published and names the
 input to start again from. The run's folder under scratch stays, for its
-logs. It holds nothing to recover and can be deleted. A normal
+logs. It holds nothing to recover and can be deleted. If the process was
+terminated, first remove the [Microsoft Defender
+exclusion](#microsoft-defender) that the folder's
+`defender-exclusion.json` may record. A normal
 refusal or cancellation retires the temporary output. A terminated process
 can leave a scratch folder and files ending in `.partial.vhdx`. So can a
 program that has a temporary image open, such as a virus scanner. The job
@@ -758,8 +761,10 @@ as it lasts, and only with your agreement:
   folder before it added the exclusion, and `--recover` on that run (the
   printed command, with or without `--rollback`, which is also how a cut-off
   preparation is cancelled) removes the exclusion first, if Defender still
-  lists it. By hand, as administrator: `Remove-MpPreference -ExclusionProcess
-  '<path>'`, with the path the run printed.
+  lists it. For a `vhdx` job, name the run's folder: `--recover` removes the
+  exclusion there too, and then refuses the folder, which holds nothing else
+  to recover. By hand, as administrator: `Remove-MpPreference
+  -ExclusionProcess '<path>'`, with the path the run printed.
 - **An exclusion that was there before** (the same path, or the bare name
   `ntfs2refs.exe`) is left alone: nothing is added and nothing is removed.
 - **Where nothing is added:** where Defender's PowerShell module does not

@@ -87,8 +87,21 @@ pub(super) struct Paths {
 #[cfg(windows)]
 pub(super) const IMAGE_JOB: &str = "vhdx-job.json";
 
+/// What `--recover` does first with the folder it is given. `settle` takes
+/// back what an interrupted run left outside its folder (its Defender
+/// exclusion). An image job leaves that too, so it goes before the job's
+/// folder is turned away.
 #[cfg(windows)]
-pub(super) fn refuse_drive_recovery(directory: &std::path::Path) -> Result<()> {
+pub(super) fn begin_drive_recovery(
+    directory: &std::path::Path,
+    settle: impl FnOnce(&std::path::Path),
+) -> Result<()> {
+    settle(directory);
+    refuse_drive_recovery(directory)
+}
+
+#[cfg(windows)]
+fn refuse_drive_recovery(directory: &std::path::Path) -> Result<()> {
     for folder in directory.ancestors().take(2) {
         anyhow::ensure!(
             !folder.join(IMAGE_JOB).try_exists()?,
@@ -257,6 +270,26 @@ mod tests {
         for named in [run.path(), records.as_path() as &Path] {
             let refused = refuse_drive_recovery(named).unwrap_err().to_string();
             assert!(refused.contains("Drive recovery cannot use"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_job_that_recovery_refuses_has_its_defender_exclusion_settled_first() {
+        use crate::defender_exclusion::{RECORD_FILE, record_of};
+        // The two records a job writes into its run's folder.
+        let run = tempfile::tempdir().unwrap();
+        let record = run.path().join(RECORD_FILE);
+        std::fs::write(run.path().join(IMAGE_JOB), b"{}").unwrap();
+        std::fs::write(&record, b"{}").unwrap();
+        let records = run.path().join("conversion");
+        std::fs::create_dir(&records).unwrap();
+        for named in [run.path(), records.as_path() as &Path] {
+            let mut settled = None;
+            let refused = begin_drive_recovery(named, |folder| settled = record_of(folder))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("Drive recovery cannot use"), "{refused}");
+            assert_eq!(settled.as_ref(), Some(&record), "{}", named.display());
         }
     }
 }

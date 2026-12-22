@@ -154,6 +154,11 @@ independent lab evidence.
   take those sectors and their tests cover them, but the disk checks admit
   only 512- and 4096-byte sectors: the working shadow is a VHDX, which has
   no other sizes, and Hyper-V cannot present such a disk to the lab.
+- A standalone MBR image that holds logical drives beside the partition to
+  convert. Tests with synthetic partition tables and bytes cover which
+  overlaps are admitted and what is compared and restored. No image with an
+  extended partition has been converted yet, neither through the fresh
+  output nor through a private copy.
 - An NTFS 3.0 volume. It is read as it is: FILE records in both header
   forms (the 3.0 form, update sequence array at 0x2A and no record number,
   and the 3.1 form Windows XP and later write to it) are read, and every

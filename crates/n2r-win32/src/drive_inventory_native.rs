@@ -357,7 +357,7 @@ fn layout(disk: &mut DiskInventory, bytes: &[u8]) -> io::Result<()> {
         } else if row_style == 0 {
             part.mbr_type = Some(row[32]);
             part.mbr_active = (row[33] <= 1).then_some(row[33] != 0);
-            if matches!(row[32], 0x05 | 0x0f | 0x85 | 0x42) {
+            if crate::mbr_layout::is_extended(row[32]) || row[32] == 0x42 {
                 part.unsupported_reason = Some("extended/dynamic MBR entry is display-only".into());
             }
         } else {

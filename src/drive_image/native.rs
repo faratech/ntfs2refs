@@ -338,7 +338,12 @@ pub(crate) fn execute(mut args: DriveArgs, paths: Paths) -> Result<u8> {
             boot::GeometryDecision::Aligned => bytes,
             boot::GeometryDecision::Shrink { target_bytes, .. } => target_bytes,
         };
-        let layout = original.snapshot(&selected)?;
+        let layout = original.snapshot(&selected).with_context(|| {
+            format!(
+                "recording the partitions of the original VHDX {}",
+                paths.input.display()
+            )
+        })?;
         if args.compare_listing {
             listing = Some(OriginalListing::capture(
                 &scratch,
@@ -532,7 +537,10 @@ fn verify(
         selected.partition.filesystem.as_deref() == Some("ReFS"),
         "publication stopped because Windows did not recognize VHDX partition {partition} as ReFS"
     );
-    layout.require_result(attached.snapshot(&selected)?, bytes)?;
+    let result = attached
+        .snapshot(&selected)
+        .context("recording the partitions of the converted VHDX")?;
+    layout.require_result(result, bytes)?;
     let mut result = 0;
     if let Some(before) = listing {
         let case_marks = n2r_win32::directory_case::CaseMarkCarry::of_this_windows(windows_volume)?

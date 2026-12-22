@@ -90,6 +90,13 @@ pub fn is_mbr_layout(raw: &[u8]) -> bool {
     raw.len() >= 48 && u32_at(raw, 0).is_ok_and(|style| style == 0)
 }
 
+/// Whether an MBR entry of this type is an extended partition: a container
+/// for logical drives, not a volume. Windows gives it partition number 0,
+/// and so it does the entry that leads from one logical drive to the next.
+pub(crate) fn is_extended(kind: u8) -> bool {
+    matches!(kind, 0x05 | 0x0f | 0x85)
+}
+
 /// Find the primary partition at exactly `offset` and `length`.
 ///
 /// Refused: a disk without a signature; a partition inside an extended
@@ -116,8 +123,6 @@ pub fn mbr_partition(
         signature != 0,
         "the MBR disk has no signature to identify it by",
     )?;
-    // An extended partition: a container for logical drives, not a volume.
-    let extended = |kind: u8| matches!(kind, 0x05 | 0x0f | 0x85);
     let mut containers = Vec::<(u64, u64)>::new();
     let mut seen = Vec::<(u32, u64, u64)>::new();
     let mut target = None;
@@ -145,7 +150,7 @@ pub fn mbr_partition(
                 && end <= disk_bytes,
             "malformed MBR entry",
         )?;
-        if extended(kind) {
+        if is_extended(kind) {
             containers.push((start, end));
             continue;
         }

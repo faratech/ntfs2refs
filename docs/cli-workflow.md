@@ -173,6 +173,12 @@ Only the selected partition can shrink, by the amount announced before
 conversion. The last check reopens the independent image read-only and
 compares the partition layout and every sibling's digest. After detachment
 the converter renames the verified file without replacing an existing file.
+
+An MBR image can hold logical drives inside an extended partition. Each
+logical drive is compared as a sibling, and so are the boot records and the
+unused space of the extended partition itself. Partitions that overlap in
+any other way are refused. The partition to convert must be a primary one:
+a logical drive is refused as a source, in an image as on a disk.
 **Never attach both images at once.** Their on-disk identities match.
 
 **After a stop** start a new `vhdx` job from the unchanged input. The

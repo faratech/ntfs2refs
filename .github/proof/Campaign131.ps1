@@ -24,7 +24,7 @@ while($clock.Elapsed.TotalMinutes -lt $Minutes){
     $load=@(1..[Environment]::ProcessorCount | % { Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','$s=[Security.Cryptography.SHA256]::Create();$b=[byte[]]::new(1MB);while($true){$null=$s.ComputeHash($b)}' })
     $load+=Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',"`$b=[byte[]]::new(16MB);while(`$true){`$f=[IO.File]::Create('$base\work\load.bin',1MB,[IO.FileOptions]::WriteThrough);1..32|%{`$f.Write(`$b,0,`$b.Length)};`$f.Dispose()}"
     "create vdisk file=`"$vhd`" maximum=12288 type=expandable" | Set-Content -Encoding ascii "$base\d.txt"; $said=diskpart /s "$base\d.txt" | Out-String; if($LASTEXITCODE){ throw $said }
-    $disk=Mount-DiskImage -ImagePath $vhd -NoDriveLetter -PassThru | Get-Disk; Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+    $disk=Mount-DiskImage -ImagePath $vhd -PassThru | Get-Disk; Initialize-Disk -Number $disk.Number -PartitionStyle GPT
     $part=New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter $letter
     $null=Format-Volume -Partition $part -FileSystem $(if($native){'ReFS'}else{'NTFS'}) -AllocationUnitSize 4096 -NewFileSystemLabel t253 -Confirm:$false -Force
     if(!$native){ $null=fsutil 8dot3name set "${letter}:" 1 }

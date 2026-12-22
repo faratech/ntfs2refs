@@ -23,7 +23,7 @@ jobs:
       - shell: pwsh
         run: ./.github/scripts/Stop-BitLockerService.ps1
       - shell: pwsh
-        run: ./.github/proof/Campaign131.ps1 -Binaries build -Minutes 14 -Index ${{ matrix.index }} -Records "$env:RUNNER_TEMP\c131"
+        run: ./.github/proof/Campaign131.ps1 -Binaries build -Minutes 9 -Index ${{ matrix.index }} -Records "$env:RUNNER_TEMP\c131"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

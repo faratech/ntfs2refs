@@ -1373,7 +1373,7 @@ public static class N2RLabNamedStreams {
         $required = @('WPSettings.dat')
         if ($indexer) { $required += 'IndexerVolumeGuid' }
         if ($junctions) { $required += 'MountPointManagerRemoteDatabase' }
-        $deadline = (Get-Date).AddSeconds(150); $captures = 0
+        $deadline = (Get-Date).AddSeconds(150); $captures = 0; $indexerStopped = ''
         function Get-BaselineDisk {
             $disk = Get-Disk -Number $binding.disk -ErrorAction Stop
             if (!$binding.id -or $disk.UniqueId -cne $binding.id -or $disk.Number -ne $binding.disk -or
@@ -1478,9 +1478,22 @@ public static class N2RLabNamedStreams {
             if ($code -ne 0) { break }
             $own = @(Select-String -LiteralPath "$root\$output" -Pattern 'System Volume Information' -SimpleMatch | ForEach-Object { $_.Line })
             $now = Get-Date
-            $state = & $decide $own $required $previous ($now -ge $deadline) ($now -ge $remount)
+            $state = & $decide $own $required $previous ($now -ge $deadline) ($now -ge $remount) ($indexer -and !$indexerStopped)
             if ($state.action -eq 'finish') { break }
             $previous = $state.current
+            if ($state.action -eq 'stop-indexer') {
+                # Disabled as well, or Windows starts it again for the next
+                # program that searches. The attempt puts it back at its end.
+                $service = Get-Service -Name WSearch -ErrorAction Stop
+                $indexerStopped = "$($service.StartType)"
+                Set-Service -Name WSearch -StartupType Disabled -ErrorAction Stop
+                Stop-Service -Name WSearch -Force -ErrorAction Stop
+                $service.WaitForStatus('Stopped', [timespan]::FromSeconds(60))
+                # It can have written its file as it stopped, so what is
+                # there now has to be the same in two listings again.
+                $required = @($required | Where-Object { $_ -ne 'IndexerVolumeGuid' })
+                $previous = $null; $deadline = (Get-Date).AddSeconds(60)
+            }
             if ($state.action -eq 'remount') {
                 & $mountAfresh
                 $cycles++
@@ -1506,7 +1519,7 @@ public static class N2RLabNamedStreams {
             $observation = @{ started_utc=$began.ToUniversalTime().ToString('o'); finished_utc=$end.ToUniversalTime().ToString('o')
                 cycles=$cycles; returns=$returns; events=$warnings; image=$mbrSetup.image }
         }
-        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer; storage=$observation
+        [pscustomobject]@{ exit = $code; text = ($text -join ' '); settled = $state.settled; indexer = $indexer; indexer_stopped = $indexerStopped; storage=$observation
             captures = $captures; missing = $state.missing; current = $state.current }
     }
     function Read-FixtureBaseline($UnlockScript, [bool]$Junctions, $Previous, $OutputFile, $Phase) {
@@ -1530,6 +1543,7 @@ public static class N2RLabNamedStreams {
         $initial = Read-FixtureBaseline ' ' $false '' 'fixture-initial.jsonl' 'initial'
         if ($initial.exit -ne 0) { throw "listing the NTFS fixture before population failed (exit $($initial.exit)): $($initial.text)" }
         if ($initial.settled) { $previousWindowsFiles = $initial.current }
+        if ($initial.indexer_stopped) { $verdict.source.search_indexer_stopped = $initial.indexer_stopped }
         $verdict.source.windows_files_initialized = $initial.settled
     }
     # (lfs2 and ntfs30 are made on the disk just before the run, below.)
@@ -1868,12 +1882,16 @@ public static class SiblingRaw {
         if ($Siblings) { & $holdSiblings $null }
         return
     }
-    $verdict.source.windows_files_settled = $listed.settled; $verdict.source.search_indexer = $listed.indexer
+    if ($listed.indexer_stopped) { $verdict.source.search_indexer_stopped = $listed.indexer_stopped }
+    $verdict.source.windows_files_settled = $listed.settled; $verdict.source.search_indexer = $listed.indexer -or [bool]$verdict.source['search_indexer_stopped']
     $verdict.source.baseline_captures = $listed.captures
     $verdict.source.windows_files_missing = @($listed.missing)
+    if ($verdict.source['search_indexer_stopped']) {
+        Say 'Windows Search had not written IndexerVolumeGuid in time: the service is stopped for this attempt, so that it does not write it during the run'
+    }
     $note = if ($listed.missing.Count) { " (Windows files still missing: $($listed.missing -join ', '))" }
         elseif (!$listed.settled) { " (Windows files present, stability unconfirmed after $($listed.captures) capture(s))" }
-    Say "listing before the run: $($listed.text)$note$(if (-not $listed.indexer) { ' (this Windows has no search indexer)' })"
+    Say "listing before the run: $($listed.text)$note$(if (-not $listed.indexer -and -not $verdict.source['search_indexer_stopped']) { ' (this Windows has no search indexer)' })"
 
     # Starts the guest worker (the one the boot harness uses) in a guest
     # folder with these converter arguments: as SYSTEM from a scheduled task,
@@ -4200,6 +4218,20 @@ while (-not (Test-Path -LiteralPath '$root\deleted-release.txt') -and (Get-Date)
         } catch {
             $verdict.cleanup_ok = $false
             Say "cleanup failed: $($_.Exception.Message)"
+        }
+    }
+    if ($verdict['source'] -and $verdict.source['search_indexer_stopped']) {
+        # (A control OS that has been restored or replaced has its own setting.)
+        try {
+            Invoke-Command -Session $session -ArgumentList $verdict.source.search_indexer_stopped -ErrorAction Stop -ScriptBlock {
+                param($startType)
+                Set-Service -Name WSearch -StartupType $startType -ErrorAction Stop
+                Start-Service -Name WSearch -ErrorAction Stop
+            }
+            $verdict.source.search_indexer_restored = $true
+        } catch {
+            $verdict.source.search_indexer_restored = $false
+            Say "Windows Search could not be started again in the control OS: $($_.Exception.Message)"
         }
     }
     # A failed connection can leave no session. Save the original failure

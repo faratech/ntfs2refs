@@ -244,6 +244,22 @@ foreach ($invalid in $wp.Replace('12','0'), $wp.Replace('12','"12"'), $wp.Replac
         throw 'An incomplete Windows settings file was accepted on W:'
     }
 }
+# A late search service is stopped once, and only for its own file (#588).
+foreach ($case in @(
+    @{ rows=@($wp); expired=$true; can=$true; action='stop-indexer' }
+    @{ rows=@($wp); expired=$true; can=$false; action='finish' }
+    @{ rows=@($wp); expired=$false; can=$true; action='repeat' }
+    @{ rows=@($id); expired=$true; can=$true; action='finish' }
+    @{ rows=@(); expired=$true; can=$true; action='finish' }
+    @{ rows=@($wp,$id); expired=$true; can=$true; action='finish' }
+)) {
+    $late = & $decide $case.rows $expected '' $case.expired $false $case.can
+    if ($late.action -ne $case.action -or $late.settled) {
+        throw "A late search service: expected $($case.action) for $($case.rows.Count) file(s), got $($late.action)"
+    }
+}
+$settledLate = & $decide @($wp) @('WPSettings.dat') $wp $true $false $true
+if (!$settledLate.settled -or $settledLate.action -ne 'finish') { throw 'The listing after the service was stopped has to settle' }
 $duplicates = & $decide @($wp,$id,$wp) $expected '' $false -RequireFileData
 if ($duplicates.unpopulated[0] -ne 'WPSettings.dat') { throw 'Ambiguous settings file' }
 $identityCheck = @($ast.FindAll({param($node)

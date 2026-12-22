@@ -1,5 +1,114 @@
 # Changelog
 
+## 0.0.9
+
+This experimental prerelease fixes the bugs found in a code review of the
+converter: a working disk left attached after a cancelled run, a PC that
+could start into an incomplete recovery image, recovery that could stop
+after a power cut, and volumes refused for names and files that Windows
+itself writes. No case was found in which source data was lost.
+[Compare all changes since 0.0.8](https://github.com/faratech/ntfs2refs/compare/0.0.8...0.0.9).
+
+### Upgrading from 0.0.8
+
+- **Run `ntfs2refs update`** from an administrator console, or download the
+  ZIP for your architecture from the
+  [0.0.9 release](https://github.com/faratech/ntfs2refs/releases/tag/0.0.9)
+  and extract it into a new folder. `ntfs2refs --version` should print
+  `ntfs2refs 0.0.9`. Finish or cancel an unfinished job first, and keep its
+  working directory and recovery command.
+- **If a cancelled 0.0.8 run left its working disk attached**, run the
+  cancellation command that 0.0.8 printed again, with 0.0.9. It detaches the
+  disk.
+- **Back up and test the restore first.** This software is for evaluation
+  only. The
+  [operating and recovery guide](https://github.com/faratech/ntfs2refs/blob/0.0.9/docs/cli-workflow.md)
+  covers storage requirements, refusals and recovery.
+
+### Cancelling and cleaning up
+
+- A run ended while its working disk was being observed, or before it was
+  formatted, no longer leaves that disk attached (#536, #537). The nightly
+  soak had failed on this for four nights.
+
+### Converting the Windows in use (`--drive C`)
+
+- The boot default is changed last, once the recovery image, its files and
+  the recovery command are complete. An interruption before that leaves the
+  PC starting as it did (#538). If restoring the boot order fails, the
+  message says so and gives the commands (#538).
+- A run on one disk that is closed or loses power before its restart, even
+  while it shrinks C:, no longer leaves its working partition for good.
+  Windows returns the space at its next start, and
+  `ntfs2refs --give-back-working-storage` does it at once. A new run says
+  that the partition is an earlier run's (#578).
+- A recovery that was cut off after it had finished the volume, and before
+  it had put the boot order back, now finishes on the next start (#539). The
+  record that the run has ended is written before that order changes, so
+  Windows gives the working space back after such a cut too (#582). It also
+  does so where the recovery environment did not find the volume, and
+  converted nothing (#585).
+- `ntfs2refs --give-back-working-storage --yes` refuses while the PC still
+  starts from the working partition, and keeps files that are not the
+  run's (#583).
+- With `--boot-partition`, a boot order that could not be put back is now
+  reported, with the commands, and the recovery image is kept (#584).
+- The commands printed when the recovery environment stops before a
+  conversion now make the volume writable again. Without that, Windows
+  started with its own volume read-only (#586).
+- A disk without exactly three partitions that hold a file system is
+  refused in Windows, before the restart, and so is a BitLocker-protected
+  working volume (#540, #543).
+- A C: whose size is not a whole number of MiB is aligned before the restart
+  (#541). Recovery no longer depends on the language of Windows (#544).
+- The text after staging says that `shutdown /a` stops one restart only and
+  prints the commands that undo the preparation (#542). The recovery command
+  is printed with its full path, and offers `--rollback` only while rollback
+  is possible (#545). A staging folder that was never finished no longer
+  refuses the next run (#563, #578).
+- With a separate working disk, a power cut just after the finished volume
+  went online in WinRE no longer stops recovery (#550).
+
+### Standalone images and data volumes
+
+- An NTFS partition on an MBR disk that also has an extended partition with
+  logical drives is converted, as a volume in use (`--drive`) and in a
+  standalone image. Every such disk was refused before (#546). An MBR
+  partition whose size is not a multiple of 64 MiB can be shrunk and
+  converted (#569).
+- A VHDX job that stops says that nothing was published and to start again
+  from the original, instead of naming recovery commands that it refuses
+  (#547). A listing mismatch says that the output was withheld (#548).
+- A finished export is published even if another program holds its temporary
+  working file (#549). `--recover` removes a Defender exclusion that an
+  interrupted VHDX job recorded (#570).
+
+### What is carried over
+
+- File names with the characters U+007F to U+009F, and every stream name
+  that NTFS and ReFS both take, are converted (#553, #554). `--check` now
+  reports unsupported names and times, by file name.
+- Converted as well: a file that `compact /exe` compressed and that has
+  another stream, such as `Zone.Identifier` (#555); a compressed folder or an
+  encrypted file with an attribute list (#556); a volume whose `$MFT` has
+  extension records 12 to 15 (#557); a file that is both compressed and
+  sparse (#560); a fragmented file that was compressed once and expanded
+  later (#574); a small or empty file marked sparse (#575, #579); and an
+  NTFS 1.2 volume with a heavily fragmented `$MFT` (#580).
+- The listing comparison reads the owner, mode and device number of WSL
+  links and special files, so that losing them would be seen (#558).
+
+### Recovery, updates and memory
+
+- A preparation checkpoint cut short by a power loss no longer blocks a
+  resume (#551).
+- When an update fails and a file cannot be put back, `ntfs2refs update`
+  names it, keeps its earlier copy and gives the command that restores it
+  (#552).
+- The guide says when a block of formerly unused space that is part old and
+  part new stops recovery, and why. The refusal names the block (#561).
+- Two indexes that grew with the volume reserve their memory first (#559).
+
 ## 0.0.8
 
 This experimental prerelease adds standalone VHDX conversion, protects

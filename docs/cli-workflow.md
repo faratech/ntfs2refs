@@ -1,6 +1,6 @@
 # Operating and recovery guide
 
-This guide describes ntfs2refs 0.0.8. **The software is experimental.**
+This guide describes ntfs2refs 0.0.9. **The software is experimental.**
 Every run starts with
 a warning saying so, on the error stream, and [DISCLAIMER.md](../DISCLAIMER.md)
 says what that means. [The README](../README.md) says what the tool is;
@@ -12,9 +12,9 @@ and the [recovery matrix](recovery-matrix.md).
 > The [0.0.7 x64 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.7)
 > supports `--drive C` but predates the read-only diagnosis fixes. With
 > that binary, diagnosis can shrink a partition, expand compressed files
-> or disable hibernation. [Install 0.0.8](../README.md#get-008) before
+> or disable hibernation. [Install 0.0.9](../README.md#get-009) before
 > following the diagnostic instructions here. The `vhdx` and `update`
-> commands are also [new in 0.0.8](../CHANGELOG.md#008).
+> commands were [new in 0.0.8](../CHANGELOG.md#008).
 
 Choose the route by the volume you want to convert. Keep the recovery
 instructions printed by a drive conversion.
@@ -63,7 +63,7 @@ bounds: see [how large a volume can be](#how-large-a-volume-can-be).
 ## Try it on a virtual disk first
 
 `Try-Ntfs2Refs.ps1` runs a whole conversion on a virtual disk it creates.
-The 0.0.8 archive includes this script beside `ntfs2refs.exe`. Open an
+The 0.0.9 archive includes this script beside `ntfs2refs.exe`. Open an
 elevated PowerShell in the extracted folder and run
 
 ```powershell
@@ -1113,7 +1113,7 @@ it removes the temporary boot selection and Windows starts again.
 .\ntfs2refs.exe --drive C --scratch-directory E:\runs --boot-partition B --diagnose
 ```
 
-Use 0.0.8 for the [read-only diagnosis fixes](../CHANGELOG.md#008).
+Use 0.0.8 or later for the [read-only diagnosis fixes](../CHANGELOG.md#008).
 Use existing working storage and a FAT32 boot partition as described
 [above](#with-a-separate-working-disk). The online `--check` option
 cannot examine the running installation. If working space is missing or
@@ -1455,7 +1455,7 @@ describes how to run it and which differences it accepts.
 
 ## Update
 
-If you have 0.0.7 or earlier, [install 0.0.8 manually](../README.md#get-008).
+If you have 0.0.7 or earlier, [install 0.0.9 manually](../README.md#get-009).
 Run the commands below from the folder containing the new executable.
 
 ```powershell

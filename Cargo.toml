@@ -1,6 +1,6 @@
 [package]
 name = "ntfs2refs"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Converts NTFS to ReFS in place or creates a separate standalone VHDX"

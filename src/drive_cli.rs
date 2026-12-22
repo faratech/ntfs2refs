@@ -1292,12 +1292,13 @@ mod windows {
             );
             println!("Hibernation is off; {} is gone.", hibernation.display());
         }
-        // A partition that is not a whole number of 4 KiB units long (C:
-        // extended to its maximum can be) is refused in the recovery
-        // environment, before the conversion's own geometry shrink (#361,
-        // lab ns48-c-10tb): it is shrunk here to whole 64 MiB units, at most
-        // 64 MiB, after a question of its own. The carve shrinks by whole
-        // megabytes, which keeps the remainder.
+        // A partition that is not a whole number of MiB long (C: extended
+        // to its maximum can be) is refused in the recovery environment:
+        // before the conversion's own geometry shrink where it is not whole
+        // 4 KiB units (#361, lab ns48-c-10tb), and by that shrink otherwise,
+        // which has only diskpart there (#541). It is shrunk here to whole
+        // 64 MiB units, by less than 64 MiB, after a question of its own.
+        // The carve shrinks by whole megabytes, which keeps the remainder.
         if let Some(aligned) = selected
             .partition
             .size_bytes
@@ -1305,10 +1306,12 @@ mod windows {
         {
             let size = selected.partition.size_bytes.unwrap_or(aligned);
             println!(
-                "{letter}: is {size} bytes long, which is not a whole number of 4 KiB units; the conversion needs whole units. The run shrinks {letter}: by {} bytes (under 64 MiB) to {aligned} bytes with Windows' Resize-Partition.",
+                "{letter}: is {size} bytes long, which is not a whole number of MiB; the recovery environment can only shrink by whole MiB. The run shrinks {letter}: by {} bytes (under 64 MiB) to {aligned} bytes with Windows' Resize-Partition.",
                 size - aligned
             );
-            if !confirm(&format!("Shrink {letter}: to whole units? [y/N]"))? {
+            if !confirm(&format!(
+                "Shrink {letter}: to a whole number of 64 MiB units? [y/N]"
+            ))? {
                 println!("Nothing was changed.");
                 return Ok(0);
             }

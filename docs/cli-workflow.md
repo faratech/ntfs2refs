@@ -189,7 +189,11 @@ fails prints none: it says that the output was not published and names the
 input to start again from. The run's folder under scratch stays, for its
 logs. It holds nothing to recover and can be deleted. A normal
 refusal or cancellation retires the temporary output. A terminated process
-can leave a scratch folder and files ending in `.partial.vhdx`. Keep the
+can leave a scratch folder and files ending in `.partial.vhdx`. So can a
+program that has a temporary image open, such as a virus scanner. The job
+waits up to a minute for it, then warns with the path of the file that is
+left and ends as it would have: a finished output is still published. The
+output itself is published only once no other program has it open. Keep the
 log. After the process has ended, verify that Windows has detached the
 images and remove only the temporary files named by that job. Do not use
 a partial file as a guest disk, and do not delete the original. If the

@@ -315,9 +315,13 @@ pub(crate) fn shrinkable(letter: char) -> Result<u64> {
 }
 
 /// The bytes in diskpart's "The maximum number of reclaimable bytes is:
-/// 38 GB (39712 MB)".
+/// 38 GB (39712 MB)", or the same in Windows' own language: it is the last
+/// line that ends in a figure (#544).
 fn reclaimable(text: &str) -> Option<u64> {
-    let line = text.lines().find(|line| line.contains("reclaimable"))?;
+    text.lines().rev().find_map(figure)
+}
+
+fn figure(line: &str) -> Option<u64> {
     // "38 GB (39712 MB)", or below 10 GB "5070 MB" alone: the figure in MB
     // where there is one, else the figure with its unit.
     if let Some(megabytes) = line
@@ -327,17 +331,22 @@ fn reclaimable(text: &str) -> Option<u64> {
     {
         return Some(megabytes << 20);
     }
-    let after = line.rsplit_once(':')?.1;
+    let after = line.rsplit_once([':', '\u{ff1a}'])?.1;
     let mut words = after.split_whitespace();
     let figure: u64 = words.next()?.parse().ok()?;
-    let shift = match words.next()? {
-        "B" => 0,
-        "KB" => 10,
-        "MB" => 20,
-        "GB" => 30,
-        "TB" => 40,
+    // "MB", "Mo" and their Cyrillic letters: the first one says it.
+    let unit = words.next()?;
+    let shift = match unit.chars().next()? {
+        'K' | '\u{41a}' => 10,
+        'M' | '\u{41c}' => 20,
+        'G' | '\u{413}' => 30,
+        'T' | '\u{422}' => 40,
+        _ if unit == "B" || figure == 0 => 0,
         _ => return None,
     };
+    if words.next().is_some() {
+        return None;
+    }
     figure.checked_mul(1 << shift)
 }
 
@@ -876,6 +885,23 @@ The maximum number of reclaimable bytes is: 5070 MB
             Some(0)
         );
         assert_eq!(super::reclaimable("There is no volume selected."), None);
+        // Other languages (#544), and lines of diskpart's own around it.
+        let banner = "Copyright (C) Microsoft Corporation.\r\nOn computer: 7 PC\r\n\r\n";
+        assert_eq!(super::reclaimable(banner), None);
+        for (said, bytes) in [
+            (
+                "Die maximale Anzahl freizugebender Bytes ist:   38 GB (39712 MB)",
+                39712 << 20,
+            ),
+            ("Le nombre maximal d'octets est : 5070 Mo", 5070 << 20),
+            ("Le nombre maximal d'octets est : 0 octets", 0),
+        ] {
+            assert_eq!(
+                super::reclaimable(&format!("{banner}{said}\r\n\r\n")),
+                Some(bytes)
+            );
+        }
+        assert_eq!(super::reclaimable("Le nombre est : 12 octets"), None);
     }
 
     #[test]

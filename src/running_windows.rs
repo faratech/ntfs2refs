@@ -301,26 +301,92 @@ fn bcd_value(text: &str, name: &str) -> Option<String> {
     })
 }
 
+/// The identifiers of the entries in `bcdedit /enum ... /v` output that have
+/// one of `descriptions`. An entry's first line is its identifier, under a
+/// name in Windows' own language; `description` is the same in all (#544).
+fn entries_described(text: &str, descriptions: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut entry: Option<String> = None;
+    let mut first = false;
+    for line in text.lines().map(str::trim) {
+        if line.len() > 2 && line.bytes().all(|byte| byte == b'-') {
+            entry = None;
+            first = true;
+        } else if first {
+            first = false;
+            entry = line
+                .split_whitespace()
+                .last()
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .map(str::to_owned);
+        } else if let Some(rest) = line.strip_prefix("description")
+            && descriptions.contains(&rest.trim())
+        {
+            found.extend(entry.clone());
+        }
+    }
+    found
+}
+
+/// What `reagentc /info` says of the Windows Recovery Environment.
+#[derive(Debug, PartialEq, Eq)]
+enum WinRe {
+    /// The directory of its image, as a device path.
+    At(String),
+    Off,
+    /// Not the lines this version knows.
+    Unrecognized,
+}
+
+/// Its lines are in Windows' own language, so they are told apart by what
+/// they hold (#544): the boot entry's identifier, a GUID, follows the
+/// location, which is empty where the environment is turned off.
+fn winre_state(info: &str) -> WinRe {
+    fn is_guid(value: &str) -> bool {
+        let groups: Vec<&str> = value.split('-').collect();
+        groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+            && groups
+                .iter()
+                .all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    }
+    let lines: Vec<&str> = info
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(entry) = lines
+        .iter()
+        .position(|line| line.split_whitespace().last().is_some_and(is_guid))
+    else {
+        return WinRe::Unrecognized;
+    };
+    let Some(location) = entry.checked_sub(1).map(|at| lines[at]) else {
+        return WinRe::Unrecognized;
+    };
+    match location.find(r"\\?\") {
+        Some(at) => WinRe::At(location[at..].to_owned()),
+        // A label without a value.
+        None if location.ends_with([':', '\u{ff1a}']) => WinRe::Off,
+        None => WinRe::Unrecognized,
+    }
+}
+
 /// Where the machine's Windows Recovery Environment image is, from
 /// `reagentc /info`, which names its directory as a device path.
 fn winre_image() -> Result<PathBuf> {
     let info = tool("reagentc.exe", &["/info"])?;
-    let enabled = info
-        .lines()
-        .any(|line| line.contains("Enabled") && line.contains("Windows RE status"));
-    let location = info
-        .lines()
-        .find_map(|line| {
-            line.split_once(':')
-                .filter(|(k, _)| k.contains("Windows RE location"))
-        })
-        .map(|(_, value)| value.trim().to_owned())
-        .unwrap_or_default();
+    let state = winre_state(&info);
     ensure!(
-        enabled && !location.is_empty(),
-        "this Windows has no Windows Recovery Environment turned on, which converting the running Windows restarts into. Turn it on (`reagentc /enable`, which needs the recovery image in C:\\Windows\\System32\\Recovery or on the recovery partition), then run the conversion again. `reagentc /info` said:\n{}",
+        state != WinRe::Unrecognized,
+        "whether this Windows has its Windows Recovery Environment turned on, which converting the running Windows restarts into, could not be read from `reagentc /info`. It said:\n{}",
         info.trim()
     );
+    let WinRe::At(location) = state else {
+        bail!(
+            "this Windows has no Windows Recovery Environment turned on, which converting the running Windows restarts into. Turn it on (`reagentc /enable`, which needs the recovery image in C:\\Windows\\System32\\Recovery or on the recovery partition), then run the conversion again. `reagentc /info` said:\n{}",
+            info.trim()
+        )
+    };
     let image = PathBuf::from(location).join("winre.wim");
     ensure!(
         image.exists(),
@@ -560,19 +626,7 @@ const FIRMWARE_DESCRIPTION: &str = "ntfs2refs boot partition";
 /// The firmware boot entries this program made, found by their description.
 fn own_firmware_entries() -> Result<Vec<String>> {
     let text = tool("bcdedit.exe", &["/enum", "firmware", "/v"])?;
-    let mut found = Vec::new();
-    let mut identifier: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("identifier") {
-            identifier = Some(rest.trim().to_owned());
-        } else if let Some(rest) = line.strip_prefix("description") {
-            if rest.trim() == FIRMWARE_DESCRIPTION {
-                found.extend(identifier.clone());
-            }
-        }
-    }
-    Ok(found)
+    Ok(entries_described(&text, &[FIRMWARE_DESCRIPTION]))
 }
 
 fn remove_firmware_entry(id: &str) {
@@ -589,20 +643,10 @@ fn remove_firmware_entry(id: &str) {
 /// would leave the boot manager without a default (#542).
 fn remove_stale_system_entries() -> Result<()> {
     let text = tool("bcdedit.exe", &["/enum", "all", "/v"])?;
-    let mut identifier_of_block: Option<String> = None;
-    let mut stale = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("identifier") {
-            identifier_of_block = Some(rest.trim().to_owned());
-        } else if let Some(rest) = line.strip_prefix("description") {
-            let description = rest.trim();
-            if description == "ntfs2refs recovery ramdisk" || description == "ntfs2refs conversion"
-            {
-                stale.extend(identifier_of_block.clone());
-            }
-        }
-    }
+    let stale = entries_described(
+        &text,
+        &["ntfs2refs recovery ramdisk", "ntfs2refs conversion"],
+    );
     let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
     if let Some(armed) = still_started(&manager, &stale) {
         bail!(
@@ -1960,18 +2004,29 @@ fn readable<'a>(line: &'a str, file: &str) -> std::borrow::Cow<'a, str> {
     .into()
 }
 
-/// The file system of a volume, from `fsutil`.
+/// The file system of a volume, asked of Windows and not read from a tool's
+/// output, which is in the environment's own language (#544).
 fn file_system_of(letter: char) -> Option<String> {
-    let text = tool(
-        "fsutil.exe",
-        &["fsinfo", "volumeinfo", &format!("{letter}:")],
-    )
-    .ok()?;
-    text.lines().find_map(|line| {
-        line.split_once(':')
-            .filter(|(key, _)| key.trim() == "File System Name")
-            .map(|(_, value)| value.trim().to_owned())
-    })
+    let inventory = n2r_win32::drive_inventory::inventory_drives_readonly().ok()?;
+    file_system_in(&inventory, letter)
+}
+
+fn file_system_in(
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    letter: char,
+) -> Option<String> {
+    let mut volumes = inventory.volumes.iter().filter(|volume| {
+        volume
+            .mount_paths
+            .iter()
+            .any(|path| drive_letter_of(path) == Some(letter.to_ascii_uppercase()))
+    });
+    let volume = volumes.next()?;
+    volumes
+        .next()
+        .is_none()
+        .then(|| volume.filesystem.clone())
+        .flatten()
 }
 
 /// A restart with a saved command recovers the earlier run. A child that
@@ -3542,6 +3597,95 @@ timeout                 10
             lines.last().unwrap(),
             r#""D:\n2r.exe" --give-back-working-storage --yes"#
         );
+    }
+
+    /// The lines are this machine's; the labels of the second are German
+    /// (#544).
+    #[test]
+    fn the_recovery_environment_is_found_in_any_language() {
+        let english = r"Windows Recovery Environment (Windows RE) and system reset configuration
+Information:
+
+    Windows RE status:         Enabled
+    Windows RE location:       \\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE
+    Boot Configuration Data (BCD) identifier: 9ccc4007-fc73-11ef-b167-645d86f72929
+    Recovery image location:
+    Recovery image index:      0
+    Custom image location:
+    Custom image index:        0
+
+REAGENTC.EXE: Operation Successful.
+";
+        let place = r"\\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE";
+        let on = WinRe::At(place.to_owned());
+        assert_eq!(winre_state(english), on);
+        let german = english
+            .replace(
+                "Windows RE status:         Enabled",
+                "Windows RE-Status:  Aktiviert",
+            )
+            .replace("Windows RE location:", "Windows RE-Ort:")
+            .replace("(BCD) identifier:", "(BCD)-ID:");
+        assert_eq!(winre_state(&german), on);
+        // Turned off: no location, whatever a custom image says.
+        let off = english
+            .replace(place, "")
+            .replace(
+                "9ccc4007-fc73-11ef-b167-645d86f72929",
+                "00000000-0000-0000-0000-000000000000",
+            )
+            .replace(
+                "Custom image location:",
+                r"Custom image location: \\?\GLOBALROOT\x",
+            );
+        assert_eq!(winre_state(&off), WinRe::Off);
+        for other in [
+            "",
+            "REAGENTC.EXE: failed",
+            "9ccc4007-fc73-11ef-b167-645d86f72929",
+        ] {
+            assert_eq!(winre_state(other), WinRe::Unrecognized, "{other}");
+        }
+    }
+
+    #[test]
+    fn boot_entries_are_found_in_any_language() {
+        for name in ["identifier", "Bezeichner", "identificateur"] {
+            let text = format!(
+                "Windows Boot Manager\n--------------------\n{name}   {{aa}}\ndescription   Windows Boot Manager\ndisplayorder  {{bb}}\n              {{cc}}\n\nWindows Boot Loader\n-------------------\n{name}   {{bb}}\ndescription   ntfs2refs conversion\n\nDevice options\n--------------\n{name}   {{cc}}\ndescription   ntfs2refs recovery ramdisk\n"
+            );
+            assert_eq!(
+                entries_described(
+                    &text,
+                    &["ntfs2refs recovery ramdisk", "ntfs2refs conversion"]
+                ),
+                ["{bb}", "{cc}"]
+            );
+            assert!(entries_described(&text, &["another"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_file_system_is_read_from_the_one_volume_with_the_letter() {
+        use n2r_win32::drive_inventory::VolumeInventory;
+        let mut inventory = data_inventory();
+        let volume = |letter: &str, filesystem: Option<&str>| VolumeInventory {
+            volume_guid_path: letter.into(),
+            mount_paths: vec![r"C:\mounted\".into(), format!("{letter}:\\")],
+            filesystem: filesystem.map(str::to_owned),
+            label: None,
+            filesystem_read_only: None,
+            volume_serial: None,
+            contains_running_windows: None,
+            extents: vec![],
+            errors: vec![],
+        };
+        inventory.volumes = vec![volume("D", Some("ReFS")), volume("E", None)];
+        assert_eq!(file_system_in(&inventory, 'd').as_deref(), Some("ReFS"));
+        assert_eq!(file_system_in(&inventory, 'E'), None);
+        assert_eq!(file_system_in(&inventory, 'C'), None);
+        inventory.volumes.push(volume("D", Some("NTFS")));
+        assert_eq!(file_system_in(&inventory, 'D'), None);
     }
 
     #[test]

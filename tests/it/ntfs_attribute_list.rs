@@ -718,6 +718,72 @@ fn mft_profile_keeps_its_bitmap_and_never_relaxes_ordinary_record_identity() {
     assert!(list::assemble(base, extensions, &bytes, &geometry).is_err());
 }
 
+/// The records NTFS keeps for the $MFT's extensions, 12 to 15, and those
+/// before them, which are files of its own.
+#[test]
+fn mft_profile_takes_the_records_kept_for_it_and_none_of_ntfs_s_files() {
+    let with_first = |number: u64, base: u64| {
+        let (mut mft, mut extensions, _, _, geometry) = mft_fixture();
+        mft.record_number = base;
+        extensions[0].record_number = number;
+        for extension in &mut extensions {
+            extension.base_file_reference = base | 1 << 48;
+        }
+        let mut bitmap = vec![1u8, 0, 4, 0];
+        bitmap[number as usize / 8] |= 1 << (number % 8);
+        let attribute = mft
+            .attributes
+            .iter_mut()
+            .find(|a| a.type_code == 0xb0)
+            .unwrap();
+        attribute.resident_sha256 = Some(hash(&bitmap));
+        let bytes = encode(&[
+            entry(0x10, 0, base, 1, 0),
+            entry(0x30, 0, base, 1, 1),
+            entry(0x80, 0, base, 1, 3),
+            entry(0x80, 5, number, 2, 0),
+            entry(0x80, 6, 18, 3, 0),
+            entry(0xb0, 0, base, 1, 4),
+        ]);
+        bind_list(&mut mft, &bytes);
+        list::assemble_mft(mft, extensions, &bytes, &bitmap, &geometry)
+    };
+    for number in [12, 13, 14, 15, 16, 17] {
+        let (canonical, ledger) =
+            with_first(number, 0).unwrap_or_else(|error| panic!("FILE {number}: {error:#}"));
+        let data = canonical.iter().find(|a| a.type_code == 0x80).unwrap();
+        assert_eq!(data.extents.len(), 3);
+        assert!(ledger.extensions.iter().any(|e| e.record_number == number));
+    }
+    for number in 1..12 {
+        assert!(with_first(number, 0).is_err(), "FILE {number}");
+    }
+}
+
+/// No other file has one of them, whatever its list says.
+#[test]
+fn an_ordinary_file_has_no_extension_in_the_records_kept_for_the_mft() {
+    for number in [12, 15] {
+        let (mut base, mut extensions, _, geometry) = fixture(false);
+        let old = extensions[0].record_number;
+        extensions[0].record_number = number;
+        let bytes = encode(&[
+            entry(0x10, 0, 16, 1, 0),
+            entry(0x30, 0, 16, 1, 1),
+            entry(0x80, 0, 16, 1, 3),
+            entry(0x80, extensions[0].attributes[0].lowest_vcn, number, 2, 0),
+            entry(0x80, extensions[1].attributes[0].lowest_vcn, 18, 3, 0),
+        ]);
+        bind_list(&mut base, &bytes);
+        let error = list::assemble(base, extensions, &bytes, &geometry)
+            .expect_err("an extension in a record kept for the MFT");
+        assert!(
+            format!("{error:#}").contains(&format!("record identity: FILE {number}")),
+            "FILE {number} for {old}: {error:#}"
+        );
+    }
+}
+
 #[test]
 fn mft_profile_refuses_stale_bitmap_auxiliary_layout_and_foreign_boot_locations() {
     for case in 0..10 {

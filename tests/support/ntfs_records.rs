@@ -167,6 +167,9 @@ impl Disk {
     pub fn cluster(&self) -> usize {
         SECTOR * usize::from(self.image[13])
     }
+    pub fn mft_lcn(&self) -> u64 {
+        get64(&self.image, 0x30)
+    }
     /// Where record `number` lies, with $MFT in one run from its first
     /// cluster on, as `ntfs12.rs` lays it out.
     fn place(&self, number: u64) -> usize {

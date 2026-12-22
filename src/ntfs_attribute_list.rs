@@ -345,12 +345,21 @@ pub fn parse_with_limit(bytes: &[u8], maximum: usize) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn record_identity(record: &RecordEvidence, mft_base: bool) -> Result<()> {
+/// Whether MFT record `number` may hold attributes of the file whose base
+/// record is `base`. Records 0 to 11 are files of NTFS's own. It keeps 12 to
+/// 15 for $MFT itself and puts the first extensions of a $MFT in many runs
+/// there; no other file may have one. (They were refused for $MFT as well,
+/// which left such a volume without a conversion. #557)
+pub(crate) fn may_extend(number: u64, base: u64) -> bool {
+    (16..=RECORD_MASK).contains(&number) || base == 0 && (12..16).contains(&number)
+}
+
+fn record_identity(record: &RecordEvidence, number_allowed: bool) -> Result<()> {
     ensure!(
-        ((mft_base && record.record_number == 0)
-            || (16..=RECORD_MASK).contains(&record.record_number))
-            && record.sequence_number != 0,
-        "unsupported attribute-list record identity"
+        number_allowed && record.sequence_number != 0,
+        "unsupported attribute-list record identity: FILE {}, sequence {}",
+        record.record_number,
+        record.sequence_number
     );
     ensure!(
         record.raw_record_sha256.len() == 64
@@ -575,7 +584,14 @@ fn assemble_profile(
         },
         "unsupported base attribute count"
     );
-    record_identity(&base, mft)?;
+    record_identity(
+        &base,
+        if mft {
+            base.record_number == 0
+        } else {
+            (16..=RECORD_MASK).contains(&base.record_number)
+        },
+    )?;
     ensure!(
         !base.is_directory
             && base.base_file_reference == 0
@@ -687,7 +703,10 @@ fn assemble_profile(
             extension.attributes.len() == 1,
             "extension must contain exactly one DATA attribute"
         );
-        record_identity(extension, false)?;
+        record_identity(
+            extension,
+            may_extend(extension.record_number, base.record_number),
+        )?;
         ensure!(
             records.insert(extension.record_number),
             "duplicate or self extension record"

@@ -232,12 +232,13 @@ pub(super) fn read<R: Read + Seek>(reader: &mut R, geometry: &NtfsGeometry) -> R
         let mut identities = BTreeSet::new();
         for entry in &pending {
             ensure!(
-                entry.record_number >= 16
+                lists::may_extend(entry.record_number, 0)
                     && entry.record_number < record_count
                     && identities.insert(entry.record_number)
                     && bitmap[entry.record_number as usize / 8] & (1 << (entry.record_number % 8))
                         != 0,
-                "MFT extension identity/allocation differs"
+                "MFT extension FILE {} is repeated, not allocated, or not one $MFT may have",
+                entry.record_number
             );
         }
         let base = assembled_io::evidence(0, &bytes, &record);
@@ -543,10 +544,11 @@ pub(super) fn read_paged<R: Read + Seek>(
         let mut identities = BTreeSet::new();
         for entry in &pending {
             ensure!(
-                entry.record_number >= 16
+                lists::may_extend(entry.record_number, 0)
                     && identities.insert(entry.record_number)
                     && allocated(entry.record_number)?,
-                "MFT extension identity/allocation differs"
+                "MFT extension FILE {} is repeated, not allocated, or not one $MFT may have",
+                entry.record_number
             );
         }
         let base = assembled_io::evidence(0, &raw, &record);
@@ -670,6 +672,10 @@ pub(super) fn read_paged<R: Read + Seek>(
 #[cfg(all(test, windows))]
 mod working_ram_tests {
     use super::*;
+    use crate::ntfs_inspect::{
+        ntfs_records::{self as records, Disk},
+        ntfs12_volume as ntfs12,
+    };
 
     fn geometry(record: u32) -> NtfsGeometry {
         NtfsGeometry {
@@ -762,6 +768,138 @@ mod working_ram_tests {
         raw[20..22].copy_from_slice(&24u16.to_le_bytes());
         raw[22..24].fill(0);
         raw
+    }
+
+    /// A synthetic volume whose $MFT is in three runs, the second and the
+    /// third named by its attribute list in FILE records of their own, as
+    /// NTFS leaves a $MFT with more runs than its record holds. The
+    /// extensions are records `at`, whose base is record `base`.
+    fn volume_with_extended_mft(at: [u64; 2], base: u64) -> Disk {
+        let mut disk = Disk::new(ntfs12::volume(16 << 20, 2048, (1, 2)).image());
+        let mut mft = disk.record(0);
+        // As on NTFS 3.x, where the MFT's security is in $Secure.
+        mft.attributes
+            .retain(|a| records::type_of(a) != 0x50 && records::type_of(a) != 0x80);
+        let bytes = ntfs12::MFT_RECORDS as u64 * 1024;
+        let segment = |lowest_vcn, lcn, clusters| {
+            records::Segment {
+                flags: 0,
+                unit: 0,
+                lowest_vcn,
+                runs: &[(Some(lcn), clusters)],
+                sizes: [bytes; 3],
+                instance: if lowest_vcn == 0 { 3 } else { 0 },
+            }
+            .build()
+        };
+        // The first twelve clusters stay where the $MFT begins, records 12
+        // to 15 among them; the last four, unused records, go elsewhere.
+        let tail = disk.mft_lcn() + 12;
+        mft.attributes.insert(2, segment(0, disk.mft_lcn(), 12));
+        let extensions = [(12, 2000, 2), (14, 2010, 2)]
+            .iter()
+            .zip(at)
+            .map(|(&(vcn, lcn, clusters), at)| {
+                let from = (tail + vcn - 12) as usize * 4096;
+                let bytes = disk.image[from..from + clusters as usize * 4096].to_vec();
+                disk.put(lcn, clusters, &bytes);
+                (at, vec![segment(vcn, lcn, clusters)])
+            })
+            .collect::<Vec<_>>();
+        disk.mark(tail, 4, false);
+        disk.write_split(0, &mft, &extensions);
+        if base != 0 {
+            for (number, _) in &extensions {
+                let mut extension = disk.record(*number);
+                extension.base = base | 1 << 48;
+                disk.write(*number, &extension);
+            }
+        }
+        disk
+    }
+
+    fn scratch() -> paged_storage::SourceScratch {
+        paged_storage::SourceScratch::new(SourceMetadataBudget {
+            ram_bytes: 256 << 20,
+            scratch_bytes: 1 << 30,
+            page_bytes: 65536,
+            record_bytes: 1 << 20,
+            merge_fan_in: 8,
+        })
+        .unwrap()
+    }
+
+    /// NTFS keeps records 12 to 15 for the $MFT's own extensions.
+    #[test]
+    fn the_mft_s_extensions_may_lie_in_the_records_ntfs_keeps_for_them() {
+        let read = |disk: &Disk| {
+            let mut reader = std::io::Cursor::new(&disk.image);
+            let geometry =
+                inspect_boot_sector(&disk.image[..512], disk.image.len() as u64).unwrap();
+            let older = super::read(&mut reader, &geometry).map(|b| b.data.report.extents);
+            let directory = tempfile::tempdir().unwrap();
+            let scratch = scratch();
+            let paged =
+                super::read_paged(&mut reader, &geometry, directory.path(), &scratch).map(|b| {
+                    // Each extension is then met again in the scan of all
+                    // records, and only as the MFT's.
+                    let mut resolver = b.resolver;
+                    for number in [12, 13, 24, 25] {
+                        let at = disk.mft_lcn() as usize * 4096 + number as usize * 1024;
+                        let raw = &disk.image[at..at + 1024];
+                        let record = parse_record(raw.to_vec(), &geometry).unwrap();
+                        if record.base != 0 {
+                            resolver
+                                .observe_physical_extension(number, raw, &record)
+                                .unwrap();
+                        }
+                    }
+                    b.data.report.extents
+                });
+            (older, paged)
+        };
+        let expected =
+            [(0, 4, 12), (12, 2000, 2), (14, 2010, 2)].map(|(vcn, lcn, clusters)| Extent {
+                logical_offset: vcn * 4096,
+                physical_offset: Some(lcn * 4096),
+                length: clusters * 4096,
+            });
+        for at in [[24, 25], [12, 13], [12, 24]] {
+            let (older, paged) = read(&volume_with_extended_mft(at, 0));
+            assert_eq!(older.unwrap(), expected, "{at:?}");
+            assert_eq!(paged.unwrap(), expected, "{at:?}");
+        }
+        // Not a file of NTFS's own, and not another file's record.
+        for (at, base) in [([11, 24], 0), ([12, 13], 17), ([24, 25], 17)] {
+            let (older, paged) = read(&volume_with_extended_mft(at, base));
+            assert!(older.is_err(), "{at:?} of {base}");
+            assert!(paged.is_err(), "{at:?} of {base}");
+        }
+    }
+
+    #[test]
+    fn records_kept_for_the_mft_hold_attributes_of_no_other_file() {
+        let disk = Disk::new(ntfs12::volume(16 << 20, 2048, (1, 2)).image());
+        let geometry = inspect_boot_sector(&disk.image[..512], disk.image.len() as u64).unwrap();
+        let mut reader = std::io::Cursor::new(&disk.image);
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = scratch();
+        let mut resolver = super::read_paged(&mut reader, &geometry, directory.path(), &scratch)
+            .unwrap()
+            .resolver;
+        let at = disk.mft_lcn() as usize * 4096 + 12 * 1024;
+        let raw = &disk.image[at..at + 1024];
+        let mut record = parse_record(raw.to_vec(), &geometry).unwrap();
+        for (number, base, taken) in [(12, 0, true), (12, 17, false), (11, 0, false)] {
+            record.base = base | 1 << 48;
+            assert_eq!(
+                resolver
+                    .observe_physical_extension(number, raw, &record)
+                    .is_ok(),
+                taken,
+                "FILE {number} of {base}"
+            );
+        }
     }
 
     #[test]

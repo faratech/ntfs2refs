@@ -303,7 +303,7 @@ impl PagedMftResolver {
         record: &Record,
     ) -> Result<()> {
         ensure!(
-            number >= 16
+            lists::may_extend(number, record.base & 0x0000_ffff_ffff_ffff)
                 && self.allocated(number)?
                 && matches!(record.flags, 1 | 3 | 9)
                 && record.sequence != 0

@@ -128,6 +128,15 @@ impl Layout {
                 );
                 continue;
             }
+            // Made by a run that ended before it recorded the GUID, or by
+            // somebody in the space that run had freed: nothing tells them
+            // apart, so it is not taken away.
+            ensure!(
+                self.working.is_some() || offset != start || size != self.bytes,
+                "partition {} of disk {} is where a run was about to make its working partition, and nothing records whose it is. Nothing was removed. If it is not yours, delete it in Disk Management; Windows then takes the space back at its next start, or `ntfs2refs --give-back-working-storage` does it at once",
+                part.partition_number,
+                disk.disk_number
+            );
             ensure!(
                 shrunk
                     && working.is_none()
@@ -296,7 +305,9 @@ mod tests {
         assert!(layout.locate(&inventory, 'D').is_err());
         // The same letter on a different partition never suffices.
         layout.working = None;
-        assert!(layout.locate(&inventory, 'C').is_err());
+        let said = layout.locate(&inventory, 'C').unwrap_err().to_string();
+        assert!(said.contains("partition 2 of disk 2"), "{said}");
+        assert!(said.contains("Nothing was removed"), "{said}");
         layout.working = Some("unknown".to_owned());
         assert!(layout.locate(&inventory, 'C').is_err());
         layout.working = Some("partition-2".to_owned());

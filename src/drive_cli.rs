@@ -1113,8 +1113,10 @@ mod windows {
         // Named before the partitions are counted: an earlier run's is one
         // too many there, which says nothing of whose it is (#578).
         let left_behind = crate::same_disk_carve::left_behind()?;
-        if let (None, Some(left)) = (&args.scratch_directory, &left_behind) {
-            anyhow::bail!("{left} Nothing was changed.");
+        if let Some(left) = &left_behind
+            && (args.scratch_directory.is_none() || left.unstarted)
+        {
+            anyhow::bail!("{} Nothing was changed.", left.said);
         }
         if let Some(storage) = args.scratch_directory.as_deref() {
             crate::running_windows::require_readable_storage(
@@ -1124,7 +1126,19 @@ mod windows {
             )?;
         }
         if !data_volume {
-            let boot = args.boot_partition.map(|boot| format!("{boot}:\\"));
+            // Named, or found by itself as further below.
+            let beside = args
+                .scratch_directory
+                .as_deref()
+                .map(|storage| crate::running_windows::boot_partitions_beside(inventory, storage))
+                .unwrap_or_default();
+            let boot = args
+                .boot_partition
+                .or(match beside.as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                })
+                .map(|boot| format!("{boot}:\\"));
             let storage: Vec<&std::path::Path> = args
                 .scratch_directory
                 .as_deref()
@@ -1133,7 +1147,7 @@ mod windows {
                 .collect();
             crate::running_windows::require_windows_disk(inventory, &selected.partition, &storage)
                 .map_err(|error| match left_behind {
-                    Some(left) => error.context(left),
+                    Some(left) => error.context(left.said),
                     None => error,
                 })?;
         }
@@ -1525,26 +1539,10 @@ mod windows {
         // letter on the working directory's disk, if there is exactly one:
         // a single USB drive with an NTFS and a FAT32 partition needs no
         // second argument.
-        let on_scratch_disk: Vec<char> = inventory
-            .disks
-            .iter()
-            .filter(|disk| {
-                disk.partitions.iter().any(|part| {
-                    part.mount_paths
-                        .iter()
-                        .any(|path| path.eq_ignore_ascii_case(&scratch_root))
-                })
-            })
-            .flat_map(|disk| disk.partitions.iter())
-            .filter(|part| part.filesystem.as_deref() == Some("FAT32"))
-            .filter_map(|part| {
-                part.mount_paths.iter().find_map(|path| {
-                    let bytes = path.as_bytes();
-                    (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && &path[1..] == ":\\")
-                        .then(|| (bytes[0] as char).to_ascii_uppercase())
-                })
-            })
-            .collect();
+        let on_scratch_disk = crate::running_windows::boot_partitions_beside(
+            inventory,
+            std::path::Path::new(&scratch_root),
+        );
         // A run that carved its working partition from this volume starts
         // the recovery environment from the machine's own EFI partition, by
         // entries in Windows' boot store that the run takes out again.

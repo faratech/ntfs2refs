@@ -122,11 +122,22 @@ fn set_unarmed(path: &Path, unarmed: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// What to say of an earlier run's working partition on this disk, where
-/// its record is still there.
-pub(crate) fn left_behind() -> Result<Option<String>> {
+/// An earlier run's working partition on this disk, whose record is still
+/// there.
+pub(crate) struct LeftBehind {
+    pub said: String,
+    /// Nothing has begun on it: Windows takes it back at its next start, and
+    /// until then no run is staged on any disk. That run's restart would be
+    /// written into this record, and the partition kept for good.
+    pub unstarted: bool,
+}
+
+pub(crate) fn left_behind() -> Result<Option<LeftBehind>> {
     let path = record_path()?;
-    Ok(read_record(&path)?.map(|record| what_is_left(&record, &path)))
+    Ok(read_record(&path)?.map(|record| LeftBehind {
+        said: what_is_left(&record, &path),
+        unstarted: record.unarmed,
+    }))
 }
 
 fn what_is_left(record: &CarveRecord, path: &Path) -> String {
@@ -698,7 +709,22 @@ fn letter_of(volume: &str) -> Option<char> {
 /// (`--yes`, which the task never gives). Working storage nothing is left in
 /// is then given back without the end of a session.
 pub(crate) fn give_back(called_off: bool) -> Result<u8> {
-    give_back_inner(false, called_off)
+    let given = give_back_inner(false, called_off);
+    // Windows' startup task runs this where nobody sees what it prints.
+    if let (Err(error), Ok(root)) = (&given, os_root()) {
+        log(&home(&root), &format!("{error:#}"));
+    }
+    given
+}
+
+fn log(home: &Path, line: &str) {
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("give-back.log"))
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, format!("{line}\r\n").as_bytes())
+        });
 }
 
 /// Only the process that made this partition and is returning before
@@ -744,16 +770,9 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
     crate::running_windows::hold_staging()?;
     let os_root = os_root()?;
     let home = home(&os_root);
-    let log = home.join("give-back.log");
     let say = |line: String| {
         println!("{line}");
-        let _ = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .and_then(|mut file| {
-                std::io::Write::write_all(&mut file, format!("{line}\r\n").as_bytes())
-            });
+        log(&home, &line);
     };
     let path = home.join("carve.json");
     let Some(mut record) = read_record(&path)? else {
@@ -774,7 +793,18 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
         path.display()
     );
     let located = layout.observe(donor)?;
-    if record.unarmed && !before_restart {
+    let unstarted = !before_restart
+        && (record.unarmed
+            || match &located.working {
+                Some(part) => match unstarted_root(&record, part)? {
+                    Some(root) => never_started(&root, called_off, || {
+                        Ok(crate::running_windows::next_start_is_a_run()?.is_some())
+                    })?,
+                    None => false,
+                },
+                None => false,
+            });
+    if unstarted {
         if !located.shrunk && written_since_start(&path)? {
             say(format!(
                 "Windows may still be shrinking {donor}: for a run that ended before its restart, and goes on without it. Restart Windows: it gives the space back when it starts. Keeping {}.",
@@ -820,14 +850,22 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
             path.display()
         );
         let runs = PathBuf::from(format!("{letter}:\\{RUNS_DIRECTORY}"));
-        if !releasable(&runs, before_restart)? && !(called_off && nothing_in(&runs)?) {
+        if !releasable(&runs, before_restart)? {
+            // Where that is why: the way out.
+            let next = match crate::running_windows::next_start_is_a_run()? {
+                Some(next) => format!(" Also, {next}."),
+                None => String::new(),
+            };
             say(format!(
-                "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.",
+                "There is no confirmed end of the session in {}. Keeping its working storage and recovery files.{next}",
                 runs.display()
             ));
             return Ok(crate::running_windows::NEEDS_ATTENTION);
         }
         if !before_restart {
+            // The receipt comes before the boot order was put back: cut off
+            // in between, the next start may still read this partition.
+            crate::running_windows::remove_stale_system_entries()?;
             let kept = PathBuf::from(format!("{os_root}ProgramData\\ntfs2refs\\runs"));
             copy_records(&runs, &kept)?;
             say(format!("The run's records are kept in {}.", kept.display()));
@@ -858,6 +896,29 @@ fn give_back_inner(before_restart: bool, called_off: bool) -> Result<u8> {
     fs::remove_file(&path)?;
     let _ = crate::running_windows::tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
     Ok(0)
+}
+
+/// Whether a run that was staged to the end never started: its folder holds
+/// only what staging put there, though a session writes into it before it
+/// touches a volume, and the next start is not that run's (#582). An empty
+/// folder says nothing by itself; `called_off` (`--yes`) does, and the
+/// caller then asks the boot order itself.
+fn never_started(
+    root: &Path,
+    called_off: bool,
+    is_next: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let runs = root.join(RUNS_DIRECTORY);
+    if !runs.try_exists()? {
+        return Ok(false);
+    }
+    if nothing_in(&runs)? {
+        return Ok(called_off);
+    }
+    let session = runs
+        .join(crate::running_windows::STAGING_DIRECTORY)
+        .join("session.json");
+    Ok(session.try_exists()? && only_staged(root)? && !is_next()?)
 }
 
 /// Where the working partition of a run that ended before its restart is
@@ -1034,6 +1095,31 @@ mod tests {
         assert!(said.contains("--give-back-working-storage"), "{said}");
         std::fs::write(&path, b"{").unwrap();
         assert!(super::read_record(&path).is_err());
+    }
+
+    /// A cut between the record that the restart is next and the boot order
+    /// itself left a partition that was kept for good (#582).
+    #[test]
+    fn a_staged_run_that_never_started_is_told_from_a_session() {
+        let volume = tempfile::tempdir().unwrap();
+        let root = volume.path();
+        let began = |called_off, next| super::never_started(root, called_off, || Ok(next)).unwrap();
+        assert!(!began(true, false), "no folder of runs");
+        let runs = root.join(super::RUNS_DIRECTORY);
+        std::fs::create_dir(&runs).unwrap();
+        // Emptied by hand: only a person can say that nothing began.
+        assert!(!began(false, false));
+        assert!(began(true, false));
+        let staging = runs.join(crate::running_windows::STAGING_DIRECTORY);
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("winre.wim"), b"x").unwrap();
+        assert!(!began(true, false), "no session file");
+        std::fs::write(staging.join("session.json"), b"{}").unwrap();
+        assert!(began(false, false));
+        assert!(!began(false, true), "the next start is the run's");
+        assert!(!began(true, true));
+        std::fs::write(staging.join("converter-output.txt"), b"").unwrap();
+        assert!(!began(true, false), "a session wrote into the folder");
     }
 
     #[test]

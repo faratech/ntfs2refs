@@ -99,13 +99,7 @@ impl Session {
     fn start_windows_lines(&self) -> Vec<String> {
         match &self.own_boot {
             Some(own) => own.put_back_lines(),
-            None => vec![
-                format!(
-                    "bcdedit /set {{fwbootmgr}} displayorder {} /remove",
-                    self.firmware_entry
-                ),
-                format!("bcdedit /delete {}", self.firmware_entry),
-            ],
+            None => firmware_put_back_lines(&self.firmware_entry),
         }
     }
 }
@@ -143,16 +137,18 @@ impl OwnBoot {
     }
 
     /// The commands that put Windows' boot store back, for the start script
-    /// and for a person.
+    /// and for a person. The wait before the default: cut off after the
+    /// default, the recovery environment does not run again, and what it had
+    /// still to do would stay undone (#582).
     fn put_back(&self) -> Vec<Vec<String>> {
-        let mut commands = vec![vec!["/default".to_owned(), self.previous_default.clone()]];
-        commands.push(match &self.previous_timeout {
+        let mut commands = vec![match &self.previous_timeout {
             Some(timeout) => vec!["/timeout".to_owned(), timeout.clone()],
             // None was set: the run's own 0 would leave no menu.
             None => ["/deletevalue", "{bootmgr}", "timeout"]
                 .map(str::to_owned)
                 .to_vec(),
-        });
+        }];
+        commands.push(vec!["/default".to_owned(), self.previous_default.clone()]);
         commands.push(vec![
             "/displayorder".to_owned(),
             self.loader.clone(),
@@ -168,16 +164,6 @@ impl OwnBoot {
             .iter()
             .map(|args| format!("bcdedit {}", args.join(" ")))
             .collect()
-    }
-
-    /// What to say when staging failed and `restore` did too: the machine
-    /// may still start the environment kept in `directory`.
-    fn left_changed(&self, step: &str, error: &anyhow::Error, directory: &Path) -> String {
-        format!(
-            "{step} failed, and Windows' boot store could not be put back ({error:#}). Before the next restart, run in a Command Prompt as administrator: {}. The staged recovery environment is kept in {}",
-            self.put_back_lines().join("; "),
-            directory.display()
-        )
     }
 
     /// Whether the boot store is as it was, from what `bcdedit /enum` says
@@ -215,6 +201,21 @@ impl OwnBoot {
             _ => Err(error),
         }
     }
+}
+
+/// What to say when `step` failed and the boot order could not be put back
+/// either: the machine may still start the environment kept in `directory`.
+fn boot_order_left_changed(
+    step: &str,
+    error: &anyhow::Error,
+    commands: &[String],
+    directory: &Path,
+) -> String {
+    format!(
+        "{step} failed, and the boot order could not be put back ({error:#}). Before the next restart, run in a Command Prompt as administrator: {}. The staged recovery environment is kept in {}",
+        commands.join("; "),
+        directory.display()
+    )
 }
 
 /// What the user asked for that the converter in the recovery environment is
@@ -629,29 +630,106 @@ fn own_firmware_entries() -> Result<Vec<String>> {
     Ok(entries_described(&text, &[FIRMWARE_DESCRIPTION]))
 }
 
-fn remove_firmware_entry(id: &str) {
-    let _ = tool(
+/// The commands that take the run's entry out of the firmware's boot order.
+fn firmware_put_back_lines(id: &str) -> Vec<String> {
+    vec![
+        format!("bcdedit /set {{fwbootmgr}} displayorder {id} /remove"),
+        format!("bcdedit /delete {id}"),
+    ]
+}
+
+/// Takes an entry out of the firmware's boot order. An error only where it
+/// is still in that order (#584): the rest starts nothing, and the next run
+/// clears it.
+fn remove_firmware_entry(id: &str) -> Result<()> {
+    let removed = tool(
         "bcdedit.exe",
         &["/set", "{fwbootmgr}", "displayorder", id, "/remove"],
     );
     let _ = tool("bcdedit.exe", &["/delete", id]);
+    let Err(error) = removed else {
+        return Ok(());
+    };
+    match tool("bcdedit.exe", &["/enum", "{fwbootmgr}", "/v"]) {
+        Ok(order) if !names(&order, id) => Ok(()),
+        _ => Err(error),
+    }
+}
+
+/// Whether `bcdedit` output names the entry `id`.
+fn names(text: &str, id: &str) -> bool {
+    text.to_ascii_lowercase().contains(&id.to_ascii_lowercase())
+}
+
+/// An earlier run's entry that the machine starts next, and the command that
+/// changes it.
+struct NextStart {
+    entry: String,
+    undo: String,
+}
+
+impl NextStart {
+    fn refusal(&self) -> String {
+        format!(
+            "this machine still starts an earlier run of ntfs2refs by default (entry {}). Restart to let that run finish, or call it off with the commands it printed. `{}`, in a Command Prompt as administrator, makes the next start Windows again",
+            self.entry, self.undo
+        )
+    }
+}
+
+/// Whether the next start is a run's, of the entries `stale` that runs left
+/// in Windows' boot store or by the firmware's order.
+fn next_start(stale: &[String]) -> Result<Option<NextStart>> {
+    let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
+    if let Some(entry) = still_started(&manager, stale) {
+        return Ok(Some(NextStart {
+            entry: entry.clone(),
+            undo: "bcdedit /default {current}".to_owned(),
+        }));
+    }
+    let own = own_firmware_entries()?;
+    if own.is_empty() {
+        return Ok(None);
+    }
+    let order = tool("bcdedit.exe", &["/enum", "{fwbootmgr}", "/v"])?;
+    Ok(first_in_order(&order, &own).map(|entry| NextStart {
+        entry: entry.clone(),
+        undo: firmware_put_back_lines(entry)[0].clone(),
+    }))
+}
+
+/// The one of `entries` that comes first in `bcdedit /enum {fwbootmgr} /v`.
+fn first_in_order<'a>(order: &str, entries: &'a [String]) -> Option<&'a String> {
+    let first = bcd_value(order, "displayorder")?;
+    entries
+        .iter()
+        .find(|entry| entry.eq_ignore_ascii_case(&first))
+}
+
+/// The entries that runs left in Windows' own boot store, by their
+/// descriptions.
+fn own_system_entries() -> Result<Vec<String>> {
+    let text = tool("bcdedit.exe", &["/enum", "all", "/v"])?;
+    Ok(entries_described(
+        &text,
+        &["ntfs2refs recovery ramdisk", "ntfs2refs conversion"],
+    ))
+}
+
+/// What to say where the next start is still an earlier run's.
+pub(crate) fn next_start_is_a_run() -> Result<Option<String>> {
+    Ok(next_start(&own_system_entries()?)?.map(|next| next.refusal()))
 }
 
 /// Removes the loader and ramdisk entries an earlier run left in Windows'
-/// own store, found by their descriptions. One the boot manager still starts
-/// is a run that was staged and neither made nor called off: deleting it
-/// would leave the boot manager without a default (#542).
-fn remove_stale_system_entries() -> Result<()> {
-    let text = tool("bcdedit.exe", &["/enum", "all", "/v"])?;
-    let stale = entries_described(
-        &text,
-        &["ntfs2refs recovery ramdisk", "ntfs2refs conversion"],
-    );
-    let manager = tool("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
-    if let Some(armed) = still_started(&manager, &stale) {
-        bail!(
-            "Windows' boot manager still starts an earlier run of ntfs2refs by default (entry {armed}). Restart to let that run finish, or call it off with the commands it printed. `bcdedit /default {{current}}`, in a Command Prompt as administrator, makes this Windows the default again"
-        );
+/// own store. Refused where the next start is still a run's, staged and
+/// neither made nor called off: deleting its entry would leave the boot
+/// manager without a default (#542), and what the caller deletes after this
+/// may be what that start reads (#583).
+pub(crate) fn remove_stale_system_entries() -> Result<()> {
+    let stale = own_system_entries()?;
+    if let Some(next) = next_start(&stale)? {
+        bail!("{}", next.refusal());
     }
     for id in stale {
         let _ = tool("bcdedit.exe", &["/displayorder", &id, "/remove"]);
@@ -834,8 +912,12 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
     let directory = absolute.join(STAGING_DIRECTORY);
     hold_staging()?;
     if directory.try_exists()? {
+        // One with its session file was staged to the end. A session writes
+        // into the folder before it touches a volume, so where nothing else
+        // is in it, and `discard_unstarted` finds that the next start is not
+        // its own, nothing began (#582).
         ensure!(
-            holds_only_staging(&directory, false)? || session_completed(&directory)?,
+            holds_only_staging(&directory, true)? || session_completed(&directory)?,
             "preserving {} because the previous session has no confirmed completion. Check its recovery records or choose a different working directory",
             directory.display()
         );
@@ -856,7 +938,11 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             // an earlier run left on this partition go.
             let made = (|| -> Result<String> {
                 for stale in own_firmware_entries()? {
-                    remove_firmware_entry(&stale);
+                    remove_firmware_entry(&stale).with_context(|| {
+                        format!(
+                            "taking an earlier run's entry {stale} out of the firmware's boot order"
+                        )
+                    })?;
                 }
                 remove_stale_system_entries()?;
                 println!(
@@ -902,7 +988,8 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
                 Ok(())
             })();
             if let Err(error) = pointed {
-                remove_firmware_entry(&firmware_entry);
+                // Not first in the order yet: nothing starts from it.
+                let _ = remove_firmware_entry(&firmware_entry);
                 discard_staging(&directory);
                 return Err(error.context("making the firmware entry of the boot partition"));
             }
@@ -918,7 +1005,7 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
                 Ok(())
             })();
             if let Err(error) = exported {
-                remove_firmware_entry(&firmware_entry);
+                let _ = remove_firmware_entry(&firmware_entry);
                 discard_staging(&directory);
                 return Err(error.context("writing the boot partition's store"));
             }
@@ -1115,17 +1202,21 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         )?;
         Ok(())
     })();
+    // Puts the boot order back as it was; where that fails, what to say.
+    let put_back = |step: &str, own: Option<&OwnBoot>| -> Result<(), String> {
+        let (restored, commands) = match own {
+            Some(own) => (own.restore(), own.put_back_lines()),
+            None if store.is_some() => (
+                remove_firmware_entry(&firmware_entry),
+                firmware_put_back_lines(&firmware_entry),
+            ),
+            None => return Ok(()),
+        };
+        restored.map_err(|error| boot_order_left_changed(step, &error, &commands, &directory))
+    };
     if let Err(error) = armed {
-        if let Some(own) = &own_boot {
-            if let Err(restore) = own.restore() {
-                return Err(error.context(own.left_changed(
-                    "Staging the recovery environment",
-                    &restore,
-                    &directory,
-                )));
-            }
-        } else if store.is_some() {
-            remove_firmware_entry(&firmware_entry);
+        if let Err(said) = put_back("Staging the recovery environment", own_boot.as_ref()) {
+            return Err(error.context(said));
         }
         restart_called_off(recorded);
         discard_staging(&directory);
@@ -1163,16 +1254,8 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
         "ntfs2refs: converting this Windows"
     };
     if let Err(error) = tool("shutdown.exe", &["/r", "/t", "10", "/c", reason]) {
-        if let Some(own) = &own_boot {
-            if let Err(restore) = own.restore() {
-                return Err(error.context(own.left_changed(
-                    "Requesting the restart",
-                    &restore,
-                    &directory,
-                )));
-            }
-        } else {
-            remove_firmware_entry(&firmware_entry);
+        if let Err(said) = put_back("Requesting the restart", own_boot.as_ref()) {
+            return Err(error.context(said));
         }
         restart_called_off(recorded);
         discard_staging(&directory);
@@ -1370,6 +1453,29 @@ fn partition_of<'a>(
         })
 }
 
+/// The FAT32 volumes with a drive letter on the disk that holds `storage`:
+/// where there is one, it is the run's boot partition without being named.
+pub(crate) fn boot_partitions_beside(
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    storage: &Path,
+) -> Vec<char> {
+    let Some(working) = partition_of(inventory, storage) else {
+        return Vec::new();
+    };
+    inventory
+        .disks
+        .iter()
+        .filter(|disk| disk.disk_number == working.disk_number)
+        .flat_map(|disk| &disk.partitions)
+        .filter(|part| part.filesystem.as_deref() == Some("FAT32"))
+        .filter_map(|part| {
+            part.mount_paths
+                .iter()
+                .find_map(|path| drive_letter_of(path))
+        })
+        .collect()
+}
+
 /// The boot manager reads the recovery environment's image from the working
 /// volume, before any Windows runs that could unlock it: an encrypted one is
 /// refused in Windows, before anything is changed (#543).
@@ -1466,20 +1572,28 @@ fn record_completion(directory: &Path, session: &[u8], code: u8, report: &str) -
 }
 
 pub(crate) fn session_completed(directory: &Path) -> Result<bool> {
+    Ok(completed_as(directory)?.is_some())
+}
+
+/// How the session of this folder ended, by its receipt.
+fn completed_as(directory: &Path) -> Result<Option<u8>> {
     if pending_command(directory)?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let receipt = directory.join(COMPLETION_FILE);
     let bytes = match fs::read(&receipt) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", receipt.display())),
     };
     let completion: Completion = serde_json::from_slice(&bytes)
         .with_context(|| format!("decoding {}", receipt.display()))?;
     let path = directory.join(SESSION_FILE);
     let session = fs::read(&path).with_context(|| format!("checking {}", path.display()))?;
-    Ok(matches!(completion.exit, 0 | 1) && completion.session_sha256 == session_digest(&session))
+    Ok(
+        (matches!(completion.exit, 0 | 1) && completion.session_sha256 == session_digest(&session))
+            .then_some(completion.exit),
+    )
 }
 
 /// The command a session uses after an interruption. Keep the same format
@@ -2644,16 +2758,17 @@ pub fn run_session(session_path: &Path) -> Result<u8> {
 }
 
 /// Whether an earlier start finished with the volume, retired its recovery
-/// command and was cut off before the boot order was put back (#539). Any
-/// other session that has ended starts nothing.
+/// command or wrote its receipt, and was cut off before the boot order was
+/// put back (#539). It never starts a second conversion.
 fn only_the_boot_order_is_left(directory: &Path, pending: bool) -> Result<bool> {
-    let retired = directory.join(RECOVERED_FILE).try_exists()?;
+    let ended = directory.join(RECOVERED_FILE).try_exists()?
+        || directory.join(COMPLETION_FILE).try_exists()?;
     ensure!(
-        !directory.join(COMPLETION_FILE).try_exists()? && !(retired && pending),
-        "the session at {} already finished or retired its recovery command. It cannot start a second conversion",
+        !(ended && pending),
+        "the session at {} has ended and has a recovery command as well. It cannot start a second conversion",
         directory.display()
     );
-    Ok(retired)
+    Ok(ended)
 }
 
 /// How a run ended, from the file system its volume has now.
@@ -2665,10 +2780,47 @@ fn ended_as(file_system: Option<&str>) -> u8 {
     }
 }
 
+/// Makes the source of a finished run writable again, as its own start would
+/// have. By the partition's volume, whether or not it has a letter: mounted
+/// read-only since this start, a file system with something in its log may
+/// not be readable before that.
+fn finished_volume_writable(number: u32, offset: u64) -> Result<()> {
+    let mut volume = None;
+    for _ in 0..30 {
+        volume = n2r_win32::drive_inventory::inventory_drives_readonly()
+            .ok()
+            .and_then(|inventory| volume_at(&inventory, number, offset));
+        if volume.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    n2r_win32::same_disk::writable_again(number, offset, volume.as_deref())
+        .context("making the volume writable again")
+}
+
+/// The volume of the partition at `offset`, as a device to open.
+fn volume_at(
+    inventory: &n2r_win32::drive_inventory::DriveInventory,
+    number: u32,
+    offset: u64,
+) -> Option<String> {
+    inventory
+        .disks
+        .iter()
+        .filter(|disk| disk.disk_number == number)
+        .flat_map(|disk| &disk.partitions)
+        .find(|part| part.offset_bytes == Some(offset))
+        .and_then(|part| part.volume_guid_paths.first())
+        .map(|path| path.trim_end_matches('\\').to_owned())
+}
+
 /// The rest of a session whose volume is finished with: how it ended is read
-/// from the volume, and nothing is converted or recovered.
+/// from its receipt, or else from the volume, and nothing is converted or
+/// recovered.
 fn finish_ended_session(
     session: &Session,
+    directory: &Path,
     same_disk_source: Option<(u32, u64)>,
     note: &mut dyn FnMut(String),
 ) -> Result<u8> {
@@ -2676,6 +2828,12 @@ fn finish_ended_session(
         "An earlier start of this run had finished with the volume and was cut off before it put the boot order back."
             .to_owned(),
     );
+    if let Some((number, offset)) = same_disk_source {
+        finished_volume_writable(number, offset)?;
+    }
+    if let Some(code) = completed_as(directory)? {
+        return Ok(code);
+    }
     if session.same_disk.is_none() {
         // Offline since this start, by the image's policy.
         online_disk(&session.windows_disk_id)
@@ -2690,11 +2848,6 @@ fn finish_ended_session(
             file_system.as_deref().unwrap_or("not found")
         ));
         return Ok(code);
-    }
-    if let (Some((number, offset)), Some(letter)) = (same_disk_source, letter) {
-        // Read-only since this start, like the source of any other.
-        n2r_win32::same_disk::writable_again(number, offset, Some(&format!("\\\\.\\{letter}:")))
-            .context("making the volume writable again")?;
     }
     note(if code == 0 {
         "The volume is converted: it is ReFS.".to_owned()
@@ -2770,9 +2923,10 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             n2r_win32::same_disk::lab_trace_line(line);
         }
     }
-    let mut report = String::new();
+    let report = std::cell::RefCell::new(String::new());
     let mut note = |line: String| {
         println!("{line}");
+        let mut report = report.borrow_mut();
         report.push_str(&line);
         report.push('\n');
     };
@@ -2786,7 +2940,11 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
     // could not start).
     let pending = pending_command(&directory)?;
     let code = if only_the_boot_order_is_left(&directory, pending.is_some())? {
-        finish_ended_session(&session, same_disk_source, &mut note)?
+        // What its own start wrote of how it ended stays in the report.
+        if let Ok(earlier) = fs::read_to_string(directory.join(RESULT_FILE)) {
+            report.borrow_mut().push_str(&earlier);
+        }
+        finish_ended_session(&session, &directory, same_disk_source, &mut note)?
     } else {
         let record = directory.join(SAME_DISK_RECORD);
         if session.same_disk.is_some() && pending.is_some() {
@@ -2841,54 +2999,44 @@ fn run_session_inner(session_path: &Path) -> Result<u8> {
             "The next start is this environment again. When the volume is dealt with, `{}` and `wpeutil reboot` start Windows.",
             session.start_windows_lines().join("`, `")
         ));
-        let _ = fs::write(directory.join(RESULT_FILE), &report);
+        let _ = fs::write(directory.join(RESULT_FILE), report.borrow().as_bytes());
         return Ok(code);
     }
     retire_command(&directory)?;
+    // The receipt before the boot order: from the moment that order is as it
+    // was, no start comes back here, and without the receipt Windows would
+    // keep the run's working partition for good (#582).
+    if matches!(code, 0 | 1) {
+        let written = record_completion(&directory, &session_bytes, code, &report.borrow());
+        if let Err(error) = written {
+            note(format!(
+                "The receipt that this run has ended could not be written ({error:#}). Its working storage is kept."
+            ));
+        }
+    }
     // Windows' boot store as it was, where the run's entries are in it.
-    if let Some(own) = &session.own_boot {
+    let restored_ok = if let Some(own) = &session.own_boot {
         let restored = own.restore();
-        let restored_ok = restored.is_ok();
-        match restored {
-            Ok(()) => note("Windows' boot manager starts Windows by default again.".to_owned()),
-            Err(error) => note(format!(
+        note(match &restored {
+            Ok(()) => "Windows' boot manager starts Windows by default again.".to_owned(),
+            Err(error) => format!(
                 "Windows' boot store could not be put back ({error:#}). From a command prompt: {}.",
                 own.put_back_lines().join("; ")
-            )),
-        }
-        if restored_ok && matches!(code, 0 | 1) {
-            record_completion(&directory, &session_bytes, code, &report)?;
-        } else {
-            let _ = fs::write(directory.join(RESULT_FILE), &report);
-        }
-        return Ok(if !restored_ok && code == 0 { 1 } else { code });
-    }
-    // The firmware's boot order as it was: Windows' own entry first again.
-    let restored = tool(
-        "bcdedit.exe",
-        &[
-            "/set",
-            "{fwbootmgr}",
-            "displayorder",
-            &session.firmware_entry,
-            "/remove",
-        ],
-    );
-    let restored_ok = restored.is_ok();
-    match restored {
-        Ok(_) => {
-            let _ = tool("bcdedit.exe", &["/delete", &session.firmware_entry]);
-            note("The firmware starts Windows' own boot entry again.".to_owned());
-        }
-        Err(error) => note(format!(
-            "The firmware's boot order could not be put back ({error:#}). Choose Windows in the firmware's boot menu, or disconnect the boot partition."
-        )),
-    }
-    if restored_ok && matches!(code, 0 | 1) {
-        record_completion(&directory, &session_bytes, code, &report)?;
+            ),
+        });
+        restored.is_ok()
     } else {
-        let _ = fs::write(directory.join(RESULT_FILE), &report);
-    }
+        // The firmware's boot order as it was: Windows' own entry first again.
+        let restored = remove_firmware_entry(&session.firmware_entry);
+        note(match &restored {
+            Ok(()) => "The firmware starts Windows' own boot entry again.".to_owned(),
+            Err(error) => format!(
+                "The firmware's boot order could not be put back ({error:#}). Choose Windows in the firmware's boot menu, or disconnect the boot partition."
+            ),
+        });
+        restored.is_ok()
+    };
+    let _ = fs::write(directory.join(RESULT_FILE), report.borrow().as_bytes());
     Ok(if !restored_ok && code == 0 { 1 } else { code })
 }
 
@@ -3270,10 +3418,64 @@ pub(crate) mod tests {
         assert!(said.contains("has 4 partitions"), "{said}");
         // That partition as the run's own working volume is left out.
         check(with_data.clone(), &[r"E:\runs"]).unwrap();
+        // And so is the FAT32 partition beside it, which is found by itself.
+        let mut with_boot = with_data.clone();
+        with_boot.push(part(7, DATA, Some("F:\\")));
+        with_boot[5].filesystem = Some("FAT32".into());
+        assert!(check(with_boot.clone(), &[r"E:\runs"]).is_err());
+        check(with_boot.clone(), &[r"E:\runs", r"F:\"]).unwrap();
         // One on C: itself does not hide C:; it is refused by its own rule.
         assert!(check(with_data.clone(), &[r"C:\runs"]).is_err());
         with_data.push(part(6, "de94bba4-06d1-4d40-a16a-bfd50179d6ac", None));
         assert!(check(with_data, &[r"E:\runs"]).is_err());
+        inventory.disks[0].partitions = with_boot;
+        let beside = |path: &str| boot_partitions_beside(&inventory, Path::new(path));
+        assert_eq!(beside(r"E:\runs"), ['F']);
+        assert_eq!(beside(r"\\?\E:\runs"), ['F']);
+        assert!(beside(r"X:\runs").is_empty());
+        // The EFI partition has no letter.
+        inventory.disks[0].partitions[0].filesystem = Some("FAT32".into());
+        assert_eq!(
+            boot_partitions_beside(&inventory, Path::new(r"E:\runs")),
+            ['F']
+        );
+        // The volume by its partition's place, letter or not.
+        let paths = |guid: &str| vec![format!(r"\\?\Volume{{{guid}}}\")];
+        inventory.disks[0].partitions[0].volume_guid_paths = paths("a");
+        inventory.disks[0].partitions[3].volume_guid_paths = paths("b");
+        assert_eq!(
+            volume_at(&inventory, 2, 4 << 30).as_deref(),
+            Some(r"\\?\Volume{b}")
+        );
+        assert_eq!(volume_at(&inventory, 2, 3 << 30), None);
+        assert_eq!(volume_at(&inventory, 1, 4 << 30), None);
+    }
+
+    /// The first of the firmware's order is what the machine starts; an
+    /// entry further down, or in no order, starts nothing (#583, #584).
+    #[test]
+    fn the_next_start_is_a_runs_only_where_its_entry_comes_first() {
+        let order = "
+Firmware Boot Manager
+---------------------
+identifier              {a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}
+displayorder            {11111111-1111-1111-1111-111111111111}
+                        {9dea862c-5cdd-4e70-acc1-f32b344d4795}
+timeout                 1
+";
+        let ours = ["{11111111-1111-1111-1111-111111111111}".to_owned()];
+        assert_eq!(first_in_order(order, &ours), Some(&ours[0]));
+        let second = ["{9DEA862C-5cdd-4e70-acc1-f32b344d4795}".to_owned()];
+        assert_eq!(first_in_order(order, &second), None);
+        assert_eq!(first_in_order("", &ours), None);
+        assert!(names(order, &second[0]));
+        assert!(!names(order, "{22222222-2222-2222-2222-222222222222}"));
+        let said = NextStart {
+            entry: ours[0].clone(),
+            undo: firmware_put_back_lines(&ours[0])[0].clone(),
+        }
+        .refusal();
+        assert!(said.contains("displayorder {11111111-1111-1111-1111-111111111111} /remove"));
     }
 
     pub(crate) fn data_inventory() -> n2r_win32::drive_inventory::DriveInventory {
@@ -3512,10 +3714,22 @@ pub(crate) mod tests {
             .unwrap();
         retire_command(dir.path()).unwrap();
         assert!(left(false).unwrap());
-        // Two records that no run leaves together, and a session that ended.
+        // Two records that no run leaves together.
         assert!(left(true).is_err());
-        fs::write(dir.path().join(COMPLETION_FILE), b"{}").unwrap();
-        assert!(left(false).is_err());
+        // The receipt comes before the boot order as well, with or without a
+        // recovery command to retire (#582).
+        fs::remove_file(dir.path().join(RECOVERED_FILE)).unwrap();
+        assert!(!left(false).unwrap());
+        fs::write(dir.path().join(SESSION_FILE), b"session").unwrap();
+        for code in [0, 1] {
+            record_completion(dir.path(), b"session", code, "report").unwrap();
+            assert!(left(false).unwrap());
+            assert!(left(true).is_err());
+            assert_eq!(completed_as(dir.path()).unwrap(), Some(code));
+        }
+        // One of another session says nothing of this one.
+        fs::write(dir.path().join(SESSION_FILE), b"another").unwrap();
+        assert_eq!(completed_as(dir.path()).unwrap(), None);
         assert_eq!(ended_as(Some("ReFS")), 0);
         assert_eq!(ended_as(Some("NTFS")), 1);
         // Neither: no receipt is written for it, and Windows is not started.
@@ -3620,15 +3834,24 @@ timeout                 10
                 .contains(&"bcdedit /deletevalue {bootmgr} timeout".to_owned())
         );
         // A failure that leaves the store changed says so and how to undo it.
-        let said = own.left_changed(
-            "Requesting the restart",
-            &anyhow::anyhow!("denied"),
-            Path::new(r"E:\n2r-running"),
-        );
-        assert!(said.contains("could not be put back (denied)"));
-        for line in own.put_back_lines() {
-            assert!(said.contains(&line), "{line} not in {said}");
+        for commands in [own.put_back_lines(), firmware_put_back_lines("{f}")] {
+            let said = boot_order_left_changed(
+                "Requesting the restart",
+                &anyhow::anyhow!("denied"),
+                &commands,
+                Path::new(r"E:\n2r-running"),
+            );
+            assert!(said.contains("could not be put back (denied)"));
+            for line in commands {
+                assert!(said.contains(&line), "{line} not in {said}");
+            }
         }
+        // The wait before the default, after which nothing comes back here.
+        let lines = own.put_back_lines();
+        assert_eq!(
+            lines[..2],
+            ["bcdedit /timeout 30", "bcdedit /default {current}"]
+        );
         // A session written before the own EFI partition was used is read.
         let earlier: Session = serde_json::from_str(
             r#"{"volume_serial":"1234-5678","firmware_entry":"{x}","converter_args":[],

@@ -1065,8 +1065,14 @@ confirmation. A diagnosis requires existing working storage.
   shrinks `C:`, leaves the boot order as it was. Nothing has begun on its
   working partition, so the startup task returns the space when Windows
   next starts. `ntfs2refs --give-back-working-storage` returns it at once.
-  Files of your own on that partition keep it. Until the space is back, a
-  new run is refused and names the command.
+  The same holds for a run that was staged to the end and never started,
+  once the next start is Windows' again. While it is still the run's, the
+  command refuses and says what changes that. Files of your own on that
+  partition keep it. Until the space is back, a new run is refused, with a
+  second disk too, and names the command.
+- If the power fails in the moment between the making of that partition and
+  the record of it, nothing tells it from one you made. It is kept, and the
+  message says which partition to delete if it is not yours.
 
 In the single-disk lab case `runc-convert3`, Windows 11 build 26300
 returned with a healthy ReFS C: drive. SFC and DISM found no errors.

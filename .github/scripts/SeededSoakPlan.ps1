@@ -31,7 +31,7 @@ function Get-SeededSoakPlan([int]$Seed, [string]$Profile, [int]$TargetClusterByt
 # An empty file is distinct from a Windows image that never creates one.
 function Get-SoakBaselineState {
     param([string[]]$Rows, [bool]$HasJunction, [double]$Elapsed, [double]$Mounted,
-        [int]$Mounts, [bool]$SeenSettings, $Previous, [bool]$FinalCapture)
+        [int]$Mounts, [bool]$SeenSettings, $Previous, [bool]$FinalCapture, [bool]$ServiceRunning)
     $records = @($Rows | ForEach-Object { ConvertFrom-Json -InputObject $_ -AsHashtable })
     $settings = @($records | Where-Object { $_['path'] -eq '\System Volume Information\WPSettings.dat' })
     if ($settings.Count -gt 1) { throw 'Duplicate WPSettings.dat entries in the baseline' }
@@ -41,13 +41,17 @@ function Get-SoakBaselineState {
     $junctionReady = !$HasJunction -or [bool]($records | Where-Object {
         $_['path'] -eq '\System Volume Information\MountPointManagerRemoteDatabase'
     })
-    $unavailable = !$seen -and $Elapsed -ge 45 -and $Mounts -ge 2
+    # The storage service writes the file. Where it is stopped (the hosted
+    # ARM64 images) none comes. Where it runs one comes, usually within ten
+    # seconds, and once after a minute, into a run that had started (#576).
+    $unavailable = !$seen -and $Mounts -ge 2 -and $Elapsed -ge $(if ($ServiceRunning) { 150 } else { 45 })
     $initialized = ($populated -or $unavailable) -and $junctionReady
     $current = ($Rows | Sort-Object -CaseSensitive) -join "`n"
     # A remount interrupts pending service work. Leave a longer uninterrupted
     # interval for a file that Windows has begun writing. Never populate it
     # here. A slow first good capture still needs an independent second one.
-    $retryAfter = if ($seen -and !$populated) { 60 } else { 20 }
+    # So does a service that is running and has not begun after a second mount.
+    $retryAfter = if (($seen -and !$populated) -or (!$seen -and $ServiceRunning -and $Mounts -ge 2)) { 60 } else { 20 }
     $action = if ($initialized -and $null -ne $Previous -and $current -ceq $Previous) { 'ready' }
         elseif ($FinalCapture) { 'timeout' }
         # A single large listing can exhaust the wait budget (#534). A

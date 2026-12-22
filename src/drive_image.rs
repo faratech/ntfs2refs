@@ -123,6 +123,23 @@ fn stopped(paths: &Paths) -> String {
     )
 }
 
+/// Why a job that converted its private image published nothing: its
+/// `--compare-listing` found a difference, in the listing or in an object
+/// that was made plain.
+#[cfg(windows)]
+fn withheld(paths: &Paths, listings: &std::path::Path) -> String {
+    let output = paths
+        .output
+        .as_ref()
+        .map_or("the output".into(), |path| path.display().to_string());
+    format!(
+        "The VHDX job did not publish {output}, because comparing the converted partition {} with the original found the differences reported above. The listings and their report are in {}. The job wrote nothing to the input {}.",
+        paths.partition,
+        listings.display(),
+        paths.input.display()
+    )
+}
+
 /// What to do about an image job whose worker panicked. The job may have
 /// published its image already, so nothing is said of the output.
 #[cfg(windows)]
@@ -204,6 +221,26 @@ mod tests {
             assert!(text.contains(said), "{said}: {text}");
         }
         offers_no_recovery(AFTER_A_PANIC);
+    }
+
+    #[test]
+    fn a_withheld_output_is_named_with_the_reason_and_the_listings() {
+        let text = withheld(
+            &Paths {
+                input: r"D:\in.vhdx".into(),
+                output: Some(r"E:\out.vhdx".into()),
+                partition: 2,
+            },
+            Path::new(r"S:\runs\vhdx-listing-0123"),
+        );
+        offers_no_recovery(&text);
+        for said in [
+            r"did not publish E:\out.vhdx, because comparing the converted partition 2 with the original found",
+            r"are in S:\runs\vhdx-listing-0123.",
+            r"wrote nothing to the input D:\in.vhdx",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
     }
 
     #[test]

@@ -151,7 +151,9 @@ destination. Keep both input and output detached during the job.
 - **Verify.** Fast mode is the default. `--verify thorough` reads the
   complete contents. `--compare-listing` lists the original input read-only
   before staging and the sealed output read-only before publication.
-  A difference or a listing error prevents publication. The printed
+  A difference or a listing error prevents publication. The job then says
+  that it did not publish the output and why, discards the converted image,
+  and exits 6 for a difference. The printed
   `vhdx-listing-…` folder under scratch holds both listings and their report.
 
 On the same ReFS host volume the converter first tries a block clone.

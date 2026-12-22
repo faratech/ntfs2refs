@@ -504,6 +504,10 @@ fn job(mut args: DriveArgs, paths: &Paths, staged: &Cell<bool>) -> Result<u8> {
                 if let Err(error) = private.discard() {
                     eprintln!("Could not retire unpublished image: {error}");
                 }
+                // An error is reported by its own words and by `execute`.
+                if let (Ok(_), Some(listing)) = (&verified, &listing) {
+                    eprintln!("{}", super::withheld(paths, listing.directory.path()));
+                }
                 return verified;
             }
             let output = destination
@@ -569,7 +573,14 @@ fn verify(
             before.directory.path(),
             case_marks,
             ledger.is_file().then_some(ledger.as_path()),
-        )? {
+            super::super::listing::Listed::PrivateImage,
+        )
+        .with_context(|| {
+            format!(
+                "comparing the listing of the converted VHDX partition {partition} with the original's in {}",
+                before.directory.path().display()
+            )
+        })? {
             result = super::super::EXIT_LISTING_DIFFERS;
         }
     }

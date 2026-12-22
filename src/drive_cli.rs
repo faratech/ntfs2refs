@@ -3595,7 +3595,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     // content verdict, and left out of the listing's.
                     let plain_ledger = run.join(n2r_win32::plain_ledger::LEDGER_FILE);
                     let plain_ledger = plain_ledger.is_file().then_some(plain_ledger);
-                    match super::listing::after(root, &run, case_marks, plain_ledger.as_deref()) {
+                    match super::listing::after(
+                        root,
+                        &run,
+                        case_marks,
+                        plain_ledger.as_deref(),
+                        super::listing::Listed::Volume,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => return Ok(EXIT_LISTING_DIFFERS),
                         Err(error) => {

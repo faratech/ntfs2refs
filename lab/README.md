@@ -1072,7 +1072,8 @@ drive letters and that the same disk remains offline. This includes the
 read-only sibling, whose letter stays assigned until the disk goes offline.
 It then confirms that both the attachment and the device have disappeared.
 For an MBR image the binding includes the original virtual disk ID,
-disk signature, partition number, offset, length and volume ID. With
+disk signature, partition number, offset, length and volume ID. The
+length is the one a run leaves: the original's whole 64 MiB units. With
 `-MbrBeside`, the harness also checks the original NTFS partition on
 W: and its label. It holds both locks through the offline request.
 

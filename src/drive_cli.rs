@@ -2318,7 +2318,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
             }
         }
-        super::boot::describe_geometry(geometry);
+        super::boot::describe_geometry(geometry, &before.binding);
         for line in beside
             .iter()
             .flatten()

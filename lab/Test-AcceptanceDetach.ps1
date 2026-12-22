@@ -542,6 +542,20 @@ Assert-AcceptanceDetach $postUse example $partition 5 -AfterUse
         try { Assert-MbrFixturePartition $wrong $v $mbr 'V' $file $diskNumber } catch { $rejected=$true }
         if (!$rejected) { throw "Accepted MBR partition change $($change.Keys)" }
     }
+    # After a run the partition has the length Windows shrank it to, and is
+    # otherwise the one that was bound.
+    if ((Get-MbrBindingAfterRun $mbr).bytes -ne 2GB) { throw 'Expected a whole number of 64 MiB units to stay' }
+    $odd = $mbr.Clone(); $odd.bytes = 2GB + 37MB
+    $converted = Get-MbrBindingAfterRun $odd
+    if ($odd.bytes -ne 2GB + 37MB) { throw 'The binding made before the run was changed' }
+    Assert-MbrFixturePartition $target $v $converted 'V' $file $diskNumber
+    foreach ($change in @(@{Size=2GB + 37MB},@{Offset=2MB},@{PartitionNumber=2})) {
+        $wrong=$target.Clone()
+        foreach ($key in $change.Keys) { $wrong[$key]=$change[$key] }
+        $rejected=$false
+        try { Assert-MbrFixturePartition $wrong $v $converted 'V' $file $diskNumber } catch { $rejected=$true }
+        if (!$rejected) { throw "Accepted $($change.Keys) of an MBR partition that was not shrunk as expected" }
+    }
     $record = $postUse.Clone()
     $record.partition=1; $record.disk_id='original'; $record.signature=1234
     $record.partition_offset=1MB; $record.partition_bytes=2GB

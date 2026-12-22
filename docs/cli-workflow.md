@@ -425,7 +425,9 @@ working volume (between steps 1 and 2). The shrink is not undone if the run
 stops later. Where Windows' storage service answers the shrink with a bare
 "Failed" and leaves the partition exactly as it was, the converter checks the
 source again and asks once more after a few seconds; any other failure, or a
-second one, stops the run.
+second one, stops the run. The disk's other partitions keep their entries in
+the GPT or MBR partition table, and the run stops if any of them differs
+after the shrink.
 
 - **Source geometry.** Any that Windows formats NTFS with: clusters from 512
   bytes to 2 MiB, 512-byte or 4096-byte (4Kn) sectors, and every file-record

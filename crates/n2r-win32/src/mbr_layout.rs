@@ -97,6 +97,25 @@ pub(crate) fn is_extended(kind: u8) -> bool {
     matches!(kind, 0x05 | 0x0f | 0x85)
 }
 
+/// How many partitions of an MBR disk could hold a volume: its primary
+/// partitions and its logical drives. The reply has a row for each unused
+/// table entry too, and one for each extended partition and each entry that
+/// leads from one logical drive to the next. Those are not counted.
+pub fn partition_count(raw: &[u8]) -> usize {
+    raw.get(48..)
+        .unwrap_or_default()
+        .chunks_exact(144)
+        .filter(|row| row[32] != 0 && !is_extended(row[32]))
+        .count()
+}
+
+/// Whether two layouts of an MBR disk are the same but for the checksum of
+/// its boot record. That record holds the partition table, so its checksum
+/// changes with every change to the table and says nothing more.
+pub fn same_table(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.len() >= 48 && a[..12] == b[..12] && a[16..] == b[16..]
+}
+
 /// Find the primary partition at exactly `offset` and `length`.
 ///
 /// Refused: a disk without a signature; a partition inside an extended

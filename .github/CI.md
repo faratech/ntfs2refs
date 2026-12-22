@@ -70,15 +70,18 @@ disk. An uncertain exit or detach leaves the files in place.
 
 When an interrupted preparation leaves a working VHDX attached, the
 runner records that image and its disk identity before cancellation
-or, for an abandoned image, before calling `--list`. Both cases held
-at `preparation-shadow-built` must show that recovery detached the
-original working disk and left its file in place. The working image
+or, for an abandoned image, before calling `--list`. The cases held
+at `preparation-shadow-built` and `preparation-shadow-observed` must show
+that recovery detached the original working disk and left its file in
+place. At the second point the shadow is online and read-only. The working image
 has a separate removal interval. A Disk 51
 or Filter Manager 3 on that device, or an unknown device during removal,
 fails the round even if the NTFS listing matched and the later fixture
 detach was clean. The `abandoned-shadow` case stops just after formatting
 and checks that `--diagnose` leaves the working image attached before
-`--list` releases it. The original NTFS listing must match exactly.
+`--list` releases it. `abandoned-partition` does the same one step earlier,
+when the working partition has no file system yet. The original NTFS
+listing must match exactly in both.
 
 The runner reads the Windows System log twice, two seconds apart, because
 a warning can reach the log after the disk has gone. It keeps the original
@@ -124,7 +127,7 @@ inventories must agree before conversion.
 3. It signs each with Azure Artifact Signing, Fara Technologies LLC first
    and Mike Fara appended, SHA-256 digests and RFC 3161 time stamps, and
    verifies both signatures with `signtool`.
-4. It qualifies those exact signed bytes with all 14 deterministic cases and
+4. It qualifies those exact signed bytes with all 16 deterministic cases and
    the five hosted soak profiles, 5 minutes each, all at once on runners of
    their own as soon as the build is signed (owner, 2026-12-10). The
    nightly soak keeps 240 minutes and is not a gate.

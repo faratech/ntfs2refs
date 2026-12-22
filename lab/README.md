@@ -1187,7 +1187,9 @@ An uncertain result leaves the files for inspection.
 
 The hosted `abandoned-shadow` regression interrupts an earlier step,
 `preparation-shadow-formatted`. The working ReFS volume is still mounted
-and there is no recovery command. The test requires `--diagnose` to name
+and there is no recovery command. `abandoned-partition` stops earlier, at
+`preparation-shadow-partitioned`, before Windows has formatted that
+volume. Both tests require `--diagnose` to name
 that image and leave it attached. It compares the original NTFS listing
 exactly and runs `--list` to release the working image. In `rounds.jsonl`,
 compare `working_image_probe` with `event_observation.working_detach` for

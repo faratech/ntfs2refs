@@ -159,6 +159,8 @@ foreach ($state in 'exited', 'hold', 'timeout', 'read-error', 'exit-race', 'deni
     $row.attached_before_recovery = @($image)
     $scope.working_detach = $expected
     if (Get-WorkingImageDetachFailures $row) { throw 'Rejected a verified cancellation' }
+    $row.hold_at = 'preparation-shadow-observed'
+    if (Get-WorkingImageDetachFailures $row) { throw 'Rejected a verified cancellation from the shadow observation' }
     $event.provider = 'disk'; $event.id = 51
     $event.time_utc = '2026-12-17T10:09:03.100Z'
     $row.events = @($event)

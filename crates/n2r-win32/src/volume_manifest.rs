@@ -139,6 +139,17 @@ pub fn is_placeholder_tag(tag: u32) -> bool {
         || matches!(tag, PROJFS_TAG | DEDUP_TAG | SIS_TAG)
         || crate::plain_ledger::HSM_TAGS.contains(&tag)
 }
+/// Whether the listing reads the extended attributes of an object with this
+/// reparse tag: of one without a reparse point, as always; of a placeholder,
+/// which a conversion to plain carries over as a plain file, so that its
+/// record before has to hold them for the content verdict; and of a file of
+/// the Windows Subsystem for Linux (its symbolic link, socket, FIFO and
+/// devices), whose owner, mode and device number are kept in them and
+/// nowhere else. A link or a junction has none of its own to carry over.
+#[cfg(any(windows, test))]
+fn lists_extended_attributes(reparse_tag: Option<u32>) -> bool {
+    reparse_tag.is_none_or(|tag| is_placeholder_tag(tag) || crate::reparse_layout::is_wsl_tag(tag))
+}
 /// Identify omitted placeholders even when PrjFlt hides their reparse point.
 fn shown_as(record: &Record, family: Option<crate::plain_ledger::PlaceholderFamily>) -> bool {
     let tagged = record
@@ -2250,17 +2261,11 @@ mod capture {
                 Err(error) => note(&mut record, "file identity", &error),
             }
         }
-        // Extended attributes are read of an object without a reparse
-        // point, as always, and of a placeholder (cloud files, ProjFS, Data
-        // Deduplication, single instance storage), which a conversion to
-        // plain carries over as a plain file: its record before has to hold
-        // them for the content verdict. Other reparse points (links,
-        // junctions, WSL files) are listed as they always were.
         let mut read_extended_attributes = record.attributes & REPARSE == 0;
         if record.attributes & REPARSE != 0 {
             match crate::reparse_native::capture(&file) {
                 Ok(Some(point)) => {
-                    read_extended_attributes = super::is_placeholder_tag(point.tag());
+                    read_extended_attributes = super::lists_extended_attributes(Some(point.tag()));
                     record.reparse_tag = Some(point.tag());
                     record.reparse_sha256 = Some(hex::encode(Sha256::digest(&point.buffer)));
                     record.relative_link_target = relative_target(&point.buffer);
@@ -3086,12 +3091,30 @@ mod tests {
         let mut wof = file("\\f", "bytes");
         wof.wof_algorithm = Some(1);
         let verdict = compare_with_plain(
-            &[wof],
+            &[wof.clone()],
             &[file("\\f", "bytes")],
             Declared::default(),
             &ledger(vec![row(PlainKind::WofExpanded)]),
         );
         assert!(verdict.identical(), "{verdict:?}");
+        // Another stream of it, a download's origin for one, stays (#555).
+        let origin = Stream {
+            name: ":Zone.Identifier:$DATA".into(),
+            bytes: 26,
+            sha256: "zone".into(),
+        };
+        wof.streams.push(origin.clone());
+        let mut kept = file("\\f", "bytes");
+        kept.streams.push(origin);
+        for (after, identical) in [(kept, true), (file("\\f", "bytes"), false)] {
+            let verdict = compare_with_plain(
+                &[wof.clone()],
+                &[after],
+                Declared::default(),
+                &ledger(vec![row(PlainKind::WofExpanded)]),
+            );
+            assert_eq!(verdict.identical(), identical, "{verdict:?}");
+        }
 
         // A cloud placeholder: the plain read becomes the contents.
         let mut cloud = file("\\f", "stub");
@@ -3384,6 +3407,43 @@ mod tests {
         assert!(!is_placeholder_tag(SYMLINK_TAG));
     }
 
+    /// What the Windows Subsystem for Linux keeps of a special file beside
+    /// its reparse point (`$LXUID`, `$LXGID`, `$LXMOD`, `$LXDEV`) is listed,
+    /// and missed where it is gone (#558).
+    #[test]
+    fn a_wsl_files_owner_mode_and_device_are_listed_and_compared() {
+        use crate::reparse_layout::{IO_REPARSE_TAG_LX_SYMLINK, is_wsl_tag};
+        // Its symbolic link, socket, FIFO, character and block device.
+        for tag in [
+            IO_REPARSE_TAG_LX_SYMLINK,
+            0x8000_0023,
+            0x8000_0024,
+            0x8000_0025,
+            0x8000_0026,
+        ] {
+            assert!(
+                is_wsl_tag(tag) && lists_extended_attributes(Some(tag)),
+                "{tag:#x}"
+            );
+            let mut before = file("\\dev", "empty");
+            before.attributes |= REPARSE_POINT;
+            before.reparse_tag = Some(tag);
+            before.extended_attributes = Some("uid gid mode dev".into());
+            assert!(compare(&[before.clone()], &[before.clone()]).identical());
+            for changed in [None, Some("uid gid mode".to_owned())] {
+                let mut after = before.clone();
+                after.extended_attributes = changed;
+                assert!(!compare(&[before.clone()], &[after.clone()]).identical());
+                assert!(!compare_exact(&[before.clone()], &[after]).identical());
+            }
+        }
+        // As they were: an ordinary object's and a placeholder's are read, a
+        // link's and a junction's are not.
+        assert!(lists_extended_attributes(None) && lists_extended_attributes(Some(DEDUP_TAG)));
+        assert!(!lists_extended_attributes(Some(SYMLINK_TAG)));
+        assert!(!lists_extended_attributes(Some(0xa000_0003)));
+    }
+
     #[test]
     fn identical_listings_have_no_differences() {
         let listing = vec![
@@ -3581,6 +3641,17 @@ mod tests {
         assert_eq!(comparison.allowed["NTFS compression flag removed"], 1);
         assert_eq!(comparison.allowed["empty system ACL versus none"], 1);
         assert_eq!(comparison.allowed["System Volume Information content"], 2);
+
+        // Of a file compressed and sparse both, only the first may go (#560).
+        let with = |attributes| {
+            let mut both = file("\\b", "55");
+            both.attributes = attributes;
+            [directory("\\"), both]
+        };
+        let sparse = compare(&with(0xa20), &with(0x220));
+        assert!(sparse.identical(), "{sparse:?}");
+        assert_eq!(sparse.allowed["NTFS compression flag removed"], 1);
+        assert_eq!(compare(&with(0xa20), &with(0x20)).difference_count, 1);
 
         let mut real_sacl = file("\\s", "22");
         real_sacl.security = Some("O:SYG:SYD:(A;;FA;;;SY)S:(AU;SA;FA;;;WD)".to_owned());

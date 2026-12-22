@@ -1118,7 +1118,7 @@ fn detach_working_volumes(
                 }
             }
             Err(error) => eprintln!(
-                "Note: the volume the run built could not be detached ({error}): {}",
+                "Note: the volume the run built could not be detached ({error}): {}. NTFS is back and does not depend on it. Running the same command again tries the detach again.",
                 shadow.display()
             ),
         }

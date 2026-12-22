@@ -826,6 +826,7 @@ pub fn create_with_lifetime(
     privileges.restore()?;
     capacity.require_backing(&backing)?;
     capacity.check()?;
+    crate::lab_hold::reached("preparation-shadow-partitioned");
     let (binding, format_policy, _) = format_new_owned(&attached, binding, path, target_format)?;
     capacity.require_backing(&backing)?;
     capacity.check()?;

@@ -48,7 +48,7 @@ logical sectors, a Dev Drive and ReFS 3.14 with 4 KiB clusters. Run
 | Explicit and deny access entries, a protected directory, another owner, an audit entry | `security` |
 | Extended attributes, up to 30,000 bytes | `ea` |
 | Junctions and symbolic links: to a file, to a directory, relative, dangling | `links` |
-| What the Windows Subsystem for Linux leaves on a volume: owner and mode in extended attributes on files and directories, and its own kinds of file (symbolic link, socket, FIFO, character and block device) with their reparse tags. ReFS as Windows formats it takes them too (`wsl-control`) | `wsl` |
+| What the Windows Subsystem for Linux leaves on a volume: owner and mode in extended attributes on files and directories, and its own kinds of file (symbolic link, socket, FIFO, character and block device) with their reparse tags. The listing before and after holds the owner, mode and device number of those special files to each other as well (the lab result with that comparison is pending). ReFS as Windows formats it takes them too (`wsl-control`) | `wsl` |
 | Names that Win32's path syntax does not take and both file systems hold: `con`, `aux.txt`, a directory `nul`, a trailing dot, a trailing space, a name of dots only; and names in Chinese, Japanese, Korean, Arabic and Hebrew, with a right-to-left override, surrogate pairs, combining marks, a zero-width joiner, and 255 Cyrillic letters. DEL and the C1 control characters (U+007F to U+009F) are ordinary characters in a name to both file systems and are carried over; a test covers them, and the lab result for U+0081 is pending | `names` |
 | A path of more than 260 characters | `longpath` |
 | A file under 40 nested directories | `deep` |

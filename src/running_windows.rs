@@ -2899,10 +2899,13 @@ pub fn writable_session(session_path: &Path) -> Result<u8> {
     // Only the run's folder says whether a conversion had begun. The disk
     // may still be offline: it comes online with the volume read-only.
     let directory = find_staging(&session, &session_bytes)
-        .or_else(|_| {
-            n2r_win32::same_disk::read_only_before_online(number, offset)?;
-            online_disk(&session.scratch_disk_id)?;
-            find_staging(&session, &session_bytes)
+        .or_else(|first| {
+            let again = || -> Result<PathBuf> {
+                n2r_win32::same_disk::read_only_before_online(number, offset)?;
+                online_disk(&session.scratch_disk_id)?;
+                find_staging(&session, &session_bytes)
+            };
+            again().with_context(|| format!("{first:#}. After bringing the disk online"))
         })
         .context("the volume stays read-only: whether its conversion had begun cannot be told without the run's folder. Restart into this environment to try again")?;
     ensure!(

@@ -1147,7 +1147,7 @@ impl DurableResume {
         let mut copies = Vec::new();
         for copy in 0..2 {
             let path = self.directory.join(format!(
-                "checkpoint-{:016x}-{}-{copy}.json",
+                "{CHECKPOINT_PREFIX}{:016x}-{}-{copy}.json",
                 envelope.body.sequence, file_hash
             ));
             copies.push(write_artifact(
@@ -1305,27 +1305,80 @@ fn write_artifact(
     max: u64,
 ) -> Result<HeldArtifact> {
     let _ram = g.arena().reserve_ram(131072)?;
+    // The ledger knows the record by its final name alone. The bytes written
+    // under the partial name are that same file's, so they are paid for once,
+    // and what is verified and held is what has the final name.
     let permit = g.reserve_file(p, max)?;
-    let mut f = OpenOptions::new()
+    let hash = write_whole(permit.path(), v, max)?;
+    HeldArtifact::from_accounted_lease(permit.verify_closed(&hash)?, g, key.to_owned())
+}
+/// Before the final name of a record that is still being written. It keeps
+/// what a power cut leaves behind from beginning with [`CHECKPOINT_PREFIX`],
+/// by which a resume finds the checkpoints of an epoch.
+const PARTIAL_PREFIX: &str = "partial-";
+const CHECKPOINT_PREFIX: &str = "checkpoint-";
+
+/// Whether `leaf`, in an epoch's directory, is a checkpoint's name, to be
+/// held to [`parse_name`]: not the intent, a report, or a record whose
+/// writing was cut short.
+pub(crate) fn names_checkpoint(leaf: &str) -> bool {
+    leaf.starts_with(CHECKPOINT_PREFIX)
+}
+fn partial_path(path: &Path) -> Result<PathBuf> {
+    let leaf = path
+        .file_name()
+        .and_then(|leaf| leaf.to_str())
+        .context("Unicode preparation record name required")?;
+    Ok(path.with_file_name(format!("{PARTIAL_PREFIX}{leaf}")))
+}
+/// Write the record whole and flushed under a partial name, then give that
+/// file its final name, which must be free: a power cut leaves no record
+/// under the final name or a whole one, and a record that is there is never
+/// replaced. Returns the SHA-256 of what was written.
+fn write_whole(path: &Path, value: &impl Serialize, maximum: u64) -> Result<String> {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    let partial = partial_path(path)?;
+    let failed = |phase: &str| {
+        format!(
+            "preparation record {}: {phase} {}",
+            path.display(),
+            partial.display()
+        )
+    };
+    match std::fs::remove_file(&partial) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| failed("removing the unfinished"));
+        }
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
         .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
         .create_new(true)
         .share_mode(0)
         .custom_flags(0x8020_0000)
-        .open(permit.path())?;
+        .open(&partial)
+        .with_context(|| failed("creating"))?;
     let mut out = Output {
-        file: &mut f,
+        file: &mut file,
         sink: HashSink {
             hash: Sha256::new(),
             bytes: 0,
-            maximum: max,
+            maximum,
         },
     };
-    serde_json::to_writer(&mut out, v)?;
-    out.flush()?;
+    serde_json::to_writer(&mut out, value).with_context(|| failed("writing"))?;
+    out.flush().with_context(|| failed("writing"))?;
     let hash = hex::encode(out.sink.hash.finalize());
-    f.sync_all()?;
-    drop(f);
-    HeldArtifact::from_accounted_lease(permit.verify_closed(&hash)?, g, key.to_owned())
+    file.sync_all().with_context(|| failed("flushing"))?;
+    n2r_win32::file_storage::rename_new(&file, path)
+        .with_context(|| failed("giving its final name to"))?;
+    // Flushing the renamed file commits the file system's log, the rename
+    // with it: a batch may start once its intent is on the disk.
+    file.sync_all()
+        .with_context(|| failed("flushing the rename of"))?;
+    Ok(hash)
 }
 pub(crate) fn parse_name(p: &Path, directory: &Path) -> Result<(u64, u8, String)> {
     ensure!(
@@ -1337,7 +1390,7 @@ pub(crate) fn parse_name(p: &Path, directory: &Path) -> Result<(u64, u8, String)
         .and_then(|s| s.to_str())
         .context("Unicode checkpoint leaf required")?;
     let s = name
-        .strip_prefix("checkpoint-")
+        .strip_prefix(CHECKPOINT_PREFIX)
         .and_then(|s| s.strip_suffix(".json"))
         .context("checkpoint filename differs")?;
     let fields: Vec<_> = s.split('-').collect();
@@ -1358,4 +1411,233 @@ pub(crate) fn parse_name(p: &Path, directory: &Path) -> Result<(u64, u8, String)
     };
     ensure!(sequence > 0, "zero sequence refused");
     Ok((sequence, copy, fields[1].to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_preparation::resume_session_inputs::adopt_checkpoints;
+    use n2r_win32::{general_layout::GeneralDiskBinding, layout::PartitionIdentity};
+
+    const ID: &str = "0123456789abcdef";
+
+    /// An arena over `directory`, as the run that prepares and the one that
+    /// resumes it each make their own.
+    fn group(directory: &Path) -> ArtifactGroupPermit {
+        let ram = 64 << 20;
+        ArtifactArena::new(
+            directory,
+            ResourceBudget {
+                schema_version: 1,
+                ram_bytes: ram,
+                scratch_bytes: 256 << 20,
+                page_bytes: 65536,
+                max_row_bytes: 65536,
+                retained_index_bytes: ram / 16,
+                handle_slots: 1024,
+            },
+            &[],
+        )
+        .unwrap()
+        .reserve_group(ArtifactGroup::RecoveryCopy, 16 << 20)
+        .unwrap()
+    }
+    fn limits(group: &ArtifactGroupPermit) -> Limits {
+        Limits::from_budget(group.arena().budget()).unwrap()
+    }
+    fn pin(directory: &Path, key: &str) -> ArtifactPin {
+        let path = directory.join(format!("{key}.bin"));
+        ArtifactPin {
+            key: key.to_owned(),
+            final_path: path.display().to_string(),
+            path,
+            sha256: ID.repeat(4),
+            bytes: 1,
+            allocation_bytes: 4096,
+            volume_serial_number: 1,
+            file_id_128: [1; 16],
+            file_attributes: 0x20,
+            number_of_links: 1,
+            last_write_time: 1,
+        }
+    }
+    fn disk(number: u32, volume_guid: &str) -> GeneralDiskBinding {
+        let guid = |part: u32| format!("{number}{part}111111-1111-1111-1111-111111111111");
+        GeneralDiskBinding {
+            layout_profile: Default::default(),
+            disk_number: number,
+            volume_guid: volume_guid.to_owned(),
+            identity: PartitionIdentity {
+                disk_guid: guid(1),
+                partition_guid: guid(2),
+                partition_number: 2,
+                disk_bytes: 64 << 30,
+                partition_offset: 16 << 20,
+                partition_bytes: 52 << 30,
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 4096,
+            },
+        }
+    }
+    /// The journal of a new epoch in `directory` with its first two stages
+    /// recorded, and the SHA-256 of its intent.
+    fn two_stages(directory: &Path) -> String {
+        let group = group(directory);
+        let working = group.arena().volume_guid_path().unwrap();
+        let working = working.strip_prefix(r"\\?\Volume").unwrap();
+        let intent = ResumeIntent {
+            schema_version: 1,
+            kind: INTENT_KIND.to_owned(),
+            epoch: ID.repeat(2),
+            created_unix_ms: 1,
+            pair: GeneralSourceShadowBinding {
+                source: disk(1, "{13111111-1111-1111-1111-111111111111}"),
+                shadow: disk(3, "{33111111-1111-1111-1111-111111111111}"),
+            },
+            working: GeneralJournalStorageBinding {
+                disk: disk(2, working),
+                externally_enrolled_disk_unique_id: "test".to_owned(),
+                allow_additional_partitions: true,
+            },
+            resources: group.arena().budget(),
+            profiles: FormatProfiles::current(),
+            origin: Origin::FreshPreparation {
+                source_cache_manifest: ArtifactPin {
+                    sha256: "0".repeat(64),
+                    ..pin(directory, "source-cache-origin")
+                },
+            },
+            new_preparation_intent: pin(directory, "new-preparation"),
+            initial_artifacts: Vec::new(),
+        };
+        let bounds = limits(&group);
+        let mut journal = DurableResume::create(directory, group, intent, bounds).unwrap();
+        for stage in [Stage::SourceCaptured, Stage::SourceVerified] {
+            journal
+                .record_stage(stage, vec![pin(directory, "evidence")])
+                .unwrap();
+        }
+        journal.intent_pin().sha256.clone()
+    }
+    /// What a resume makes of `directory`: the epoch's files as they lie
+    /// there, adopted into an arena of its own.
+    fn resumed(directory: &Path, intent_sha256: &str) -> Result<DurableResume> {
+        let group = group(directory);
+        let bounds = limits(&group);
+        let intent = HeldArtifact::from_accounted_lease(
+            group.adopt_existing(
+                &directory.join("resume-intent.json"),
+                intent_sha256,
+                bounds.max_intent_bytes,
+            )?,
+            &group,
+            "resume-intent".to_owned(),
+        )?;
+        let files = adopt_checkpoints(directory, bounds, &group)?.files;
+        DurableResume::reopen(directory, group, intent, intent_sha256, files, bounds)
+    }
+    fn next_checkpoint(directory: &Path) -> PathBuf {
+        directory.join(format!("checkpoint-{:016x}-{}-0.json", 3, ID.repeat(4)))
+    }
+
+    /// Some of a record, and then the end of the run.
+    struct CutShort;
+    impl Serialize for CutShort {
+        fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{Error, SerializeSeq};
+            let mut rows = to.serialize_seq(None)?;
+            for row in 0..64 {
+                rows.serialize_element(&row)?;
+            }
+            Err(S::Error::custom("the power went"))
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_cut_short_leaves_the_ones_before_it_to_resume_from() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        let intent_sha256 = two_stages(directory);
+        let next = next_checkpoint(directory);
+        let error = write_artifact(&group(directory), &next, "checkpoint", &CutShort, 65536)
+            .err()
+            .unwrap();
+        let said = format!("{error:#}");
+        assert!(
+            said.contains("writing")
+                && said.contains(&next.display().to_string())
+                && said.contains("the power went"),
+            "{said}"
+        );
+        let expect_the_first_two = || {
+            let journal = resumed(directory, &intent_sha256).unwrap();
+            assert_eq!(journal.stage(), Some(Stage::SourceVerified));
+            assert_eq!(journal.sequence, 2);
+            assert!(journal.uncertain_checkpoints().is_empty());
+        };
+        // As the cut left it, and as one before the first byte leaves it.
+        expect_the_first_two();
+        let partial = partial_path(&next).unwrap();
+        let part = std::fs::read(&partial).unwrap();
+        assert!(part.starts_with(b"[0,1,2,"));
+        std::fs::write(&partial, b"").unwrap();
+        expect_the_first_two();
+
+        // Nor does it stop the checkpoint after it.
+        let mut journal = resumed(directory, &intent_sha256).unwrap();
+        std::fs::write(&partial, &part).unwrap();
+        let held = write_artifact(&journal.group, &next, "checkpoint", &"whole", 65536).unwrap();
+        assert_eq!(std::fs::read(&next).unwrap(), b"\"whole\"");
+        assert_eq!(held.pin().path, next);
+        assert!(!partial.exists());
+        drop(held);
+        std::fs::remove_file(&next).unwrap();
+        journal
+            .record_stage(Stage::ShadowAllocated, vec![pin(directory, "evidence")])
+            .unwrap();
+        drop(journal);
+        let journal = resumed(directory, &intent_sha256).unwrap();
+        assert_eq!(journal.stage(), Some(Stage::ShadowAllocated));
+    }
+
+    /// A checkpoint that comes to its final name while another is written.
+    struct Overtaken<'a>(&'a Path);
+    impl Serialize for Overtaken<'_> {
+        fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+            std::fs::write(self.0, b"the one that is there").map_err(serde::ser::Error::custom)?;
+            to.serialize_str("another")
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_under_its_final_name_is_never_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let next = next_checkpoint(directory.path());
+        let refused = |value: &dyn Fn(&ArtifactGroupPermit) -> Result<HeldArtifact>| {
+            let error = value(&group(directory.path())).err().unwrap();
+            assert_eq!(std::fs::read(&next).unwrap(), b"the one that is there");
+            format!("{error:#}")
+        };
+        let said =
+            refused(&|group| write_artifact(group, &next, "checkpoint", &Overtaken(&next), 65536));
+        assert!(
+            said.contains("giving its final name") && said.contains("os error"),
+            "{said}"
+        );
+        // One that was there before is refused before anything is written.
+        refused(&|group| write_artifact(group, &next, "checkpoint", &"another", 65536));
+    }
+
+    #[test]
+    fn a_checkpoint_already_torn_under_its_final_name_is_still_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        let intent_sha256 = two_stages(directory);
+        std::fs::write(next_checkpoint(directory), b"{\"body_sha256\":\"").unwrap();
+        let error = resumed(directory, &intent_sha256).err().unwrap();
+        assert!(
+            error.to_string().contains("no surviving valid body"),
+            "{error:#}"
+        );
+    }
 }

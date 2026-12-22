@@ -5,9 +5,8 @@ use crate::{file_storage, perf};
 use std::io::{Read, Seek, SeekFrom};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileRenameInfo, GetDiskFreeSpaceW, GetDriveTypeW,
-    GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetDiskFreeSpaceW, GetDriveTypeW, GetVolumeInformationByHandleW,
 };
 
 mod contents;
@@ -600,7 +599,7 @@ impl PrivateImage {
             destination.require_absent()?;
             file.sync_all()
                 .map_err(|e| context("flushing verified VHDX", &path, e))?;
-            rename_new(&file, &destination.path)
+            file_storage::rename_new(&file, &destination.path)
                 .map_err(|e| context("publishing verified VHDX", &destination.path, e))
         })
     }
@@ -638,36 +637,6 @@ fn clean_if_failed<T>(
         },
         result => result,
     }
-}
-
-// The destination must remain absent. FileRenameInfo, with both the root
-// and ReplaceIfExists fields zero, renames this exact held object.
-fn rename_new(file: &File, path: &Path) -> io::Result<()> {
-    let name = path_wide(path)?;
-    let bytes = (name.len() - 1) * 2;
-    let size = (mem::size_of::<FILE_RENAME_INFO>() + bytes).next_multiple_of(8);
-    let mut buffer = vec![0u64; size / 8];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: the zero-filled, aligned buffer has room for the complete
-    // header and UTF-16 name. The live handle grants DELETE on our file.
-    let ok = unsafe {
-        (*info).FileNameLength = bytes as u32;
-        ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
-            name.len(),
-        );
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileRenameInfo,
-            info.cast(),
-            size as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -749,10 +718,10 @@ mod tests {
             .unwrap();
         file.write_all(b"candidate").unwrap();
         fs::write(&final_name, b"existing").unwrap();
-        assert!(rename_new(&file, &final_name).is_err());
+        assert!(file_storage::rename_new(&file, &final_name).is_err());
         assert_eq!(fs::read(&final_name).unwrap(), b"existing");
         let other = dir.path().join("another.vhdx");
-        rename_new(&file, &other).unwrap();
+        file_storage::rename_new(&file, &other).unwrap();
         drop(file);
         assert_eq!(fs::read(other).unwrap(), b"candidate");
         assert!(!private.exists());

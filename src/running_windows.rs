@@ -718,23 +718,32 @@ pub fn stage_and_restart(request: &Request<'_>) -> Result<()> {
             // The boot files first: their firmware entry gives the start script the
             // identifier it takes out of the boot order when anything fails. Entries
             // an earlier run left on this partition go.
-            for stale in own_firmware_entries()? {
-                remove_firmware_entry(&stale);
-            }
-            remove_stale_system_entries()?;
-            println!(
-                "Writing boot files to {boot}: (bcdboot); Windows' own boot files are not touched"
-            );
-            let bcdboot = bcdboot_args(request.os_windows_directory, boot);
-            let bcdboot_refs: Vec<&str> = bcdboot.iter().map(String::as_str).collect();
-            tool("bcdboot.exe", &bcdboot_refs)?;
-            // A firmware entry of its own: a copy of the Windows Boot Manager entry
-            // that starts the boot manager on the boot partition, which reads the
-            // store beside it.
-            let firmware_entry = identifier(&tool(
-                "bcdedit.exe",
-                &["/copy", "{bootmgr}", "/d", FIRMWARE_DESCRIPTION],
-            )?)?;
+            let made = (|| -> Result<String> {
+                for stale in own_firmware_entries()? {
+                    remove_firmware_entry(&stale);
+                }
+                remove_stale_system_entries()?;
+                println!(
+                    "Writing boot files to {boot}: (bcdboot); Windows' own boot files are not touched"
+                );
+                let bcdboot = bcdboot_args(request.os_windows_directory, boot);
+                let bcdboot_refs: Vec<&str> = bcdboot.iter().map(String::as_str).collect();
+                tool("bcdboot.exe", &bcdboot_refs)?;
+                // A firmware entry of its own: a copy of the Windows Boot Manager entry
+                // that starts the boot manager on the boot partition, which reads the
+                // store beside it.
+                identifier(&tool(
+                    "bcdedit.exe",
+                    &["/copy", "{bootmgr}", "/d", FIRMWARE_DESCRIPTION],
+                )?)
+            })();
+            let firmware_entry = match made {
+                Ok(entry) => entry,
+                Err(error) => {
+                    discard_staging(&directory);
+                    return Err(error.context("writing the boot files of the boot partition"));
+                }
+            };
             let pointed = (|| -> Result<()> {
                 tool(
                     "bcdedit.exe",
@@ -3415,6 +3424,36 @@ timeout                 10
         let created = &created[..created.find("\n}\n").unwrap()];
         for change in ["/displayorder", "/default", "/timeout"] {
             assert!(!created.contains(&format!("\"{change}\"")), "{change}");
+        }
+    }
+
+    /// A staging folder without a session refuses the next run in the same
+    /// working directory: once it is made, no failure may leave it.
+    #[test]
+    fn no_failure_leaves_the_staging_folder_behind() {
+        let source = include_str!("running_windows.rs");
+        let from = source
+            .find("let (firmware_entry, store) = match boot {")
+            .unwrap();
+        let steps = &source[from..];
+        let steps = &steps[..steps.find("let mut own_boot: Option<OwnBoot>").unwrap()];
+        for line in steps
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("return Err"))
+        {
+            let before = &steps[..steps.find(line).unwrap()];
+            assert!(
+                before.trim_end().ends_with("discard_staging(&directory);"),
+                "{line}"
+            );
+        }
+        // Every `?` is inside a closure whose error is handled as above.
+        let mut inside = false;
+        for line in steps.lines() {
+            inside |= line.contains("(|| -> Result<");
+            assert!(inside || !line.trim_end().ends_with("?;"), "{line}");
+            inside &= line.trim() != "})();";
         }
     }
 

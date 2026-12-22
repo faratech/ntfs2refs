@@ -988,6 +988,15 @@ decrypted and confirm WinRE is enabled with `reagentc /info`. Review
 [preparation changes](#what-can-change-before-restart) before you approve
 them. Omit `--windows-boot-volume` and `--restart-media` for this route.
 
+The run checks these in Windows, before it changes anything:
+
+- **The disk holds exactly three partitions beside a reserved one:** EFI,
+  Windows and recovery. A disk with a data partition, a second recovery
+  partition or no recovery partition is refused. The run's own working and
+  boot partitions are not counted.
+- **The working volume is not encrypted with BitLocker.** The machine reads
+  the recovery environment from it before anything can unlock it.
+
 #### With no second disk
 
 ```powershell
@@ -1012,8 +1021,12 @@ confirmation. A diagnosis requires existing working storage.
 - It starts the recovery environment from the machine's own EFI partition:
   two entries in Windows' boot store (the environment's image on the working
   partition, and a loader for it as the boot manager's default, with no
-  wait). Windows' boot files are not touched. When the run ends, and if the
-  converter fails, the store is put back; the report names the commands.
+  wait). They are selected last, when the environment is complete. Windows'
+  boot files are not touched. When the run ends, and if the converter fails,
+  the store is put back; the report names the commands.
+- After you confirm, the restart follows in 10 seconds. `shutdown /a` stops
+  that restart only: the next start still converts. The run prints every
+  command that calls it off. Run them all before the machine starts again.
 - When Windows returns, a startup task checks the disk and partition
   identities, verifies `session-completed.json` against the staged session
   and checks for pending recovery. It keeps the reports under
@@ -1112,6 +1125,10 @@ or rollback. The temporary partition has its own cleanup checks described
   is not converted. Before it changes anything the run says so and asks to
   turn hibernation off (`powercfg /hibernate off`, which deletes the file);
   `powercfg /hibernate on` turns it on again afterwards.
+- **A length that is not a whole number of MiB** (C: extended to its maximum
+  can have one): WinRE can shrink a partition only by whole MiB. The run
+  says so and asks to shrink the partition to a multiple of 64 MiB first,
+  by less than 64 MiB.
 
 #### Reports and recovery in WinRE
 

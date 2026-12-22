@@ -66,8 +66,10 @@ fn own_name(record: &Record) -> String {
         .find_map(|value| {
             let units = value.get(66..66 + usize::from(*value.get(64)?) * 2)?;
             let units: Vec<u16> = units
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|unit| u16::from_le_bytes(*unit))
                 .collect();
             let folder = u64le(value, 0).ok()? & 0x0000_ffff_ffff_ffff;
             Some(format!(

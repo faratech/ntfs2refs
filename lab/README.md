@@ -820,10 +820,11 @@ round runs the first as `names` and the others together as `stored-forms`:
   `\u0005DocumentSummaryInformation`, `a<b`, `c"d|e?f*g>`, `trailing ` (with
   its space) and `dot.`.
 - `compressed-sparse`: a 32 MiB file with three islands and two holes, one of
-  200 bytes in its MFT record, one of 2,000 islands whose data is described in
-  several records, and two that were marked sparse, or compressed, only when
-  they had such records, which then keep the older marks. The converted files
-  are sparse and no longer compressed; the listing counts that as `NTFS compression flag removed`.
+  200 bytes in its MFT record, an empty one, one of 2,000 islands whose data is
+  described in several records, and two that were marked sparse, or compressed,
+  only when they had such records, which then keep the older marks. The
+  converted files are sparse and no longer compressed; the listing counts that
+  as `NTFS compression flag removed`.
   Five more, of 400 islands, lost a mark when they had such records
   (expanded, or no longer sparse), and are converted as what they are now
   (#574): before, the check and the run ended with an inspection error for them.

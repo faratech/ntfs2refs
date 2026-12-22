@@ -123,7 +123,8 @@ public static class N2RLabForms {
         using (SafeFileHandle handle = Open(path, 0xC0000000, 3)) Control(handle, 0x000900C4, new byte[] { 0 }, 0, "removing the sparse mark of " + path);
     }
     // The attributes in one MFT record, as type:flags in hexadecimal
-    // ("80:8001" is compressed and sparse data, "20:0" an attribute list),
+    // ("80:8001" is compressed and sparse data, "20:0" an attribute list;
+    // data whose bytes are there too is also named "80:0 in the record"),
     // read with FSCTL_GET_NTFS_FILE_RECORD; and the records its attribute
     // list names, where the list is in the record.
     static void ReadRecord(SafeFileHandle volume, long number, List<string> found, List<long> listed) {
@@ -133,6 +134,7 @@ public static class N2RLabForms {
         while (BitConverter.ToUInt32(output, at) != 0xFFFFFFFF) {
             uint type = BitConverter.ToUInt32(output, at);
             found.Add(type.ToString("x") + ":" + BitConverter.ToUInt16(output, at + 12).ToString("x"));
+            if (type == 0x80 && output[at + 8] == 0) found.Add("80:" + BitConverter.ToUInt16(output, at + 12).ToString("x") + " in the record");
             if (type == 0x20 && output[at + 8] == 0) {
                 int entry = at + BitConverter.ToUInt16(output, at + 20), end = entry + BitConverter.ToInt32(output, at + 16);
                 for (; entry < end; entry += BitConverter.ToUInt16(output, entry + 4)) {
@@ -1216,6 +1218,10 @@ public static class N2RLabWsl {
             $file = [IO.File]::Open($path, 'Open', 'Write'); try { $file.Write($text, 0, 200); $file.Flush($true) } finally { $file.Dispose() }
             & $checked $path
             Assert-StoredForm $path '80:8001' 'compressed and sparse data'
+            # And an empty one.
+            $path = "$dir\empty.txt"; & $both $path
+            & $checked $path
+            Assert-StoredForm $path '80:8001 in the record' 'compressed and sparse data in its record'
             # One in more runs than an MFT record holds: an island in every
             # second unit, so its data is described in several records.
             $path = "$dir\islands.bin"; & $both $path
@@ -1275,7 +1281,7 @@ public static class N2RLabWsl {
                     if ($form -notin $found) { throw "$path has no data segment marked $form in its MFT records: $(@($found | Group-Object | ForEach-Object { "$($_.Count) of $($_.Name)" }) -join ', ')" }
                 }
             }
-            $made[$feature] = "five compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list; and five of 400 islands that lost a mark then: two expanded, one expanded with its holes, one compressed and no longer sparse, one no longer sparse"
+            $made[$feature] = "six compressed and sparse files: one of 32 MiB with two holes, one of 200 bytes, an empty one, one of $islands islands with an attribute list, and two of 700 islands that got their second mark when they had an attribute list; and five of 400 islands that lost a mark then: two expanded, one expanded with its holes, one compressed and no longer sparse, one no longer sparse"
         }
         'compressed-folder-list' {
             # A compressed folder (new files in it are compressed) whose

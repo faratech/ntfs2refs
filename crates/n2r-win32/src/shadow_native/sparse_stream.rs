@@ -6,7 +6,7 @@
 use super::*;
 use crate::sparse_layout::{LogicalRange, SparseLayout};
 use windows_sys::Win32::{
-    Storage::FileSystem::FILE_DISPOSITION_INFO,
+    Storage::FileSystem::{FILE_DISPOSITION_INFO, FileAllocationInfo},
     System::Ioctl::{FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_SET_SPARSE},
 };
 
@@ -301,6 +301,9 @@ impl Target {
                 .checked_next_multiple_of(cluster())
                 .ok_or_else(|| invalid("sparse EOF overflow"))?,
         )?;
+        if length == 0 {
+            release_allocation(&file)?;
+        }
         let mut dense = 0;
         let mut islands = Vec::new();
         for range in &layout.allocated {
@@ -588,6 +591,30 @@ impl Target {
     }
 }
 
+/// Sets an empty file's allocation to none. ReFS reports 1,024 bytes of its
+/// own metadata as a new file's allocation until its last handle is closed
+/// (Windows 11 26300), and setting the end of file, at 0 already, leaves
+/// them. A sparse stream without a cluster is held to an allocation of 0, now
+/// and by the maps compared after the conversion, when the file is opened
+/// again and reports 0.
+fn release_allocation(file: &File) -> io::Result<()> {
+    let allocation = 0i64;
+    // SAFETY: FILE_ALLOCATION_INFO is one aligned LARGE_INTEGER, which
+    // outlives this synchronous call on a live handle.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileAllocationInfo,
+            (&raw const allocation).cast(),
+            mem::size_of_val(&allocation) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Native allocation is allowed only where the admitted stream has an island.
 /// The carrier will replace these unwritten clusters; declared holes stay holes.
 pub(super) fn require_recovered_island(
@@ -850,4 +877,86 @@ fn observe_mode(
         storage_regions,
         data_storage_valid: true,
     })
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use std::os::windows::fs::MetadataExt;
+
+    /// A small file marked sparse has its bytes in one cluster of its own on
+    /// ReFS, an empty one has no allocation, and both have the mark; so have
+    /// named streams. Needs a ReFS volume (a Dev Drive will do) and an
+    /// elevated process: `N2R_REFS_ROOT=R:\\ cargo test -p n2r-win32 --lib --
+    /// --ignored small_and_empty_sparse`.
+    #[test]
+    #[ignore = "needs a ReFS volume named in N2R_REFS_ROOT"]
+    fn small_and_empty_sparse_streams_are_made_on_refs() {
+        let Some(root) = std::env::var_os("N2R_REFS_ROOT") else {
+            return;
+        };
+        let _privileges =
+            crate::attestation_native::Privileges::enable_for(&["SeManageVolumePrivilege"])
+                .unwrap();
+        let directory = tempfile::tempdir_in(&root).unwrap();
+        let root = directory.path().to_str().unwrap();
+        let file = ["small.txt".to_owned()];
+        let mut base = None;
+        for (name, content) in [
+            ("", &b"small"[..]),
+            ("empty", b""),
+            ("marked", &[0xa5; 400]),
+        ] {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let length = content.len() as u64;
+            let rounded = length.next_multiple_of(cluster());
+            let allocated = (rounded != 0).then_some(LogicalRange {
+                offset: 0,
+                length: rounded,
+            });
+            let layout =
+                SparseLayout::from_allocated(length, length, allocated.into_iter().collect())
+                    .unwrap();
+            let target =
+                Target::create(root, &file, &name, length, &layout, base.as_ref()).unwrap();
+            let carrier = (target.dense_length != 0).then(|| {
+                let mut carrier = unwritten::PrivatePlaceholder::allocate_carrier(
+                    root,
+                    &["carrier.bin".to_owned()],
+                    target.dense_length,
+                    1 << 30,
+                )
+                .unwrap();
+                carrier
+                    .prepare_unplaced_prefix(target.dense_length)
+                    .unwrap();
+                carrier.initialize_at(0, content).unwrap();
+                carrier
+            });
+            let (mut made, tail) = target.finish(carrier).unwrap();
+            assert_eq!(tail.is_some(), !content.is_empty());
+            let observed = observe(&made, &layout, length).unwrap();
+            assert_eq!(observed.actual_allocated, layout.allocated);
+            let mut read = Vec::new();
+            made.seek(SeekFrom::Start(0)).unwrap();
+            made.read_to_end(&mut read).unwrap();
+            assert_eq!(read, content);
+            assert_ne!(made.metadata().unwrap().file_attributes() & 0x200, 0);
+            if name.is_empty() {
+                base = Some(made);
+            }
+        }
+        // An empty file by itself.
+        let layout = SparseLayout::from_allocated(0, 0, Vec::new()).unwrap();
+        let empty = ["empty.txt".to_owned()];
+        let (made, tail) = Target::create(root, &empty, &[], 0, &layout, None)
+            .unwrap()
+            .finish(None)
+            .unwrap();
+        assert!(tail.is_none());
+        observe(&made, &layout, 0).unwrap();
+        // Allocation and end of file, as when it is opened again.
+        assert_eq!(info(&made, 1, 24).unwrap()[..16], [0; 16]);
+        assert_ne!(made.metadata().unwrap().file_attributes() & 0x200, 0);
+    }
 }

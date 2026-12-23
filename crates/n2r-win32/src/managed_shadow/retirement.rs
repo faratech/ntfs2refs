@@ -228,8 +228,11 @@ impl ManagedShadow {
             freeze_unpublished_if_online(state.disk_attributes, || {
                 receipt.phase = "freeze-unpublished-shadow";
                 // Dropping the frozen owner does not bring it back online.
-                native::GeneralFrozenPartition::isolate(self._owned_binding.clone(), &mut events)
-                    .map(drop)
+                native::GeneralFrozenPartition::isolate_discarded(
+                    self._owned_binding.clone(),
+                    &mut events,
+                )
+                .map(drop)
             })?;
             drop(events);
             receipt.phase = "verify-owned-shadow";

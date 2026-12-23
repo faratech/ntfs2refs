@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 #[test]
 #[ignore = "requires an elevated disposable VM with N2R_SHADOW_TEST_DIRECTORY on scratch storage"]
-fn retires_a_new_unpublished_shadow_before_and_after_freeze() {
+fn retires_a_new_unpublished_shadow_online_held_open_and_frozen() {
     let root = PathBuf::from(
         std::env::var_os("N2R_SHADOW_TEST_DIRECTORY").expect("provide a lab scratch directory"),
     );
@@ -19,18 +19,26 @@ fn retires_a_new_unpublished_shadow_before_and_after_freeze() {
         .tempdir_in(&root)
         .unwrap()
         .keep();
-    for frozen in [false, true] {
-        let path = run.join(if frozen { "frozen.vhdx" } else { "online.vhdx" });
+    for case in ["online", "held", "frozen"] {
+        let path = run.join(format!("{case}.vhdx"));
         let shadow = managed_shadow::create(&path, 2 << 30, 512, 4096)
             .unwrap_or_else(|error| panic!("creating {}: {error}", path.display()));
         let id = shadow.virtual_disk_id.clone();
         let binding = shadow.binding.clone();
-        if frozen {
+        // A handle that stays open refuses the volume's lock (#592).
+        let open = (case == "held").then(|| {
+            let volume = binding.volume_path().unwrap();
+            let file = PathBuf::from(format!("{}\\held.bin", volume.trim_end_matches('\\')));
+            std::fs::File::create_new(&file)
+                .unwrap_or_else(|error| panic!("creating {}: {error}", file.display()))
+        });
+        if case == "frozen" {
             let held = GeneralFrozenPartition::isolate(binding.clone(), &mut Vec::new())
                 .unwrap_or_else(|error| panic!("freezing {}: {error}", path.display()));
             drop(held);
         }
         let result = shadow.retire_unpublished();
+        drop(open);
         let evidence = std::fs::File::create_new(path.with_extension("retirement.json")).unwrap();
         serde_json::to_writer_pretty(evidence, &result).unwrap();
         assert!(result.success, "{result:?}");

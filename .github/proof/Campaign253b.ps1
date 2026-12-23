@@ -7,7 +7,7 @@
 # that Windows formatted itself. Then the same volume is taken offline many
 # more times, each time right after writes that were not flushed. A third kind
 # of round converts with the build that logged the event (4c06b3ba).
-param([Parameter(Mandatory)][string]$Binaries,[int]$Minutes=60,[int]$Index=1,[int]$Remounts=25,[string]$OldBinary='',[Parameter(Mandatory)][string]$Records)
+param([Parameter(Mandatory)][string]$Binaries,[int]$Minutes=60,[int]$Index=1,[int]$Remounts=25,[string]$OldBinary='',[string[]]$Only=@(),[Parameter(Mandatory)][string]$Records)
 $ErrorActionPreference='Stop'; $letter='V'; $repo=(Resolve-Path "$PSScriptRoot/../..").Path
 $exe=(Resolve-Path "$Binaries/ntfs2refs.exe").Path; $null=New-Item -ItemType Directory -Force $Records
 $drives=@(Get-Volume | ? { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' } | sort SizeRemaining -Descending)
@@ -15,7 +15,7 @@ $base="$($drives[0].DriveLetter):\c253"; $null=New-Item -ItemType Directory -For
 $os=Get-CimInstance Win32_OperatingSystem
 "disks on $base, $([math]::Round($drives[0].SizeRemaining/1GB)) GB free; $($os.Caption) $($os.BuildNumber), $env:PROCESSOR_ARCHITECTURE, $([Environment]::ProcessorCount) processors"
 fsutil devdrv query
-$kinds=@('native','converted')+@(if($OldBinary){'old'}); $old=if($OldBinary){(Resolve-Path $OldBinary).Path}
+$kinds=if($Only){$Only}else{@('native','converted')+@(if($OldBinary){'old'})}; $old=if($OldBinary){(Resolve-Path $OldBinary).Path}
 function Add-Content2([string]$root,[int]$seed){
   $r=[Random]::new($seed); foreach($n in 0..1199){ $d="$root\set-$($n%40)"; $null=[IO.Directory]::CreateDirectory($d); $b=[byte[]]::new($(if($n%97 -eq 0){8MB}elseif($n%7 -eq 0){$r.Next(1,700)}else{$r.Next(700,300000)})); $r.NextBytes($b); [IO.File]::WriteAllBytes("$d\f-$n.bin",$b) } }
 function Get-ReFSEvents([datetime]$since){ @(Get-WinEvent -FilterHashtable @{LogName='System';StartTime=$since} -EA 0 | ? { $_.ProviderName -match 'ReFS' -and ($_.Level -le 3 -and $_.Level -ge 1 -or $_.Id -in 131,133,134,135) }) }
@@ -45,7 +45,8 @@ while($clock.Elapsed.TotalMinutes -lt $Minutes){
       $null=[IO.Directory]::CreateDirectory("${letter}:\big"); foreach($n in 0..3999){ [IO.File]::WriteAllText("${letter}:\big\entry-$n.txt","entry $n") }
     } else {
       # 'lived-in' of the data harness; the copy is smaller than Program Files.
-      foreach($more in 'copy','objectids','security','ea','links','longpath','deep','bigdir','usn'){
+      # (The November build refuses a root folder that has an object ID.)
+      foreach($more in @('copy')+@(if($sort -ne 'old'){'objectids'})+@('security','ea','links','longpath','deep','bigdir','usn')){
         $row.stage="feature $more"
         $f=powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$repo\lab\guest\Add-VolumeFeatures.ps1" -Root "${letter}:" -Features $more -DirectoryEntries 4000 -CopyFrom "$env:SystemRoot\INF" 2>&1 | Out-String; if($LASTEXITCODE){ throw "feature $more`: $f" } }
       $row.stage='convert'; $null=New-Item -ItemType Directory $work

@@ -30,7 +30,7 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
 - Offline lab entry point: `ntfs2refs.exe --drive D --windows-boot-volume
   --scratch-directory <dir> --target-format dev-drive`, run in the control OS.
   `--drive C` starts in the target Windows and converts it after restart
-  in WinRE (see [the guide](docs/cli-workflow.md#the-windows-this-machine-runs)).
+  in WinRE (see [the guide](docs/guide-windows.md#the-windows-this-machine-runs)).
   Stages are driven by `resource_preparation::prepare_with_mode`
   (`src/resource_preparation.rs`), then apply
   (`src/selected_journal/resource_domain/prepare/qualification/apply.rs`) and
@@ -128,9 +128,11 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   attempts' verdicts.
 - A release is built by `lab\New-Release.ps1` from the commit tagged with the
   version in `Cargo.toml`, which is also what the executable and
-  `capabilities` report. `README.md`, `docs/cli-workflow.md` and the two
-  matrices describe the tool as it is; `tests/it/current_documents.rs` holds
-  them to that. Records of runs go into the issue or pull request they
+  `capabilities` report. `README.md`, the guide (`docs/cli-workflow.md` and
+  `docs/guide-*.md`) and the two matrices describe the tool as it is;
+  `tests/it/current_documents.rs` holds them to that. ntfs2refs.com/docs is
+  built from them: rebuild the site with each release. Keep them short: steps
+  first, then exceptions, and no run records. Records of runs go into the issue or pull request they
   belong to. A document that no longer describes the tool is removed once a tag
   `archive/...` holds it.
 - Records land in `.lab/hyperv/attempts/<n>/`; the scratch disk is deleted

@@ -44,22 +44,22 @@ version and the boot profiles before selecting a drive.
 ```
 
 > [!IMPORTANT]
-> Use 0.0.8 or later for a [read-only rehearsal of C:](docs/cli-workflow.md#diagnose-before-conversion).
+> Use 0.0.8 or later for a [read-only rehearsal of C:](docs/guide-windows.md#diagnose-before-conversion).
 > The published 0.0.7 build can change the source during `--diagnose`.
 
 ## What it converts
 
 | Source | Example arguments |
 |---|---|
-| **The Windows installation you're running**, with a restart into Windows Recovery Environment (WinRE) | [`--drive C`](docs/cli-workflow.md#with-no-second-disk) |
-| **An offline Windows installation** mounted as D: from another Windows installation | [`--drive D --windows-boot-volume`](docs/cli-workflow.md#from-a-second-windows-installation) |
+| **The Windows installation you're running**, with a restart into Windows Recovery Environment (WinRE) | [`--drive C`](docs/guide-windows.md#with-no-second-disk) |
+| **An offline Windows installation** mounted as D: from another Windows installation | [`--drive D --windows-boot-volume`](docs/guide-windows.md#from-a-second-windows-installation) |
 | **A data drive** on a separate GPT or MBR disk. Other partitions on that disk go offline during conversion. | `--drive E` |
-| **A data partition beside Windows** on the system disk, through a restart into WinRE or matching installation media | [`--drive D`](docs/cli-workflow.md#using-the-installed-recovery-environment) or [`--drive D --restart-media E:\ --scratch-directory S:\runs`](docs/cli-workflow.md#using-installation-media) |
-| **A detached standalone VHDX** with a data or offline Windows partition | [`vhdx --input ... --output ... --partition 3`](docs/cli-workflow.md#convert-a-standalone-vhdx) |
+| **A data partition beside Windows** on the system disk, through a restart into WinRE or matching installation media | [`--drive D`](docs/guide-windows.md#using-the-installed-recovery-environment) or [`--drive D --restart-media E:\ --scratch-directory S:\runs`](docs/guide-windows.md#using-installation-media) |
+| **A detached standalone VHDX** with a data or offline Windows partition | [`vhdx --input ... --output ... --partition 3`](docs/guide-vhdx.md) |
 
 Data volumes can use a Dev Drive or standard ReFS (`--target-format`).
 For Windows boot volumes, check `ntfs2refs capabilities` for supported
-profiles. In the [single-disk lab test](docs/cli-workflow.md#with-no-second-disk),
+profiles. In the [single-disk lab test](docs/guide-windows.md#with-no-second-disk),
 Windows 11 build 26300 restarted with a healthy ReFS C: drive. SFC and
 DISM reported no errors. No second Windows installation or disk was needed.
 The [10 TB Windows conversion](docs/performance.md#the-10-tb-windows-conversion)
@@ -68,7 +68,7 @@ and the controlled data-volume tests are recorded separately.
 ## Quick start
 
 To try a conversion on a disposable virtual disk, run the
-[included trial](docs/cli-workflow.md#try-it-on-a-virtual-disk-first).
+[included trial](docs/guide-start.md#try-it-on-a-virtual-disk-first).
 It creates the disk, converts it and compares every file.
 
 ```powershell
@@ -86,7 +86,7 @@ result before running the conversion.
 
 For an existing standalone image, shut the VM down and detach the input.
 Use absolute paths and a new output name. For an offline Windows
-partition in the image, see the [VHDX examples](docs/cli-workflow.md#convert-a-standalone-vhdx).
+partition in the image, see the [VHDX examples](docs/guide-vhdx.md).
 
 ```powershell
 .\ntfs2refs.exe vhdx --input D:\Images\Data.vhdx --partition 2 --check
@@ -100,7 +100,7 @@ partition identities. If interrupted, start the file job again from the original
 
 - An administrator account on Windows 11 24H2 or Windows Server 2025
   (build 26100 or later). Use a build for your architecture, x64 or ARM64.
-  Boot volumes must also match the [Windows boot requirements](docs/cli-workflow.md#windows-boot-requirements).
+  Boot volumes must also match the [Windows boot requirements](docs/guide-windows.md#windows-boot-requirements).
 - Working storage on another disk for a direct drive conversion. The
   WinRE route can use free space on the Windows disk with your approval.
   A standalone VHDX job can share one local host volume for its files and scratch.
@@ -164,12 +164,12 @@ elevated terminal. The converter prepares the job in Windows. The PC
 restarts into WinRE to convert C: while it is offline, then boots the
 same installation on ReFS.
 WinRE must be enabled (`reagentc /info`) and C: must be fully decrypted.
-Read [Diagnose before conversion](docs/cli-workflow.md#diagnose-before-conversion)
+Read [Diagnose before conversion](docs/guide-windows.md#diagnose-before-conversion)
 before using `--diagnose` on C:.
 
 With enough space, the converter shows how much it needs to shrink C:
 and asks before creating a temporary working partition. To use a
-[separate working disk](docs/cli-workflow.md#with-a-separate-working-disk)
+[separate working disk](docs/guide-windows.md#with-a-separate-working-disk)
 with an NTFS working volume E: and FAT32 boot partition B:, run
 `ntfs2refs --drive C --scratch-directory E:\runs --boot-partition B`.
 

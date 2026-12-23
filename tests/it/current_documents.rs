@@ -10,6 +10,14 @@ const CURRENT: &[&str] = &[
     "README.md",
     "AGENTS.md",
     "docs/cli-workflow.md",
+    "docs/guide-check.md",
+    "docs/guide-data-drive.md",
+    "docs/guide-files.md",
+    "docs/guide-options.md",
+    "docs/guide-recovery.md",
+    "docs/guide-start.md",
+    "docs/guide-vhdx.md",
+    "docs/guide-windows.md",
     "docs/completion-plan.md",
     "docs/feature-matrix.md",
     "docs/recovery-matrix.md",
@@ -20,6 +28,41 @@ const CURRENT: &[&str] = &[
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The guide: its first page, which released versions name, and the pages
+/// beside it.
+pub fn guide() -> String {
+    CURRENT
+        .iter()
+        .filter(|name| **name == "docs/cli-workflow.md" || name.starts_with("docs/guide-"))
+        .map(|name| fs::read_to_string(root().join(name)).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The anchors GitHub gives the headings of a document.
+fn anchors(text: &str) -> Vec<String> {
+    let mut fenced = false;
+    let mut found = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("```") {
+            fenced = !fenced;
+        }
+        let title = line.trim_start_matches('#');
+        if fenced || title.len() == line.len() || !title.starts_with(' ') {
+            continue;
+        }
+        let slug: String = title
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .collect();
+        found.push(slug);
+    }
+    found
 }
 
 /// The targets of `[text](target)` links that are files of the repository.
@@ -55,6 +98,47 @@ fn every_link_of_a_current_document_leads_to_a_file() {
 }
 
 #[test]
+fn every_section_link_of_a_current_document_leads_to_a_heading() {
+    for document in CURRENT.iter().chain(&["DISCLAIMER.md"]) {
+        let path = root().join(document);
+        let text = fs::read_to_string(&path).unwrap();
+        for part in text.split("](").skip(1) {
+            let target = part.split([')', ' ']).next().unwrap();
+            let Some((file, anchor)) = target.split_once('#') else {
+                continue;
+            };
+            if file.contains("://") || !(file.is_empty() || file.ends_with(".md")) {
+                continue;
+            }
+            let linked = if file.is_empty() {
+                text.clone()
+            } else {
+                fs::read_to_string(path.parent().unwrap().join(file))
+                    .unwrap_or_else(|error| panic!("{document}: {file}: {error}"))
+            };
+            assert!(
+                anchors(&linked).iter().any(|name| name == anchor),
+                "{document} links to {target}, which has no such heading"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_release_ships_every_page_of_the_guide() {
+    let script = fs::read_to_string(root().join("lab/ReleaseArchiveDocuments.ps1")).unwrap();
+    for page in CURRENT
+        .iter()
+        .filter(|name| name.starts_with("docs/guide-"))
+    {
+        assert!(
+            script.contains(&format!("'{page}'")),
+            "lab/ReleaseArchiveDocuments.ps1 leaves out {page}"
+        );
+    }
+}
+
+#[test]
 fn only_current_documents_and_history_are_under_docs() {
     let mut loose = Vec::new();
     for entry in fs::read_dir(root().join("docs")).unwrap() {
@@ -75,7 +159,7 @@ fn only_current_documents_and_history_are_under_docs() {
 #[test]
 fn windows_routes_have_distinct_examples_in_the_readme_and_guide() {
     let readme = fs::read_to_string(root().join("README.md")).unwrap();
-    let guide = fs::read_to_string(root().join("docs/cli-workflow.md")).unwrap();
+    let guide = guide();
     let sources = readme
         .split("## What it converts")
         .nth(1)
@@ -121,10 +205,10 @@ fn the_guide_quotes_the_line_a_run_prints_for_a_preparation_that_is_cut_off() {
         source.contains(in_source),
         "the converter no longer prints this line"
     );
-    let guide = fs::read_to_string(root().join("docs/cli-workflow.md")).unwrap();
+    let guide = guide();
     assert!(
         guide.contains(&on_screen),
-        "docs/cli-workflow.md does not quote the line"
+        "the guide does not quote the line"
     );
 }
 

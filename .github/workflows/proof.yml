@@ -1,51 +1,17 @@
-name: Event 131 campaign
+name: Working volume lock under load
 on:
   push:
     branches: ['proof/**']
 permissions:
   contents: read
-  actions: read
 jobs:
-  old:
-    # The build that logged the event: gate round g3a of 21 November.
-    runs-on: windows-2025
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: { persist-credentials: false, ref: 4c06b3ba0f0e4263889a83a1dfa65149ba1c086b }
-      - run: cargo build --locked --release --bin ntfs2refs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with: { name: old, path: target/release/ntfs2refs.exe, if-no-files-found: error, retention-days: 30 }
-  use:
-    needs: old
-    strategy:
-      fail-fast: false
-      matrix:
-        index: [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
-    runs-on: windows-2025
-    timeout-minutes: 340
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: { persist-credentials: false }
-      - shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run download ${{ github.run_id }} -R ${{ github.repository }} -n old -D old
-      - shell: pwsh
-        run: ./.github/scripts/Stop-BitLockerService.ps1
-      - shell: pwsh
-        run: ./.github/proof/Campaign253b.ps1 -Binaries old -OldBinary old/ntfs2refs.exe -Only old -Minutes 75 -Index ${{ matrix.index }} -Records "$env:RUNNER_TEMP/c253"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with: { name: 'c253-${{ matrix.index }}', path: '${{ runner.temp }}/c253', retention-days: 30, if-no-files-found: ignore }
   holders:
     strategy:
       fail-fast: false
       matrix:
-        load: ['$true', '$false']
-        defender: ['$true', '$false']
+        variant: [plain, release, idle-load, one-free, no-search]
     runs-on: windows-11-arm
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false }
@@ -58,4 +24,7 @@ jobs:
       - shell: pwsh
         run: ./.github/scripts/Stop-BitLockerService.ps1
       - shell: pwsh
-        run: ./.github/proof/Holders.ps1 -Binaries build -Load ${{ matrix.load }} -Defender ${{ matrix.defender }} -Records "$env:RUNNER_TEMP/h"
+        run: ./.github/proof/Holders2.ps1 -Binaries build -Variant ${{ matrix.variant }} -Records "$env:RUNNER_TEMP/h"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: { name: 'holders-${{ matrix.variant }}', path: '${{ runner.temp }}/h', retention-days: 30, if-no-files-found: ignore }

@@ -108,7 +108,7 @@ fn the_release_archive_carries_the_trial() {
 fn the_documents_send_a_reader_to_the_trial_as_it_is_run() {
     assert!(read(SCRIPT).contains(HOW_TO_RUN), "the trial's own help");
     assert!(
-        read("docs/cli-workflow.md").contains(HOW_TO_RUN),
+        crate::current_documents::guide().contains(HOW_TO_RUN),
         "the guide"
     );
     assert!(read("README.md").contains(SCRIPT), "the README");

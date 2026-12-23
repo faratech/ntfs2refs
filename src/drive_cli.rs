@@ -4081,7 +4081,10 @@ mod tests {
         assert!(said[2].contains("--recover"), "{said:?}");
         assert_eq!(said.len(), 3);
         // The guide quotes the two lines that are the same for every disk.
-        let guide = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/cli-workflow.md"));
+        let guide = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/docs/guide-data-drive.md"
+        ));
         for line in &said[1..] {
             assert!(
                 guide.contains(line.as_str()),

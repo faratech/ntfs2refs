@@ -34,7 +34,7 @@ withdraw it at any time.
   has a separate record.
 - **Windows boot support is limited to specific profiles.** The lab tested
   Windows 11 build 26300 both from a second installation and by starting
-  the job in Windows and restarting into WinRE. The [Windows guide](docs/cli-workflow.md#convert-an-installed-windows)
+  the job in Windows and restarting into WinRE. The [Windows guide](docs/guide-windows.md)
   explains when the single-disk route can shrink C: for working storage.
 - **What the laboratory showed, and what it did not**, is written down: the
   [feature matrix](docs/feature-matrix.md), the

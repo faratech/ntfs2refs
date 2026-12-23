@@ -20,9 +20,9 @@ on its disk have different boot and recovery requirements.
 
 | Target | How conversion runs | Evidence |
 |---|---|---|
-| [The Windows installation in use](cli-workflow.md#the-windows-this-machine-runs) | Start `--drive C` in Windows. WinRE applies the changes after restart. With enough space, the converter can create a temporary working partition on the Windows disk with approval. | Windows 11 build 26300 returned with a healthy ReFS C: drive in the single-disk case `runc-convert3`. SFC and DISM passed. |
-| [An offline Windows installation](cli-workflow.md#from-a-second-windows-installation) | Start a second Windows installation and select the target with `--windows-boot-volume`. | In `pp0441` the original installation reached the desktop with only disk 0 attached, Secure Boot on and valid Microsoft signatures. A later guest-session timeout is tracked separately in [#408](https://github.com/faratech/ntfs2refs/issues/408). |
-| [Data beside Windows](cli-workflow.md#a-partition-on-the-windows-disk) | Select the data partition. The default uses WinRE. The `--restart-media` option selects a minimal Windows built from installation media. | The installation-media route passed on Windows Server 2025 and Windows 11 Pro build 26300.9457. These results cover the data partition only. |
+| [The Windows installation in use](guide-windows.md#the-windows-this-machine-runs) | Start `--drive C` in Windows. WinRE applies the changes after restart. With enough space, the converter can create a temporary working partition on the Windows disk with approval. | Windows 11 build 26300 returned with a healthy ReFS C: drive in the single-disk case `runc-convert3`. SFC and DISM passed. |
+| [An offline Windows installation](guide-windows.md#from-a-second-windows-installation) | Start a second Windows installation and select the target with `--windows-boot-volume`. | In `pp0441` the original installation reached the desktop with only disk 0 attached, Secure Boot on and valid Microsoft signatures. A later guest-session timeout is tracked separately in [#408](https://github.com/faratech/ntfs2refs/issues/408). |
+| [Data beside Windows](guide-windows.md#a-partition-on-the-windows-disk) | Select the data partition. The default uses WinRE. The `--restart-media` option selects a minimal Windows built from installation media. | The installation-media route passed on Windows Server 2025 and Windows 11 Pro build 26300.9457. These results cover the data partition only. |
 
 Both boot-volume routes require a matching Windows profile, 512-byte
 logical sectors, a Dev Drive and ReFS 3.14 with 4 KiB clusters. Run
@@ -97,7 +97,7 @@ logical sectors, a Dev Drive and ReFS 3.14 with 4 KiB clusters. Run
 
 These refusals prevent conversion writes. Preparation during an actual
 conversion can already have changed the NTFS volume. See the
-[recovery guide](cli-workflow.md#if-a-run-stops).
+[recovery guide](guide-recovery.md).
 
 Each is refused with the source unchanged: the volume lists exactly as before.
 Each is found before the volume is taken offline: BitLocker from the volume's
@@ -136,7 +136,7 @@ These take the same paths as rows above, or are checked by tests only.
 | A volume with no file on it | An empty volume is formatted, not converted |
 | A file or directory name with a control character below a space (U+0001 to U+001F) or another character Windows refuses in a name, which another system can have written | Windows creates no such name. `--check` and the run name the object; the refusal and its words are covered by a test |
 | A creation, access, write or change time that is zero or above the signed range | Windows sets no such time. `--check` and the run name the object and the time; the refusal and its words are covered by a test |
-| A data partition beside Windows when the installed recovery environment is unavailable | The default restart route needs WinRE. The [installation-media route](cli-workflow.md#using-installation-media) has separate requirements. |
+| A data partition beside Windows when the installed recovery environment is unavailable | The default restart route needs WinRE. The [installation-media route](guide-windows.md#using-installation-media) has separate requirements. |
 | A data partition on the same disk as the BitLocker-protected running Windows | `--restart-media` refused before preparing the conversion. Windows stayed protected, the boot selection was unchanged, and the data partition was writable NTFS with an identical listing (`w11-bitlocker-1124-102655`). |
 | A page file of the running Windows on the volume's disk | Takes a restart with the lab's disk attached; it is refused by the check that refuses the crash-dump file (`shared-dump`) |
 | A volume beside the source that stores the shadow copies of another volume | Refused with the shadow copies of the volume itself; the words are covered by a test |
@@ -208,6 +208,8 @@ independent lab evidence.
 - Booting a converted Windows Server 2025 installation or Windows 11 build
   26100. [#186](https://github.com/faratech/ntfs2refs/issues/186) covers
   both the offline and running-Windows routes for each system.
+- The cause of the one [ReFS event 131](guide-data-drive.md#a-known-problem-refs-event-131)
+  the lab saw on a converted volume.
 - A single directory with two million entries, and a rollback at two million
   files ([#596](https://github.com/faratech/ntfs2refs/issues/596)).
 - The restart route (`--restart-media`) and interrupted recovery on a

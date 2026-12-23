@@ -7,14 +7,14 @@ run an attempt and write it again.
 ## Which Windows volume was tested?
 
 - **Current Windows** (`--drive C`). Start in Windows and restart into its own
-  recovery environment (WinRE). The [single-disk case](cli-workflow.md#with-no-second-disk)
+  recovery environment (WinRE). The [single-disk case](guide-windows.md#with-no-second-disk)
   `runc-convert3` returned with healthy ReFS and clean SFC and DISM checks.
   In `runc-convert1`, a VM power cut during preparation returned the installation
   to NTFS. These are separate from the counts below.
 - **Offline Windows** (`--windows-boot-volume`). The Windows fixture and full-volume
   rows run from a second installation. A listing comparison and a desktop boot
   are separate checks. A lock screen alone cannot confirm the desktop.
-- **A data partition beside Windows**. The [installation-media cases](cli-workflow.md#using-installation-media)
+- **A data partition beside Windows**. The [installation-media cases](guide-windows.md#using-installation-media)
   use `--restart-media` and convert the data partition only. They do not test
   conversion of the running Windows installation.
 

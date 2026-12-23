@@ -3169,6 +3169,82 @@ struct ResourcePolicyAuthority {
     _authenticated_markerless_recovery: (),
 }
 
+/// Ask for a volume's lock until it is granted. Refusals because of an open
+/// handle are waited out for a minute, then returned with the number of
+/// retries. A `discarded` volume needs no lock, only a chance at an orderly
+/// one: `Ok(false)` after ten seconds says to go on without it.
+fn wait_for_volume_lock(
+    discarded: bool,
+    mut lock: impl FnMut() -> io::Result<()>,
+    mut pause: impl FnMut(),
+) -> Result<bool, (u32, io::Error)> {
+    let most = if discarded { 20 } else { 120 };
+    let mut attempts = 0;
+    loop {
+        match lock() {
+            Ok(()) => return Ok(true),
+            Err(error) if matches!(error.raw_os_error(), Some(5) | Some(32)) => {
+                if attempts < most {
+                    attempts += 1;
+                    pause();
+                } else if discarded {
+                    return Ok(false);
+                } else {
+                    return Err((attempts, error));
+                }
+            }
+            Err(error) => return Err((attempts, error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod volume_lock_tests {
+    use super::*;
+
+    fn refused(code: i32, discarded: bool) -> (Result<bool, (u32, Option<i32>)>, u32) {
+        let mut pauses = 0;
+        let result = wait_for_volume_lock(
+            discarded,
+            || Err(io::Error::from_raw_os_error(code)),
+            || pauses += 1,
+        );
+        (result.map_err(|(n, e)| (n, e.raw_os_error())), pauses)
+    }
+
+    #[test]
+    fn only_a_discarded_volume_goes_on_without_its_lock() {
+        for code in [5, 32] {
+            assert_eq!(refused(code, false), (Err((120, Some(code))), 120));
+            assert_eq!(refused(code, true), (Ok(false), 20));
+        }
+        // Any other error is no open handle and stops both at once.
+        assert_eq!(refused(1117, false), (Err((0, Some(1117))), 0));
+        assert_eq!(refused(1117, true), (Err((0, Some(1117))), 0));
+    }
+
+    #[test]
+    fn a_handle_that_closes_in_time_gives_the_lock() {
+        for discarded in [false, true] {
+            let mut calls = 0;
+            let result = wait_for_volume_lock(
+                discarded,
+                || {
+                    calls += 1;
+                    if calls < 4 {
+                        Err(io::Error::from_raw_os_error(5))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {},
+            );
+            assert!(matches!(result, Ok(true)));
+            assert_eq!(calls, 4);
+        }
+    }
+}
+
 impl GeneralFrozenPartition {
     /// Bytes owned by each native frozen/read lane's aligned I/O buffer.
     /// Callers using a shared resource ledger can reserve before opening it.
@@ -3232,6 +3308,28 @@ impl GeneralFrozenPartition {
     /// Lock/dismount and persistently exclude a bound dedicated data disk.
     /// Dropping the returned handle does not bring the disk online.
     pub fn isolate(binding: GeneralDiskBinding, events: &mut Vec<NativeEvent>) -> io::Result<Self> {
+        Self::isolate_as(binding, false, events)
+    }
+
+    /// [`Self::isolate`] for the run's own unpublished working volume, which
+    /// is about to be deleted. Nothing on it is kept, so a handle that stays
+    /// open on it does not stop this: the volume is then dismounted without
+    /// the lock, which makes that handle invalid (#592). Never for a source.
+    pub(crate) fn isolate_discarded(
+        binding: GeneralDiskBinding,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<Self> {
+        if binding.layout_profile.has_sibling_volumes() {
+            return Err(invalid("a discarded working disk has one volume"));
+        }
+        Self::isolate_as(binding, true, events)
+    }
+
+    fn isolate_as(
+        binding: GeneralDiskBinding,
+        discarded: bool,
+        events: &mut Vec<NativeEvent>,
+    ) -> io::Result<Self> {
         let before = probe_general(binding.clone(), events)?;
         let management = device_file(
             &format!("\\\\.\\PhysicalDrive{}", binding.disk_number),
@@ -3273,27 +3371,20 @@ impl GeneralFrozenPartition {
             // be holding one for a moment; the full Windows volume failed here
             // with a bare "Access is denied". Nothing has been written to any
             // source yet, so wait for the handle to go, for up to a minute.
-            let mut attempts = 0;
-            loop {
-                match control(volume, "general-lock-volume", LOCK, &[], 0, events) {
-                    Ok(_) => break,
-                    Err(error)
-                        if attempts < 120 && matches!(error.raw_os_error(), Some(5) | Some(32)) =>
-                    {
-                        attempts += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                    }
-                    Err(error) => {
-                        return Err(io::Error::new(
-                            error.kind(),
-                            format!(
-                                "locking volume {} of disk {} to freeze it, after {attempts} retries (something still has a handle open on it): {error}",
-                                binding.volume_guid, binding.disk_number
-                            ),
-                        ));
-                    }
-                }
-            }
+            wait_for_volume_lock(
+                discarded,
+                || control(volume, "general-lock-volume", LOCK, &[], 0, events).map(drop),
+                || std::thread::sleep(std::time::Duration::from_millis(500)),
+            )
+            .map_err(|(attempts, error)| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "locking volume {} of disk {} to freeze it, after {attempts} retries (something still has a handle open on it; on a PC whose processors are all busy, Windows itself can keep one open, so stop heavy programs before the next run): {error}",
+                        binding.volume_guid, binding.disk_number
+                    ),
+                )
+            })?;
             control(volume, "general-dismount-volume", DISMOUNT, &[], 0, events).map_err(
                 |error| {
                     io::Error::new(

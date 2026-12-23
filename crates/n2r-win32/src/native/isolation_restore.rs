@@ -247,7 +247,7 @@ impl GeneralFrozenPartition {
                         return Err(io::Error::new(
                             error.kind(),
                             format!(
-                                "the volume on disk {} could not be locked to take it offline, after waiting {} s: something has a file or folder on it open{}. Close the programs and Explorer windows that use it (and any command prompt whose current folder is on it), then run the conversion again. Nothing was changed: {error}",
+                                "the volume on disk {} could not be locked to take it offline, after waiting {} s: something has a file or folder on it open{}. Close the programs and Explorer windows that use it (and any command prompt whose current folder is on it), stop heavy programs if the PC is fully busy, then run the conversion again. Nothing was changed: {error}",
                                 binding.disk_number,
                                 attempts / 2,
                                 if holders.is_empty() {

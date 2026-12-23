@@ -148,3 +148,13 @@ delete the working files:
 
 **Make a full backup.** Software that tracks changes since its last backup will not
 recognise the converted volume.
+
+### A known problem: ReFS event 131
+
+In November 2026, Windows once logged ReFS event 131, a structure it could not correct, on a
+converted volume. **The cause was never found.** 379 later test rounds did not reproduce it, but
+Windows 11 x64 was not part of those rounds. [#253](https://github.com/faratech/ntfs2refs/issues/253)
+is closed for that reason, not because of a fix.
+
+If you see this event, keep the before and after images, the recovery files, the event XML, the last
+operation and what else the PC was doing. Keep them private, and report the event on that issue.

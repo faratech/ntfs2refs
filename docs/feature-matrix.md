@@ -208,6 +208,8 @@ independent lab evidence.
 - Booting a converted Windows Server 2025 installation or Windows 11 build
   26100. [#186](https://github.com/faratech/ntfs2refs/issues/186) covers
   both the offline and running-Windows routes for each system.
+- The cause of the one [ReFS event 131](guide-data-drive.md#a-known-problem-refs-event-131)
+  the lab saw on a converted volume.
 - A single directory with two million entries, and a rollback at two million
   files ([#596](https://github.com/faratech/ntfs2refs/issues/596)).
 - The restart route (`--restart-media`) and interrupted recovery on a

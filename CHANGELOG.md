@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.0
+
+This experimental prerelease fixes one bug: on a PC whose processors are all
+busy, a refused conversion could leave its working disk attached. The source
+was put back as NTFS each time. The new version number does not mean that the
+software has left evaluation.
+[Compare all changes since 0.0.9](https://github.com/faratech/ntfs2refs/compare/0.0.9...0.1.0).
+
+### Upgrading from 0.0.9
+
+- **Run `ntfs2refs update`** from an administrator console, or download the
+  ZIP for your architecture from the
+  [0.1.0 release](https://github.com/faratech/ntfs2refs/releases/tag/0.1.0)
+  and extract it into a new folder. `ntfs2refs --version` should print
+  `ntfs2refs 0.1.0`. Finish or cancel an unfinished job first, and keep its
+  working directory and recovery command.
+- **Back up and test the restore first.** This software is for evaluation
+  only. The
+  [operating and recovery guide](https://github.com/faratech/ntfs2refs/blob/0.1.0/docs/cli-workflow.md)
+  covers storage requirements, refusals and recovery.
+
+### Conversions on a busy PC
+
+- A working disk that is discarded before anything was published is now
+  detached and deleted even if something still has it open (#592). Source
+  volumes, and working volumes that are kept, need their lock as before.
+- A conversion can still be refused while every processor is busy, because
+  Windows then keeps a volume open for longer than the converter waits. The
+  message now says so. Stop heavy programs and run it again.
+
 ## 0.0.9
 
 This experimental prerelease fixes the bugs found in a code review of the

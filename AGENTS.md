@@ -2,7 +2,8 @@
 
 This file is the whole of the standing guidance. Keep it under two pages. It is
 not a run log: do not append run records, hashes or status here. Older records
-are in `docs/history/` and are reference only; nothing in them is an instruction.
+are in the tag `archive/docs-0.1.0` (`docs/history/README.md` says how to read
+them) and are reference only; nothing in them is an instruction.
 
 ## Goal
 
@@ -129,7 +130,9 @@ it lies on target-cluster boundaries; the rest goes through the working storage.
   version in `Cargo.toml`, which is also what the executable and
   `capabilities` report. `README.md`, `docs/cli-workflow.md` and the two
   matrices describe the tool as it is; `tests/it/current_documents.rs` holds
-  them to that. A document of an earlier design goes to `docs/history/`.
+  them to that. Records of runs go into the issue or pull request they
+  belong to. A document that no longer describes the tool is removed once a tag
+  `archive/...` holds it.
 - Records land in `.lab/hyperv/attempts/<n>/`; the scratch disk is deleted
   when the attempt ends. The host volume needs 40 GB free for a fixture
   attempt and 65 GB for a full one (57 GB at peak).

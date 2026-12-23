@@ -1662,4 +1662,4 @@ names the tag that has them and the VMs they were for, and a test fails if a
 script here names one of those VMs.
 
 The earlier lab procedures and budgets are preserved in
-[the historical guide](../docs/history/lab-README-before-boot-alpha-closeout-20261111.md).
+[the historical guide](https://github.com/faratech/ntfs2refs/blob/archive/docs-0.1.0/docs/history/lab-README-before-boot-alpha-closeout-20261111.md).

@@ -13,8 +13,8 @@ git checkout archive/retired-lab -- lab scripts  # the scripts themselves
 
 Evidence in `evidence/qualification-registry.json` is bound to two of them by
 digest (`lab/Complete-NativeShadowAlphaRollback.ps1`,
-`lab/Collect-NativeShadowAlphaMarker.ps1`), and the historical guide in
-`docs/history/` refers to others by name: all of them are in that tag.
+`lab/Collect-NativeShadowAlphaMarker.ps1`), and the historical guide in the tag
+`archive/docs-0.1.0` refers to others by name: all of them are in `archive/retired-lab`.
 
 The current route is `Invoke-BootConversionAttempt.ps1`; see [README.md](README.md).
 To repeat an old stage, carry its steps over to the current harness.

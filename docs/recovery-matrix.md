@@ -113,7 +113,7 @@ Attempts that ended otherwise:
 | `wb2-winpe-before-apply` | `winpe-before-apply` | cancel-incomplete | build 60fbe4d: the machine was put back and Windows started, but the volume was not given back (the search for its volume stopped at a volume that is on no disk); wb3-winpe-before-apply is the same row after the fix of 0af9466 |
 
 This table covers the installation-media attempts in this snapshot. Later
-[Windows 11 handoff tests](https://github.com/faratech/ntfs2refs/blob/main/docs/completion-plan.md#windows-11-restart-handoff-evidence)
+[Windows 11 handoff tests](https://github.com/faratech/ntfs2refs/blob/archive/docs-0.1.0/docs/completion-plan.md#windows-11-restart-handoff-evidence)
 include separate resume and rollback results. They used a data partition.
 The [feature matrix](feature-matrix.md) describes BitLocker refusals and
 the Windows builds tested.

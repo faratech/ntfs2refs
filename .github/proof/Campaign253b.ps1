@@ -15,7 +15,7 @@ $base="$($drives[0].DriveLetter):\c253"; $null=New-Item -ItemType Directory -For
 $os=Get-CimInstance Win32_OperatingSystem
 "disks on $base, $([math]::Round($drives[0].SizeRemaining/1GB)) GB free; $($os.Caption) $($os.BuildNumber), $env:PROCESSOR_ARCHITECTURE, $([Environment]::ProcessorCount) processors"
 fsutil devdrv query
-$kinds=if($Only){$Only}else{@('native','converted')+@(if($OldBinary){'old'})}; $old=if($OldBinary){(Resolve-Path $OldBinary).Path}
+$kinds=@(if($Only){$Only}else{@('native','converted')+@(if($OldBinary){'old'})}); $old=if($OldBinary){(Resolve-Path $OldBinary).Path}
 function Add-Content2([string]$root,[int]$seed){
   $r=[Random]::new($seed); foreach($n in 0..1199){ $d="$root\set-$($n%40)"; $null=[IO.Directory]::CreateDirectory($d); $b=[byte[]]::new($(if($n%97 -eq 0){8MB}elseif($n%7 -eq 0){$r.Next(1,700)}else{$r.Next(700,300000)})); $r.NextBytes($b); [IO.File]::WriteAllBytes("$d\f-$n.bin",$b) } }
 function Get-ReFSEvents([datetime]$since){ @(Get-WinEvent -FilterHashtable @{LogName='System';StartTime=$since} -EA 0 | ? { $_.ProviderName -match 'ReFS' -and ($_.Level -le 3 -and $_.Level -ge 1 -or $_.Id -in 131,133,134,135) }) }

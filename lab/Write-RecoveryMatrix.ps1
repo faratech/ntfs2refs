@@ -167,7 +167,7 @@ $recoveryNotes = @{
     )
     media = @(
         'This table covers the installation-media attempts in this snapshot. Later'
-        '[Windows 11 handoff tests](https://github.com/faratech/ntfs2refs/blob/main/docs/completion-plan.md#windows-11-restart-handoff-evidence)'
+        '[Windows 11 handoff tests](https://github.com/faratech/ntfs2refs/blob/archive/docs-0.1.0/docs/completion-plan.md#windows-11-restart-handoff-evidence)'
         'include separate resume and rollback results. They used a data partition.'
         'The [feature matrix](feature-matrix.md) describes BitLocker refusals and'
         'the Windows builds tested.'

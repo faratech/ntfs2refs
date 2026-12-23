@@ -1,6 +1,6 @@
 # Operating and recovery guide
 
-This guide describes ntfs2refs 0.0.9. **The software is experimental.**
+This guide describes ntfs2refs 0.1.0. **The software is experimental.**
 Every run starts with
 a warning saying so, on the error stream, and [DISCLAIMER.md](../DISCLAIMER.md)
 says what that means. [The README](../README.md) says what the tool is;
@@ -12,7 +12,7 @@ and the [recovery matrix](recovery-matrix.md).
 > The [0.0.7 x64 prerelease](https://github.com/faratech/ntfs2refs/releases/tag/0.0.7)
 > supports `--drive C` but predates the read-only diagnosis fixes. With
 > that binary, diagnosis can shrink a partition, expand compressed files
-> or disable hibernation. [Install 0.0.9](../README.md#get-009) before
+> or disable hibernation. [Install 0.1.0](../README.md#get-010) before
 > following the diagnostic instructions here. The `vhdx` and `update`
 > commands were [new in 0.0.8](../CHANGELOG.md#008).
 
@@ -63,7 +63,7 @@ bounds: see [how large a volume can be](#how-large-a-volume-can-be).
 ## Try it on a virtual disk first
 
 `Try-Ntfs2Refs.ps1` runs a whole conversion on a virtual disk it creates.
-The 0.0.9 archive includes this script beside `ntfs2refs.exe`. Open an
+The 0.1.0 archive includes this script beside `ntfs2refs.exe`. Open an
 elevated PowerShell in the extracted folder and run
 
 ```powershell
@@ -1455,7 +1455,7 @@ describes how to run it and which differences it accepts.
 
 ## Update
 
-If you have 0.0.7 or earlier, [install 0.0.9 manually](../README.md#get-009).
+If you have 0.0.7 or earlier, [install 0.1.0 manually](../README.md#get-010).
 Run the commands below from the folder containing the new executable.
 
 ```powershell

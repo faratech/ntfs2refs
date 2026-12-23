@@ -4,14 +4,41 @@ on:
     branches: ['proof/**']
 permissions:
   contents: read
+  actions: read
 jobs:
+  old:
+    # The build that logged the event: gate round g3a of 21 November.
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, ref: 4c06b3ba0f0e4263889a83a1dfa65149ba1c086b }
+      - run: cargo build --locked --release --bin ntfs2refs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: old, path: target/release/ntfs2refs.exe, if-no-files-found: error, retention-days: 30 }
   use:
+    needs: old
     strategy:
       fail-fast: false
       matrix:
         include:
           - { index: 1, runner: windows-2025, arch: x64 }
-          - { index: 2, runner: windows-11-arm, arch: arm64 }
+          - { index: 2, runner: windows-2025, arch: x64 }
+          - { index: 3, runner: windows-2025, arch: x64 }
+          - { index: 4, runner: windows-2025, arch: x64 }
+          - { index: 5, runner: windows-2025, arch: x64 }
+          - { index: 6, runner: windows-2025, arch: x64 }
+          - { index: 7, runner: windows-2025, arch: x64 }
+          - { index: 8, runner: windows-2025, arch: x64 }
+          - { index: 9, runner: windows-2025, arch: x64 }
+          - { index: 10, runner: windows-2025, arch: x64 }
+          - { index: 11, runner: windows-2025, arch: x64 }
+          - { index: 12, runner: windows-2025, arch: x64 }
+          - { index: 13, runner: windows-11-arm, arch: arm64 }
+          - { index: 14, runner: windows-11-arm, arch: arm64 }
+          - { index: 15, runner: windows-11-arm, arch: arm64 }
+          - { index: 16, runner: windows-11-arm, arch: arm64 }
+          - { index: 17, runner: windows-11-arm, arch: arm64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
@@ -23,10 +50,13 @@ jobs:
         run: |
           gh release download 0.0.9 -R ${{ github.repository }} -p 'ntfs2refs-0.0.9-windows-${{ matrix.arch }}.zip' -D zip
           Expand-Archive zip/ntfs2refs-0.0.9-windows-${{ matrix.arch }}.zip build
+          if ('${{ matrix.arch }}' -eq 'x64') { gh run download ${{ github.run_id }} -R ${{ github.repository }} -n old -D old }
       - shell: pwsh
         run: ./.github/scripts/Stop-BitLockerService.ps1
       - shell: pwsh
-        run: ./.github/proof/Campaign253b.ps1 -Binaries build -Minutes 14 -Index ${{ matrix.index }} -Records "$env:RUNNER_TEMP\c253"
+        run: |
+          $old = if ('${{ matrix.arch }}' -eq 'x64') { @{ OldBinary = 'old/ntfs2refs.exe' } } else { @{} }
+          ./.github/proof/Campaign253b.ps1 -Binaries build -Minutes 150 -Index ${{ matrix.index }} -Records "$env:RUNNER_TEMP\c253" @old
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

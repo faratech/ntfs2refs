@@ -135,16 +135,23 @@ page. The guide has the details.
 ## Remaining qualification
 
 The [open issues](https://github.com/faratech/ntfs2refs/issues) track gaps in
-test coverage, one unexplained filesystem error and two performance questions.
+test coverage and two performance questions.
 
 | Issue | Current evidence | What is still needed |
 |---|---|---|
 | [#86 · Large and physical disks](https://github.com/faratech/ntfs2refs/issues/86) | A [100 GiB virtual disk](docs/performance.md#data-volume-size-and-allocation) with a fully allocated 60 GiB file passed conversion and recovery. | Finish the fragmented and near-full 100 and 500 GiB cases. The larger one starts with 300 GiB of allocated data. Then test a disposable physical SATA or NVMe disk with separate working storage. Track physical power loss separately. |
 | [#184 · ReFS versions](https://github.com/faratech/ntfs2refs/issues/184) | NTFS index records of 2 and 4 KiB converted successfully. Both lab drivers support up to ReFS 3.14. | Test a Windows build that formats a newer ReFS version. Record the actual format version and compare the converted files. |
 | [#186 · More Windows boot profiles](https://github.com/faratech/ntfs2refs/issues/186) | Both Windows conversion routes passed on Windows 11 build 26300. Server 2025 data volumes also passed. | On Windows 11 build 26100 and Server 2025, verify boot after an offline conversion and after a separate conversion through WinRE. |
-| [#253 · ReFS event 131](https://github.com/faratech/ntfs2refs/issues/253) | Windows reported a filesystem structure it could not correct. Follow-up tests have not reproduced it. | If it recurs, preserve the before and after images, recovery files, event XML, last operation and host load privately so the cause can be investigated. |
 | [#385 · Build options](https://github.com/faratech/ntfs2refs/issues/385) | The [capture measurements](docs/performance.md#how-much-of-a-volume-the-capture-compares) explain how much data needs comparison. | Time the same full Windows conversion with the release build, `release-max`, profile-guided optimization and `mimalloc` under matched conditions. |
 | [#441 · Total conversion time](https://github.com/faratech/ntfs2refs/issues/441) | A 30% reduction in fast-mode job time is a target. | Compare against `541f55f7` separately for physical data disks, offline Windows and standalone VHDX files hosted on NTFS and ReFS. Include image creation through publication and follow the [comparison criteria](docs/performance.md#end-to-end-optimization-criteria). |
+
+**One filesystem error remains unexplained.** In November, Windows once logged
+ReFS event 131, a structure it could not correct, on a converted volume. The
+cause was never found. 379 later test rounds did not reproduce it, and
+[#253](https://github.com/faratech/ntfs2refs/issues/253) is closed for that
+reason, not because of a fix. Windows 11 x64 was not part of those rounds. If
+you see this event, keep the before and after images, recovery files, event
+XML, last operation and host load privately, and report it there.
 
 ## FAQ
 

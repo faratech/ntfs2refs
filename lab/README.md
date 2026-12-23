@@ -540,6 +540,9 @@ back. The verdict keeps the result and NTFS setup events in
 Before the run the fixture verifies the disk and partition identities and
 requires two matching listings of the Windows files on `W:`, including a
 populated `WPSettings.dat` and, with Windows Search, `IndexerVolumeGuid`.
+If the search service has not written its file on `V:` in 150 seconds, the
+attempt stops the service until its end and lists `V:` again.
+`source.search_indexer_stopped` in the verdict records that.
 A setup timeout retains `sibling-a-before.jsonl` and names missing or
 unpopulated files. A proven difference adds `-but-siblings-changed` to the
 outcome. Missing evidence, including a disk left offline after failed

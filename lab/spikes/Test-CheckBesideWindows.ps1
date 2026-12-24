@@ -60,7 +60,8 @@ Remove-Item -LiteralPath $packed -Force
 # A file marked TEMPORARY, which ReFS has no form for: it goes with the
 # program that deletes it on closing, and otherwise refuses the partition.
 $temporary = "${letter}:\data\program's own.tmp"
-$held = [IO.FileStream]::new($temporary, 'CreateNew', 'ReadWrite', 'ReadWrite, Delete', 4096, 'DeleteOnClose')
+# (Named by its type: Windows PowerShell takes a string for another overload.)
+$held = [IO.FileStream]::new($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]'ReadWrite, Delete', 4096, [IO.FileOptions]::DeleteOnClose)
 $held.Write([byte[]]::new(65536), 0, 65536); $held.Flush($true)
 [IO.File]::SetAttributes($temporary, 'Temporary')
 Test-Case 'check, a temporary file a program holds' @('--drive', $letter, '--check') 0 @($restart, "1 temporary file(s) are held open by a running program", "program's own.tmp")

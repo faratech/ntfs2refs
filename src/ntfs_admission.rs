@@ -2945,6 +2945,14 @@ pub(crate) fn chunk_store_issue(
     )))
 }
 
+/// Why an object is refused for attributes the converter does not carry over.
+pub(crate) fn attributes_not_carried(bits: u32) -> String {
+    format!(
+        "it has file attributes the converter does not carry over: {}",
+        file_attribute_names(bits)
+    )
+}
+
 /// The names of Win32 file-attribute bits, for a refusal.
 pub fn file_attribute_names(bits: u32) -> String {
     const NAMES: [(u32, &str); 14] = [
@@ -3412,9 +3420,8 @@ pub(crate) fn user_issues_with_context_alias_scope(
         };
     match crate::ntfs_file_attributes::project_user(f) {
         Ok(attributes) if attributes.source_attributes & !carried_attributes == 0 => {}
-        Ok(attributes) => issues.push(format!(
-            "it has file attributes the converter does not carry over: {}",
-            file_attribute_names(attributes.source_attributes & !carried_attributes)
+        Ok(attributes) => issues.push(attributes_not_carried(
+            attributes.source_attributes & !carried_attributes,
         )),
         Err(error) => issues.push(format!(
             "its standard information is not in a form the converter reads: {error:#}"

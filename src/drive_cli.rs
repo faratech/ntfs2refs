@@ -1047,26 +1047,43 @@ mod windows {
         // From the carve to the restart: a run that ends in between gives
         // its partitions back at once (#354).
         let mut carved = false;
-        let result = running_windows_prepared(args, inventory, selected, mode, &mut carved);
+        let mut shrunk = None;
+        let result =
+            running_windows_prepared(args, inventory, selected, mode, &mut carved, &mut shrunk);
+        // A partition that was made whole 64 MiB units long stays so.
+        let corrected = |error: anyhow::Error| match shrunk {
+            None => error,
+            Some(_) => anyhow::anyhow!(
+                "{}",
+                format!("{error:#}").replace("Nothing was changed.", &unchanged_but(shrunk))
+            ),
+        };
         if !carved {
-            return result;
+            return result.map_err(corrected);
         }
         println!("The run ends before its restart, so the partitions it made are given back.");
         let given_back = match crate::same_disk_carve::give_back_unstarted() {
             Ok(_) if !crate::same_disk_carve::is_carved() => {
                 return match result {
                     Ok(code) => {
-                        println!("Nothing else was changed.");
+                        match shrunk {
+                            None => println!("Nothing else was changed."),
+                            Some(_) => println!("{}", unchanged_but(shrunk)),
+                        }
                         Ok(code)
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(corrected(error)),
                 };
             }
             Ok(_) => "they are kept for now (see above)".to_owned(),
             Err(error) => format!("they could not be given back now ({error:#})"),
         };
         let still = format!(
-            "The run's partitions are still on the disk: {given_back}. Windows gives them back at its next start; `ntfs2refs --give-back-working-storage` does it at once. Nothing else was changed."
+            "The run's partitions are still on the disk: {given_back}. Windows gives them back at its next start; `ntfs2refs --give-back-working-storage` does it at once. {}",
+            match shrunk {
+                None => "Nothing else was changed.".to_owned(),
+                Some(_) => unchanged_but(shrunk),
+            }
         );
         match result {
             Ok(code) => {
@@ -1080,14 +1097,27 @@ mod windows {
         }
     }
 
+    /// What is said in place of "Nothing was changed." by a run that ends
+    /// before its restart: by how many bytes it has shrunk the partition.
+    pub(super) fn unchanged_but(shrunk: Option<(char, u64)>) -> String {
+        match shrunk {
+            None => "Nothing was changed.".to_owned(),
+            Some((letter, bytes)) => format!(
+                "{letter}: was shrunk by {bytes} bytes to whole 64 MiB units, as agreed. Nothing else was changed."
+            ),
+        }
+    }
+
     /// `running_windows_route`, with `carved` set while the run's own
-    /// partitions are on the disk and the machine has not restarted.
+    /// partitions are on the disk and the machine has not restarted, and
+    /// `shrunk` once the partition was shrunk to whole 64 MiB units.
     fn running_windows_prepared(
         args: &DriveArgs,
         inventory: &drive_inventory::DriveInventory,
         selected: &drive_inventory::PartitionSelection,
         mode: crate::execution_mode::ExecutionMode,
         carved: &mut bool,
+        shrunk: &mut Option<(char, u64)>,
     ) -> Result<u8> {
         ensure!(
             !args.check,
@@ -1242,7 +1272,7 @@ mod windows {
             .is_none_or(|size| size.is_multiple_of(4096));
         if data_volume
             && whole
-            && let Some(exit) = read_before_restart(args, selected, letter, mode)?
+            && let Some(exit) = read_before_restart(args, selected, letter, mode, None)?
         {
             return Ok(exit);
         }
@@ -1418,10 +1448,11 @@ mod windows {
                 ],
             )
             .with_context(|| format!("shrinking {letter}: to whole 64 MiB units"))?;
+            *shrunk = Some((letter, size - aligned));
         }
         if data_volume
             && !whole
-            && let Some(exit) = read_before_restart(args, selected, letter, mode)?
+            && let Some(exit) = read_before_restart(args, selected, letter, mode, *shrunk)?
         {
             return Ok(exit);
         }
@@ -1562,7 +1593,7 @@ mod windows {
                     crate::same_disk_carve::WORKING_LABEL,
                 );
                 if !confirm(&format!("Shrink {donor}: for the run? [y/N]"))? {
-                    println!("Nothing was changed.");
+                    println!("{}", unchanged_but(*shrunk));
                     return Ok(0);
                 }
                 let os_root = format!("{donor}:\\");
@@ -1725,7 +1756,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         }
         if !confirm(&restart_prompt(letter, data_volume, diagnose))? {
             if !*carved {
-                println!("Nothing was changed.");
+                println!("{}", unchanged_but(*shrunk));
             }
             return Ok(0);
         }
@@ -1767,6 +1798,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         selected: &drive_inventory::PartitionSelection,
         letter: char,
         mode: crate::execution_mode::ExecutionMode,
+        shrunk: Option<(char, u64)>,
     ) -> Result<Option<u8>> {
         println!("Checking {letter}: before the restart: it stays online and is only read.");
         let before = discovery::discover(&selected.volume_guid_path, Role::BesideWindows)
@@ -1778,7 +1810,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             })?;
         let refused = |reasons: &str| {
             anyhow::anyhow!(
-                "{letter}: is refused, and the PC does not restart ({letter}: stayed online and was only read): {reasons}"
+                "{letter}: is refused, and the PC does not restart ({}): {reasons}",
+                match shrunk {
+                    None => format!("{letter}: stayed online and was only read"),
+                    Some(_) => unchanged_but(shrunk).trim_end_matches('.').to_owned(),
+                }
             )
         };
         if before.filesystem != "NTFS" {
@@ -1790,19 +1826,34 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         if let Err(reason) = readable_geometry(&before)? {
             return Err(refused(&reason));
         }
-        let (os_root, work_root, journal) =
-            working_volume(args.scratch_directory.as_deref(), &before)?;
-        let parent = working_directory(args.scratch_directory.clone(), &os_root, &work_root)?;
-        // Plain conversions are not offered on this route: an object that
-        // would need one is among the refusals.
-        let checked =
-            super::precheck::examine(&before, &journal_storage(&journal), &parent, &new_run_id()?)?;
+        let scratch = scratch_beside_windows(args.scratch_directory.as_deref());
+        let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
+        let parent = working_directory(scratch, &os_root, &work_root)?;
         let unknown = |why: &str| {
             println!("{why} The converter examines {letter}: again after the restart.");
             if crate::short_name_disposition::dropped() {
                 println!(
                     "If files on {letter}: have 8.3 short names, the names are not carried over: ReFS has none. To refuse the volume instead, convert with --short-names refuse."
                 );
+            }
+        };
+        // Plain conversions are not offered on this route: an object that
+        // would need one is among the refusals.
+        let checked = match super::precheck::examine(
+            &before,
+            &journal_storage(&journal),
+            &parent,
+            &new_run_id()?,
+        ) {
+            Ok(checked) => checked,
+            // The check's own: its memory, its working folder. The recovery
+            // environment has other memory, and nothing was found on the
+            // volume that refuses it.
+            Err(error) => {
+                unknown(&format!(
+                    "{letter}: could not be checked in this Windows ({error:#})."
+                ));
+                return Ok(None);
             }
         };
         match &checked {
@@ -1833,6 +1884,26 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             )),
         }
         Ok(None)
+    }
+
+    /// The run's working directory as the restart route takes it when it
+    /// stages the recovery environment: an absolute path without links, so
+    /// that the check before the restart accepts every spelling the run does.
+    pub(super) fn scratch_beside_windows(scratch: Option<&std::path::Path>) -> Option<PathBuf> {
+        let given = scratch?;
+        let absolute = std::path::absolute(given).unwrap_or_else(|_| given.to_path_buf());
+        // What is not there yet is made below the last folder that is.
+        let real = absolute.ancestors().find_map(|there| {
+            let real = fs::canonicalize(there).ok()?;
+            let missing = absolute.strip_prefix(there).ok()?;
+            Some(if missing.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(missing)
+            })
+        });
+        let text = real.unwrap_or(absolute).to_string_lossy().into_owned();
+        Some(PathBuf::from(text.trim_start_matches(r"\\?\")))
     }
 
     /// Whether the volume holds an installed Windows.
@@ -2848,6 +2919,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 root.to_ascii_uppercase()
             }
+            // A conversion after a restart carves its working storage out of
+            // the Windows volume, so no other disk is chosen or named.
+            None if source.role == Role::BesideWindows => os_root.to_ascii_uppercase(),
             None => choose_work_root(
                 &os_root,
                 source,
@@ -3320,9 +3394,13 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         if !beside_windows {
             println!("{}", crate::defender_exclusion::check());
         }
-        let (os_root, work_root, journal) =
-            working_volume(args.scratch_directory.as_deref(), &before)?;
-        let parent = working_directory(args.scratch_directory.clone(), &os_root, &work_root)?;
+        let scratch = if beside_windows {
+            scratch_beside_windows(args.scratch_directory.as_deref())
+        } else {
+            args.scratch_directory.clone()
+        };
+        let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
+        let parent = working_directory(scratch, &os_root, &work_root)?;
         println!(
             "Reading the volume's NTFS structures (the check keeps its own pages under {} meanwhile, and removes them).",
             parent.display()
@@ -4583,6 +4661,36 @@ mod tests {
         assert!(parse(&["--no-short-names", "--check"]).is_ok());
         assert!(parse(&["--no-short-names", "--short-names", "refuse"]).is_err());
         assert!(parse(&["--no-short-names", "--windows-boot-volume"]).is_err());
+    }
+
+    /// A run that has shrunk the partition does not say that nothing was
+    /// changed.
+    #[test]
+    fn a_run_that_shrank_the_partition_says_so_when_it_ends() {
+        assert_eq!(windows::unchanged_but(None), "Nothing was changed.");
+        let said = windows::unchanged_but(Some(('D', 4096)));
+        assert!(said.starts_with("D: was shrunk by 4096 bytes"), "{said}");
+        assert!(!said.contains("Nothing was changed."), "{said}");
+    }
+
+    /// The check before the restart takes the working directory as the run
+    /// does that follows it: made absolute, and with links followed.
+    #[test]
+    fn the_check_before_a_restart_takes_every_spelling_of_the_working_directory() {
+        assert_eq!(windows::scratch_beside_windows(None), None);
+        let folder = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(folder.path()).unwrap();
+        let plain = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
+        assert_eq!(
+            windows::scratch_beside_windows(Some(&plain)).as_deref(),
+            Some(plain.as_path())
+        );
+        // Forward slashes, and folders that are not there yet.
+        let slashes = format!("{}/runs/new", plain.to_str().unwrap().replace('\\', "/"));
+        assert_eq!(
+            windows::scratch_beside_windows(Some(std::path::Path::new(&slashes))),
+            Some(plain.join("runs").join("new"))
+        );
     }
 
     /// The volume that is converted is the one the question names.

@@ -341,6 +341,34 @@ fn deleted_while_open_note(count: u64) -> String {
     )
 }
 
+/// The mark Windows calls TEMPORARY: a caching hint, set as a rule by a
+/// program that deletes the file when it is done with it.
+const TEMPORARY: u32 = n2r_win32::plain_ledger::TEMPORARY;
+
+/// Whether a program holds the file in a way that lets it delete the file,
+/// as every program does whose file goes when it is closed, or the file has
+/// gone meanwhile. It is asked by opening the file to read it while others
+/// may read and write it, but not delete it.
+fn deleted_when_closed(root: &str, path: &[String]) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_AND_WRITE: u32 = 0x3;
+    const SHARING_VIOLATION: i32 = 32;
+    // The file, and not what a link in its place leads to.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    match fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_AND_WRITE)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(format!("{root}{}", path.join("\\")))
+    {
+        Ok(_) => false,
+        Err(error) => {
+            error.raw_os_error() == Some(SHARING_VIOLATION)
+                || error.kind() == std::io::ErrorKind::NotFound
+        }
+    }
+}
+
 /// Reads the volume, up to `READINGS` times, and reports what a conversion
 /// would refuse and what it would take. `parent` is the working directory
 /// the check may keep its pages in while it runs, on another disk than the
@@ -487,6 +515,13 @@ fn read_in(
     // whether Windows can also fund the next phase. Charging both at once
     // caused full re-reads of an idle two-million-file volume.
     drop(arena);
+    let reading = reading.map(|(report, projection)| {
+        // Converted after a restart, the volume is given the recovery
+        // environment's memory. What this Windows has free now, beside every
+        // program that runs in it, does not decide that.
+        let here = source.role != n2r_win32::discovery::Role::BesideWindows;
+        (report, projection.filter(|_| here))
+    });
     finish_reading(reading, |(wanted, projection)| {
         n2r_win32::resource_native::want_memory(wanted);
         let admitted = super::resource::budget(available, resources.scratch_bytes, 0)
@@ -898,6 +933,9 @@ fn read(
             // Cloud placeholders, asked of the Cloud Files API below.
             let mut cloud = Vec::new();
             let (mut stays, mut copied) = (0u64, 0u64);
+            // Files a running program deletes when it closes them.
+            let mut closing = 0u64;
+            let mut closing_example = None;
             // System Volume Information below its immediate folders: not
             // carried over, as the conversion's admission decides it.
             let mut system = crate::plain_projection::SystemFolders::new(&raw, false);
@@ -969,6 +1007,18 @@ fn read(
                 issues.retain(|issue| !issue.starts_with("it has an 8.3 short name"));
                 if !issues.is_empty() {
                     let path = ntfs_admission::paged::refused_object_path(&raw, &file);
+                    // A restart closes every program, and with it goes what
+                    // the program had marked to be deleted then.
+                    if after_restart
+                        && issues == [ntfs_admission::attributes_not_carried(TEMPORARY)]
+                        && let Some(path) = path.as_deref()
+                        && deleted_when_closed(&root, path)
+                    {
+                        closing += 1;
+                        closing_example
+                            .get_or_insert_with(|| crate::plain_projection::listing_path(path));
+                        continue;
+                    }
                     refused.note(file.record_number, path.as_deref(), &issues);
                 } else if crate::plain_consent::takes_plain()
                     && let Some(transform) = crate::plain_projection::of_file(&file)?
@@ -998,6 +1048,11 @@ fn read(
                     stays = stays.saturating_add(stay);
                     copied = copied.saturating_add(copy);
                 }
+            }
+            if let Some(example) = closing_example {
+                report.notes.push(format!(
+                    "{closing} temporary file(s) are held open by a running program (for example {example}). They are gone once the PC restarts and are not counted here. One that is still there then stops the conversion, and the volume stays NTFS."
+                ));
             }
             if let Some(outside) = refused.outside_policy("") {
                 report.refusals.push(outside);
@@ -1293,6 +1348,35 @@ pub(super) fn lines(outcome: &Outcome, target_cluster_bytes: u64) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program's temporary file goes with the program at the restart; one
+    /// that only has the mark, or is open for reading, stays.
+    #[test]
+    fn only_a_file_a_program_can_delete_when_it_closes_it_goes_with_a_restart() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let folder = tempfile::tempdir().unwrap();
+        let root = format!("{}\\", folder.path().display());
+        let goes = |name: &str| deleted_when_closed(&root, &[name.to_owned()]);
+        fs::write(folder.path().join("stays"), b"kept").unwrap();
+        assert!(!goes("stays"));
+        let reading = fs::File::open(folder.path().join("stays")).unwrap();
+        assert!(!goes("stays"));
+        drop(reading);
+        let held = fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .write(true)
+            .create(true)
+            .custom_flags(DELETE_ON_CLOSE)
+            .open(folder.path().join("goes"))
+            .unwrap();
+        assert!(goes("goes"));
+        drop(held);
+        assert!(goes("goes"), "it has gone meanwhile");
+        assert_eq!(fs::read(folder.path().join("stays")).unwrap(), b"kept");
+    }
 
     #[test]
     fn space_planning_charges_all_mft_slots_on_the_same_basis() {

@@ -1520,7 +1520,7 @@ pub(crate) fn general_disk_state_mode(
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<GeneralDiskState> {
     binding.validate()?;
-    if binding.layout_profile.has_sibling_volumes() {
+    if binding.layout_profile.has_sibling_volumes() && !reading_beside_windows(binding) {
         // Whether the running Windows keeps a page file, dump file or boot
         // role on this disk, on the source or on a volume beside it. The
         // disk is offline, so none can be added; the answer (four WMI
@@ -1657,7 +1657,7 @@ pub fn observe_general_disk_state_readonly(
 ) -> io::Result<GeneralDiskState> {
     let _timed = crate::perf::scope(crate::perf::Point::DiskState);
     binding.validate()?;
-    if current_windows_disk(events)? == binding.disk_number {
+    if excluded_windows_disk(&binding, events)? {
         return Err(invalid("current Windows disk is excluded"));
     }
     let disk = device_file(
@@ -1667,7 +1667,7 @@ pub fn observe_general_disk_state_readonly(
     )?;
     let before = general_disk_state(&disk, &binding, events)?;
     let after = general_disk_state(&disk, &binding, events)?;
-    if before != after || current_windows_disk(events)? == binding.disk_number {
+    if before != after || excluded_windows_disk(&binding, events)? {
         return Err(invalid(
             "general read-only disk state changed during observation",
         ));
@@ -1711,6 +1711,81 @@ fn read_only_disk_allowed() -> bool {
     READ_ONLY_DISK_ALLOWED.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static READING_BESIDE_WINDOWS: std::cell::RefCell<Option<GeneralDiskBinding>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While this lives, the read-only probes and the reader of this thread
+/// also take this one volume, which shares its disk with the running
+/// Windows (#598). A check reads it there while it stays online and in use.
+/// Whatever locks a volume, takes a disk offline or writes to one refuses to
+/// start on this thread meanwhile ([`refuse_while_reading_beside_windows`]).
+pub struct BesideWindowsReading(());
+
+pub fn read_beside_windows(binding: &GeneralDiskBinding) -> io::Result<BesideWindowsReading> {
+    binding.validate()?;
+    if binding.layout_profile != crate::general_layout::GeneralDiskLayoutProfile::SharedData
+        || current_windows_disk(&mut Vec::new())? != binding.disk_number
+    {
+        return Err(invalid(
+            "only a data volume on the running Windows' disk is read beside it",
+        ));
+    }
+    READING_BESIDE_WINDOWS.with(|reading| {
+        let mut reading = reading.borrow_mut();
+        if reading.is_some() {
+            return Err(invalid("a volume beside the running Windows is being read"));
+        }
+        *reading = Some(binding.clone());
+        Ok(BesideWindowsReading(()))
+    })
+}
+
+impl Drop for BesideWindowsReading {
+    fn drop(&mut self) {
+        READING_BESIDE_WINDOWS.with(|reading| *reading.borrow_mut() = None);
+    }
+}
+
+/// For what takes a volume or its disk for a conversion: it relies on the
+/// probes to exclude the running Windows' disk, which they do not while a
+/// volume beside it is being read.
+fn refuse_while_reading_beside_windows() -> io::Result<()> {
+    if READING_BESIDE_WINDOWS.with(|reading| reading.borrow().is_some()) {
+        return Err(invalid(
+            "a volume beside the running Windows is only read, never locked or taken offline",
+        ));
+    }
+    Ok(())
+}
+
+/// What the recovery environment refuses a data volume of the running
+/// Windows' disk for on the volumes beside it: shadow copies they have or
+/// store, those of the Windows volume (restore points) among them. Asked in
+/// Windows, before the restart that would find them out.
+pub fn shadow_copies_beside(binding: &GeneralDiskBinding) -> io::Result<Vec<String>> {
+    if !reading_beside_windows(binding) {
+        return Err(invalid(
+            "the volumes beside the running Windows are asked only while one is read",
+        ));
+    }
+    offline_windows::shadow_copies_beside(binding)
+}
+
+fn reading_beside_windows(binding: &GeneralDiskBinding) -> bool {
+    READING_BESIDE_WINDOWS.with(|reading| reading.borrow().as_ref() == Some(binding))
+}
+
+/// Whether `binding` lies on the running Windows' disk and is not the one
+/// volume there that this thread reads.
+fn excluded_windows_disk(
+    binding: &GeneralDiskBinding,
+    events: &mut Vec<NativeEvent>,
+) -> io::Result<bool> {
+    Ok(current_windows_disk(events)? == binding.disk_number && !reading_beside_windows(binding))
+}
+
 /// Probe one dedicated non-system basic data disk without locking, dismounting,
 /// setting attributes or issuing raw writes. This is not a conversion lease.
 pub fn probe_general(
@@ -1718,7 +1793,7 @@ pub fn probe_general(
     events: &mut Vec<NativeEvent>,
 ) -> io::Result<GeneralProbe> {
     binding.validate()?;
-    if current_windows_disk(events)? == binding.disk_number {
+    if excluded_windows_disk(&binding, events)? {
         return Err(invalid("current Windows disk is excluded"));
     }
     let disk = device_file(
@@ -3330,6 +3405,7 @@ impl GeneralFrozenPartition {
         discarded: bool,
         events: &mut Vec<NativeEvent>,
     ) -> io::Result<Self> {
+        refuse_while_reading_beside_windows()?;
         let before = probe_general(binding.clone(), events)?;
         let management = device_file(
             &format!("\\\\.\\PhysicalDrive{}", binding.disk_number),
@@ -6828,6 +6904,35 @@ mod tests {
         assert!(stream.seek(SeekFrom::Start(u64::MAX)).is_err());
         stream.seek(SeekFrom::Start(0)).unwrap();
         assert!(stream.seek(SeekFrom::Current(-1)).is_err());
+    }
+
+    /// While a volume beside the running Windows is read, only its own
+    /// probes pass the exclusion of that disk, and nothing on the thread
+    /// takes a volume for a conversion.
+    #[test]
+    fn nothing_is_locked_while_a_volume_beside_windows_is_read() {
+        let OfflinePartition { binding, .. } = ordinary_stream();
+        let mut binding = GeneralDiskBinding {
+            layout_profile: crate::general_layout::GeneralDiskLayoutProfile::SharedData,
+            disk_number: binding.disk_number,
+            volume_guid: binding.volume_guid,
+            identity: binding.identity,
+        };
+        refuse_while_reading_beside_windows().unwrap();
+        assert!(!reading_beside_windows(&binding));
+        READING_BESIDE_WINDOWS.with(|reading| *reading.borrow_mut() = Some(binding.clone()));
+        let held = BesideWindowsReading(());
+        assert!(reading_beside_windows(&binding));
+        assert!(refuse_while_reading_beside_windows().is_err());
+        let another = std::thread::spawn({
+            let binding = binding.clone();
+            move || reading_beside_windows(&binding)
+        });
+        assert!(!another.join().unwrap(), "it holds for one thread");
+        binding.identity.partition_number += 1;
+        assert!(!reading_beside_windows(&binding), "and for one volume");
+        drop(held);
+        refuse_while_reading_beside_windows().unwrap();
     }
 
     #[test]

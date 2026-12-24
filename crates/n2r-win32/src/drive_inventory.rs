@@ -355,6 +355,11 @@ const TYPE_EFI: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const TYPE_MSR: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
 const TYPE_RECOVERY: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
 
+/// How the note of the running Windows' own volume begins.
+pub const RUNNING_WINDOWS: &str = "this is the running Windows installation";
+/// How the note of a data volume beside the running Windows begins.
+pub const THROUGH_A_RESTART: &str = "convertible through a restart";
+
 /// What a conversion would say about one partition, from the inventory
 /// alone: whether its disk has the layout the converter takes, in the words
 /// a refusal would otherwise only use minutes into a run. `None` for a
@@ -362,6 +367,9 @@ const TYPE_RECOVERY: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
 ///
 /// This is advice for `--list`. It admits nothing; a run examines the disk
 /// itself, and the volume's contents can still refuse it.
+///
+/// [`RUNNING_WINDOWS`] and [`THROUGH_A_RESTART`] begin the notes of the two
+/// kinds of volume that are converted only after a restart.
 pub fn conversion_note(disk: &DiskInventory, partition: &PartitionInventory) -> Option<String> {
     // Windows reports an unlocked BitLocker volume as NTFS and a locked one
     // as nothing at all; its first sector says what it is.
@@ -381,7 +389,7 @@ pub fn conversion_note(disk: &DiskInventory, partition: &PartitionInventory) -> 
     }
     if partition.contains_running_windows == Some(true) {
         return Some(format!(
-            "this is the running Windows installation. On a supported boot profile, --drive with this letter starts a conversion through a restart into WinRE{unchecked}"
+            "{RUNNING_WINDOWS}. On a supported boot profile, --drive with this letter starts a conversion through a restart into WinRE{unchecked}"
         ));
     }
     if disk.contains_running_windows == Some(true) {
@@ -389,7 +397,7 @@ pub fn conversion_note(disk: &DiskInventory, partition: &PartitionInventory) -> 
         // takes it, on a GPT disk.
         return Some(if disk.partition_style.as_deref() == Some("GPT") {
             format!(
-                "convertible through a restart into WinRE or with --restart-media. This data volume shares its disk with the running Windows{unchecked}"
+                "{THROUGH_A_RESTART} into WinRE or with --restart-media. This data volume shares its disk with the running Windows{unchecked}"
             )
         } else {
             "not convertible: it shares its disk with the running Windows, and that disk is not GPT"
@@ -682,10 +690,12 @@ mod tests {
         running.contains_running_windows = Some(true);
         running.partitions[0].contains_running_windows = Some(true);
         let system = note(&running, 1).unwrap();
-        assert!(system.contains("this is the running Windows"));
+        // A check tells the two apart by how their notes begin.
+        assert!(system.starts_with(RUNNING_WINDOWS));
         assert!(system.contains("--drive") && system.contains("WinRE"));
         assert!(!system.contains("not convertible") && !system.contains("--restart-media"));
         let peer = note(&running, 2).unwrap();
+        assert!(peer.starts_with(THROUGH_A_RESTART));
         assert!(peer.contains("shares its disk with the running Windows"));
         assert!(peer.contains("WinRE") && peer.contains("--restart-media"));
         running.partitions[0].bitlocker = Some(true);

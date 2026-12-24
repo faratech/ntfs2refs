@@ -272,6 +272,8 @@ pub struct Request<'a> {
     pub diagnose: bool,
     pub diagnose_limit: Option<usize>,
     pub target_format: Option<&'a str>,
+    /// `--short-names`, for a data partition; none where it was not given.
+    pub short_names: Option<&'a str>,
     /// `--verify thorough` in either spelling: the converter in the
     /// environment makes every check a thorough run makes.
     pub thorough: bool,
@@ -1364,6 +1366,7 @@ fn converter_args(request: &Request<'_>) -> Vec<String> {
         args.push("--target-format".to_owned());
         args.push(format.to_owned());
     }
+    args.extend(short_name_args(request.data_volume, request.short_names));
     // What the user asked of the verification and of memory is what the
     // converter in the environment does: dropped here, a thorough run would
     // silently convert with the fast checks there.
@@ -1390,6 +1393,15 @@ fn converter_args(request: &Request<'_>) -> Vec<String> {
         args.push("--acknowledge-lab-hold-never-completes".to_owned());
     }
     args
+}
+
+/// The answer a data partition's user gave about short names. The Windows
+/// volume keeps its own as links, and its converter takes no such option.
+fn short_name_args(data_volume: bool, choice: Option<&str>) -> Vec<String> {
+    match choice {
+        Some(choice) if data_volume => vec!["--short-names".to_owned(), choice.to_owned()],
+        _ => Vec::new(),
+    }
 }
 
 fn diagnostic_args(diagnose: bool, limit: Option<usize>) -> Vec<String> {
@@ -3761,6 +3773,12 @@ timeout                 1
 
     #[test]
     fn an_explicit_diagnostic_limit_survives_the_restart() {
+        assert_eq!(
+            short_name_args(true, Some("refuse")),
+            ["--short-names", "refuse"]
+        );
+        assert!(short_name_args(true, None).is_empty());
+        assert!(short_name_args(false, Some("drop")).is_empty());
         assert_eq!(diagnostic_args(true, None), ["--diagnose"]);
         assert!(diagnostic_args(false, None).is_empty());
         for limit in [0, 1, 729] {

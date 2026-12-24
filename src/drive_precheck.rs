@@ -353,6 +353,7 @@ pub(super) fn examine(
 ) -> Result<Outcome> {
     // Printed as a phase of its own, before the conversion's clock starts.
     let _timed = n2r_win32::perf::prephase("check-inspection");
+    let _beside = beside_windows(source)?;
     let mut failures: Vec<Failure> = Vec::new();
     for reading in 1..=READINGS {
         // What the inspection decided is read again at once, to see it
@@ -401,6 +402,22 @@ pub(super) fn examine(
             .map(|failure| failure.text)
             .unwrap_or_default(),
     })
+}
+
+/// The permission to read a volume beside the running Windows, for as long
+/// as it is held; none for a volume on another disk, which needs none.
+pub(super) fn beside_windows(
+    source: &VolumeDiscovery,
+) -> Result<Option<n2r_win32::BesideWindowsReading>> {
+    (source.role == n2r_win32::discovery::Role::BesideWindows)
+        .then(|| n2r_win32::read_beside_windows(&source.binding))
+        .transpose()
+        .with_context(|| {
+            format!(
+                "reading {} beside the running Windows",
+                source.volume_guid_path
+            )
+        })
 }
 
 /// Why a reading did not end in a report.
@@ -530,6 +547,9 @@ fn read(
     records: u64,
 ) -> Result<(Report, Option<ProjectedBudget>)> {
     let binding = source.binding.clone();
+    // Converted in the recovery environment, whose rules are asked for here
+    // wherever they are not those of the running Windows.
+    let after_restart = source.role == n2r_win32::discovery::Role::BesideWindows;
     let mut events = Vec::new();
     let mut report = Report::default();
     let mut laps = Laps::start();
@@ -550,19 +570,37 @@ fn read(
                 .checked_mul(4)
                 .context("shadow-copy catalog workspace overflow")?,
         )?;
-        // A provider the converter does not know and passes over is named.
-        let asked = n2r_win32::vss_observation::observe_catalog(&root).and_then(|catalog| {
-            catalog.require_observed_catalog_clear()?;
-            Ok(catalog.provider_notes())
-        });
-        match asked {
-            Ok(notes) => report.notes.extend(notes),
-            Err(error) => report.refusals.push(error.to_string()),
-        }
-        // On a disk the volume shares, the volumes beside it go offline
-        // with it: what a run asks of them before it locks the first.
-        if let Err(error) = n2r_win32::examine_shared_disk(binding.clone(), &mut events) {
-            report.refusals.push(error.to_string());
+        let catalog = n2r_win32::vss_observation::observe_catalog(&root);
+        if after_restart {
+            // No provider runs there, and Windows not answering here is not
+            // an answer there: only what is found counts, on this volume and
+            // on those beside it.
+            match catalog {
+                Ok(catalog) => report
+                    .refusals
+                    .extend(catalog.shadow_copies_found().map(|found| found.to_string())),
+                Err(error) => report.notes.push(format!(
+                    "Windows did not say whether the volume has shadow copies ({error}); this is looked at again after the restart."
+                )),
+            }
+            report
+                .refusals
+                .extend(n2r_win32::shadow_copies_beside(&binding)?);
+        } else {
+            // A provider the converter does not know and passes over is named.
+            let asked = catalog.and_then(|catalog| {
+                catalog.require_observed_catalog_clear()?;
+                Ok(catalog.provider_notes())
+            });
+            match asked {
+                Ok(notes) => report.notes.extend(notes),
+                Err(error) => report.refusals.push(error.to_string()),
+            }
+            // On a disk the volume shares, the volumes beside it go offline
+            // with it: what a run asks of them before it locks the first.
+            if let Err(error) = n2r_win32::examine_shared_disk(binding.clone(), &mut events) {
+                report.refusals.push(error.to_string());
+            }
         }
     }
 
@@ -731,8 +769,13 @@ fn read(
         report.notes.push(ntfs_admission::case_mark_note(
             case_sensitive,
             case_example.as_deref(),
-            n2r_win32::directory_case::CaseMarkCarry::of_this_windows(false)?
-                .with_source_root(case_mark_on_root),
+            if after_restart {
+                use n2r_win32::directory_case::{CaseMarkCarry, WhyNotCarried};
+                CaseMarkCarry::NotCarried(WhyNotCarried::RecoveryEnvironment)
+            } else {
+                n2r_win32::directory_case::CaseMarkCarry::of_this_windows(false)?
+            }
+            .with_source_root(case_mark_on_root),
         ));
     }
     if case_unknown != 0 {
@@ -834,7 +877,11 @@ fn read(
             ));
         }
         Ok(admission) => {
-            if estimate.memory_needed_bytes > estimate.memory_free_bytes {
+            // What this Windows has free says nothing of the recovery
+            // environment; a limit the user set holds there too.
+            if estimate.memory_needed_bytes > estimate.memory_free_bytes
+                && !(after_restart && n2r_win32::resource_native::memory_fits_the_machine())
+            {
                 report.notes.push(crate::run_memory::memory_estimate_note(
                     estimate.memory_needed_bytes,
                     estimate.memory_free_bytes,

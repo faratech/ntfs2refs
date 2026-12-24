@@ -1354,7 +1354,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 #[cfg(test)]
-mod refusal_tests {
+pub(crate) mod refusal_tests {
     use super::*;
 
     const BACKUP_PROVIDER: &str = "11111111-2222-3333-4444-555555555555";
@@ -1516,7 +1516,18 @@ mod refusal_tests {
         assert!(refusal(&posing).contains("was not asked"));
     }
 
-    fn clear() -> Observation {
+    pub(crate) fn area(used: i64, allocated: i64) -> HostedDiffArea {
+        HostedDiffArea {
+            provider_id: guid(SOFTWARE_PROVIDER),
+            original_volume: "volume".into(),
+            storage_volume: "volume".into(),
+            maximum_bytes: 50 << 30,
+            allocated_bytes: allocated,
+            used_bytes: used,
+        }
+    }
+
+    pub(crate) fn clear() -> Observation {
         Observation {
             schema_version: 1,
             kind: "test",
@@ -1564,14 +1575,6 @@ mod refusal_tests {
         let mut snapshots = clear();
         snapshots.source_snapshot_presence.snapshots_present = true;
         assert!(snapshots.shadow_copies_found().is_some());
-        let area = |used, allocated| HostedDiffArea {
-            provider_id: guid(SOFTWARE_PROVIDER),
-            original_volume: "volume".into(),
-            storage_volume: "volume".into(),
-            maximum_bytes: 50 << 30,
-            allocated_bytes: allocated,
-            used_bytes: used,
-        };
         let mut empty = clear();
         empty.hosted_diff_areas.push(area(0, 0));
         assert!(empty.shadow_copies_found().is_none());

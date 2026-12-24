@@ -30,13 +30,17 @@ is then partial.
 .\ntfs2refs.exe --drive E --scratch-directory S:\runs --check
 ```
 
-Use it for a data drive on a disk that does not hold the running Windows.
+Use it for a data drive, or a data partition beside Windows.
 
-- **For a partition beside Windows,** it says that a conversion would refuse the volume and exits 3
-  without reading the files, even though the partition can be converted
-  [through a restart](guide-windows.md#a-partition-on-the-windows-disk).
-- **For the Windows you are using,** see
-  [Diagnose before conversion](guide-windows.md#diagnose-before-conversion).
+- **For a partition beside Windows** on a GPT disk, it reads the partition online, with the rules of
+  the [WinRE route](guide-windows.md#a-partition-on-the-windows-disk), and says that a conversion
+  restarts the PC. Files that would have to be made plain or left out are listed as refusals, so it
+  never exits 7. With `--restart-media`, short names, object IDs and Windows' own files deep in
+  `System Volume Information` can also refuse the partition, and the check does not say so. A
+  partition whose length is not a whole number of 4 KiB units is not read, and the check exits 5.
+- **For the Windows you are using,** it does not read the volume and exits 5. It prints:
+  `This is the Windows you are using. A check reads data volumes only; for this volume, run --drive C --diagnose, which restarts the PC and converts nothing.`
+  See [Diagnose before conversion](guide-windows.md#diagnose-before-conversion).
 
 The drive stays online and in use. Nothing on it is frozen, formatted, shrunk or
 written, and no file's contents are read. In the lab it took half a second on
@@ -52,7 +56,7 @@ small volumes and 11 seconds on one of 23,000 files. It prints:
   estimates from virtual disks. The conversion checks the space it really needs
   before it changes anything.
 - **What this release was tested with:** the file record sizes and ReFS versions,
-  from the `QUALIFICATION.json` beside the executable.
+  from the `QUALIFICATION.json` beside the executable. Not for a partition beside Windows.
 
 A check of a used volume in the lab ended like this:
 
@@ -71,8 +75,8 @@ What a conversion would take:
 |---:|---|
 | 0 | Nothing was found that a conversion refuses |
 | 1 | The check could not be made |
-| 3 | A conversion would refuse the volume, and each reason is printed; or the partition is beside Windows |
-| 5 | The volume changed during every reading: nothing is known, and nothing is refused |
+| 3 | A conversion would refuse the volume, and each reason is printed |
+| 5 | Nothing is known, and nothing is refused: for example, the volume changed during every reading, or it is the Windows you are using |
 | 7 | Nothing is refused, but some objects would be [converted to plain files](guide-files.md#converted-to-plain). A conversion goes ahead once you agree to their list |
 
 A volume that is being written to can change while it is read. The check then
@@ -105,7 +109,7 @@ be combined with `--minimize-scratch`.
 |---:|---|
 | 0 | Every object was examined and none failed |
 | 1 | The diagnosis itself could not finish |
-| 3 | Failures were reported, the failure limit was reached, or the running Windows needs preparation before a restart |
+| 3 | Failures were reported, the failure limit was reached, the running Windows needs preparation before a restart, or a partition beside Windows would be refused before one |
 
 It stops after 500 failures. `--diagnose-limit N` changes that, and
 `--diagnose-limit 0` lists every failure.

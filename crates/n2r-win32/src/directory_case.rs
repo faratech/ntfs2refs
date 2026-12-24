@@ -315,7 +315,7 @@ impl WhyNotCarried {
                 if server { ", a server edition" } else { "" }
             ),
             Self::RecoveryEnvironment => format!(
-                "The converter sets the mark only when it runs on {shown}, where Windows was shown to keep such a directory on ReFS; this is a recovery or installation environment."
+                "The converter sets the mark only when it runs on {shown}, where Windows was shown to keep such a directory on ReFS; this conversion runs in a recovery or installation environment."
             ),
             Self::MarkedRoot => "The volume's root directory is itself marked, and the root of the new volume is never empty when its mark could be set (Windows makes System Volume Information in it when it formats the volume), so no mark is set on this volume.".to_owned(),
             Self::WindowsVolume => format!(

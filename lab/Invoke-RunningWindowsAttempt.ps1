@@ -142,7 +142,14 @@ param(
     # data\NNNN, 500 to a folder) the data partition is given before the fill.
     # Every file's SHA-256 is kept in C:\n2r\data-hashes-before.txt and
     # compared with the files once Windows is back.
-    [int]$DataFiles = 20000
+    [int]$DataFiles = 20000,
+    # The data partition makes 8.3 short names, and gets this many more files
+    # whose long names each have one (under data\names). A conversion drops
+    # the short names; the listing then has to count them as dropped.
+    [int]$DataLongNames = 0,
+    # A shadow copy of C:, as a restore point makes one, is there when the
+    # converter starts.
+    [switch]$WindowsShadowCopy
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/QualificationInterruption.ps1"
@@ -151,6 +158,7 @@ $ErrorActionPreference = 'Stop'
 $workspace = Split-Path -Parent $PSScriptRoot
 if (-not $ScratchVhdx) { $ScratchVhdx = Join-Path $workspace '.lab\hyperv\attempts\envprobe-c-up\scratch.vhdx' }
 if ($Hold -and ($HoldAt -or $Acceptance -or $Reattach)) { throw '-Hold leaves the VM at a command prompt in the recovery environment: not with -HoldAt, -Acceptance or -Reattach' }
+if ($DataLongNames -and -not $DataPartitionGB) { throw '-DataLongNames is about the data partition: only with -DataPartitionGB' }
 if ($DataPartitionGB -gt 0 -and $SameDiskGB) { throw '-DataPartitionGB gives the converter no working volume: not with -SameDiskGB' }
 $timedCut = $HoldAt -eq 'none'
 # A data partition is converted with the converter's own working partitions.
@@ -497,8 +505,8 @@ try {
         # "<hash> <path below the volume's root>".
         $fraction = switch ($DataFill) { 'plenty' { 0.5 } 'pct5' { 0.05 } 'pct1' { 0.01 } }
         Say "data partition: C: shrunk by $DataPartitionGB GB for an NTFS volume with $DataFiles small files, $([int]($fraction * 100))% left free"
-        $made = Invoke-Command -Session $session -ArgumentList $DataPartitionGB, $DataFiles, $fraction -ScriptBlock {
-            param($gb, $count, $fraction)
+        $made = Invoke-Command -Session $session -ArgumentList $DataPartitionGB, $DataFiles, $fraction, $DataLongNames -ScriptBlock {
+            param($gb, $count, $fraction, $longNames)
             $ErrorActionPreference = 'Stop'
             $used = @(Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { "$($_.DriveLetter)".ToUpperInvariant() }) +
                 @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name.ToUpperInvariant() })
@@ -519,6 +527,13 @@ try {
                 $random.NextBytes($small)
                 $file = [IO.File]::Create(('{0}\f{1:D7}.bin' -f $folder, $n))
                 try { $file.Write($small, 0, $length) } finally { $file.Dispose() }
+            }
+            if ($longNames) {
+                $null = & fsutil.exe 8dot3name set $root 0
+                $null = [IO.Directory]::CreateDirectory("$root\data\names")
+                foreach ($n in 1..$longNames) { [IO.File]::WriteAllText(('{0}\data\names\a file with a long name {1:D7}.data' -f $root, $n), "$n") }
+                $shortNames = @(cmd.exe /c "dir $root\data\names /x /a-d" | Select-String '~').Count
+                if ($shortNames -ne $longNames) { throw "${root} made $shortNames short names for $longNames long ones" }
             }
             $volume = Get-Volume -DriveLetter $letter
             $fillBytes = [int64]($volume.SizeRemaining - $volume.Size * $fraction)
@@ -754,6 +769,14 @@ try {
         if ($carve) { $arguments = @('--drive', $target, '--yes', '--volume-serial', $before.serial) + $ConverterArgs }
         if ($Diagnose) { $arguments += '--diagnose' }
         $verdict.converter_arguments = $arguments
+        if ($WindowsShadowCopy) {
+            $verdict.windows_shadow_copy = Invoke-Command -Session $session -ScriptBlock {
+                $made = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = 'C:\'; Context = 'ClientAccessible' }
+                if ($made.ReturnValue -ne 0) { throw "the shadow copy of C: could not be made (result $($made.ReturnValue))" }
+                [string]$made.ShadowID
+            }
+            Say "C: has a shadow copy: $($verdict.windows_shadow_copy)"
+        }
         Say "running: ntfs2refs $($arguments -join ' ')"
         # ('none' is no hold point: the converter would refuse the name.)
         $said = Invoke-Command -Session $session -ArgumentList (, $arguments), $SanPolicy, ([bool]$Hold), $Image, $(if ($timedCut) { '' } else { $HoldAt }), ([bool]$KeepZoneClear) -ScriptBlock {
@@ -1030,13 +1053,13 @@ try {
                 try {
                     $root = if ($carve) { 'C:\n2r' } else { $found.staging.Substring(0, 2) }
                     $exact = $DataPartitionGB -gt 0 -and $after.filesystem -eq 'NTFS'
-                    $compared = Invoke-Command -Session $back -ArgumentList $root, $Name, $target, $exact -ScriptBlock {
-                        param($root, $name, $target, $exact)
+                    $compared = Invoke-Command -Session $back -ArgumentList $root, $Name, $target, $exact, ($DataLongNames -gt 0) -ScriptBlock {
+                        param($root, $name, $target, $exact, $shortNames)
                         $exe = "$root\lab-volume-manifest.exe"
                         $listed = & $exe capture --root "${target}:\" --output "$root\listing-after-$name.jsonl" 2>&1
                         $captureExit = $LASTEXITCODE
                         $options = @()
-                        if ($exact) { $options += '--exact' }
+                        if ($exact) { $options += '--exact' } elseif ($shortNames) { $options += '--short-names-dropped' }
                         $summary = & $exe compare @options --before "$root\listing-before-$name.jsonl" --after "$root\listing-after-$name.jsonl" --report "$root\listing-report-$name.json" 2>&1
                         [pscustomobject]@{ listed = ($listed -join ' '); capture_exit = $captureExit; exit = $LASTEXITCODE; summary = ($summary -join ' ') }
                     }
@@ -1058,6 +1081,10 @@ try {
                 }
                 if ($DataPartitionGB -gt 0) {
                     $verdict.listing_matches = $listingComplete -and (Test-RunningDataListing $beforeCount $verdict.listing $made.files)
+                    if ($verdict.listing_matches -and $DataLongNames -and -not $verdict.listing.exact) {
+                        $verdict.short_names_dropped = (ConvertFrom-Json -InputObject $verdict.listing.summary).short_names_dropped
+                        $verdict.listing_matches = $verdict.short_names_dropped -ge $DataLongNames
+                    }
                     if (!$verdict.listing_matches -and $verdict.outcome -in 'PASSED','CUT-RECOVERED-TO-REFS','CUT-BACK-TO-NTFS') {
                         $verdict.result = $verdict.outcome
                         $verdict.outcome = if ($listingComplete -and $verdict.listing.exit -eq 2) { 'DATA-LISTING-DIFFERS' } else { 'DATA-LISTING-INCOMPLETE' }

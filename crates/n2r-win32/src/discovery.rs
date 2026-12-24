@@ -11,10 +11,15 @@ use std::io;
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Role {
     Source,
+    /// A data volume on the GPT disk of the running Windows, to be read and
+    /// never written to from this Windows: it is converted after a restart.
+    BesideWindows,
     OfflineWindowsSource,
     Shadow,
     ShadowReadOnly,
-    Journal { allow_additional_partitions: bool },
+    Journal {
+        allow_additional_partitions: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -304,6 +309,7 @@ pub fn binding_from_evidence(
             Role::Source if beside > 0 => {
                 crate::general_layout::GeneralDiskLayoutProfile::SharedData
             }
+            Role::BesideWindows => crate::general_layout::GeneralDiskLayoutProfile::SharedData,
             _ => Default::default(),
         },
         disk_number: number,
@@ -336,6 +342,13 @@ pub fn binding_from_evidence(
             require(
                 number != windows_disk,
                 "Windows OS disk is excluded from source/shadow roles",
+            )?;
+            binding.validate_layout(raw)?;
+        }
+        Role::BesideWindows => {
+            require(
+                number == windows_disk,
+                "the volume is not on the running Windows' disk",
             )?;
             binding.validate_layout(raw)?;
         }

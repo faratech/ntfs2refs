@@ -440,6 +440,66 @@ fn refuse_sibling_shadow_storage(
     .map_err(|error| refused(format!("cannot be taken offline with it: {error}")))
 }
 
+/// The same question asked in Windows, before the restart into the recovery
+/// environment that asks it by [`refuse_sibling_shadow_storage`]: every
+/// volume beside `binding` on its disk that stores shadow copies, its own or
+/// another's, in the words it would be refused with. One that Windows does
+/// not answer for is passed over; the recovery environment looks at each
+/// itself.
+pub(super) fn shadow_copies_beside(binding: &GeneralDiskBinding) -> io::Result<Vec<String>> {
+    let inventory = crate::drive_inventory::inventory_drives_readonly()?;
+    let mut found = Vec::new();
+    for volume in &inventory.volumes {
+        let on_disk = |own: bool| {
+            volume.extents.iter().any(|extent| {
+                extent.disk_number == binding.disk_number
+                    && (extent.offset_bytes == binding.identity.partition_offset) == own
+            })
+        };
+        if on_disk(true) || !on_disk(false) {
+            continue;
+        }
+        let root = format!("{}\\", volume.volume_guid_path.trim_end_matches('\\'));
+        // The only ones that can hold storage files.
+        if !matches!(shadow_question(volume), ShadowQuestion::CopiesAndStorage) {
+            continue;
+        }
+        let named = sibling_name(volume);
+        if let Some(reason) = crate::vss_observation::observe_catalog(&root)
+            .ok()
+            .and_then(|observed| found_before_restart(&named, &observed))
+        {
+            found.push(format!(
+                "the volume {named}, which shares disk {} with the volume to convert, {reason}",
+                binding.disk_number
+            ));
+        }
+    }
+    Ok(found)
+}
+
+/// The recovery environment goes by the storage files that are on the
+/// volume. So does this: storage that holds nothing has no file, and shadow
+/// copies of the volume that are kept on another one (`vssadmin add
+/// shadowstorage /on=`) are found on that one, if it shares the disk.
+fn found_before_restart(
+    named: &str,
+    observed: &crate::vss_observation::Observation,
+) -> Option<String> {
+    let stored = observed
+        .hosted_diff_areas
+        .iter()
+        .find(|area| area.used_bytes != 0 || area.allocated_bytes != 0)?;
+    shadow_reason(
+        named,
+        observed.source_snapshot_presence.snapshots_present
+            && stored
+                .original_volume
+                .eq_ignore_ascii_case(&stored.storage_volume),
+        Some((stored.original_volume.as_str(), stored.used_bytes)),
+    )
+}
+
 /// What is said of a volume beside the source that has shadow copies, or
 /// stores those of another volume; `None` when it does neither. The volume
 /// itself is not converted, so the words are not the source's.
@@ -540,6 +600,43 @@ mod tests {
         // Shadow copies of its own are named first.
         let both = shadow_reason("W:\\", true, Some(("\\\\?\\Volume{2}\\", 4096))).unwrap();
         assert!(both.starts_with("has shadow copies"), "{both}");
+    }
+
+    /// A restore point on C: refuses the volume beside it in the recovery
+    /// environment, and is found before the restart; the empty association
+    /// Windows keeps, and no answer at all, are not one.
+    #[test]
+    fn shadow_copies_of_a_neighbour_are_named_before_the_restart() {
+        use crate::vss_observation::refusal_tests::{area, clear};
+        assert_eq!(found_before_restart("C:\\", &clear()), None);
+        let mut copies = clear();
+        copies.source_snapshot_presence.snapshots_present = true;
+        // Kept on a volume of another disk: no file of theirs is on this one.
+        assert_eq!(found_before_restart("C:\\", &copies), None);
+        copies.hosted_diff_areas.push(area(4096, 1 << 20));
+        let said = found_before_restart("C:\\", &copies).unwrap();
+        assert_eq!(Some(&said), shadow_reason("C:\\", true, None).as_ref());
+        assert!(said.contains("vssadmin delete shadows /for=C:`"), "{said}");
+        let mut storage = clear();
+        storage.hosted_diff_areas.push(area(0, 0));
+        assert_eq!(found_before_restart("C:\\", &storage), None);
+        storage.hosted_diff_areas.push(area(4096, 1 << 20));
+        let said = found_before_restart("C:\\", &storage).unwrap();
+        assert!(
+            said.starts_with("stores shadow copies of volume (4096 bytes in use)"),
+            "{said}"
+        );
+        // Another volume's, while its own copies are kept elsewhere.
+        storage.source_snapshot_presence.snapshots_present = true;
+        storage.hosted_diff_areas[1].original_volume = "another".into();
+        let said = found_before_restart("C:\\", &storage).unwrap();
+        assert!(
+            said.starts_with("stores shadow copies of another"),
+            "{said}"
+        );
+        let mut unanswered = clear();
+        unanswered.source_snapshot_presence.hresult = 1;
+        assert_eq!(found_before_restart("C:\\", &unanswered), None);
     }
 
     #[test]

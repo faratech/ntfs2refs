@@ -40,8 +40,8 @@ subcommands.
 | `--restart-media <dir>` | Installation media, for a data partition beside Windows |
 
 **A conversion that restarts into WinRE** (`--drive C`, or `--drive D` beside Windows) refuses `--review`,
-`--compare-listing`, `--minimize-scratch`, `--short-names`, `--no-short-names`, `--accept-plain`,
-`--leave-out-cloud` and 64 KiB clusters. To compare, use
+`--compare-listing`, `--minimize-scratch`, `--accept-plain`, `--leave-out-cloud` and 64 KiB
+clusters. `--drive C` also refuses `--short-names` and `--no-short-names`. To compare, use
 [`lab-volume-manifest.exe` by hand](#your-own-before-and-after-comparison).
 
 ### Consent and scripts
@@ -74,7 +74,7 @@ subcommands.
 | 1 | The run failed or could not be made |
 | 3 | `--check`: the volume would be refused. `--diagnose`: failures were found, or Windows needs preparation first |
 | 4 | `--list`: some device could not be queried, so the list is partial |
-| 5 | `--check`: the volume kept changing, so nothing is known |
+| 5 | `--check`: nothing is known, for example because the volume kept changing or is the running Windows |
 | 6 | `--compare-listing`: the volume differs from before |
 | 7 | `--check`: nothing is refused, and some files would be made plain |
 

@@ -171,6 +171,25 @@ fn windows_and_additional_partition_roles_require_explicit_journal_permission() 
     )
     .unwrap();
 }
+/// The one role that is found on the running Windows' disk, to be read
+/// there: as the shared data volume it is once the disk goes offline (#598).
+#[test]
+fn a_volume_is_read_beside_windows_only_on_the_gpt_disk_windows_runs_from() {
+    let mut e = fixture();
+    e.gpt_layout[80..96]
+        .copy_from_slice(&guid_bytes("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").unwrap());
+    let beside = discovery::binding_from_evidence(VOLUME, &e, Role::BesideWindows, 7).unwrap();
+    assert_eq!(
+        beside,
+        discovery::binding_from_evidence(VOLUME, &e, Role::Source, 0).unwrap()
+    );
+    // On any other disk it is an ordinary source, and no role is both.
+    assert!(discovery::binding_from_evidence(VOLUME, &e, Role::BesideWindows, 0).is_err());
+    assert!(discovery::binding_from_evidence(VOLUME, &e, Role::Source, 7).is_err());
+    assert!(
+        discovery::binding_from_evidence(VOLUME, &mbr_fixture(), Role::BesideWindows, 7).is_err()
+    );
+}
 #[test]
 fn multi_extent_incomplete_mbr_overlap_alias_and_changed_native_routes_are_refused() {
     for case in 0..13 {

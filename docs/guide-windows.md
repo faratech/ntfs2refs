@@ -157,15 +157,19 @@ Windows gives the installation you want to convert.
 For a data partition such as D: beside C:. Only D: becomes ReFS, but the PC has to
 restart, because the whole disk goes offline. The disk must be GPT.
 
-**This route takes fewer [special files](guide-files.md) than a data drive on its own disk,** and
-`--check` cannot look for them:
+[Check the partition](guide-check.md#check-first---check) first:
 
-- Files that would have to be made plain or left out are refused. Through WinRE you learn that only
-  after the restart, and the partition stays NTFS.
-- Through WinRE, **8.3 short names are dropped without a question.** To look for them first, run
-  `dir D:\ /x /s`.
+```powershell
+.\ntfs2refs.exe --drive D --check
+```
+
+**This route takes fewer [special files](guide-files.md) than a data drive on its own disk:**
+
+- Files that would have to be made plain or left out are refused, and the partition stays NTFS.
+- Through WinRE, **8.3 short names are not carried over.** The run says so in a note before it asks
+  to restart. `--short-names refuse` refuses the partition instead.
 - With `--restart-media`, short names, object IDs and Windows' own files deep in
-  `System Volume Information` can refuse the partition.
+  `System Volume Information` can refuse the partition. `--check` does not say so.
 
 ### Using the installed recovery environment
 
@@ -177,6 +181,20 @@ Both D: and the Windows volume must be fully decrypted. Without a separate worki
 the run may propose shrinking **C:** for temporary space. Look at the size before you
 agree. With `--scratch-directory` on another disk, you also need the FAT32 partition described under
 [With a separate working disk](#with-a-separate-working-disk).
+
+Before the restart, the run reads D: while it stays online:
+
+1. A file that would refuse the conversion stops it there, by name. The PC does not restart.
+2. Notes say what is not carried over, such as short names.
+3. The run asks `Restart now to convert D:? [y/N]`.
+
+- **Shadow copies** (restore points) on D:, or on another volume of the same disk such as C:, also
+  stop the run before the restart. Delete them, for example with `vssadmin delete shadows /for=C:`.
+  That removes the restore points of that volume.
+- **If D: keeps changing while it is read,** the run says so. The converter examines D: again after
+  the restart, and if it refuses it then, D: stays NTFS.
+- **With `--diagnose`,** reasons for a refusal are printed, the run exits 3 and the PC does not
+  restart.
 
 ### Using installation media
 

@@ -52,6 +52,10 @@ $cases = @(@(
     @('d-part-pct5', @('-DataPartitionGB', 10, '-DataFill', 'pct5'), '^REFUSED-IN-WINDOWS$'),
     # Below the room the new file system needs: refused before the restart.
     @('d-part-pct1', @('-DataPartitionGB', 10, '-DataFill', 'pct1'), '^REFUSED-IN-WINDOWS$'),
+    # What it is told before the restart, by --check and by the run (#598,
+    # #599), and short names dropped by a conversion that was told so.
+    @('d-part-check', @('-DataPartitionGB', 10, '-DataFiles', 2000, '-DataLongNames', 200, '-GuestScript', (Join-Path $lab 'spikes\Test-CheckBesideWindows.ps1')), '^guest-script$'),
+    @('d-part-names', @('-DataPartitionGB', 10, '-DataFiles', 2000, '-DataLongNames', 200, '-Listing'), '^PASSED$'),
     @('d-part-cut-midranges', @('-DataPartitionGB', 10, '-DataFill', 'plenty', '-HoldAt', 'apply-mid-ranges', '-HoldAfterMinutes', 9, '-CutAfterMinutes', 19), '^CUT-RECOVERED-TO-REFS$'),
     @('d-part-cut-prep', @('-DataPartitionGB', 10, '-HoldAt', 'preparation-shadow-built', '-HoldAfterMinutes', 5, '-CutAfterMinutes', 15), '^CUT-BACK-TO-NTFS$'),
     # Data volumes (no restart): written data to 1 GiB free; 1 TB to 12 GiB free.

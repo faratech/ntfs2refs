@@ -425,6 +425,16 @@ const RESERVED_PARTITION: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
 /// with other partitions is not converted as a data volume.
 #[cfg_attr(not(windows), allow(dead_code))]
 const MBR_INSTALLED_WINDOWS: &str = "holds an installed Windows (Windows\\System32\\ntoskrnl.exe) on an MBR disk it shares with other partitions. Converted as a data volume it would no longer start, and the converter starts an installed Windows only from a GPT disk (--windows-boot-volume)";
+/// Why a data volume beside the running Windows that holds another installed
+/// Windows is not converted.
+#[cfg_attr(not(windows), allow(dead_code))]
+const BESIDE_INSTALLED_WINDOWS: &str = "it holds an installed Windows (Windows\\System32\\ntoskrnl.exe). Converted as a data volume it would no longer start";
+/// What a check says of a data volume beside the running Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+const BESIDE_WINDOWS_LINES: [&str; 2] = [
+    "This volume shares its disk with the running Windows. A conversion restarts the PC into Windows' recovery environment, converts this volume there and starts Windows again.",
+    "On this route no file is made plain or left out: a file that would need it refuses the volume.",
+];
 /// Exit code of `--check` when it found something a conversion would refuse.
 pub const EXIT_CHECK_REFUSALS: u8 = 3;
 /// Exit code of `--check` when the volume changed during every reading:
@@ -447,6 +457,22 @@ pub(crate) fn list_exit_code(enumeration_complete: bool) -> u8 {
         0
     } else {
         EXIT_LIST_INCOMPLETE
+    }
+}
+
+/// The question asked before a run restarts the machine: of the volume it
+/// converts, which may be a data volume beside the running Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn restart_prompt(letter: char, data_volume: bool, diagnose: bool) -> String {
+    let what = if data_volume {
+        format!("{letter}:")
+    } else {
+        "this Windows".to_owned()
+    };
+    if diagnose {
+        format!("Restart now to diagnose {what} without converting it? [y/N]")
+    } else {
+        format!("Restart now to convert {what}? [y/N]")
     }
 }
 
@@ -550,6 +576,16 @@ impl DriveArgs {
             "--yes needs --volume-serial: the serial number of the volume to convert, as `ntfs2refs --list` prints it. Nothing was changed."
         );
         Ok(self.yes)
+    }
+
+    /// What the run was asked to do with short names, in either spelling.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn short_names_choice(&self) -> Option<&str> {
+        if self.no_short_names {
+            Some("drop")
+        } else {
+            self.short_names.as_deref()
+        }
     }
 
     /// Decides once, before anything is opened, whether this run converts or
@@ -1011,26 +1047,43 @@ mod windows {
         // From the carve to the restart: a run that ends in between gives
         // its partitions back at once (#354).
         let mut carved = false;
-        let result = running_windows_prepared(args, inventory, selected, mode, &mut carved);
+        let mut shrunk = None;
+        let result =
+            running_windows_prepared(args, inventory, selected, mode, &mut carved, &mut shrunk);
+        // A partition that was made whole 64 MiB units long stays so.
+        let corrected = |error: anyhow::Error| match shrunk {
+            None => error,
+            Some(_) => anyhow::anyhow!(
+                "{}",
+                format!("{error:#}").replace("Nothing was changed.", &unchanged_but(shrunk))
+            ),
+        };
         if !carved {
-            return result;
+            return result.map_err(corrected);
         }
         println!("The run ends before its restart, so the partitions it made are given back.");
         let given_back = match crate::same_disk_carve::give_back_unstarted() {
             Ok(_) if !crate::same_disk_carve::is_carved() => {
                 return match result {
                     Ok(code) => {
-                        println!("Nothing else was changed.");
+                        match shrunk {
+                            None => println!("Nothing else was changed."),
+                            Some(_) => println!("{}", unchanged_but(shrunk)),
+                        }
                         Ok(code)
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(corrected(error)),
                 };
             }
             Ok(_) => "they are kept for now (see above)".to_owned(),
             Err(error) => format!("they could not be given back now ({error:#})"),
         };
         let still = format!(
-            "The run's partitions are still on the disk: {given_back}. Windows gives them back at its next start; `ntfs2refs --give-back-working-storage` does it at once. Nothing else was changed."
+            "The run's partitions are still on the disk: {given_back}. Windows gives them back at its next start; `ntfs2refs --give-back-working-storage` does it at once. {}",
+            match shrunk {
+                None => "Nothing else was changed.".to_owned(),
+                Some(_) => unchanged_but(shrunk),
+            }
         );
         match result {
             Ok(code) => {
@@ -1044,14 +1097,27 @@ mod windows {
         }
     }
 
+    /// What is said in place of "Nothing was changed." by a run that ends
+    /// before its restart: by how many bytes it has shrunk the partition.
+    pub(super) fn unchanged_but(shrunk: Option<(char, u64)>) -> String {
+        match shrunk {
+            None => "Nothing was changed.".to_owned(),
+            Some((letter, bytes)) => format!(
+                "{letter}: was shrunk by {bytes} bytes to whole 64 MiB units, as agreed. Nothing else was changed."
+            ),
+        }
+    }
+
     /// `running_windows_route`, with `carved` set while the run's own
-    /// partitions are on the disk and the machine has not restarted.
+    /// partitions are on the disk and the machine has not restarted, and
+    /// `shrunk` once the partition was shrunk to whole 64 MiB units.
     fn running_windows_prepared(
         args: &DriveArgs,
         inventory: &drive_inventory::DriveInventory,
         selected: &drive_inventory::PartitionSelection,
         mode: crate::execution_mode::ExecutionMode,
         carved: &mut bool,
+        shrunk: &mut Option<(char, u64)>,
     ) -> Result<u8> {
         ensure!(
             !args.check,
@@ -1068,20 +1134,20 @@ mod windows {
             !args.review,
             "--review is for a data volume on a disk of its own; the running Windows is not stopped for a review. Nothing was changed."
         );
-        ensure!(
-            args.short_names.is_none() && !args.no_short_names,
-            "--short-names and --no-short-names are for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
-        );
         // A data partition of the Windows disk is converted there as a data
         // volume; the Windows volume as Windows.
         let data_volume = selected.partition.contains_running_windows != Some(true);
+        ensure!(
+            data_volume || args.short_names_choice().is_none(),
+            "--short-names and --no-short-names are for a data volume; the running Windows keeps its short names as links, as a Windows boot volume does. Nothing was changed."
+        );
         // Not a data volume: its short names are not dropped in this process.
         if !data_volume {
             crate::short_name_disposition::choose_for_this_run(None, false);
         }
         ensure!(
             args.accept_plain.is_none() && args.leave_out_cloud.is_none(),
-            "--accept-plain and --leave-out-cloud are for a data volume; the running Windows is converted without plain conversions. Nothing was changed."
+            "--accept-plain and --leave-out-cloud are for a data volume on a disk the running Windows is not on; a volume converted after a restart is converted without plain conversions. Nothing was changed."
         );
         ensure!(
             !args.minimize_scratch,
@@ -1196,6 +1262,19 @@ mod windows {
             {
                 anyhow::bail!("{letter}: {found}. Nothing was changed.");
             }
+        }
+        // What the converter in the environment would find of a data
+        // partition is found, and said, here. A partition of no whole number
+        // of 4 KiB units is read once it has been shrunk to one (below).
+        let whole = selected
+            .partition
+            .size_bytes
+            .is_none_or(|size| size.is_multiple_of(4096));
+        if data_volume
+            && whole
+            && let Some(exit) = read_before_restart(args, selected, letter, mode, None)?
+        {
+            return Ok(exit);
         }
         let windows = n2r_win32::current_windows_directory()?;
         // The source is the running Windows: its build is the one Windows
@@ -1369,6 +1448,13 @@ mod windows {
                 ],
             )
             .with_context(|| format!("shrinking {letter}: to whole 64 MiB units"))?;
+            *shrunk = Some((letter, size - aligned));
+        }
+        if data_volume
+            && !whole
+            && let Some(exit) = read_before_restart(args, selected, letter, mode, *shrunk)?
+        {
+            return Ok(exit);
         }
         // Working storage, measured in the lab on a volume with 19.6 GiB in
         // use: the shadow and its capture take about twice that, and the run
@@ -1507,7 +1593,7 @@ mod windows {
                     crate::same_disk_carve::WORKING_LABEL,
                 );
                 if !confirm(&format!("Shrink {donor}: for the run? [y/N]"))? {
-                    println!("Nothing was changed.");
+                    println!("{}", unchanged_but(*shrunk));
                     return Ok(0);
                 }
                 let os_root = format!("{donor}:\\");
@@ -1668,14 +1754,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         );
             println!("{}", describe_verification(policy));
         }
-        let prompt = if diagnose {
-            "Restart now to diagnose this Windows without converting it? [y/N]"
-        } else {
-            "Restart now to convert this Windows? [y/N]"
-        };
-        if !confirm(prompt)? {
+        if !confirm(&restart_prompt(letter, data_volume, diagnose))? {
             if !*carved {
-                println!("Nothing was changed.");
+                println!("{}", unchanged_but(*shrunk));
             }
             return Ok(0);
         }
@@ -1688,6 +1769,7 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             diagnose,
             diagnose_limit: args.diagnose_limit,
             target_format: args.target_format.as_deref(),
+            short_names: args.short_names_choice(),
             thorough,
             recheck_everything: args.recheck_everything,
             memory_limit: args.memory_limit,
@@ -1705,6 +1787,173 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         *carved = false;
         Ok(0)
     }
+    /// Reads a data partition of the Windows disk before the restart, while
+    /// it is online and as it was. What the converter in the recovery
+    /// environment would refuse is refused here, by name, and what it does
+    /// not carry over is said before the run's question: until 0.1.1 both
+    /// were found out after the restart, where nobody is asked (#599).
+    /// `Some`: the run ends here, with this exit code.
+    fn read_before_restart(
+        args: &DriveArgs,
+        selected: &drive_inventory::PartitionSelection,
+        letter: char,
+        mode: crate::execution_mode::ExecutionMode,
+        shrunk: Option<(char, u64)>,
+    ) -> Result<Option<u8>> {
+        println!("Checking {letter}: before the restart: it stays online and is only read.");
+        let before = discovery::discover(&selected.volume_guid_path, Role::BesideWindows)
+            .with_context(|| {
+                format!(
+                    "reading {letter}: (disk {}, partition {}) before the restart",
+                    selected.disk_number, selected.partition_number
+                )
+            })?;
+        let refused = |reasons: &str| {
+            anyhow::anyhow!(
+                "{letter}: is refused, and the PC does not restart ({}): {reasons}",
+                match shrunk {
+                    None => format!("{letter}: stayed online and was only read"),
+                    Some(_) => unchanged_but(shrunk).trim_end_matches('.').to_owned(),
+                }
+            )
+        };
+        if before.filesystem != "NTFS" {
+            return Err(refused(&format!("it is {}, not NTFS", before.filesystem)));
+        }
+        if holds_installed_windows(&selected.partition.mount_paths, &selected.volume_guid_path) {
+            return Err(refused(BESIDE_INSTALLED_WINDOWS));
+        }
+        if let Err(reason) = readable_geometry(&before)? {
+            return Err(refused(&reason));
+        }
+        let scratch = scratch_beside_windows(args.scratch_directory.as_deref());
+        let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
+        let parent = working_directory(scratch, &os_root, &work_root)?;
+        let unknown = |why: &str| {
+            println!("{why} The converter examines {letter}: again after the restart.");
+            if crate::short_name_disposition::dropped() {
+                println!(
+                    "If files on {letter}: have 8.3 short names, the names are not carried over: ReFS has none. To refuse the volume instead, convert with --short-names refuse."
+                );
+            }
+        };
+        // Plain conversions are not offered on this route: an object that
+        // would need one is among the refusals.
+        let checked = match super::precheck::examine(
+            &before,
+            &journal_storage(&journal),
+            &parent,
+            &new_run_id()?,
+        ) {
+            Ok(checked) => checked,
+            // The check's own: its memory, its working folder. The recovery
+            // environment has other memory, and nothing was found on the
+            // volume that refuses it.
+            Err(error) => {
+                unknown(&format!(
+                    "{letter}: could not be checked in this Windows ({error:#})."
+                ));
+                return Ok(None);
+            }
+        };
+        match &checked {
+            super::precheck::Outcome::Read(report) if !report.refusals.is_empty() => {
+                if mode == crate::execution_mode::ExecutionMode::Diagnose {
+                    for line in super::precheck::lines(&checked, n2r_win32::target_cluster::bytes())
+                    {
+                        println!("{line}");
+                    }
+                    println!(
+                        "The diagnosis stops here: a conversion would stop for this before the restart. Nothing was changed."
+                    );
+                    return Ok(Some(EXIT_DIAGNOSE_FAILURES));
+                }
+                return Err(refused(&report.refusals.join(" | ")));
+            }
+            super::precheck::Outcome::Read(report) => {
+                println!("Nothing was found on {letter}: that refuses it.");
+                for note in &report.notes {
+                    println!("Note: {note}");
+                }
+            }
+            super::precheck::Outcome::Changing { last } => unknown(&format!(
+                "{letter}: changed while it was read, so this check says nothing of it (the last reading stopped at: {last})."
+            )),
+            super::precheck::Outcome::ScratchLimited { reason } => unknown(&format!(
+                "The check of {letter}: ran out of working storage ({reason})."
+            )),
+        }
+        Ok(None)
+    }
+
+    /// The run's working directory as the restart route takes it when it
+    /// stages the recovery environment: an absolute path without links, so
+    /// that the check before the restart accepts every spelling the run does.
+    pub(super) fn scratch_beside_windows(scratch: Option<&std::path::Path>) -> Option<PathBuf> {
+        let given = scratch?;
+        let absolute = std::path::absolute(given).unwrap_or_else(|_| given.to_path_buf());
+        // What is not there yet is made below the last folder that is.
+        let real = absolute.ancestors().find_map(|there| {
+            let real = fs::canonicalize(there).ok()?;
+            let missing = absolute.strip_prefix(there).ok()?;
+            Some(if missing.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(missing)
+            })
+        });
+        let text = real.unwrap_or(absolute).to_string_lossy().into_owned();
+        Some(PathBuf::from(text.trim_start_matches(r"\\?\")))
+    }
+
+    /// Whether the volume holds an installed Windows.
+    fn holds_installed_windows(mount_paths: &[String], volume_guid_path: &str) -> bool {
+        mount_paths
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(volume_guid_path))
+            .any(|root| {
+                std::path::Path::new(root)
+                    .join("Windows\\System32\\ntoskrnl.exe")
+                    .exists()
+            })
+    }
+
+    /// The volume's NTFS geometry from its first sector, or why a conversion
+    /// refuses the volume for it.
+    fn readable_geometry(
+        source: &discovery::VolumeDiscovery,
+    ) -> Result<std::result::Result<crate::ntfs_inspect::NtfsGeometry, String>> {
+        let _beside = super::precheck::beside_windows(source)?;
+        let mut events = Vec::new();
+        let mut reader =
+            match n2r_win32::GeneralPartitionReader::open(source.binding.clone(), &mut events) {
+                Ok(reader) => reader,
+                // What the running Windows keeps on the volume's disk (a page
+                // file, its crash dumps) is the converter's own decision
+                // about the disk, not a read that failed.
+                Err(error) if n2r_win32::refusal::is_refusal(&error) => {
+                    return Ok(Err(error.to_string()));
+                }
+                Err(error) => return Err(error.into()),
+            };
+        let mut boot = [0u8; 512];
+        reader.read_exact(&mut boot)?;
+        let geometry = match crate::ntfs_inspect::inspect_boot_sector(&boot, reader.byte_len()) {
+            Ok(geometry) => geometry,
+            Err(error) => return Ok(Err(format!("{error:#}"))),
+        };
+        if !crate::ntfs_admission::ResourceProfile::ResourceBoundedV4(None)
+            .supports_source_geometry(&geometry)
+        {
+            return Ok(Err(
+                "its sector, cluster, file-record or index-record size is not one the converter handles"
+                    .to_owned(),
+            ));
+        }
+        Ok(Ok(geometry))
+    }
+
     /// Administrator rights, asked before a disk is opened. Without them the
     /// first device open failed, with an OS error and no advice.
     pub(super) fn require_elevation(action: &str) -> Result<()> {
@@ -1747,13 +1996,8 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         // volume's short names are left behind (said before the question)
         // unless the run is asked to refuse them; a volume converted through
         // a restart keeps the refusal.
-        let short_names = if args.no_short_names {
-            Some("drop")
-        } else {
-            args.short_names.as_deref()
-        };
         crate::short_name_disposition::choose_for_this_run(
-            short_names,
+            args.short_names_choice(),
             !args.windows_boot_volume && args.offline_recovery_media.is_none(),
         );
         if let Some(mib) = args.memory_limit {
@@ -2675,6 +2919,9 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 );
                 root.to_ascii_uppercase()
             }
+            // A conversion after a restart carves its working storage out of
+            // the Windows volume, so no other disk is chosen or named.
+            None if source.role == Role::BesideWindows => os_root.to_ascii_uppercase(),
             None => choose_work_root(
                 &os_root,
                 source,
@@ -2689,6 +2936,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         )?;
         ensure!(
             journal.binding.disk_number != source.binding.disk_number
+                // Read beside the running Windows, the volume is not
+                // converted here: only the check's own pages are kept, on
+                // any volume but the one that is read.
+                || source.role == Role::BesideWindows
+                    && journal.binding.volume_guid != source.binding.volume_guid
                 || n2r_win32::same_disk::independent_working_partition(
                     journal.binding.disk_number,
                     journal.binding.identity.partition_offset,
@@ -2950,7 +3202,12 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             .iter()
             .find(|partition| partition.partition_number == selected.partition_number)
             .context("the selected partition is no longer listed")?;
-        match drive_inventory::conversion_note(disk, partition) {
+        let note = drive_inventory::conversion_note(disk, partition);
+        // Converted after a restart, and read here all the same (#598).
+        let beside_windows = note
+            .as_deref()
+            .is_some_and(|note| note.starts_with(drive_inventory::THROUGH_A_RESTART));
+        match note {
             None => {
                 return stopped(&format!(
                     "it is {}, not NTFS",
@@ -2960,7 +3217,14 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                         .unwrap_or("a volume Windows does not name")
                 ));
             }
-            Some(note) if note.starts_with("convertible as a data volume") => {}
+            Some(note) if beside_windows || note.starts_with("convertible as a data volume") => {}
+            Some(note) if note.starts_with(drive_inventory::RUNNING_WINDOWS) => {
+                println!(
+                    "This is the Windows you are using. A check reads data volumes only; for this volume, run --drive {} --diagnose, which restarts the PC and converts nothing.",
+                    clean(drive)
+                );
+                return Ok(EXIT_CHECK_INCONCLUSIVE);
+            }
             Some(note) if note.starts_with("convertible as a Windows boot volume") => {
                 println!(
                     "This is the layout of a Windows installation. A check reads data volumes only; for this volume, run `--windows-boot-volume --diagnose` from another Windows installation."
@@ -2977,7 +3241,22 @@ The machine restarts, possibly more than once. Do not switch it off while the co
         {
             return stopped(reason);
         }
-        let before = match discovery::discover(&selected.volume_guid_path, Role::Source) {
+        if beside_windows
+            && let Some(size) = partition
+                .size_bytes
+                .filter(|size| !size.is_multiple_of(4096))
+        {
+            println!(
+                "The partition is {size} bytes long, which is not a whole number of 4 KiB units. A conversion first shrinks it by less than 64 MiB, after a question of its own, and reads it then. It was not read now."
+            );
+            return Ok(EXIT_CHECK_INCONCLUSIVE);
+        }
+        let role = if beside_windows {
+            Role::BesideWindows
+        } else {
+            Role::Source
+        };
+        let before = match discovery::discover(&selected.volume_guid_path, role) {
             Ok(found) if found.filesystem == "NTFS" => found,
             Ok(found) => return stopped(&format!("it is {}, not NTFS", found.filesystem)),
             Err(_) if partition.bitlocker == Some(true) => {
@@ -2991,32 +3270,10 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 ));
             }
         };
-        let mut events = Vec::new();
-        let mut reader =
-            match n2r_win32::GeneralPartitionReader::open(before.binding.clone(), &mut events) {
-                Ok(reader) => reader,
-                // What the running Windows keeps on the volume's disk (a page
-                // file, its crash dumps) is the converter's own decision
-                // about the disk, not a read that failed.
-                Err(error) if n2r_win32::refusal::is_refusal(&error) => {
-                    return stopped(&error.to_string());
-                }
-                Err(error) => return Err(error.into()),
-            };
-        let mut boot = [0u8; 512];
-        reader.read_exact(&mut boot)?;
-        let geometry = match crate::ntfs_inspect::inspect_boot_sector(&boot, reader.byte_len()) {
+        let geometry = match readable_geometry(&before)? {
             Ok(geometry) => geometry,
-            Err(error) => return stopped(&format!("{error:#}")),
+            Err(reason) => return stopped(&reason),
         };
-        drop(reader);
-        if !crate::ntfs_admission::ResourceProfile::ResourceBoundedV4(None)
-            .supports_source_geometry(&geometry)
-        {
-            return stopped(
-                "its sector, cluster, file-record or index-record size is not one the converter handles",
-            );
-        }
         let partition_bytes = before.binding.identity.partition_bytes;
         println!(
             "Filesystem: NTFS   Size: {}   Label: {}   Serial: {}",
@@ -3052,15 +3309,11 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                     .as_deref()
                     .is_some_and(|kind| kind.eq_ignore_ascii_case(EFI_SYSTEM_PARTITION))
             });
-            let installed = partition
-                .mount_paths
-                .iter()
-                .chain(std::iter::once(&selected.volume_guid_path))
-                .any(|root| {
-                    std::path::Path::new(root)
-                        .join("Windows\\System32\\ntoskrnl.exe")
-                        .exists()
-                });
+            let installed =
+                holds_installed_windows(&partition.mount_paths, &selected.volume_guid_path);
+            if beside_windows && installed {
+                return stopped(BESIDE_INSTALLED_WINDOWS);
+            }
             if efi && installed {
                 return stopped(
                     "it holds an installed Windows (Windows\\System32\\ntoskrnl.exe) on a disk with an EFI system partition; converted as a data volume it would no longer start. Such a volume is converted with --windows-boot-volume",
@@ -3069,23 +3322,28 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             if installed && disk.partition_style.as_deref() == Some("MBR") {
                 return stopped(&format!("it {MBR_INSTALLED_WINDOWS}"));
             }
-            for line in shared_disk_lines(selected.disk_number, &others)
-                .into_iter()
-                .take(if work.is_some() { 1 } else { usize::MAX })
-            {
-                println!("{line}");
+            if beside_windows {
+                for line in BESIDE_WINDOWS_LINES {
+                    println!("{line}");
+                }
+            } else {
+                for line in shared_disk_lines(selected.disk_number, &others)
+                    .into_iter()
+                    .take(if work.is_some() { 1 } else { usize::MAX })
+                {
+                    println!("{line}");
+                }
             }
         }
-        let default_format = n2r_win32::managed_shadow::TargetFormatProfile::default_for(
-            n2r_win32::run_environment::is_windows_server()?,
-            false,
-        );
+        let server = n2r_win32::run_environment::is_windows_server()?;
+        let default_format =
+            n2r_win32::managed_shadow::TargetFormatProfile::default_for(server, false);
         let target_format = match args.target_format.as_deref() {
             Some(named) => named.parse()?,
             None => default_format,
         };
         println!(
-            "A conversion would ask Windows for {} (ReFS, {} KiB clusters); whether this Windows formats it is found out when the run starts, before the volume is touched.",
+            "A conversion would ask Windows for {} (ReFS, {} KiB clusters); whether {}, before the volume is touched.",
             match (
                 target_format.is_dev_drive(),
                 target_format == default_format
@@ -3095,15 +3353,23 @@ The machine restarts, possibly more than once. Do not switch it off while the co
                 (false, true) => "standard ReFS, the default on Windows Server",
                 (false, false) => "standard ReFS",
             },
-            target_cluster / 1024
+            target_cluster / 1024,
+            if beside_windows {
+                "its recovery environment formats it is found out there"
+            } else {
+                "this Windows formats it is found out when the run starts"
+            }
         );
-        print_target_qualification(
-            "data",
-            windows,
-            &target_format.to_string(),
-            target_cluster,
-            before.binding.identity.logical_sector_bytes,
-        );
+        // The release's evidence is of volumes on a disk of their own.
+        if !beside_windows {
+            print_target_qualification(
+                "data",
+                windows,
+                &target_format.to_string(),
+                target_cluster,
+                before.binding.identity.logical_sector_bytes,
+            );
+        }
         println!(
             "The read-only check cannot determine which ReFS version Windows will format. Data volumes accept ReFS 3.14 and later 3.x versions. The lab has exercised 3.14 only."
         );
@@ -3124,21 +3390,35 @@ The machine restarts, possibly more than once. Do not switch it off while the co
             );
         }
         // What `--defender-exclusion add` would do, from Defender's own
-        // answers; nothing is changed.
-        println!("{}", crate::defender_exclusion::check());
-        let (os_root, work_root, journal) =
-            working_volume(args.scratch_directory.as_deref(), &before)?;
-        let parent = working_directory(args.scratch_directory.clone(), &os_root, &work_root)?;
+        // answers; nothing is changed. (After a restart it does not scan.)
+        if !beside_windows {
+            println!("{}", crate::defender_exclusion::check());
+        }
+        let scratch = if beside_windows {
+            scratch_beside_windows(args.scratch_directory.as_deref())
+        } else {
+            args.scratch_directory.clone()
+        };
+        let (os_root, work_root, journal) = working_volume(scratch.as_deref(), &before)?;
+        let parent = working_directory(scratch, &os_root, &work_root)?;
         println!(
             "Reading the volume's NTFS structures (the check keeps its own pages under {} meanwhile, and removes them).",
             parent.display()
         );
-        // What a conversion would make plain is listed, not refused.
-        crate::plain_consent::offer_for_this_run();
+        // What a conversion would make plain is listed, not refused; after a
+        // restart nothing is made plain, and it is refused.
+        if !beside_windows {
+            crate::plain_consent::offer_for_this_run();
+        }
         let outcome =
             super::precheck::examine(&before, &journal_storage(&journal), &parent, &new_run_id()?)?;
         for line in super::precheck::lines(&outcome, target_cluster) {
             println!("{line}");
+        }
+        if beside_windows && args.scratch_directory.is_none() {
+            println!(
+                "Without --scratch-directory a conversion makes its working storage by shrinking the Windows volume, after a question of its own, and gives the space back afterwards."
+            );
         }
         if let Some(work) = work
             && let super::precheck::Outcome::Read(report) = &outcome
@@ -4353,6 +4633,27 @@ mod tests {
         // boot volume's short names become links.
         assert!(parse(&["--short-names", "links"]).is_err());
         assert!(parse(&["--short-names", "drop", "--windows-boot-volume"]).is_err());
+        // The converter in the recovery environment takes it for a data
+        // partition beside the running Windows.
+        let carried = parse(&[
+            "--winre-converter",
+            "--yes",
+            "--volume-serial",
+            "1234-ABCD",
+            "--scratch-directory",
+            "W:/run",
+            "--status-directory",
+            "W:/status",
+            "--short-names",
+            "refuse",
+        ])
+        .unwrap();
+        assert_eq!(carried.short_names_choice(), Some("refuse"));
+        assert_eq!(parse(&[]).unwrap().short_names_choice(), None);
+        assert_eq!(
+            parse(&["--no-short-names"]).unwrap().short_names_choice(),
+            Some("drop")
+        );
         // A check takes it, to say what a run with it would do.
         assert!(parse(&["--short-names", "drop", "--check"]).is_ok());
         assert!(parse(&["--short-names", "refuse", "--check"]).is_ok());
@@ -4360,6 +4661,53 @@ mod tests {
         assert!(parse(&["--no-short-names", "--check"]).is_ok());
         assert!(parse(&["--no-short-names", "--short-names", "refuse"]).is_err());
         assert!(parse(&["--no-short-names", "--windows-boot-volume"]).is_err());
+    }
+
+    /// A run that has shrunk the partition does not say that nothing was
+    /// changed.
+    #[test]
+    fn a_run_that_shrank_the_partition_says_so_when_it_ends() {
+        assert_eq!(windows::unchanged_but(None), "Nothing was changed.");
+        let said = windows::unchanged_but(Some(('D', 4096)));
+        assert!(said.starts_with("D: was shrunk by 4096 bytes"), "{said}");
+        assert!(!said.contains("Nothing was changed."), "{said}");
+    }
+
+    /// The check before the restart takes the working directory as the run
+    /// does that follows it: made absolute, and with links followed.
+    #[test]
+    fn the_check_before_a_restart_takes_every_spelling_of_the_working_directory() {
+        assert_eq!(windows::scratch_beside_windows(None), None);
+        let folder = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(folder.path()).unwrap();
+        let plain = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
+        assert_eq!(
+            windows::scratch_beside_windows(Some(&plain)).as_deref(),
+            Some(plain.as_path())
+        );
+        // Forward slashes, and folders that are not there yet.
+        let slashes = format!("{}/runs/new", plain.to_str().unwrap().replace('\\', "/"));
+        assert_eq!(
+            windows::scratch_beside_windows(Some(std::path::Path::new(&slashes))),
+            Some(plain.join("runs").join("new"))
+        );
+    }
+
+    /// The volume that is converted is the one the question names.
+    #[test]
+    fn the_question_before_a_restart_names_what_is_converted() {
+        assert_eq!(
+            restart_prompt('D', true, false),
+            "Restart now to convert D:? [y/N]"
+        );
+        assert_eq!(
+            restart_prompt('C', false, false),
+            "Restart now to convert this Windows? [y/N]"
+        );
+        assert_eq!(
+            restart_prompt('D', true, true),
+            "Restart now to diagnose D: without converting it? [y/N]"
+        );
     }
 
     /// The recovery environment's agreement to make plain the files WOF

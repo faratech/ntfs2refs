@@ -156,6 +156,7 @@ impl GeneralFrozenPartition {
         mut guard: Option<&mut crate::source_cancel::preparation::PreparationGuard>,
     ) -> io::Result<Self> {
         budget.validate()?;
+        super::refuse_while_reading_beside_windows()?;
         if mounted_filesystem_general(binding.clone(), events)? != "NTFS" {
             return Err(invalid("observed source freeze requires mounted NTFS"));
         }

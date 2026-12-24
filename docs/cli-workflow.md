@@ -1,6 +1,6 @@
 # Guide
 
-This guide describes ntfs2refs 0.1.0. It is also on
+This guide describes ntfs2refs 0.1.1. It is also on
 [ntfs2refs.com/docs](https://ntfs2refs.com/docs/), where you can search it.
 
 > [!CAUTION]

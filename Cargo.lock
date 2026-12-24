@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "n2r-win32"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "flate2",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "ntfs2refs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

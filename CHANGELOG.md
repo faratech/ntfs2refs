@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.1.1
+
+This experimental release fixes what you are told about a data partition on
+the Windows disk, such as D: beside C:, before the PC restarts to convert it.
+Conversions themselves work as in 0.1.0.
+[Compare all changes since 0.1.0](https://github.com/faratech/ntfs2refs/compare/0.1.0...0.1.1).
+
+### Upgrading from 0.1.0
+
+- **Run `ntfs2refs update`** from an administrator console, or download the
+  ZIP for your architecture from the
+  [0.1.1 release](https://github.com/faratech/ntfs2refs/releases/tag/0.1.1)
+  and extract it into a new folder. `ntfs2refs --version` should print
+  `ntfs2refs 0.1.1`. Finish or cancel an unfinished job first, and keep its
+  working directory and recovery command.
+- **Back up and test the restore first.** This software is for evaluation
+  only. The
+  [operating and recovery guide](https://github.com/faratech/ntfs2refs/blob/0.1.1/docs/cli-workflow.md)
+  covers storage requirements, refusals and recovery.
+
+### A data partition beside Windows
+
+- **`--check` reads it** (#598). It used to say that a conversion would refuse
+  the partition, although it converts through a restart. It now looks at the
+  files as it does on any data drive, and says that a conversion restarts the
+  PC.
+- **You are told about short names before the restart** (#599). The run used
+  to say that it drops them only afterwards, when nobody could answer. It now
+  says how many there are before it asks, and takes
+  `--short-names refuse|drop`: `refuse` keeps the partition as NTFS.
+- **Files the converter does not take stop the run before the restart,** by
+  name (#599). They used to stop it only afterwards, in the recovery
+  environment.
+- **Shadow copies on C: are found before the restart** (#602). Restore points
+  on the Windows volume stop the conversion of a partition beside it. That
+  used to come up only after the restart.
+- The last question names the partition: `Restart now to convert D:? [y/N]`.
+- A run that had shrunk the partition to whole 64 MiB units and then stopped
+  said that nothing was changed. It now names the shrink.
+
+### Checks
+
+- `--check` on the Windows you are using says that it reads data volumes only
+  and points to `--diagnose`. It exits 5 instead of 3, because nothing is
+  refused.
+
+### Documentation
+
+- The guide is shorter, split into nine pages, and also on
+  [ntfs2refs.com](https://ntfs2refs.com/docs/). The ZIP contains all of them.
+
 ## 0.1.0
 
 This experimental prerelease fixes one bug: on a PC whose processors are all

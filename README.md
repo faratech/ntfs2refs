@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-0078D6">
+  <img alt="version 0.1.1" src="https://img.shields.io/badge/version-0.1.1-0078D6">
   <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-orange">
   <img alt="Windows 11 | Windows Server 2025" src="https://img.shields.io/badge/Windows-11%20%7C%20Server%202025-0078D6">
   <img alt="licence: evaluation only" src="https://img.shields.io/badge/licence-evaluation%20only-red">
@@ -25,7 +25,7 @@ writes a new image.
 
 ## Download
 
-Get 0.1.0 from the [releases page](https://github.com/faratech/ntfs2refs/releases/tag/0.1.0),
+Get 0.1.1 from the [releases page](https://github.com/faratech/ntfs2refs/releases/tag/0.1.1),
 for Windows x64 or ARM64. You need Windows 11 24H2 or Windows Server 2025
 (build 26100 or later). Converting Windows itself has
 [narrower requirements](https://ntfs2refs.com/docs/windows/#windows-boot-requirements).
@@ -104,5 +104,5 @@ Contributors: [project instructions](https://github.com/faratech/ntfs2refs/blob/
 
 ## Licence
 
-Version 0.1.0 · © 2026 Fara Technologies LLC · temporary evaluation licence,
+Version 0.1.1 · © 2026 Fara Technologies LLC · temporary evaluation licence,
 all rights reserved: see [LICENSE](LICENSE). Not affiliated with Microsoft.

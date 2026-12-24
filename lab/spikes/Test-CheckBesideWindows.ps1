@@ -39,7 +39,8 @@ $note = '8.3 short name'
 $restart = 'A conversion restarts the PC into Windows'' recovery environment'
 
 "${letter}: $filesBefore; short names on it: $((cmd /c "dir ${letter}:\data\names /x /a-d" | Select-String '~').Count)"
-Test-Case 'check' @('--drive', $letter, '--check') 0 @($restart, $note) @('A conversion would refuse this volume', 'could be converted as a Windows')
+Test-Case 'check' @('--drive', $letter, '--check') 0 @($restart, $note) @('A conversion would refuse this volume', 'could be converted as a Windows', 'Working files:')
+Test-Case 'check, a working directory with other slashes' @('--drive', $letter, '--check', '--scratch-directory', 'C:/n2r/check/new') 0 @($restart, $note, 'C:\n2r\check\new')
 Test-Case 'check, short names refused' @('--drive', $letter, '--check', '--short-names', 'refuse') 3 @($restart, $note)
 Test-Case 'check of the running Windows' @('--drive', 'C', '--check') 5 @('This is the Windows you are using', '--diagnose') @('A conversion would refuse this volume')
 Test-Case 'run, short names refused' ($run + '--yes', '--short-names', 'refuse') 1 @("${letter}: is refused, and the PC does not restart", $note)
@@ -55,6 +56,20 @@ $null = & compact.exe /c /exe:xpress4k $packed
 Test-Case 'check, a file WOF keeps compressed' @('--drive', $letter, '--check') 3 @('packed file.txt')
 Test-Case 'run, a file WOF keeps compressed' ($run + '--yes') 1 @("${letter}: is refused, and the PC does not restart", 'packed file.txt')
 Remove-Item -LiteralPath $packed -Force
+
+# A file marked TEMPORARY, which ReFS has no form for: it goes with the
+# program that deletes it on closing, and otherwise refuses the partition.
+$temporary = "${letter}:\data\program's own.tmp"
+$held = [IO.FileStream]::new($temporary, 'CreateNew', 'ReadWrite', 'ReadWrite, Delete', 4096, 'DeleteOnClose')
+$held.Write([byte[]]::new(65536), 0, 65536); $held.Flush($true)
+[IO.File]::SetAttributes($temporary, 'Temporary')
+Test-Case 'check, a temporary file a program holds' @('--drive', $letter, '--check') 0 @($restart, "1 temporary file(s) are held open by a running program", "program's own.tmp")
+$held.Dispose()
+if (Test-Path -LiteralPath $temporary) { $script:wrong++; '=== the program''s temporary file: DIFFERENT: it is still there' }
+[IO.File]::WriteAllBytes($temporary, [byte[]]::new(65536))
+[IO.File]::SetAttributes($temporary, 'Temporary')
+Test-Case 'check, a temporary file that stays' @('--drive', $letter, '--check') 3 @("program's own.tmp", 'TEMPORARY')
+Remove-Item -LiteralPath $temporary -Force
 
 # A restore point's shadow copy on the Windows volume, which the recovery
 # environment refuses the partition beside it for.

@@ -160,7 +160,9 @@ inventories must agree before conversion.
    attestations, the Windows ZIP checksum, and the separate report files
    against their ZIP entries. It also runs during an unpublished rehearsal.
 7. With `publish` enabled, it publishes using the classification in
-   `.github/release-channel.txt`. The stabilization candidate uses `prerelease`.
+   `.github/release-channel.txt`. `stable` makes the release the "Latest" one
+   on the main page of the repository; GitHub never shows a pre-release there.
+   Neither word changes the warnings or the licence.
 
 Restrict the `release` environment to main and keep the signing credentials
 there. Require the `native` workflow's
